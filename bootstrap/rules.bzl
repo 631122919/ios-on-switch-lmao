@@ -123,6 +123,7 @@ def _development_impl(ctx):
         "top": ctx.file.top,
         "wrapper": ctx.file.wrapper,
         "switch-threads": ctx.file.switch_threads,
+        "switch-ctl": ctx.file.switch_ctl,
         "zstd-lib": ctx.file._zstd,
     }
     args = ctx.actions.args()
@@ -160,6 +161,7 @@ bootstrap_development = rule(
         "top": attr.label(allow_single_file = True, mandatory = True),
         "wrapper": attr.label(default = "//bootstrap:switch-sshd.sh", allow_single_file = True),
         "switch_threads": attr.label(default = "//bootstrap/threads:switch-threads", allow_single_file = True),
+        "switch_ctl": attr.label(default = "//bootstrap/ctl:switch-ctl", allow_single_file = True),
         "_zstd": attr.label(default = "//bootstrap:zstd", allow_single_file = True, cfg = "exec"),
         "_tool": attr.label(default = "//bootstrap:development_tool", executable = True, cfg = "exec"),
     },

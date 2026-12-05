@@ -35,6 +35,7 @@ kernel_driver(
     srcs = [
         "SwitchHIDDevice.cpp",
         "SwitchHIDFastPath.cpp",
+        "SwitchHIDInject.cpp",
         "SwitchHIDMotionAccess.cpp",
         "SwitchHIDTouchEvent.cpp",
         "SwitchTouch.cpp",
@@ -47,6 +48,7 @@ kernel_driver(
         "drivers/NativeMobileDisplay",
         "drivers/SwitchJoyCon",
         "drivers/SwitchPower",
+        "drivers/SwitchSuspend",
         "drivers/TegraGPIO",
         "drivers/TegraI2C",
         "kits/SwitchMath",

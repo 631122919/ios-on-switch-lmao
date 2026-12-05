@@ -19,7 +19,7 @@ from bootstrap import packages, signing
 
 SUFFIX = '+switch1'
 UPSTREAM = '9.7p1-1'
-SWITCH_SSH_VERSION = '1+switch3'
+SWITCH_SSH_VERSION = '1+switch4'
 LABEL = 'com.brunostjohn.switch.sshd'
 DIRECTORY = 'var/jb/etc/ssh/switch'
 CONFIG = '/' + DIRECTORY + '/sshd_config'
@@ -32,6 +32,7 @@ SSHD = 'var/jb/usr/sbin/sshd'
 # simulated EXC_GUARD crash report for every connection (chroot() in vfs_syscalls.c); xnu-10063 never checks it.
 SSHD_ENTITLEMENTS = {'com.apple.private.vfs.chroot': True}
 THREADS = '/var/jb/usr/bin/switch-threads'
+CTL = '/var/jb/usr/bin/switch-ctl'
 UPSTREAM_FILES = {
     'openssh-client': 'openssh-client.deb',
     'openssh-sftp-server': 'openssh-sftp-server.deb',
@@ -175,7 +176,7 @@ def adapt(name: str, control: dict, files: dict) -> None:
             control.pop(script, None)
 
 
-def switch_ssh(wrapper: bytes, threads: bytes) -> tuple[dict, dict, str]:
+def switch_ssh(wrapper: bytes, threads: bytes, ctl: bytes) -> tuple[dict, dict, str]:
     """Return hermetic switch-ssh control, files and version with zero embedded SSH keys."""
     control = {}
     packages.add_file(
@@ -187,7 +188,7 @@ def switch_ssh(wrapper: bytes, threads: bytes) -> tuple[dict, dict, str]:
             'Architecture: iphoneos-arm64\n'
             'Maintainer: Switch\n'
             f'Depends: openssh-server (= {UPSTREAM}{SUFFIX}), openssh-sftp-server (= {UPSTREAM}{SUFFIX})\n'
-            'Description: Switch development images: loopback-only SSH over USB and per-thread CPU and memory tool\n'
+            'Description: Switch development images: loopback-only SSH over USB and dev control tools\n'
         ).encode(),
     )
     files = {}
@@ -198,6 +199,7 @@ def switch_ssh(wrapper: bytes, threads: bytes) -> tuple[dict, dict, str]:
     packages.add_file(files, CONFIG.removeprefix('/'), SSHD_CONFIG.encode())
     packages.add_file(files, WRAPPER.removeprefix('/'), wrapper, 0o755)
     packages.add_file(files, THREADS.removeprefix('/'), threads, 0o755)
+    packages.add_file(files, CTL.removeprefix('/'), ctl, 0o755)
     packages.ensure_directories(files, boundary=packages.PREFIX)
     return control, files, SWITCH_SSH_VERSION
 
@@ -222,7 +224,9 @@ def build(args: argparse.Namespace) -> dict:
             signing.sign(files, work, {SSHD: SSHD_ENTITLEMENTS} if name == 'openssh-server' else None)
             packages.write_deb(args.out / filename, control, files)
             record['packages'][name] = {'file': filename, 'version': field(control, 'Version')}
-        control, files, version = switch_ssh(args.wrapper.read_bytes(), args.switch_threads.read_bytes())
+        control, files, version = switch_ssh(
+            args.wrapper.read_bytes(), args.switch_threads.read_bytes(), args.switch_ctl.read_bytes()
+        )
         signing.sign(files, work)
         packages.write_deb(args.out / 'switch-ssh.deb', control, files)
         record['packages']['switch-ssh'] = {'file': 'switch-ssh.deb', 'version': version}
@@ -232,7 +236,7 @@ def build(args: argparse.Namespace) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    for name in (*UPSTREAM_FILES, 'wrapper', 'switch-threads', 'zstd-lib', 'out'):
+    for name in (*UPSTREAM_FILES, 'wrapper', 'switch-threads', 'switch-ctl', 'zstd-lib', 'out'):
         parser.add_argument('--' + name, required=True, type=Path)
     args = parser.parse_args()
     for name, path in vars(args).items():

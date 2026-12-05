@@ -103,11 +103,20 @@ host_test(
         "//drivers/SwitchTouch:SwitchHID.h",
         "//drivers/SwitchTouch:SwitchHIDDevice.cpp",
         "//drivers/SwitchTouch:SwitchHIDFastPath.cpp",
+        "//drivers/SwitchTouch:SwitchHIDInject.cpp",
         "//drivers/SwitchTouch:SwitchHIDTouchEvent.cpp",
         "//drivers/SwitchTouch:SwitchTouch.cpp",
         "//kits/SwitchABI:interface/IOHIDDevice.json",
         "//kits/SwitchABI:kinds/21H461/IOHIDDevice.json",
         "//kits/SwitchABI:kinds/24B119/IOHIDDevice.json",
+    ],
+)
+
+host_test(
+    name = "switch_hid_inject_test",
+    srcs = [
+        "//drivers/SwitchTouch:SwitchHIDInjectABI.h",
+        "switch_hid_inject_test.cpp",
     ],
 )
 

@@ -50,7 +50,10 @@ py_library(
         "usb_sequence.py",
         "usb_watch.py",
     ],
-    visibility = ["//tools/perf:__pkg__"],
+    visibility = [
+        "//tools/ctl:__pkg__",
+        "//tools/perf:__pkg__",
+    ],
     deps = [
         ":renamed",
         "//tools/frames:lib",

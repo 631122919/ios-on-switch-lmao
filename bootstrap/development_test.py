@@ -99,6 +99,8 @@ class Development(unittest.TestCase):
         )
         threads = root / 'switch-threads'
         threads.write_bytes(b'switch-threads-stub')
+        ctl = root / 'switch-ctl'
+        ctl.write_bytes(b'switch-ctl-stub')
         args = argparse.Namespace(
             openssh_client=upstream / 'client.deb',
             openssh_sftp_server=upstream / 'sftp.deb',
@@ -106,6 +108,7 @@ class Development(unittest.TestCase):
             top=upstream / 'top.deb',
             wrapper=runfile('bootstrap/switch-sshd.sh'),
             switch_threads=threads,
+            switch_ctl=ctl,
             zstd_lib=root / 'unused',
             out=root / 'out',
         )
@@ -148,6 +151,7 @@ class Development(unittest.TestCase):
             self.assertEqual(files[development.DIRECTORY][0].mode, 0o700)
             self.assertEqual(files[development.WRAPPER.removeprefix('/')][0].mode, 0o755)
             self.assertEqual(files[development.THREADS.removeprefix('/')][0].mode, 0o755)
+            self.assertEqual(files[development.CTL.removeprefix('/')][0].mode, 0o755)
             self.assertIn('Depends: openssh-server (= 9.7p1-1+switch1)', control['control'][1].decode())
             self.assertEqual(record['packages']['switch-ssh']['version'], development.SWITCH_SSH_VERSION)
             self.assertEqual(record['ssh']['user'], 'root')
@@ -180,7 +184,7 @@ class Development(unittest.TestCase):
                     'openssh-client': '9.7p1-1+switch1',
                     'openssh-sftp-server': '9.7p1-1+switch1',
                     'openssh-server': '9.7p1-1+switch1',
-                    'switch-ssh': '1+switch3',
+                    'switch-ssh': '1+switch4',
                     'top': '125+switch1',
                 },
             )

@@ -243,3 +243,18 @@ TEST(SwitchTouchSource, AsyncI2CAndLifecycleContracts)
     EXPECT_THAT(hid, HasSubstr("gIOTerminatedNotification"));
     EXPECT_THAT(hid, HasSubstr("temperature::removeDevice(this)"));
 }
+
+TEST(SwitchTouchSource, HidInjectionIsDebugOnlyRootOnlyAndSilent)
+{
+    const std::string inject = SourceText("../SwitchHIDInject.cpp");
+    EXPECT_THAT(inject, HasSubstr("#if DEVELOPMENT || DEBUG"));
+    EXPECT_THAT(inject, HasSubstr("clientHasPrivilege(security, kIOClientPrivilegeAdministrator)"));
+    for (const char *log : {"IOLog(", "os_log(", "kprintf(", "printf("})
+        EXPECT_THAT(inject, Not(HasSubstr(log))) << log;
+
+    const std::string hid = SourceText("../SwitchHIDDevice.cpp");
+    const std::string newUc = Between(hid, "    IOReturn newUserClient(", "\n    }\n");
+    ASSERT_FALSE(newUc.empty());
+    EXPECT_THAT(newUc, HasSubstr("#if DEVELOPMENT || DEBUG"));
+    EXPECT_THAT(newUc, HasSubstr("switch_hid_inject_open("));
+}
