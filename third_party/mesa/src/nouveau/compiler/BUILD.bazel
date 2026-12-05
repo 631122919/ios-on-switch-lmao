@@ -147,6 +147,7 @@ mesa_cc_library(
         "nak_nir_lower_vtg_io.c",
         "nak_nir_mark_lcssa_invariants.c",
         "nak_nir_narrow_half_phis.c",
+        "nak_nir_opt_dead_shared_stores.c",
         "nak_nir_opt_loop_unroll_partial.c",
         "nak_nir_rematerialize_compares.c",
         "nak_nir_rematerialize_load_const.c",
@@ -637,7 +638,9 @@ mesa_cc_library(
     sources = [
         "nak_rules_test.c",
         "nak_nir_algebraic.c",
+        "nak_nir_lower_tex_sm50.c",
         "nak_nir_narrow_half_phis.c",
+        "nak_nir_opt_dead_shared_stores.c",
         "nak_nir_opt_loop_unroll_partial.c",
         "nak_nir_shrink_interlock.c",
         "nak_nir_strip_half_rounding.c",

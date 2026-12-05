@@ -254,13 +254,24 @@ class ArchiveBackdropCapture(unittest.TestCase):
             ]
         )
         lines = archive_backdrop_capture_lines(rows)
-        # XR ds=1 (4 pairs * 2 regions = 8) + derived SDR ds=1 (3 pairs * 2 regions = 6) +
-        # unbounded ds=0 blend=03 (3 pairs * 2 samplers * 2 regions = 12; no SDR twin since blend != 3f)
-        self.assertEqual(len(lines), 26)
+        # XR ds=1 blend=3f (4 pairs * 2 regions = 8) +
+        # unbounded ds=0 blend=03 (3 pairs * 2 samplers * 2 regions = 12) +
+        # SDR closure for blend=3f (ds=0: 3*2*2=12, ds=1: 3*1*2=6 -> 18) +
+        # SDR closure for blend=03 (ds=0: 3*2*2=12, ds=1: 3*1*2=6 -> 18) = 56
+        self.assertEqual(len(lines), 56)
         self.assertTrue(all(line.startswith('D ok=1 tg=32,32,1 ') for line in lines))
         self.assertTrue(any('edge=1,1,0 threads=1' in line and ':xr2p' in line for line in lines))
         self.assertTrue(any('smp=0:1:1:0:0:0:0:0:7f7fffff:1:0:0:1:0' in line for line in lines))
         self.assertTrue(any('tex=0:80:2:1:1:02030405,1:80:2:1:1:02030405' in line for line in lines))
+        self.assertTrue(
+            any(
+                'fc_blend_function:49:03' in line
+                and 'fc_backdrop_downsample:53:00' in line
+                and 'fc_extended_range:53:00' in line
+                and 'fc_unbounded_range:53:00' in line
+                for line in lines
+            )
+        )
 
 
 if __name__ == '__main__':

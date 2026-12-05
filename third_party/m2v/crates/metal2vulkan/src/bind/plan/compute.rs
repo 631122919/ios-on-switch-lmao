@@ -785,10 +785,16 @@ fn plan(p: &ComputePipeline, device: &Device, shape: &BindShape) -> Result<Bindi
     variant.psb_slots = psb_variant(&p.dependencies, &buffers, device.profile());
     variant.storage_view_slots = storage_view_variant(&p.dependencies, &buffers, device.profile());
     variant.cross_class = cross_variant(&p.dependencies, &p.interface.slots, shape);
-    variant.srgb_textures = srgb_variant(&p.dependencies, shape, &variant.cross_class);
+    variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
+    variant.srgb_textures = srgb_variant(
+        &p.dependencies,
+        shape,
+        &variant.cross_class,
+        !variant.cubic_samplers.is_empty(),
+        device.profile(),
+    );
     variant.ycbcr_textures = ycbcr_variant(&p.dependencies, shape, device.profile());
     variant.address_maps = address_map_variant(&p.dependencies, shape);
-    variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
     variant.anisotropic_samplers = anisotropic_variant(&p.dependencies, shape);
     // A pipeline compiled for emulated simdgroups states its variant; a dispatch asks for it where
     // the flattened tiers cannot run its threadgroups (`dispatch_variant`).

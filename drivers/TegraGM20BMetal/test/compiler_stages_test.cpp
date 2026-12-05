@@ -577,6 +577,20 @@ TEST_F(CompilerStages, Argb8SrgbSampleAndWriteCompileDirect)
             textureKernelRequest(bytes, "stages_srgb_sample", format, MTLTextureType2D, MTLTextureUsageShaderRead));
         ASSERT_EQ(sampleMade.result, TegraGM20BCompileMade) << format << ": " << sampleMade.why;
     }
+
+    const Made bgra8SrgbMade = compiler.compile(
+        textureKernelRequest(bytes, "stages_srgb_sample", 81, MTLTextureType2D, MTLTextureUsageShaderRead));
+    ASSERT_EQ(bgra8SrgbMade.result, TegraGM20BCompileMade) << bgra8SrgbMade.why;
+    const gm20b::FormatInfo *f81 = gm20b::formatInfo(81);
+    ASSERT_NE(f81, nullptr);
+    const uint32_t bgra8Window = slotTextureWindow(bgra8SrgbMade, 0);
+    EXPECT_EQ(gm20b::slotView(bgra8Window, f81->tic0, f81->tic0, f81->bpp, false, f81->srgb), gm20b::SlotView::Own);
+    gm20b::ComputeRecord bgra8Rec;
+    std::string refusal;
+    ASSERT_EQ(gm20b::decodeKernelEntry(bgra8SrgbMade.entry, bgra8SrgbMade.key, bgra8Rec, refusal),
+              gm20b::RecordCache::Found::Record)
+        << refusal;
+    EXPECT_LT(bgra8Rec.code.size(), 4096u);
 }
 
 TEST_F(CompilerStages, RenderRawSrgbVariantsEmitRawUnormEntries)

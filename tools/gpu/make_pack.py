@@ -271,10 +271,30 @@ BACKDROP_CAPTURE_TEX = {
 }
 
 
+BACKDROP_CAPTURE_FLAGS = (
+    'fc_backdrop_downsample',
+    'fc_backdrop_edge_clear',
+    'fc_single_quad_backdrop',
+)
+
+
 def _sdr_backdrop_state(state: str) -> str:
     for flag in ('fc_extended_range', 'fc_unbounded_range', 'fc_has_edr_factor', 'fc_has_gamma_luts'):
         state = state.replace(f'{flag}:53:01', f'{flag}:53:00')
     return state
+
+
+def _backdrop_flag_closure(state: str) -> list[str]:
+    expanded = [state]
+    for flag in BACKDROP_CAPTURE_FLAGS:
+        if f'{flag}:53:00' not in state and f'{flag}:53:01' not in state:
+            continue
+        expanded = [
+            variant.replace(f'{flag}:53:00', f'{flag}:53:{bit}').replace(f'{flag}:53:01', f'{flag}:53:{bit}')
+            for variant in expanded
+            for bit in ('00', '01')
+        ]
+    return expanded
 
 
 def _backdrop_capture_states(inventory: str) -> list[str]:
@@ -291,15 +311,14 @@ def _backdrop_capture_states(inventory: str) -> list[str]:
         if state not in seen:
             seen.add(state)
             states.append(state)
-    # 24B119's archive covers P3/XR/unbounded backdrop states and only one SDR combination; fill the SDR blend=3f
-    # closure over (downsample, edge_clear, single_quad) for non-XR displays.
+    # 24B119's archive covers P3/XR/unbounded backdrop states and omits SDR states (notably blend=03 Bsov, where
+    # Kbd_TimgBsovA2Xh_Isrc causes a 330 ms runtime compile stall). Fill the SDR (downsample, edge_clear, single_quad)
+    # closure for every archived backdrop blend mode on non-XR displays.
     for state in list(states):
-        if 'fc_blend_function:49:3f' not in state:
-            continue
-        sdr = _sdr_backdrop_state(state)
-        if sdr not in seen:
-            seen.add(sdr)
-            states.append(sdr)
+        for sdr in _backdrop_flag_closure(_sdr_backdrop_state(state)):
+            if sdr not in seen:
+                seen.add(sdr)
+                states.append(sdr)
     return states
 
 
