@@ -245,9 +245,24 @@ static const char *mark_rebase(void *ctx, uint64_t loc, uint32_t format, uint64_
     return NULL;
 }
 
+static bool dead_check_skip_in_code(const struct a64x_macho *m, const uint8_t *data, const uint32_t *w, uint32_t n,
+                                    uint32_t k, uint32_t *first_out)
+{
+    if (!a64x_is_dead_check_skip(w, n, k, m->exec_vmaddr))
+        return false;
+    uint32_t first = (w[k] & ~1u) == 0xB6F00050u ? k - 2 : k - 4;
+    for (uint32_t q = first; q <= k + 1; q++) {
+        if (!a64x_image_is_code(m, data, m->exec_fileoff + 4ull * q))
+            return false;
+    }
+    *first_out = first;
+    return true;
+}
+
 uint8_t *a64x_pt_entries(const struct a64x_macho *m, const uint8_t *data)
 {
     const uint32_t n = (uint32_t)(m->exec_filesize / 4);
+    const bool has_pac = a64x_kind_of(m->cputype, m->cpusubtype, 0) != A64X_KIND_ARM64;
     struct entries e = {m, data, calloc(m->exec_filesize / 32 + 1, 1)};
     uint32_t *w = malloc(4ull * n + 4);
     if (!e.bits || !w) {
@@ -265,14 +280,30 @@ uint8_t *a64x_pt_entries(const struct a64x_macho *m, const uint8_t *data)
         uint64_t to[1];
         if (w[k] == 0xD61F0200u && k >= 8)
             mark_jump_table(&e, &w[k - 8], va);
+        uint32_t first = 0;
+        if (has_pac && dead_check_skip_in_code(m, data, w, n, k, &first))
+            continue;
         if (a64x_code_refs(w, n, k, m->exec_vmaddr, to))
             mark(&e, to[0]);
     }
-    free(w);
     if (a64x_fixups_each(m, mark_rebase, &e, NULL, 0)) {
+        free(w);
         free(e.bits);
         return NULL;
     }
+    if (has_pac) {
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t first = 0;
+            if (!dead_check_skip_in_code(m, data, w, n, k, &first))
+                continue;
+            bool entered = false;
+            for (uint32_t q = first + 1; q <= k + 1 && !entered; q++)
+                entered = (e.bits[q >> 3] & (1u << (q & 7))) != 0;
+            if (entered)
+                mark(&e, m->exec_vmaddr + 4ull * (k + 2));
+        }
+    }
+    free(w);
     return e.bits;
 }
 

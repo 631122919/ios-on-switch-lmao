@@ -251,6 +251,7 @@ def _arguments() -> argparse.Namespace:
         '--memo', type=Path, help='keep translations here across runs, keyed by their inputs (default: none)'
     )
     ap.add_argument('--edits', type=Path, help='checked byte-edit table JSON applied before re-signing')
+    ap.add_argument('--splices', type=Path, help='native arm64 DSC splice bundle for the main dyld cache')
     ap.add_argument('--progress', action='store_true', help='print how far it is (progress DONE/TOTAL files)')
     return ap.parse_args()
 
@@ -372,15 +373,24 @@ def _translate_cache(
     out = args.out
     memo, version = (Memo(args.memo) if args.memo else None), _tool_version(args.tool)
     main_cache = cache / 'dyld_shared_cache_arm64e'
-    plan = out / f'{args.role}{CACHES[str(cache.relative_to(args.volume))]}.a64xplan'
+    cache_suffix = CACHES[str(cache.relative_to(args.volume))]
+    plan = out / f'{args.role}{cache_suffix}.a64xplan'
+    splices = args.splices if cache_suffix == '' else None
 
     def make_plan() -> dict:
-        run_tool(args.tool, 'plan', '-o', str(plan), str(main_cache))
+        plan_args = ['plan']
+        if splices:
+            plan_args += ['-p', str(splices)]
+        plan_args += ['-o', str(plan), str(main_cache)]
+        run_tool(args.tool, *plan_args)
         return {}
 
     _report(args, 'planning the dyld shared cache')
     if memo:
-        memo.run(['plan', key_sha256(main_cache), version], plan, make_plan)
+        parts: list[str | None] = ['plan', key_sha256(main_cache), version]
+        if splices:
+            parts.append(key_sha256(splices))
+        memo.run(parts, plan, make_plan)
     else:
         make_plan()
     pairs_file = out / '.work' / 'cache_pairs.txt'

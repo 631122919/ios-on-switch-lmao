@@ -23,15 +23,12 @@ void plan2_test_reset(void)
     n3 = 0;
     n5 = 0;
 
-    free(d3.idx);
-    free(d3.nx);
-    free(d3.pv);
-    memset(&d3, 0, sizeof(d3));
-
-    free(d5.idx);
-    free(d5.nx);
-    free(d5.pv);
-    memset(&d5, 0, sizeof(d5));
+    for (int c = 0; c < 4; c++) {
+        free(dh[c].idx);
+        free(dh[c].nx);
+        free(dh[c].pv);
+        memset(&dh[c], 0, sizeof(dh[c]));
+    }
 
     free(bin_room);
     free(bin_first);
@@ -83,8 +80,8 @@ void plan2_test_finalize_layout(void)
         qsort(islands, nislands, sizeof(*islands), cmp_island);
     if (nholes > 0)
         qsort(holes, nholes, sizeof(*holes), cmp_hole);
-    dsu_build(&d3, 3);
-    dsu_build(&d5, 5);
+    for (int c = 0; c < 4; c++)
+        dsu_build(&dh[c], c + 3);
     if (nholes > 0) {
         bin_base = holes[0].va & ~((1ull << BIN_SHIFT) - 1);
         nbins = (int64_t)((holes[nholes - 1].va - bin_base) >> BIN_SHIFT) + 1;
@@ -130,8 +127,8 @@ uint64_t plan2_test_try_hot_spillfree_lse(uint64_t site, uint32_t word, uint32_t
         .lr_dead = 1,
         .hot = (uint8_t)(hot ? 1 : 0),
     };
-    bool two_free = (s.dead & ((1u << 16) | (1u << 17))) == ((1u << 16) | (1u << 17));
-    return try_hot_spillfree_lse(&s, two_free, pieces);
+    uint32_t sh_dead = shared_dead_mask(shared_gvar(word, s.dead));
+    return try_hot_spillfree_lse(&s, sh_dead, pieces);
 }
 
 uint64_t plan2_test_shared_copies(void)

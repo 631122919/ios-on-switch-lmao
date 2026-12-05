@@ -126,20 +126,47 @@ static inline bool a64x_class_uses_vtemps(enum a64x_class c)
     return c == A64X_FP16 || c == A64X_FCMA || c == A64X_RDM;
 }
 
+#define A64X_STUB_SHARED     1u
+#define A64X_STUB_NO_REDZONE 2u
+
 /*
  * Out-of-line ARMv8.0 code for w (LSE, far LDRA): written to out[0..] for execution at stub_pc, ending in a branch to
- * site_pc + 4 (or RET when shared is true). `dead` = registers free at the site, others are spilled below the red zone.
- * Returns the number of words (may exceed max: then nothing past max was written) or -1 if w has no stub.
+ * site_pc + 4 (or RET when shared is true). `dead` = registers free at the site, others are spilled below the red zone
+ * (or directly at SP when A64X_STUB_NO_REDZONE is set for kernel code). Returns the number of words (may exceed max:
+ * then nothing past max was written) or -1 if w has no stub.
  */
 int a64x_stub(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, uint32_t *out, int max);
-/* same, with SIMD&FP registers dead at the site and shared (RET vs B site_pc+4) exit selection */
 int a64x_stub_v(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, uint32_t vdead, bool shared,
                 uint32_t *out, int max);
+int a64x_stub_ex(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, uint32_t vdead, uint32_t flags,
+                 uint32_t *out, int max);
 /*
  * Position-independent inline ARMv8.0 LL/SC sequence for an LSE atomic w (zero stack spills, falls through after the
  * last word). Returns the word count, or -1 if w is not a valid LSE atomic or needs a spill.
  */
 int a64x_inline_lse(uint32_t w, uint32_t dead, uint32_t *out, int max);
+/*
+ * Split-fail-path inline CAS (zero stack spills): emits the uncontended fast path for [win_lo, win_hi) (0 taken
+ * branches on success) and the 2-3 word cold fail stub at fail_pc (clrex; [mov rs, old]; b win_hi). Pass
+ * fast_out == NULL && fail_out == NULL to query lengths. Returns fast length or -1.
+ */
+int a64x_inline_cas_split(uint32_t w, uint32_t dead, uint64_t win_lo, uint64_t win_hi, uint64_t fail_pc,
+                          uint32_t *fast_out, int fast_max, uint32_t *fail_out, int fail_max, int *fail_len_out);
+/*
+ * Straight-line 2-3 word spill-free inline sequence for tiny non-LSE stubs (SB, far LDRA, scalar/vector FP16
+ * moves/converts/sign ops). Returns word count (2 or 3), or -1 if w is not eligible or needs a spill.
+ */
+int a64x_inline_tiny(uint32_t w, uint32_t dead, uint32_t vdead, uint32_t *out, int max);
+/* Exact word count (2 or 3) of a tiny non-LSE inline sequence for w, or 0 if w has none. */
+int a64x_inline_tiny_len(uint32_t w);
+/*
+ * If orig_term at term_va is an unconditional terminator safe to hoist into head_va (RET, BR, or B within +-128 MiB;
+ * BL/BLR stay anchored for unwind/LSDA), writes its head_va encoding to *hoisted.
+ */
+bool a64x_hoist_terminator(uint32_t orig_head, uint32_t orig_term, uint64_t term_va, uint64_t head_va,
+                           uint32_t *hoisted);
+/* True if w[i] is the internal skip branch (tbz/b.eq +8) of a same-page dead PAC check in w[0..n). */
+bool a64x_is_dead_check_skip(const uint32_t *w, uint32_t n, uint32_t i, uint64_t base_va);
 #define A64X_STUB_MAX 64
 
 static inline bool a64x_stub_spills(const uint32_t *st, int n)

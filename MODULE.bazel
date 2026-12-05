@@ -287,6 +287,25 @@ http_archive(
     urls = ["https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz"],
 )
 
+# Arm Optimized Routines v26.07 (MIT): Cortex-A57 native string/memory and scalar math routines spliced into the
+# offline iOS 27 dyld shared cache (//translate/arm64e/native).
+http_archive(
+    name = "arm_optimized_routines",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "0db974d39531e1e922cd1b31da2c3118881c4ce86b3323daf2c13830ef2b229c",
+    strip_prefix = "optimized-routines-26.07",
+    urls = ["https://github.com/ARM-software/optimized-routines/archive/refs/tags/v26.07.tar.gz"],
+)
+
+# zlib-ng 2.3.3 (zlib license): Cortex-A57 CRC32/NEON routines spliced into libz.1.dylib (//translate/arm64e/native).
+http_archive(
+    name = "zlib_ng",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1",
+    strip_prefix = "zlib-ng-2.3.3",
+    urls = ["https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.3.3.tar.gz"],
+)
+
 # hekate v6.5.4 (CTCaer, GPL-2.0-only): the BDK and FatFs install-ios.bin is built on (boot/installer).
 http_archive(
     name = "hekate",

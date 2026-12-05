@@ -31,7 +31,8 @@ COPTS = [
 ]
 
 exports_files(glob(["a64x/*"]) + [
-    # Direct unit test inclusion of a64plan2 static placement/hot-image helpers.
+    # Direct unit test inclusion of a64plan2 and a64kext helpers.
+    "tools/a64kext.c",
     "tools/a64plan2.c",
     # kernel/tests' guard that the port record sets none of SpringBoard's never-dim keys
     "xnu/port-12377/switch-on-12377.diff",
@@ -61,6 +62,7 @@ MACHO_SRCS = [
     "macho/pt_entries.c",
     "macho/pt_verify.c",
     "macho/sha256.c",
+    "macho/splice.c",
     "macho/stub_split.c",
 ]
 
@@ -72,6 +74,7 @@ MACHO_HDRS = [
     "macho/pretranslate.h",
     "macho/pt_edits.h",
     "macho/sha256.h",
+    "macho/splice.h",
     "macho/stub_split.h",
 ]
 

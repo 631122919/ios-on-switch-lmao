@@ -26,14 +26,17 @@ def _pretranslated_delta_impl(ctx):
     args.add_all(info.apple_trustcaches, before_each = "--apple-trustcache")
     if info.edits:
         args.add("--edits", info.edits)
+    if info.splices:
+        args.add("--splices", info.splices)
     pairs = [delta[DeltaInfo] for delta in ctx.attr.pairs]
     for pair in pairs:
         args.add("--cdhash-pairs", "{}/{}.cdhash-pairs".format(pair.dir.path, pair.role))
     args.add("--out", out.path)
+    extra_inputs = [f for f in (info.edits, info.splices) if f]
     ctx.actions.run(
         executable = ctx.executable._translate,
         arguments = [args],
-        inputs = [ctx.file.image, ctx.file.pins] + info.apple_trustcaches + ([info.edits] if info.edits else []) + [pair.dir for pair in pairs],
+        inputs = [ctx.file.image, ctx.file.pins] + info.apple_trustcaches + extra_inputs + [pair.dir for pair in pairs],
         tools = [info.driver_run, info.tool_run],
         outputs = [out],
         mnemonic = "Pretranslate",

@@ -1,4 +1,6 @@
 #include "dsc.h"
+#include "macho.h"
+#include "splice.h"
 #include "stub_split.h"
 
 #include "../a64x/a64x.h"
@@ -32,15 +34,22 @@ static uint32_t rd32(const uint8_t *p)
     return v;
 }
 
+static uint64_t rd64(const uint8_t *p)
+{
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
 /*
- * every executable mapping of the cache, sorted by address, with two bits per word: freed by a dead check, and entered
- * from code (a branch, ADR, ADRP+ADD or jump table of the original code refers to it)
+ * every executable mapping of the cache, sorted by address, with per-word verification bitmaps
  */
 struct xmap {
-    uint64_t addr, size;
+    uint64_t addr, size, fileoff;
     const uint8_t *in, *out;
-    uint8_t *freed, *entered, *dead_head, *inlined;
+    uint8_t *freed, *entered, *dead_head, *hoisted_head, *inlined, *splice_gap, *spliced_inplace;
     bool all_code; /* a TEXT_STUBS mapping */
+    bool is_main_hdr;
 };
 
 #define MAX_FIPS 16
@@ -102,6 +111,16 @@ static bool freed_at(const struct cache *c, uint64_t va, uint32_t *w)
     return m->freed[k >> 3] & (1u << (k & 7));
 }
 
+static bool splice_gap_at(const struct cache *c, uint64_t va, uint32_t *w)
+{
+    struct xmap *m = map_of(c, va);
+    if (!m)
+        return false;
+    uint64_t k = (va - m->addr) / 4;
+    *w = rd32(m->out + 4 * k);
+    return (m->splice_gap[k >> 3] & (1u << (k & 7))) != 0;
+}
+
 static bool stub_word(const void *ctx, uint64_t va, uint32_t *w)
 {
     return freed_at(ctx, va, w);
@@ -134,6 +153,20 @@ static void enter_jump_table(const struct cache *c, const uint32_t w[9], uint64_
     }
 }
 
+static bool dead_check_skip_in_map(const struct cache *c, const struct xmap *m, const uint32_t *w, uint32_t n,
+                                   uint32_t k, uint32_t *first_out)
+{
+    if (!a64x_is_dead_check_skip(w, n, k, m->addr))
+        return false;
+    uint32_t first = (w[k] & ~1u) == 0xB6F00050u ? k - 2 : k - 4;
+    for (uint32_t q = first; q <= k + 1; q++) {
+        if (!m->all_code && !a64x_plan_is_code(c->plan, m->addr + 4ull * q))
+            return false;
+    }
+    *first_out = first;
+    return true;
+}
+
 static void mark_entries(const struct cache *c)
 {
     for (int i = 0; i < c->n; i++) {
@@ -142,12 +175,30 @@ static void mark_entries(const struct cache *c)
         const uint32_t n = (uint32_t)(m->size / 4);
         for (uint32_t k = 0; k < n; k++) {
             uint64_t to[1];
+            uint32_t first = 0;
             if (!m->all_code && !a64x_plan_is_code(c->plan, m->addr + 4ull * k))
                 continue;
             if (w[k] == 0xD61F0200u && k >= 8)
                 enter_jump_table(c, &w[k - 8], m->addr + 4ull * k);
+            if (dead_check_skip_in_map(c, m, w, n, k, &first))
+                continue;
             if (a64x_code_refs(w, n, k, m->addr, to))
                 enter(c, to[0]);
+        }
+    }
+    for (int i = 0; i < c->n; i++) {
+        const struct xmap *m = &c->maps[i];
+        const uint32_t *w = (const uint32_t *)(const void *)m->in;
+        const uint32_t n = (uint32_t)(m->size / 4);
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t first = 0;
+            if (!dead_check_skip_in_map(c, m, w, n, k, &first))
+                continue;
+            bool entered = false;
+            for (uint32_t q = first + 1; q <= k + 1 && !entered; q++)
+                entered = (m->entered[q >> 3] & (1u << (q & 7))) != 0;
+            if (entered)
+                enter(c, m->addr + 4ull * (k + 2));
         }
     }
 }
@@ -258,15 +309,308 @@ static bool map_is_code(const struct cache *c, const struct xmap *m, uint64_t va
     return m->all_code || a64x_plan_is_code(c->plan, va);
 }
 
+static bool follow_splice(const struct cache *c, uint64_t start)
+{
+    uint32_t tmp;
+    if (!splice_gap_at(c, start, &tmp))
+        return false;
+    uint64_t work[256];
+    uint64_t *seen = malloc(4096 * sizeof(*seen));
+    if (!seen)
+        return false;
+    int nw = 0, ns = 0;
+    bool ok = true;
+    work[nw++] = start;
+    while (nw && ok) {
+        uint64_t pc = work[--nw];
+        for (;;) {
+            bool dup = false;
+            for (int i = 0; i < ns && !dup; i++)
+                dup = seen[i] == pc;
+            if (dup)
+                break;
+            if (ns == 4096) {
+                ok = false;
+                break;
+            }
+            seen[ns++] = pc;
+            uint32_t x;
+            if (!splice_gap_at(c, pc, &x) || a64x_class_is_baseline(a64x_classify(x))) {
+                ok = false;
+                break;
+            }
+            if (x == RET)
+                break;
+            if ((x & 0xFE000000u) == 0xD6000000u) {
+                ok = false;
+                break;
+            }
+            uint64_t t;
+            int k = branch(x, pc, &t);
+            if (k == 0) {
+                pc += 4;
+                continue;
+            }
+            if (k == 3) {
+                if (splice_gap_at(c, t, &tmp)) {
+                    if (nw == 256) {
+                        ok = false;
+                        break;
+                    }
+                    work[nw++] = t;
+                } else {
+                    struct xmap *tm = map_of(c, t);
+                    if (!tm || !map_is_code(c, tm, t)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                pc += 4;
+                continue;
+            }
+            if (k == 1) {
+                if (splice_gap_at(c, t, &tmp)) {
+                    pc = t;
+                    continue;
+                }
+                struct xmap *tm = map_of(c, t);
+                if (!tm || !map_is_code(c, tm, t))
+                    ok = false;
+                break;
+            }
+            if (k == 2) {
+                if (nw == 256) {
+                    ok = false;
+                    break;
+                }
+                work[nw++] = pc + 4;
+                if (!splice_gap_at(c, t, &tmp)) {
+                    ok = false;
+                    break;
+                }
+                pc = t;
+            }
+        }
+    }
+    free(seen);
+    return ok;
+}
+
+struct vseg {
+    uint64_t lo, hi;
+};
+
+static int cmp_vseg(const void *a, const void *b)
+{
+    const struct vseg *x = a, *y = b;
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+
+static void mark_splice_gaps(struct cache *c)
+{
+    struct vseg *segs = NULL;
+    size_t nsegs = 0, cap = 0;
+    for (int i = 0; i < c->n; i++) {
+        const struct xmap *m = &c->maps[i];
+        for (uint64_t k = 0; k + 32 <= m->size; k += PAGE) {
+            const uint8_t *h = m->in + k;
+            if (rd32(h) != A64X_MH_MAGIC_64 || !(rd32(h + 24) & 0x80000000u))
+                continue;
+            uint32_t ncmds = rd32(h + 16), sc = rd32(h + 20);
+            if (32ull + sc > m->size - k)
+                continue;
+            const uint8_t *lc = h + 32;
+            for (uint32_t ci = 0; ci < ncmds; ci++) {
+                uint32_t cmd = rd32(lc), csz = rd32(lc + 4);
+                if (cmd == 0x19u && csz >= 72) {
+                    uint64_t vm = rd64(lc + 24), vsz = rd64(lc + 32);
+                    if (vsz) {
+                        if (nsegs == cap) {
+                            cap = cap ? cap * 2 : 4096;
+                            segs = realloc(segs, cap * sizeof(*segs));
+                        }
+                        segs[nsegs++] = (struct vseg){vm, vm + vsz};
+                    }
+                }
+                lc += csz;
+            }
+        }
+    }
+    if (nsegs > 1)
+        qsort(segs, nsegs, sizeof(*segs), cmp_vseg);
+    size_t mseg = 0;
+    for (size_t i = 0; i < nsegs; i++) {
+        if (mseg && segs[i].lo <= segs[mseg - 1].hi) {
+            if (segs[i].hi > segs[mseg - 1].hi)
+                segs[mseg - 1].hi = segs[i].hi;
+        } else {
+            segs[mseg++] = segs[i];
+        }
+    }
+    nsegs = mseg;
+
+    for (int i = 0; i < c->n; i++) {
+        struct xmap *m = &c->maps[i];
+        if (m->is_main_hdr)
+            continue;
+        uint64_t start_off = m->fileoff < 0x4000u ? 0x4000u - m->fileoff : 0;
+        if (start_off >= m->size)
+            continue;
+        uint64_t lo = (start_off + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+        uint64_t hi = m->size & ~(uint64_t)(PAGE - 1);
+        for (uint64_t off = lo; off < hi; off += PAGE) {
+            uint64_t pg = m->addr + off;
+            size_t l = 0, r = nsegs;
+            while (l < r) {
+                size_t mid = (l + r) / 2;
+                if (segs[mid].hi <= pg)
+                    l = mid + 1;
+                else
+                    r = mid;
+            }
+            if (l < nsegs && segs[l].lo < pg + PAGE)
+                continue;
+            bool ok = true;
+            for (uint64_t b = 0; b < PAGE && ok; b += 8)
+                if (rd64(m->in + off + b) != 0)
+                    ok = false;
+            for (uint64_t w = 0; w < WORDS && ok; w++) {
+                uint64_t wi = off / 4 + w;
+                if (m->entered[wi >> 3] & (1u << (wi & 7)))
+                    ok = false;
+            }
+            if (!ok)
+                continue;
+            for (uint64_t w = 0; w < WORDS; w++) {
+                uint64_t wi = off / 4 + w;
+                m->splice_gap[wi >> 3] |= (uint8_t)(1u << (wi & 7));
+            }
+        }
+    }
+    free(segs);
+}
+
+static const uint8_t *orig_vmptr(const struct a64x_dsc_file *orig, int nfiles, uint64_t va, uint64_t len)
+{
+    for (int f = 0; f < nfiles; f++) {
+        for (uint32_t mi = 0; mi < orig[f].nmaps; mi++) {
+            const struct a64x_dsc_mapping *d = &orig[f].maps[mi];
+            if (va >= d->addr && len <= d->size && va - d->addr <= d->size - len)
+                return orig[f].base + d->fileoff + (va - d->addr);
+        }
+    }
+    return NULL;
+}
+
+static bool resolve_orig_export(const struct a64x_dsc_file *orig, int nfiles, const char *dylib, const char *sym,
+                                uint64_t *va_out)
+{
+    if (nfiles < 1 || orig[0].size < 0x1C8)
+        return false;
+    const uint8_t *m = orig[0].base;
+    uint32_t img_off = rd32(m + 0x1C0), img_cnt = rd32(m + 0x1C4);
+    if ((uint64_t)img_off + 32ull * img_cnt > orig[0].size)
+        return false;
+    for (uint32_t i = 0; i < img_cnt; i++) {
+        uint32_t poff = rd32(m + img_off + 32ull * i + 24);
+        if (poff >= orig[0].size)
+            continue;
+        const char *ipath = (const char *)(m + poff);
+        if (strcmp(ipath, dylib) != 0)
+            continue;
+        uint64_t base = rd64(m + img_off + 32ull * i);
+        const uint8_t *mh = orig_vmptr(orig, nfiles, base, 32);
+        if (!mh)
+            return false;
+        uint32_t ncmds = rd32(mh + 16), sc = rd32(mh + 20);
+        mh = orig_vmptr(orig, nfiles, base, 32ull + sc);
+        if (!mh)
+            return false;
+        const uint8_t *lc = mh + 32;
+        uint64_t le_vm = 0, le_fo = 0;
+        uint32_t exp_off = 0, exp_sz = 0;
+        for (uint32_t ci = 0; ci < ncmds; ci++) {
+            uint32_t cmd = rd32(lc), csz = rd32(lc + 4);
+            if (cmd == 0x19u && !memcmp(lc + 8, "__LINKEDIT", 10)) {
+                le_vm = rd64(lc + 24);
+                le_fo = rd64(lc + 40);
+            } else if (cmd == 0x80000033u) {
+                exp_off = rd32(lc + 8);
+                exp_sz = rd32(lc + 12);
+            } else if (cmd == 0x80000022u && !exp_sz) {
+                exp_off = rd32(lc + 40);
+                exp_sz = rd32(lc + 44);
+            }
+            lc += csz;
+        }
+        if (!exp_sz || !le_vm)
+            return false;
+        const uint8_t *trie = orig_vmptr(orig, nfiles, le_vm + (exp_off - le_fo), exp_sz);
+        if (!trie)
+            return false;
+        return a64x_macho_find_export(trie, exp_sz, base, sym, va_out);
+    }
+    return false;
+}
+
+static int mark_spliced_inplace(struct cache *c, const struct a64x_dsc_file *orig, int nfiles,
+                                const struct a64x_splice_bundle *splices, char *err, size_t errlen)
+{
+    if (!splices)
+        return 0;
+    for (uint32_t i = 0; i < splices->ninplace; i++) {
+        const struct a64x_splice_inplace *ip = &splices->inplace[i];
+        const char *dylib = a64x_splice_str(splices, ip->dylib_off);
+        const char *sym = a64x_splice_str(splices, ip->sym_off);
+        uint64_t base_va = ip->target_va;
+        if (*sym && !resolve_orig_export(orig, nfiles, dylib, sym, &base_va))
+            return fail(err, errlen, "splice inplace %s!%s not found in original cache", dylib, sym);
+        uint64_t va = base_va + ip->offset;
+        struct xmap *m = map_of(c, va);
+        if (!m || va - m->addr + 4ull * ip->nwords > m->size)
+            return fail(err, errlen, "splice inplace %s!%s out of executable map", dylib, sym);
+        for (uint32_t k = 0; k < ip->nwords; k++) {
+            uint64_t wi = (va - m->addr) / 4 + k;
+            uint32_t orig_w = rd32(m->in + 4 * wi);
+            uint32_t out_w = rd32(m->out + 4 * wi);
+            uint32_t expect_stock = rd32(splices->code + ip->stock_off + 4ull * k);
+            uint32_t expect_patch = rd32(splices->code + ip->patch_off + 4ull * k);
+            if (orig_w != expect_stock || out_w != expect_patch)
+                return fail(err, errlen, "splice inplace at 0x%llx[%u] mismatch (orig %08x/%08x out %08x/%08x)",
+                            (unsigned long long)va, k, orig_w, expect_stock, out_w, expect_patch);
+            m->spliced_inplace[wi >> 3] |= (uint8_t)(1u << (wi & 7));
+        }
+    }
+    return 0;
+}
+
+struct inline_ctx {
+    const struct cache *c;
+    const struct xmap *m;
+};
+
+static bool inline_out_word(const void *ctx, uint64_t va, uint32_t *w)
+{
+    const struct inline_ctx *ic = ctx;
+    return map_out_word(ic->m, va, w);
+}
+
+static bool inline_freed_word(const void *ctx, uint64_t va, uint32_t *w)
+{
+    const struct inline_ctx *ic = ctx;
+    return freed_at(ic->c, va, w);
+}
+
 static int check_inline_map(const struct cache *c, const struct xmap *m, struct a64x_dsc_verify *v, char *err,
                             size_t errlen)
 {
     const uint64_t nw = m->size / 4;
+    struct inline_ctx ictx = {c, m};
     for (uint64_t k = 0; k < nw;) {
         uint64_t va = m->addr + 4 * k;
         uint32_t was = rd32(m->in + 4 * k), now = rd32(m->out + 4 * k), one;
-        if (!map_is_code(c, m, va) || (m->freed[k >> 3] & (1u << (k & 7))) || was == now ||
-            !a64x_inline_is_start(now)) {
+        if (!map_is_code(c, m, va) || (m->freed[k >> 3] & (1u << (k & 7))) ||
+            (m->hoisted_head[k >> 3] & (1u << (k & 7))) || was == now || !a64x_inline_is_start(now)) {
             k++;
             continue;
         }
@@ -292,7 +636,7 @@ static int check_inline_map(const struct cache *c, const struct xmap *m, struct 
             uint64_t pva = m->addr + 4 * p;
             if (p > k && (m->entered[p >> 3] & (1u << (p & 7))))
                 break;
-            if (!map_is_code(c, m, pva))
+            if (!map_is_code(c, m, pva) || (m->hoisted_head[p >> 3] & (1u << (p & 7))))
                 break;
             uint32_t ow = rd32(m->in + 4 * p), nw_w = rd32(m->out + 4 * p);
             if (p > k && seen_ldxr && a64x_inline_is_start(nw_w))
@@ -343,7 +687,7 @@ static int check_inline_map(const struct cache *c, const struct xmap *m, struct 
             break;
         }
         uint64_t win_lo = m->addr + 4 * k, win_hi = m->addr + 4 * p;
-        if (!seen_lse || !a64x_inline_follow(win_lo, win_hi, map_out_word, m)) {
+        if (!seen_lse || !a64x_inline_follow_ext(win_lo, win_hi, inline_out_word, inline_freed_word, &ictx)) {
             k++;
             continue;
         }
@@ -360,6 +704,90 @@ static int check_inline_map(const struct cache *c, const struct xmap *m, struct 
         v->sites[lse_cls]++;
         k = p;
     }
+    for (uint64_t k = 0; k < nw;) {
+        uint64_t va = m->addr + 4 * k;
+        uint32_t was = rd32(m->in + 4 * k), now = rd32(m->out + 4 * k), one;
+        if (!map_is_code(c, m, va) || (m->freed[k >> 3] & (1u << (k & 7))) || (m->inlined[k >> 3] & (1u << (k & 7))) ||
+            (m->hoisted_head[k >> 3] & (1u << (k & 7))) || was == now) {
+            k++;
+            continue;
+        }
+        bool head = (m->dead_head[k >> 3] & (1u << (k & 7))) != 0;
+        if (!a64x_inline_tiny_len(was) && !head && !a64x_is_pac_nop(was)) {
+            k++;
+            continue;
+        }
+        if (head && now == (0x14000000u | ((was == 0xD50323FFu || was == 0xD50323BFu) ? 4u : 6u))) {
+            k++;
+            continue;
+        }
+        if (a64x_rewrite1(was, &one) && one == now) {
+            k++;
+            continue;
+        }
+        uint64_t p = k;
+        int tiny_len = 0;
+        enum a64x_class tiny_cls = A64X_OK;
+        while (p < nw && p - k < 7) {
+            uint64_t pva = m->addr + 4 * p;
+            if (p > k && (m->entered[p >> 3] & (1u << (p & 7))))
+                break;
+            if (!map_is_code(c, m, pva) || (m->inlined[p >> 3] & (1u << (p & 7))) ||
+                (m->hoisted_head[p >> 3] & (1u << (p & 7))))
+                break;
+            uint32_t ow = rd32(m->in + 4 * p), nw_w = rd32(m->out + 4 * p);
+            if (tiny_len && p - k >= (uint64_t)tiny_len && nw_w != 0xD503201Fu)
+                break;
+            if (m->dead_head[p >> 3] & (1u << (p & 7))) {
+                uint32_t clen = (ow == 0xD50323FFu || ow == 0xD50323BFu) ? 4u : 6u;
+                if (p + clen > nw || p + clen - k > 7 || nw_w == (0x14000000u | clen))
+                    break;
+                bool ok = true;
+                for (uint32_t j = 0; j < clen && ok; j++) {
+                    uint64_t pj = p + j;
+                    if (!map_is_code(c, m, m->addr + 4 * pj) || (m->inlined[pj >> 3] & (1u << (pj & 7))))
+                        ok = false;
+                    if (j > 0 && (m->entered[pj >> 3] & (1u << (pj & 7))))
+                        ok = false;
+                }
+                if (!ok)
+                    break;
+                p += clen;
+                continue;
+            }
+            if (m->freed[p >> 3] & (1u << (p & 7)))
+                break;
+            int tl = a64x_inline_tiny_len(ow);
+            if (tl > 0) {
+                if (tiny_len)
+                    break;
+                tiny_len = tl;
+                tiny_cls = a64x_classify(ow);
+                p++;
+                continue;
+            }
+            if (a64x_is_pac_nop(ow)) {
+                if (p > k && (ow == nw_w || (a64x_rewrite1(ow, &one) && one == nw_w)))
+                    break;
+                p++;
+                continue;
+            }
+            break;
+        }
+        uint64_t win_lo = m->addr + 4 * k, win_hi = m->addr + 4 * p;
+        if (!tiny_len || !a64x_inline_tiny_follow(win_lo, win_hi, tiny_len, map_out_word, m)) {
+            k++;
+            continue;
+        }
+        for (uint64_t q = k; q < p; q++) {
+            m->inlined[q >> 3] |= (uint8_t)(1u << (q & 7));
+            m->freed[q >> 3] &= (uint8_t)~(1u << (q & 7));
+        }
+        v->sites_ok++;
+        v->inline_sites++;
+        v->sites[tiny_cls]++;
+        k = p;
+    }
     return 0;
 }
 
@@ -370,8 +798,13 @@ static int check_code(const struct cache *c, const struct xmap *m, struct a64x_d
         uint32_t was = rd32(m->in + 4 * k), now = rd32(m->out + 4 * k), one;
         bool freed = m->freed[k >> 3] & (1u << (k & 7));
         if (!m->all_code && !a64x_plan_is_code(c->plan, va)) {
-            if (was != now && !fips_mac_at(c, va))
+            if (was != now && !fips_mac_at(c, va)) {
+                if (m->splice_gap[k >> 3] & (1u << (k & 7))) {
+                    v->spliced_words++;
+                    continue;
+                }
                 return fail(err, errlen, "data word at 0x%llx changed", (unsigned long long)va);
+            }
             continue;
         }
         v->code_words++;
@@ -382,16 +815,32 @@ static int check_code(const struct cache *c, const struct xmap *m, struct a64x_d
         }
         if (m->inlined[k >> 3] & (1u << (k & 7)))
             continue;
+        if (m->spliced_inplace[k >> 3] & (1u << (k & 7))) {
+            v->spliced_words++;
+            if (is_stub_class(cw, was)) {
+                v->sites_ok++;
+                v->sites[cw]++;
+            }
+            continue;
+        }
         if (was == now)
             continue;
         bool next_freed = k + 1 < m->size / 4 && (m->freed[(k + 1) >> 3] & (1u << ((k + 1) & 7)));
-        if ((now == 0x14000004u || now == 0x14000006u) && next_freed && !freed) {
+        bool hoisted = (m->hoisted_head[k >> 3] & (1u << (k & 7))) != 0;
+        if (((now == 0x14000004u || now == 0x14000006u) || hoisted) && next_freed && !freed) {
             v->dead_checks++;
         } else if (a64x_rewrite1(was, &one) && one == now) {
             v->rewritten++;
         } else if (freed) {
             v->stub_words++;
             v->entered_stub_words += (m->entered[k >> 3] >> (k & 7)) & 1;
+        } else if ((now & 0xFC000000u) == 0x14000000u &&
+                   follow_splice(c, va + (uint64_t)((int64_t)((int32_t)(now << 6) >> 6) * 4))) {
+            v->spliced_entries++;
+            if (is_stub_class(cw, was)) {
+                v->sites_ok++;
+                v->sites[cw]++;
+            }
         } else if (is_stub_class(cw, was)) {
             if (a64x_bl_site_ok(was, now) && follow(c, va, now) && a64x_stub_ordered(was, va, now, stub_word, c)) {
                 v->sites_ok++;
@@ -440,8 +889,9 @@ static int check_data(const struct a64x_dsc_file *o, const struct a64x_dsc_file 
     return 0;
 }
 
-int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *orig, const struct a64x_dsc_file *out,
-                    int nfiles, struct a64x_dsc_verify *v, char *err, size_t errlen)
+int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_file *orig,
+                            const struct a64x_dsc_file *out, int nfiles, const struct a64x_splice_bundle *splices,
+                            struct a64x_dsc_verify *v, char *err, size_t errlen)
 {
     memset(v, 0, sizeof(*v));
     struct cache c = {
@@ -450,6 +900,7 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
     for (int f = 0; f < nfiles && !rc; f++) {
         if (orig[f].size != out[f].size || orig[f].nmaps != out[f].nmaps)
             rc = fail(err, errlen, "file %d changed its layout", f);
+        bool main_hdr = orig[f].size >= 0x1C8 && rd32(orig[f].base + 0x1C4) > 0;
         for (uint32_t m = 0; m < orig[f].nmaps && !rc; m++) {
             const struct a64x_dsc_mapping *d = &orig[f].maps[m];
             if (!(d->prot & 4))
@@ -457,20 +908,30 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
             struct xmap *x = &c.maps[c.n++];
             *x = (struct xmap){d->addr,
                                d->size,
+                               d->fileoff,
                                orig[f].base + d->fileoff,
                                out[f].base + d->fileoff,
                                calloc(d->size / 32 + 1, 1),
                                calloc(d->size / 32 + 1, 1),
                                calloc(d->size / 32 + 1, 1),
                                calloc(d->size / 32 + 1, 1),
-                               (d->flags & A64X_DSC_MAPPING_TEXT_STUBS) != 0};
-            if (!x->freed || !x->entered || !x->dead_head || !x->inlined)
+                               calloc(d->size / 32 + 1, 1),
+                               calloc(d->size / 32 + 1, 1),
+                               calloc(d->size / 32 + 1, 1),
+                               (d->flags & A64X_DSC_MAPPING_TEXT_STUBS) != 0,
+                               main_hdr && d->fileoff == 0};
+            if (!x->freed || !x->entered || !x->dead_head || !x->hoisted_head || !x->inlined || !x->splice_gap ||
+                !x->spliced_inplace)
                 rc = fail(err, errlen, "out of memory");
         }
     }
     qsort(c.maps, (size_t)c.n, sizeof(*c.maps), cmp_xmap);
     if (!rc)
         mark_entries(&c);
+    if (!rc)
+        mark_splice_gaps(&c);
+    if (!rc)
+        rc = mark_spliced_inplace(&c, orig, nfiles, splices, err, errlen);
     for (int i = 0; i < c.n && !rc; i++) {
         struct a64x_code_map code = {(void *)plan, code_of_plan, 0, NULL};
         for (uint64_t k = 0; k < c.maps[i].size; k += PAGE) {
@@ -486,8 +947,28 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
                 }
             }
         }
-        /* contiguous zero-padding islands inside code after an unconditional terminator (a64plan2.c) */
         uint64_t nw = c.maps[i].size / 4;
+        for (uint64_t k = 0; k < nw; k++) {
+            if (!(c.maps[i].dead_head[k >> 3] & (1u << (k & 7))))
+                continue;
+            uint32_t was = rd32(c.maps[i].in + 4 * k), now = rd32(c.maps[i].out + 4 * k);
+            uint32_t clen = (was == 0xD50323FFu || was == 0xD50323BFu) ? 4u : 6u;
+            uint64_t term = k + clen;
+            if (term >= nw || !map_is_code(&c, &c.maps[i], c.maps[i].addr + 4 * term))
+                continue;
+            if ((c.maps[i].entered[term >> 3] & (1u << (term & 7))) ||
+                (c.maps[i].dead_head[term >> 3] & (1u << (term & 7))) ||
+                (c.maps[i].freed[term >> 3] & (1u << (term & 7))))
+                continue;
+            uint32_t hoisted = 0;
+            if (a64x_hoist_terminator(was, rd32(c.maps[i].in + 4 * term), c.maps[i].addr + 4 * term,
+                                      c.maps[i].addr + 4 * k, &hoisted) &&
+                now == hoisted) {
+                c.maps[i].hoisted_head[k >> 3] |= (uint8_t)(1u << (k & 7));
+                c.maps[i].freed[term >> 3] |= (uint8_t)(1u << (term & 7));
+            }
+        }
+        /* contiguous zero-padding islands inside code after an unconditional terminator (a64plan2.c) */
         for (uint64_t k = 1; k < nw;) {
             if (rd32(c.maps[i].in + 4 * k) != 0 ||
                 (!c.maps[i].all_code && !a64x_plan_is_code(plan, c.maps[i].addr + 4 * k))) {
@@ -531,7 +1012,10 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
         free(c.maps[i].freed);
         free(c.maps[i].entered);
         free(c.maps[i].dead_head);
+        free(c.maps[i].hoisted_head);
         free(c.maps[i].inlined);
+        free(c.maps[i].splice_gap);
+        free(c.maps[i].spliced_inplace);
     }
     free(c.maps);
     if (!rc && v->entered_stub_words)
@@ -541,4 +1025,10 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
         rc = fail(err, errlen, "%llu broken sites, %llu A12-baseline words left", (unsigned long long)v->sites_bad,
                   (unsigned long long)v->left_baseline);
     return rc;
+}
+
+int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *orig, const struct a64x_dsc_file *out,
+                    int nfiles, struct a64x_dsc_verify *v, char *err, size_t errlen)
+{
+    return a64x_dsc_verify_spliced(plan, orig, out, nfiles, NULL, v, err, errlen);
 }

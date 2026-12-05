@@ -73,6 +73,43 @@ TEST(LseInline, RandomEncodingsMatchTheInstruction)
     });
 }
 
+TEST(LseInline, SplitFailPathCasMatchesTheInstruction)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        EXPECT_EQ(0, runLse({"--split-cas-gen", "6"}));
+    });
+}
+
+TEST(LseInline, TinyNonLseAndNoRedzoneCompactFrames)
+{
+    uint32_t buf[A64X_STUB_MAX];
+    // SB -> DSB SY + ISB (2 words)
+    EXPECT_EQ(a64x_inline_tiny(0xD50330FFu, 0, 0, buf, A64X_STUB_MAX), 2);
+    EXPECT_EQ(buf[0], 0xD503379Fu);
+    EXPECT_EQ(buf[1], 0xD5033FDFu);
+    EXPECT_EQ(a64x_inline_tiny_len(0xD50330FFu), 2);
+    // Far writeback LDRA (ldraa x0, [x1, #-504]!) and non-writeback LDRA (ldraa x0, [x1, #-504]) -> 2 words, no scratch
+    EXPECT_EQ(a64x_inline_tiny(0xF87C1C20u, 0, 0, buf, A64X_STUB_MAX), 2);
+    EXPECT_EQ(a64x_inline_tiny(0xF87C1420u, 0, 0, buf, A64X_STUB_MAX), 2);
+    EXPECT_EQ(a64x_inline_tiny(0xF87C143Fu, 1u << 16, 0, buf, A64X_STUB_MAX), -1);  // xzr target left to trap
+    // Scalar FNEG h0, h1 -> 3 words with dead V reg (NEON path), -1 without (4-word GPR path)
+    EXPECT_EQ(a64x_inline_tiny(0x1EE14020u, 0, 1u << 16, buf, A64X_STUB_MAX), 3);
+    EXPECT_EQ(a64x_inline_tiny(0x1EE14020u, 1u << 16, 0, buf, A64X_STUB_MAX), -1);
+    EXPECT_EQ(a64x_inline_tiny(0x1EE14020u, 0, 0, buf, A64X_STUB_MAX), -1);
+
+    // A64X_STUB_NO_REDZONE: kernel spills use 16B GPR / 32B Q frames instead of 144B / 160B.
+    uint32_t user_st[A64X_STUB_MAX], kern_st[A64X_STUB_MAX];
+    int nu = a64x_stub_ex(0xC8E1FC02u, 0x100000, 0x200000, 0, 0, 0, user_st, A64X_STUB_MAX);
+    int nk = a64x_stub_ex(0xC8E1FC02u, 0x100000, 0x200000, 0, 0, A64X_STUB_NO_REDZONE, kern_st, A64X_STUB_MAX);
+    ASSERT_GT(nu, 0);
+    ASSERT_EQ(nu, nk);
+    auto stp_imm = [](uint32_t w) -> int32_t {
+        return static_cast<int32_t>(((w >> 15) & 0x7Fu) << 25) >> 25;
+    };
+    EXPECT_EQ(stp_imm(user_st[0]) * 8, -144);
+    EXPECT_EQ(stp_imm(kern_st[0]) * 8, -16);
+}
+
 constexpr uint64_t kSite = 0x100000, kLaid = 0x200000;
 constexpr uint32_t kX16X17 = (1u << 16) | (1u << 17), kDmbIsh = 0xD5033BBF;
 

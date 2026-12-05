@@ -141,6 +141,15 @@ struct pt_site {
     bool placed;
 };
 
+struct pending_cas {
+    size_t site_idx;
+    uint64_t win_lo;
+    uint32_t win_words;
+    int fast_len, fail_len;
+    uint64_t consumed[A64X_STUB_MAX];
+    int nconsumed;
+};
+
 struct pt {
     const struct a64x_macho *m;
     uint8_t *out;
@@ -150,8 +159,8 @@ struct pt {
     size_t nedits;
     uint64_t *fstarts;
     size_t nfs;
-    struct hole *h3, *h5;
-    size_t n3, n5, cap3, cap5;
+    struct hole *holes[4]; /* 0..3 -> 3-, 4-, 5-, 6-word holes */
+    size_t nholes[4], capholes[4];
     uint64_t tail, tail_end;
     struct shared *sh;
     size_t nsh, capsh;
@@ -159,6 +168,7 @@ struct pt {
     void *walk_buf;
     struct a64x_walk walk; /* FN_MAX_WORDS words: a whole function, or the window after a site */
     uint64_t consumed_checks;
+    bool allow_extra_unique;
     bool oom;
 };
 
@@ -202,8 +212,9 @@ static void mark_free_check(void *ctx, uint32_t index, uint32_t nwords)
 
 static void push_hole(struct pt *p, uint64_t off, uint32_t nwords)
 {
-    struct hole **h = nwords >= 5 ? &p->h5 : &p->h3;
-    size_t *n = nwords >= 5 ? &p->n5 : &p->n3, *cap = nwords >= 5 ? &p->cap5 : &p->cap3;
+    int cls = nwords <= 3 ? 0 : nwords >= 6 ? 3 : (int)(nwords - 3);
+    struct hole **h = &p->holes[cls];
+    size_t *n = &p->nholes[cls], *cap = &p->capholes[cls];
     if (*n == *cap) {
         size_t nc = *cap ? *cap * 2 : 256;
         struct hole *nh = realloc(*h, nc * sizeof(**h));
@@ -215,7 +226,7 @@ static void push_hole(struct pt *p, uint64_t off, uint32_t nwords)
         *cap = nc;
     }
     (*h)[(*n)++] = (struct hole){off};
-    p->r->hole_words += nwords;
+    p->r->hole_words += (uint64_t)(cls + 3);
 }
 
 static bool is_code(void *ctx, uint64_t off)
@@ -309,6 +320,11 @@ static uint32_t vtemps_of(uint32_t w)
     return m & 0xFFFF0000u & ~ops;
 }
 
+static uint64_t abs_diff_u64(uint64_t a, uint64_t b)
+{
+    return a >= b ? a - b : b - a;
+}
+
 static uint64_t take(struct pt *p, uint32_t n)
 {
     if (p->tail + 4ull * n <= p->tail_end) {
@@ -316,23 +332,51 @@ static uint64_t take(struct pt *p, uint32_t n)
         p->tail += 4ull * n;
         return at;
     }
-    if (n <= 3 && p->n3)
-        return p->h3[--p->n3].off;
-    if (n <= 5 && p->n5)
-        return p->h5[--p->n5].off;
+    int min_cls = n <= 3 ? 0 : (int)(n - 3);
+    for (int cls = min_cls; cls < 4; cls++) {
+        if (p->nholes[cls])
+            return p->holes[cls][--p->nholes[cls]].off;
+    }
     return 0;
 }
 
-/*
- * Holes for an n-word stub that no single place holds, from the top of one stack: neighbours in the file, so the
- * stub's conditional branches still reach across them. Each hole but the last gives its last word to `B next`.
- * Returns how many holes, or 0.
- */
-static int pieces(const struct pt *p, uint32_t n, bool big, uint64_t *addr, uint64_t *links, int *nlinks)
+static uint64_t take_near(struct pt *p, uint32_t n, uint64_t near, uint64_t max_dist)
 {
-    const struct hole *h = big ? p->h5 : p->h3;
-    const size_t avail = big ? p->n5 : p->n3;
-    const uint32_t size = big ? 5 : 3;
+    if (p->tail + 4ull * n <= p->tail_end && abs_diff_u64(p->tail, near) <= max_dist) {
+        uint64_t at = p->tail;
+        p->tail += 4ull * n;
+        return at;
+    }
+    int min_cls = n <= 3 ? 0 : (int)(n - 3);
+    for (int cls = min_cls; cls < 4; cls++) {
+        size_t nh = p->nholes[cls];
+        if (!nh)
+            continue;
+        size_t best = nh;
+        uint64_t best_d = UINT64_MAX;
+        for (size_t i = 0; i < nh; i++) {
+            uint64_t d = abs_diff_u64(p->holes[cls][i].off, near);
+            if (d <= max_dist && d < best_d) {
+                best = i;
+                best_d = d;
+            }
+        }
+        if (best < nh) {
+            uint64_t at = p->holes[cls][best].off;
+            if (best + 1 < nh)
+                memmove(&p->holes[cls][best], &p->holes[cls][best + 1], (nh - best - 1) * sizeof(struct hole));
+            p->nholes[cls]--;
+            return at;
+        }
+    }
+    return 0;
+}
+
+static int pieces_cls(const struct pt *p, uint32_t n, int cls, uint64_t *addr, uint64_t *links, int *nlinks)
+{
+    const struct hole *h = p->holes[cls];
+    const size_t avail = p->nholes[cls];
+    const uint32_t size = (uint32_t)(cls + 3);
     uint32_t k = 0;
     int used = 0;
     *nlinks = 0;
@@ -348,33 +392,35 @@ static int pieces(const struct pt *p, uint32_t n, bool big, uint64_t *addr, uint
     return k == n ? used : 0;
 }
 
-static bool pieces_mixed(const struct pt *p, uint32_t n, uint64_t *addr, uint64_t *links, int *nlinks, size_t *used5,
-                         size_t *used3)
+static bool pieces_mixed(const struct pt *p, uint32_t n, uint64_t *addr, uint64_t *links, int *nlinks, size_t used[4])
 {
-    size_t u5 = 0, u3 = 0;
+    for (int c = 0; c < 4; c++)
+        used[c] = 0;
     uint32_t k = 0;
     *nlinks = 0;
     while (k < n) {
-        uint64_t off = 0;
-        uint32_t size = 0;
-        if (u5 < p->n5 && (u3 == p->n3 || p->h5[p->n5 - 1 - u5].off >= p->h3[p->n3 - 1 - u3].off)) {
-            off = p->h5[p->n5 - 1 - u5++].off;
-            size = 5;
-        } else if (u3 < p->n3) {
-            off = p->h3[p->n3 - 1 - u3++].off;
-            size = 3;
-        } else {
-            return false;
+        int best = -1;
+        uint64_t best_off = 0;
+        for (int c = 0; c < 4; c++) {
+            if (used[c] < p->nholes[c]) {
+                uint64_t off = p->holes[c][p->nholes[c] - 1 - used[c]].off;
+                if (best < 0 || off > best_off) {
+                    best = c;
+                    best_off = off;
+                }
+            }
         }
+        if (best < 0)
+            return false;
+        used[best]++;
+        uint32_t size = (uint32_t)(best + 3);
         uint32_t room = n - k <= size ? n - k : size - 1;
         for (uint32_t j = 0; j < room; j++)
-            addr[k + j] = off + 4ull * j;
+            addr[k + j] = best_off + 4ull * j;
         k += room;
         if (k < n)
-            links[(*nlinks)++] = off + 4ull * room;
+            links[(*nlinks)++] = best_off + 4ull * room;
     }
-    *used5 = u5;
-    *used3 = u3;
     return true;
 }
 
@@ -383,27 +429,27 @@ static uint64_t place_split(struct pt *p, const uint32_t *st, int n, uint64_t la
 {
     uint64_t addr[A64X_STUB_MAX], links[A64X_STUB_MAX];
     struct a64x_placed placed[2 * A64X_STUB_MAX];
-    for (int big = 1; big >= 0; big--) {
-        int nlinks, used = pieces(p, (uint32_t)n, big, addr, links, &nlinks);
+    for (int cls = 3; cls >= 0; cls--) {
+        int nlinks, used = pieces_cls(p, (uint32_t)n, cls, addr, links, &nlinks);
         int np = used ? a64x_stub_split(st, n, laid, addr, links, nlinks, placed) : -1;
         if (np < 0)
             continue;
         for (int i = 0; i < np; i++)
             wr32(p->out + placed[i].at, placed[i].word);
-        *(big ? &p->n5 : &p->n3) -= (size_t)used;
+        p->nholes[cls] -= (size_t)used;
         *words = (uint64_t)np;
         return addr[0];
     }
-    if (p->n5 && p->n3) {
+    {
         int nlinks;
-        size_t u5 = 0, u3 = 0;
-        if (pieces_mixed(p, (uint32_t)n, addr, links, &nlinks, &u5, &u3)) {
+        size_t used[4];
+        if (pieces_mixed(p, (uint32_t)n, addr, links, &nlinks, used)) {
             int np = a64x_stub_split(st, n, laid, addr, links, nlinks, placed);
             if (np >= 0) {
                 for (int i = 0; i < np; i++)
                     wr32(p->out + placed[i].at, placed[i].word);
-                p->n5 -= u5;
-                p->n3 -= u3;
+                for (int c = 0; c < 4; c++)
+                    p->nholes[c] -= used[c];
                 *words = (uint64_t)np;
                 return addr[0];
             }
@@ -523,24 +569,18 @@ static bool inline_range_ok(const struct pt *p, uint64_t lo, uint32_t len)
     return true;
 }
 
-static bool place_inline_site(struct pt *p, struct pt_site *s, bool allow_checks)
+static bool find_inline_window(struct pt *p, uint64_t site_off, int need, uint32_t max_win, bool allow_checks,
+                               uint64_t *win_lo_out, uint32_t *win_words_out, uint64_t *consumed_out,
+                               int *nconsumed_out)
 {
-    enum a64x_class c = (enum a64x_class)s->cls;
-    if (!a64x_class_is_lse(c) || bit_get(p->m, p->inlined, s->off) || in_edit_range(p, s->off))
-        return false;
-    uint32_t buf[A64X_STUB_MAX];
-    int n = a64x_inline_lse(s->w, s->dead & ~(1u << 30), buf, A64X_STUB_MAX);
-    if (n <= 0 || n > A64X_STUB_MAX)
-        return false;
-
     const struct a64x_macho *m = p->m;
     const uint64_t exec_lo = m->exec_fileoff, exec_hi = m->exec_fileoff + m->exec_filesize;
     struct inline_unit left[A64X_STUB_MAX], right[A64X_STUB_MAX];
     int nl = 0, nr = 0;
     uint32_t lw = 0, rw = 0;
 
-    uint64_t cur = s->off + 4;
-    while (rw < (uint32_t)(n - 1) && nr < A64X_STUB_MAX && cur + 4 <= exec_hi) {
+    uint64_t cur = site_off + 4;
+    while (rw < (uint32_t)(need - 1) && nr < A64X_STUB_MAX && cur + 4 <= exec_hi) {
         if (is_entered(p, cur) || !is_code(p, cur) || bit_get(m, p->inlined, cur) || in_edit_range(p, cur))
             break;
         if (bit_get(m, p->chk_head, cur)) {
@@ -568,9 +608,9 @@ static bool place_inline_site(struct pt *p, struct pt_site *s, bool allow_checks
         cur += 4;
     }
 
-    if (!is_entered(p, s->off)) {
-        cur = s->off;
-        while (lw < (uint32_t)(n - 1) && nl < A64X_STUB_MAX && cur >= exec_lo + 4) {
+    if (!is_entered(p, site_off)) {
+        cur = site_off;
+        while (lw < (uint32_t)(need - 1) && nl < A64X_STUB_MAX && cur >= exec_lo + 4) {
             uint64_t prev = cur - 4;
             if (!is_code(p, prev) || bit_get(m, p->inlined, prev) || in_edit_range(p, prev))
                 break;
@@ -614,7 +654,7 @@ static bool place_inline_site(struct pt *p, struct pt_site *s, bool allow_checks
         }
     }
 
-    if (lw + 1u + rw < (uint32_t)n)
+    if (lw + 1u + rw < (uint32_t)need)
         return false;
 
     int best_li = -1, best_ri = -1;
@@ -632,7 +672,7 @@ static bool place_inline_site(struct pt *p, struct pt_site *s, bool allow_checks
                 rchk += right[ri - 1].is_check ? 1u : 0u;
             }
             uint32_t tot = lsum + 1u + rsum;
-            if (tot < (uint32_t)n || tot > A64X_STUB_MAX)
+            if (tot < (uint32_t)need || tot > max_win)
                 continue;
             uint32_t chks = lchk + rchk;
             if (chks < best_chks || (chks == best_chks && tot < best_w) ||
@@ -647,23 +687,53 @@ static bool place_inline_site(struct pt *p, struct pt_site *s, bool allow_checks
     if (best_li < 0)
         return false;
 
+    int nc = 0;
     for (int i = 0; i < best_li; i++) {
         if (left[i].is_check) {
             bit_clr(m, p->chk_free, left[i].lo);
             p->consumed_checks++;
+            if (consumed_out)
+                consumed_out[nc++] = left[i].lo;
         }
     }
     for (int i = 0; i < best_ri; i++) {
         if (right[i].is_check) {
             bit_clr(m, p->chk_free, right[i].lo);
             p->consumed_checks++;
+            if (consumed_out)
+                consumed_out[nc++] = right[i].lo;
         }
     }
-    uint64_t win_lo = best_li ? left[best_li - 1].lo : s->off;
-    for (uint32_t k = 0; k < best_w; k++) {
+    *win_lo_out = best_li ? left[best_li - 1].lo : site_off;
+    *win_words_out = best_w;
+    if (nconsumed_out)
+        *nconsumed_out = nc;
+    return true;
+}
+
+static bool place_inline_site(struct pt *p, struct pt_site *s, bool allow_checks, bool allow_tiny)
+{
+    enum a64x_class c = (enum a64x_class)s->cls;
+    if (bit_get(p->m, p->inlined, s->off) || in_edit_range(p, s->off))
+        return false;
+    uint32_t buf[A64X_STUB_MAX];
+    int n = -1;
+    if (a64x_class_is_lse(c)) {
+        n = a64x_inline_lse(s->w, s->dead & ~(1u << 30), buf, A64X_STUB_MAX);
+    } else if (allow_tiny) {
+        n = a64x_inline_tiny(s->w, s->dead & ~(1u << 30), s->vdead, buf, A64X_STUB_MAX);
+    }
+    if (n <= 0 || n > A64X_STUB_MAX)
+        return false;
+    uint64_t win_lo = 0;
+    uint32_t win_w = 0;
+    uint32_t max_win = a64x_class_is_lse(c) ? A64X_STUB_MAX : 7u;
+    if (!find_inline_window(p, s->off, n, max_win, allow_checks, &win_lo, &win_w, NULL, NULL))
+        return false;
+    for (uint32_t k = 0; k < win_w; k++) {
         uint64_t at = win_lo + 4ull * k;
         wr32(p->out + at, k < (uint32_t)n ? buf[k] : 0xD503201Fu);
-        bit_set(m, p->inlined, at);
+        bit_set(p->m, p->inlined, at);
     }
     p->r->inline_sites++;
     p->r->stats.stubs[c]++;
@@ -673,18 +743,102 @@ static bool place_inline_site(struct pt *p, struct pt_site *s, bool allow_checks
     return true;
 }
 
+static bool reserve_split_cas(struct pt *p, struct pt_site *s, size_t site_idx, bool allow_checks,
+                              struct pending_cas *pc)
+{
+    if (s->cls != A64X_LSE_CAS || bit_get(p->m, p->inlined, s->off) || in_edit_range(p, s->off))
+        return false;
+    int fail_len = 0;
+    int fast_len = a64x_inline_cas_split(s->w, s->dead & ~(1u << 30), 0, 0, 0, NULL, 0, NULL, 0, &fail_len);
+    if (fast_len <= 0 || fast_len > A64X_STUB_MAX || fail_len <= 0)
+        return false;
+    uint64_t win_lo = 0;
+    uint32_t win_w = 0;
+    int nc = 0;
+    if (!find_inline_window(p, s->off, fast_len, A64X_STUB_MAX, allow_checks, &win_lo, &win_w, pc->consumed, &nc))
+        return false;
+    for (uint32_t k = 0; k < win_w; k++)
+        bit_set(p->m, p->inlined, win_lo + 4ull * k);
+    pc->site_idx = site_idx;
+    pc->win_lo = win_lo;
+    pc->win_words = win_w;
+    pc->fast_len = fast_len;
+    pc->fail_len = fail_len;
+    pc->nconsumed = nc;
+    return true;
+}
+
+static uint32_t shared_dead_mask(uint8_t variant)
+{
+    if (variant & 1)
+        return (1u << 16) | (1u << 17);
+    if (variant & 4)
+        return 1u << 16;
+    if (variant & 8)
+        return 1u << 17;
+    return 0;
+}
+
+static uint8_t shared_gvar(uint32_t w, uint32_t dead)
+{
+    if ((dead & ((1u << 16) | (1u << 17))) == ((1u << 16) | (1u << 17)))
+        return 1;
+    uint32_t st[A64X_STUB_MAX];
+    int n0 = a64x_stub_v(w, 0x100000, 0x200000, 0, 0, true, st, A64X_STUB_MAX);
+    if (n0 <= 0 || !a64x_stub_spills(st, n0))
+        return 0;
+    if (dead & (1u << 16)) {
+        int n1 = a64x_stub_v(w, 0x100000, 0x200000, 1u << 16, 0, true, st, A64X_STUB_MAX);
+        if (n1 > 0 && !a64x_stub_spills(st, n1))
+            return 4;
+    }
+    if (dead & (1u << 17)) {
+        int n1 = a64x_stub_v(w, 0x100000, 0x200000, 1u << 17, 0, true, st, A64X_STUB_MAX);
+        if (n1 > 0 && !a64x_stub_spills(st, n1))
+            return 8;
+    }
+    return 0;
+}
+
+static bool place_unique_site(struct pt *p, struct pt_site *s);
+
+static bool try_spillfree_lse(struct pt *p, struct pt_site *s, uint32_t sh_dead)
+{
+    if (!p->allow_extra_unique || !a64x_class_is_lse((enum a64x_class)s->cls))
+        return false;
+    uint32_t loc_dead = s->dead & ~(1u << 30);
+    if ((loc_dead & ~sh_dead) == 0)
+        return false;
+    uint32_t st_sh[A64X_STUB_MAX], st_loc[A64X_STUB_MAX];
+    int n_sh = a64x_stub_v(s->w, s->off, s->off + 8, sh_dead, 0, true, st_sh, A64X_STUB_MAX);
+    if (n_sh <= 0 || n_sh > A64X_STUB_MAX || !a64x_stub_spills(st_sh, n_sh))
+        return false;
+    int n_loc = a64x_stub_v(s->w, s->off, s->off + 8, loc_dead, 0, false, st_loc, A64X_STUB_MAX);
+    if (n_loc <= 0 || n_loc > A64X_STUB_MAX || a64x_stub_spills(st_loc, n_loc))
+        return false;
+    if (p->tail + 4ull * (uint32_t)n_loc > p->tail_end)
+        return false;
+    if (!place_unique_site(p, s))
+        return false;
+    p->consumed_checks++;
+    return true;
+}
+
 static bool place_shared_site(struct pt *p, struct pt_site *s)
 {
     enum a64x_class c = (enum a64x_class)s->cls;
     uint32_t need = a64x_class_uses_vtemps(c) ? vtemps_of(s->w) : 0;
-    bool two = (s->dead & ((1u << 16) | (1u << 17))) == ((1u << 16) | (1u << 17));
+    uint8_t gvar = shared_gvar(s->w, s->dead);
+    uint32_t sh_dead = shared_dead_mask(gvar);
+    if (try_spillfree_lse(p, s, sh_dead))
+        return true;
     bool vfree = need && (s->vdead & need) == need;
-    uint8_t variant = (uint8_t)((two ? 1 : 0) | (vfree ? 2 : 0));
+    uint8_t variant = (uint8_t)(gvar | (vfree ? 2 : 0));
     const struct shared *hit = sh_find(p, s->w, variant);
     uint64_t at = hit ? hit->off : 0;
     bool spills = hit ? hit->spills : false;
     if (!at) {
-        at = emit(p, s->w, s->off, two ? (1u << 16) | (1u << 17) : 0, vfree ? 0xFFFF0000u : 0, true, &spills);
+        at = emit(p, s->w, s->off, sh_dead, vfree ? 0xFFFF0000u : 0, true, &spills);
         if (!at)
             return false;
         if (!sh_put(p, s->w, variant, spills, at)) {
@@ -728,8 +882,8 @@ static bool place_unique_site(struct pt *p, struct pt_site *s)
 static void free_pt(struct pt *p)
 {
     free(p->fstarts);
-    free(p->h3);
-    free(p->h5);
+    for (int c = 0; c < 4; c++)
+        free(p->holes[c]);
     free(p->sh);
     free(p->walk_buf);
     free(p->chk_head);
@@ -800,28 +954,101 @@ static int translate(struct pt *p, uint32_t map_flags, bool allow_inline_checks,
         bool can_share = ((dead >> 30) & 1) && c != A64X_PAC_LDRA && !(a64x_stub_gprs(w) & (1u << 30));
         sites[nsites++] = (struct pt_site){off, w, dead, vdead, (uint8_t)c, can_share, false};
     }
+    p->allow_extra_unique = allow_inline_checks;
+    struct pending_cas *pcas = NULL;
+    size_t npcas = 0, cappcas = 0;
     if (!(map_flags & A64X_MAP_NO_PAC)) {
-        for (size_t i = 0; i < nsites; i++)
-            (void)place_inline_site(p, &sites[i], false);
+        for (size_t i = 0; i < nsites; i++) {
+            if (sites[i].cls != A64X_LSE_CAS)
+                (void)place_inline_site(p, &sites[i], false, true);
+        }
         if (allow_inline_checks) {
             for (size_t i = 0; i < nsites; i++) {
-                if (!sites[i].placed)
-                    (void)place_inline_site(p, &sites[i], true);
+                if (!sites[i].placed && sites[i].cls != A64X_LSE_CAS)
+                    (void)place_inline_site(p, &sites[i], true, true);
             }
         }
-        for (uint64_t off = m->exec_fileoff; off + 4 <= m->exec_fileoff + m->exec_filesize; off += 4) {
+        for (int allow_chk = 0; allow_chk < (allow_inline_checks ? 2 : 1); allow_chk++) {
+            for (size_t i = 0; i < nsites; i++) {
+                if (sites[i].placed || sites[i].cls != A64X_LSE_CAS)
+                    continue;
+                struct pending_cas item;
+                if (reserve_split_cas(p, &sites[i], i, allow_chk != 0, &item)) {
+                    if (npcas == cappcas) {
+                        size_t nc = cappcas ? cappcas * 2 : 64;
+                        struct pending_cas *np = realloc(pcas, nc * sizeof(*np));
+                        if (!np) {
+                            free(pcas);
+                            free(sites);
+                            return fail(why, whylen, "out of memory");
+                        }
+                        pcas = np;
+                        cappcas = nc;
+                    }
+                    pcas[npcas++] = item;
+                    sites[i].placed = true;
+                }
+            }
+        }
+        uint64_t exec_hi = m->exec_fileoff + m->exec_filesize;
+        for (uint64_t off = m->exec_fileoff; off + 4 <= exec_hi; off += 4) {
             if (!bit_get(m, p->chk_head, off) || bit_get(m, p->inlined, off))
                 continue;
             p->r->dead_checks++;
             if (bit_get(m, p->chk_free, off)) {
-                uint32_t clen = dead_check_len(rd32(m->base + off));
-                push_hole(p, off + 4, clen - 1);
+                uint32_t orig_head = rd32(m->base + off);
+                uint32_t clen = dead_check_len(orig_head);
+                uint64_t term = off + 4ull * clen;
+                uint32_t hoisted = 0;
+                if (term + 4 <= exec_hi && is_code(p, term) && !is_entered(p, term) && !bit_get(m, p->inlined, term) &&
+                    !bit_get(m, p->chk_head, term) && !in_edit_range(p, off) && !in_edit_range(p, term) &&
+                    a64x_hoist_terminator(orig_head, rd32(m->base + term), term, off, &hoisted)) {
+                    wr32(p->out + off, hoisted);
+                    push_hole(p, off + 4, clen);
+                } else {
+                    push_hole(p, off + 4, clen - 1);
+                }
             }
         }
         if (p->oom) {
+            free(pcas);
             free(sites);
             return fail(why, whylen, "out of memory");
         }
+        for (size_t i = 0; i < npcas; i++) {
+            struct pending_cas *pc = &pcas[i];
+            struct pt_site *s = &sites[pc->site_idx];
+            uint64_t win_hi = pc->win_lo + 4ull * pc->win_words;
+            uint64_t fail_pc = take_near(p, (uint32_t)pc->fail_len, pc->win_lo, 960u << 10);
+            uint32_t fast_buf[A64X_STUB_MAX], fail_buf[4];
+            int flen = 0;
+            int nfast = fail_pc ? a64x_inline_cas_split(s->w, s->dead & ~(1u << 30), pc->win_lo, win_hi, fail_pc,
+                                                        fast_buf, A64X_STUB_MAX, fail_buf, 4, &flen)
+                                : -1;
+            if (nfast > 0 && flen == pc->fail_len) {
+                for (uint32_t k = 0; k < pc->win_words; k++)
+                    wr32(p->out + pc->win_lo + 4ull * k, k < (uint32_t)nfast ? fast_buf[k] : 0xD503201Fu);
+                for (int k = 0; k < flen; k++)
+                    wr32(p->out + fail_pc + 4ull * (uint64_t)k, fail_buf[k]);
+                p->r->stub_words += (uint64_t)flen;
+                p->r->inline_sites++;
+                p->r->stats.stubs[A64X_LSE_CAS]++;
+                p->r->stats.left[A64X_LSE_CAS]--;
+                p->r->sites++;
+            } else {
+                for (uint32_t k = 0; k < pc->win_words; k++)
+                    bit_clr(m, p->inlined, pc->win_lo + 4ull * k);
+                for (int c = 0; c < pc->nconsumed; c++) {
+                    bit_set(m, p->chk_free, pc->consumed[c]);
+                    uint32_t clen = dead_check_len(rd32(m->base + pc->consumed[c]));
+                    push_hole(p, pc->consumed[c] + 4, clen - 1);
+                    p->r->dead_checks++;
+                }
+                s->placed = false;
+                (void)place_inline_site(p, s, false, false);
+            }
+        }
+        free(pcas);
     }
     for (size_t i = 0; i < nsites; i++) {
         if (!sites[i].placed && sites[i].can_share)
@@ -908,15 +1135,16 @@ int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const stru
         r->island_words = islands.island_words;
         r->tail_words = (thi - tlo) / 4;
         memcpy(out, m->base, m->size);
-        free(p.h3);
-        free(p.h5);
+        for (int c = 0; c < 4; c++) {
+            free(p.holes[c]);
+            p.holes[c] = NULL;
+            p.nholes[c] = p.capholes[c] = 0;
+        }
         free(p.sh);
         free(p.chk_head);
         free(p.chk_body);
         free(p.chk_free);
         free(p.inlined);
-        p.h3 = p.h5 = NULL;
-        p.n3 = p.n5 = p.cap3 = p.cap5 = 0;
         p.sh = NULL;
         p.nsh = p.capsh = 0;
         p.chk_head = p.chk_body = p.chk_free = p.inlined = NULL;

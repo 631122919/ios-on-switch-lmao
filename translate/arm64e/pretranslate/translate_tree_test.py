@@ -58,7 +58,21 @@ if sys.argv[1] == 'pretranslate':
                  cdhash_out=hashlib.sha1(out.read_bytes()).hexdigest())
     Path(report).write_text(json.dumps(dict(slices=[slice])))
 elif sys.argv[1] == 'plan':
-    Path(sys.argv[3]).write_bytes(b'plan of ' + hashlib.sha1(Path(sys.argv[4]).read_bytes()).hexdigest().encode())
+    args = sys.argv[2:]
+    out_plan, splices = None, None
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        if args[i] == '-o':
+            out_plan = Path(args[i + 1])
+            i += 2
+        elif args[i] == '-p':
+            splices = Path(args[i + 1])
+            i += 2
+        else:
+            sys.exit(2)
+    cache_sha = hashlib.sha1(Path(args[i]).read_bytes()).hexdigest().encode()
+    extra = b'+' + hashlib.sha1(splices.read_bytes()).hexdigest().encode() if splices else b''
+    out_plan.write_bytes(b'plan of ' + cache_sha + extra)
 elif sys.argv[1] == 'dsc-apply':
     pairs, plan, src, out = (Path(a) for a in sys.argv[3:7])
     out.write_bytes(b'translated ' + src.read_bytes() + plan.read_bytes() + pairs.read_bytes())
@@ -145,12 +159,22 @@ class CachesTest(unittest.TestCase):
         self.pairs = self.dir / 'os.cdhash-pairs'
         self.pairs.write_text('aa bb\n')
 
-    def run_driver(self, role: str) -> Path:
-        out = self.dir / role
+    def run_driver(
+        self, role: str, *, out_name: str | None = None, splices: Path | None = None, memo: Path | None = None
+    ) -> Path:
+        out = self.dir / (out_name or role)
         command = [sys.executable, str(DRIVER), '--role', role, '--tool', str(self.tool), '--volume', str(self.volume)]
         command += ['--out', str(out), '--cdhash-pairs', str(self.pairs)]
+        if splices is not None:
+            command += ['--splices', str(splices)]
+        if memo is not None:
+            command += ['--memo', str(memo)]
         subprocess.run(command, check=True, capture_output=True)
         return out
+
+    def plan_calls(self) -> list[str]:
+        path = Path(str(self.tool) + '.calls')
+        return [line for line in path.read_text().splitlines() if line.startswith('plan ')] if path.exists() else []
 
     def test_the_system_cryptex_translates_both_caches_each_with_its_plan(self):
         out = self.run_driver('system_cryptex')
@@ -173,6 +197,33 @@ class CachesTest(unittest.TestCase):
         out = self.run_driver('os')
         self.assertEqual(json.loads((out / 'os.manifest.json').read_text())['files'], [])
         self.assertFalse((out / 'a64x-cache-pretranslated.bin').exists())
+
+    def test_splices_apply_only_to_main_cache_and_bust_its_plan_memo(self):
+        splices = self.dir / 'bundle.a64xsplice'
+        splices.write_bytes(b'splices-v1')
+        memo = self.dir / 'memo'
+
+        first = self.run_driver('system_cryptex', out_name='spliced-1', splices=splices, memo=memo)
+        calls = self.plan_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn(f'-p {splices}', calls[0])
+        self.assertNotIn('-p', calls[1])
+
+        second = self.run_driver('system_cryptex', out_name='spliced-2', splices=splices, memo=memo)
+        self.assertEqual(len(self.plan_calls()), 2)
+        self.assertEqual(tree(first), tree(second))
+
+        splices.write_bytes(b'splices-v2')
+        third = self.run_driver('system_cryptex', out_name='spliced-3', splices=splices, memo=memo)
+        self.assertEqual(len(self.plan_calls()), 3)
+        self.assertNotEqual(
+            (first / 'system_cryptex.a64xplan').read_bytes(),
+            (third / 'system_cryptex.a64xplan').read_bytes(),
+        )
+        self.assertEqual(
+            (first / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+            (third / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+        )
 
 
 class WarmThenColdTest(unittest.TestCase):

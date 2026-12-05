@@ -56,6 +56,10 @@ py_test(
         "//conditions:default": None,
     }) if role == "os" else None,
     role = role,
+    splices = select({
+        "//ipsw:ios27": "//translate/arm64e/native:splices_24B119",
+        "//conditions:default": None,
+    }) if role == "system_cryptex" else None,
     tool = "//translate/arm64e",
 ) for role, trustcaches in {
     "os": ["@ipsw//:static_trust_cache"],

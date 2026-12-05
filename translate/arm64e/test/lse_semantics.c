@@ -144,6 +144,23 @@ static int run_inline(const uint32_t *seq, int nseq)
     return 0;
 }
 
+static int run_split_cas(const uint32_t *fast, int nfast, const uint32_t *fail, int nfail)
+{
+    pthread_jit_write_protect_np(0);
+    for (int i = 0; i < TEST_SPAN; i++)
+        jit[TEST_SLOT + i] = i < nfast ? fast[i] : 0xD503201Fu;
+    for (int i = 0; i < nfail; i++)
+        jit[STUB_AT + i] = fail[i];
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(jit, jit_size);
+    faulted = 0;
+    if (sigsetjmp(jb, 1)) {
+        return -1;
+    }
+    ((void (*)(struct ctx *))jit)(&g);
+    return 0;
+}
+
 static uint64_t rs64;
 
 static uint64_t rnd(void)
@@ -554,6 +571,102 @@ static void test_word_inline(uint32_t w, int trials)
     }
 }
 
+static void test_word_split_cas(uint32_t w, int trials)
+{
+    struct operands o;
+    if (!decode(w, &o) || o.kind != 1) {
+        skipped++;
+        return;
+    }
+    words_tested++;
+    uint32_t avail = 0;
+    for (int r = 0; r < 29; r++) {
+        if (r == 18 || r == (int)o.rs || r == (int)o.rt || r == (int)o.rn)
+            continue;
+        avail |= 1u << r;
+    }
+    uint64_t win_lo = (uint64_t)&jit[TEST_SLOT];
+    uint64_t win_hi = (uint64_t)&jit[TEST_SLOT + TEST_SPAN];
+    uint64_t fail_pc = (uint64_t)&jit[STUB_AT];
+    for (int t = 0; t < trials; t++) {
+        uint32_t dead = avail;
+        if (t > 0) {
+            uint32_t sub = 0;
+            for (int r = 0; r < 29; r++) {
+                if ((avail & (1u << r)) && (rnd() & 1))
+                    sub |= 1u << r;
+            }
+            if (a64x_inline_cas_split(w, sub, win_lo, win_hi, fail_pc, NULL, 8, NULL, 8, NULL) > 0)
+                dead = sub;
+        }
+        uint32_t fast[8], fail[8];
+        int fln = 0;
+        int fn = a64x_inline_cas_split(w, dead, win_lo, win_hi, fail_pc, fast, 8, fail, 8, &fln);
+        if (fn <= 0 || fn > TEST_SPAN || fln <= 0 || fln > 8 || a64x_stub_spills(fast, fn) ||
+            a64x_stub_spills(fail, fln)) {
+            printf("NOSPLITCAS %08x fn=%d fln=%d dead=%08x\n", w, fn, fln, dead);
+            failures++;
+            return;
+        }
+        struct ctx s0;
+        uint8_t mem_init[256];
+        memset(&s0, 0, sizeof(s0));
+        setup_state(w, &o, &s0, mem_init);
+        uint8_t *below_sp = (uint8_t *)s0.in_sp - 256;
+        memset(memp - 0x1400, 0xA5, 0x1400);
+        memcpy(memp, mem_init, 256);
+        g = s0;
+        int r0 = run(w, NULL, 0);
+        struct ctx o0 = g;
+        uint8_t mem0[256], stk0[256];
+        memcpy(mem0, memp, 256);
+        memcpy(stk0, below_sp, 256);
+
+        memset(memp - 0x1400, 0xA5, 0x1400);
+        memcpy(memp, mem_init, 256);
+        g = s0;
+        int r1 = run_split_cas(fast, fn, fail, fln);
+        struct ctx o1 = g;
+        checks++;
+        stub_words_total += (uint64_t)(fn + fln);
+        stub_words_n++;
+        stubs_dead++;
+        bool bad = r0 != r1;
+        const char *why = bad ? "fault" : "";
+        for (int i = 0; i < 31 && !bad; i++) {
+            if (dead & (1u << i))
+                continue;
+            if (o0.out_x[i] != o1.out_x[i]) {
+                bad = true;
+                why = "reg";
+            }
+        }
+        if (!bad && o0.out_nzcv != o1.out_nzcv) {
+            bad = true;
+            why = "nzcv";
+        }
+        if (!bad && o0.out_sp != o1.out_sp) {
+            bad = true;
+            why = "sp";
+        }
+        if (!bad && memcmp(mem0, memp, 256)) {
+            bad = true;
+            why = "mem";
+        }
+        if (!bad && memcmp(stk0, below_sp, 256)) {
+            bad = true;
+            why = "stack";
+        }
+        if (bad) {
+            failures++;
+            if (failures < 30) {
+                printf("SPLITCAS FAIL %08x why=%s dead=%08x fn=%d fln=%d r0=%d r1=%d\n", w, why, dead, fn, fln, r0, r1);
+            }
+            return;
+        }
+    }
+}
+
 static int mt_test_inline(uint32_t lse_word, const char *name)
 {
     uint32_t *c = mt_code;
@@ -638,6 +751,13 @@ int lse_semantics_main(int argc, char **argv)
         gen_words(words, &n);
         for (int i = 0; i < n; i++)
             test_word(words[i], trials);
+    } else if (argc > 1 && !strcmp(argv[1], "--split-cas-gen")) {
+        static uint32_t words[20000];
+        int n;
+        inline_mode = true;
+        gen_words(words, &n);
+        for (int i = 0; i < n; i++)
+            test_word_split_cas(words[i], trials);
     } else if (argc > 1 && !strcmp(argv[1], "--inline-gen")) {
         static uint32_t words[20000];
         int n;

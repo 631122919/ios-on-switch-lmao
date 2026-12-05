@@ -53,7 +53,8 @@ uint32_t a64x_translate_page(const uint32_t *in, uint32_t *out, uint32_t nwords,
             uint32_t vdead = (sr->walk && a64x_class_uses_vtemps(c))
                                  ? a64x_dead_vregs_flow(in, (int)nwords, (int)i, 0xFFFFFFFFu, 2000, false, sr->walk)
                                  : 0;
-            int n = a64x_stub_v(w, site, stub_va, dead, vdead, false, stub_buf, A64X_STUB_MAX);
+            uint32_t sflags = (code && (code->flags & A64X_MAP_KERNEL)) ? A64X_STUB_NO_REDZONE : 0u;
+            int n = a64x_stub_ex(w, site, stub_va, dead, vdead, sflags, stub_buf, A64X_STUB_MAX);
             uint32_t b = n > 0 ? a64x_branch(site, stub_va) : 0;
             if (n > 0 && n <= A64X_STUB_MAX && b && cursor + (uint32_t)n <= sr->cap_words) {
                 if (sr->words) {
@@ -94,6 +95,57 @@ static bool is_check_brk(uint32_t w)
     return (w & 0xFFE0001Fu) == 0xD4200000u && ((w >> 5) & 0xFFFCu) == 0xC470u;
 }
 
+bool a64x_hoist_terminator(uint32_t orig_head, uint32_t orig_term, uint64_t term_va, uint64_t head_va,
+                           uint32_t *hoisted)
+{
+    uint32_t w = orig_term, one;
+    if (a64x_rewrite1(w, &one)) {
+        w = one;
+    }
+    if (w == 0xD65F03C0u) {
+        *hoisted = w;
+        return true;
+    }
+    if ((w & 0xFFFFFC1Fu) == 0xD61F0000u) {
+        uint32_t rn = (w >> 5) & 31u;
+        bool lr_check = orig_head == 0xD50323FFu || orig_head == 0xD50323BFu;
+        if ((lr_check && (rn == 16 || rn == 17)) || (!lr_check && rn == 17)) {
+            return false;
+        }
+        *hoisted = w;
+        return true;
+    }
+    if ((w & 0xFC000000u) == 0x14000000u) {
+        int64_t off = (int64_t)(int32_t)((w & 0x3FFFFFFu) << 6) >> 4;
+        uint32_t b = a64x_branch(head_va, term_va + (uint64_t)off);
+        if (!b) {
+            return false;
+        }
+        *hoisted = b;
+        return true;
+    }
+    return false;
+}
+
+bool a64x_is_dead_check_skip(const uint32_t *w, uint32_t n, uint32_t i, uint64_t base_va)
+{
+    if (i + 1 >= n || !is_check_brk(w[i + 1])) {
+        return false;
+    }
+    uint32_t first = 0;
+    if (i >= 2 && (w[i] & ~1u) == 0xB6F00050u && (w[i - 1] & ~1u) == 0xCA1E07D0u && (w[i] & 1u) == (w[i - 1] & 1u) &&
+        (w[i - 2] == 0xD50323FFu || w[i - 2] == 0xD50323BFu)) {
+        first = i - 2;
+    } else if (i >= 4 && w[i] == 0x54000040u && w[i - 1] == 0xEB11021Fu && a64x_classify(w[i - 2]) == A64X_PAC_XPAC &&
+               (w[i - 2] & 0x1F) == 17 && w[i - 3] == 0xAA1003F1u && a64x_classify(w[i - 4]) == A64X_PAC_DP &&
+               (w[i - 4] & 0x1F) == 16) {
+        first = i - 4;
+    } else {
+        return false;
+    }
+    return ((base_va + 4ull * first) & ~4095ull) == ((base_va + 4ull * (i + 1)) & ~4095ull);
+}
+
 uint32_t a64x_dead_checks(const uint32_t *in, uint32_t *out, uint32_t n, uint64_t va, const struct a64x_code_map *code,
                           void (*hole)(void *ctx, uint32_t index, uint32_t nwords), void *hctx)
 {
@@ -103,8 +155,8 @@ uint32_t a64x_dead_checks(const uint32_t *in, uint32_t *out, uint32_t n, uint64_
             continue;
         }
         uint32_t first = 0, len = 0;
-        if ((in[k - 3] == 0xD50323FFu || in[k - 3] == 0xD50323BFu) && in[k - 2] == 0xCA1E07D0u &&
-            in[k - 1] == 0xB6F00050u) {
+        if ((in[k - 3] == 0xD50323FFu || in[k - 3] == 0xD50323BFu) && (in[k - 2] & ~1u) == 0xCA1E07D0u &&
+            (in[k - 1] & ~1u) == 0xB6F00050u && (in[k - 2] & 1u) == (in[k - 1] & 1u)) {
             first = k - 3;
             len = 4;
         } else if (k >= 5 && a64x_classify(in[k - 5]) == A64X_PAC_DP && (in[k - 5] & 0x1F) == 16 &&

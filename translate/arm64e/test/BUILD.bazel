@@ -15,6 +15,8 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_test")
 
+package(default_visibility = ["//translate/arm64e:__subpackages__"])
+
 lint_files()
 
 host_library(
@@ -43,6 +45,7 @@ host_library(
         "//translate/arm64e:macho/pt_entries.c",
         "//translate/arm64e:macho/pt_verify.c",
         "//translate/arm64e:macho/sha256.c",
+        "//translate/arm64e:macho/splice.c",
         "//translate/arm64e:macho/stub_split.c",
     ],
     hdrs = [
@@ -53,6 +56,7 @@ host_library(
         "//translate/arm64e:macho/pretranslate.h",
         "//translate/arm64e:macho/pt_edits.h",
         "//translate/arm64e:macho/sha256.h",
+        "//translate/arm64e:macho/splice.h",
         "//translate/arm64e:macho/stub_split.h",
     ],
     deps = [":a64x"],
@@ -152,4 +156,13 @@ host_test(
     ],
     additional_compiler_inputs = ["//translate/arm64e:tools/a64plan2.c"],
     deps = [":macho"],
+)
+
+host_test(
+    name = "a64kext_test",
+    srcs = [
+        "a64kext_test.cpp",
+        "//translate/arm64e:tools/a64kext.c",
+    ],
+    deps = [":a64x"],
 )

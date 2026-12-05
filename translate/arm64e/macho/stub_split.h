@@ -52,6 +52,11 @@ bool a64x_inline_is_ldxr(uint32_t w);
 bool a64x_inline_is_start(uint32_t w);
 bool a64x_inline_follow(uint64_t win_lo, uint64_t win_hi, bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w),
                         const void *ctx);
+bool a64x_inline_follow_ext(uint64_t win_lo, uint64_t win_hi,
+                            bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w),
+                            bool (*freed_word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx);
+bool a64x_inline_tiny_follow(uint64_t win_lo, uint64_t win_hi, int body_len,
+                             bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx);
 bool a64x_inline_ordered(uint32_t was, uint64_t win_lo, uint64_t win_hi,
                          bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx);
 

@@ -236,7 +236,7 @@ TEST(Pretranslate, PlacesStubsInTheTailAndMarksAndSigns)
         EXPECT_GE(t, tail_lo);
         EXPECT_LT(t, tail_hi);
     }
-    EXPECT_EQ(text(x, 7), 0x14000004u) << "the LR check passes by construction";
+    EXPECT_EQ(text(x, 7), kRet) << "dead LR check before RET hoists RET into slot 0";
     EXPECT_EQ(text(x, 12), 0x1FFFFFFFu) << "a table between zero words is data";
     EXPECT_EQ(x.r.shared_sites, 1u);
     EXPECT_EQ(x.r.dead_checks, 1u);
@@ -825,32 +825,33 @@ TEST(Pretranslate, CompetingLseSitesAndPlainArm64AndZeroTailRetry)
         EXPECT_EQ(x.r.inline_sites, 0u);
         EXPECT_EQ(text(x, 1), kPacda);
     }
-    // Zero-tail binary with two 5-word ptr checks and 3 identical SWP xzr sites (x30 dead, x16 live -> shared 6-word
-    // variant-0 stub splits across two 5-word holes): consuming f0's ptr check leaves one 5-word hole, which fits f1's
-    // 4-word unique stub but starves f2, so retry preserves both holes for one shared BL stub serving all 3 sites.
+    // Zero-tail binary with two 5-word ptr checks and 3 identical LDADD sites (x30 dead, x16 live -> 2-scratch shared
+    // 7-word variant-0 stub splits across two 5-word holes): consuming f0's ptr check leaves one 5-word hole, which
+    // cannot fit f1's 7-word stub, so retry preserves both holes for one shared BL stub serving all 3 sites.
     {
         Spec s;
         s.code.assign((kSeg - kTextOff) / 4, kAdd);
         const uint32_t ptr_chk[] = {0xDAC11230, 0xAA1003F1, 0xDAC143F1, 0xEB11021F, 0x54000040, 0xD4388E00};
         s.code[0] = kStpFp;
-        s.code[1] = kSwpXzr;
+        s.code[1] = kLdadd;
         memcpy(&s.code[2], ptr_chk, sizeof(ptr_chk));
         s.code[8] = kLdpFp;
         s.code[9] = kRet;
         s.code[10] = kStpFp;
-        s.code[11] = kSwpXzr;
+        s.code[11] = kLdadd;
         s.code[12] = 0xAA1003E9;  // mov x9, x16 (keeps x16 live so all 3 sites match variant 0)
         s.code[13] = kLdpFp;
         s.code[14] = kRet;
         s.code[15] = kStpFp;
-        s.code[16] = kSwpXzr;
+        s.code[16] = kLdadd;
         s.code[17] = 0xAA1003E9;
         s.code[18] = kLdpFp;
         s.code[19] = kRet;
         memcpy(&s.code[20], ptr_chk, sizeof(ptr_chk));
-        s.code[26] = kRet;
+        s.code[26] = kAdd;
+        s.code[27] = kRet;
         s.code.back() = kRet;
-        s.starts = {0, 10, 15, 20, 27};
+        s.starts = {0, 10, 15, 20, 28};
         Result x;
         run(s, x);
         ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
@@ -1049,6 +1050,147 @@ TEST(Pretranslate, AStubCanSplitAcrossMixedFiveAndThreeWordHoles)
     EXPECT_EQ(x.verified, 1) << x.err;
     EXPECT_EQ(x.r.tail_words, 0u);
     EXPECT_EQ(text(x, 0) & 0xFC000000u, 0x14000000u);
+}
+
+TEST(Pretranslate, DeadCheckTerminatorHoistingWidensHolesAndStaysSafe)
+{
+    const uint32_t check4[] = {kAutibsp, 0xCA1E07D0, 0xB6F00050, 0xD4388E20};
+    const uint32_t check6[] = {0xDAC11230, 0xAA1003F1, 0xDAC143F1, 0xEB11021F, 0x54000040, 0xD4388E00};
+    Spec s;
+    s.code = {
+        // f0 (0..5): dead check before non-terminator kAdd -> must stay B +16 (0x14000004)
+        check4[0],
+        check4[1],
+        check4[2],
+        check4[3],
+        kAdd,
+        kRet,
+        // f1 (6..11): dead check before entered kRet -> must stay B +16
+        check4[0],
+        check4[1],
+        check4[2],
+        check4[3],
+        kRet,
+        // f2 (11..15): dead check before unentered B f0 (-15 words from word 15 -> -11 words from word 11)
+        check4[0],
+        check4[1],
+        check4[2],
+        check4[3],
+        0x17FFFFF1u,
+        // f3 (16..22): 6-word dead check before unentered BR x16 -> hoists BR x16 and widens to 6-word hole
+        check6[0],
+        check6[1],
+        check6[2],
+        check6[3],
+        check6[4],
+        check6[5],
+        0xD61F0200u,
+        // f4 (23..25): LDADDAL with x30 live -> 6-word per-site stub fits into f3's hoisted 6-word hole!
+        kLdaddal,
+        kRet,
+    };
+    s.starts = {0, 6, 10, 11, 16, 23};
+    Result x;
+    run(s, x);
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    EXPECT_EQ(x.verified, 1) << x.err;
+    EXPECT_EQ(text(x, 0), 0x14000004u) << "non-terminator after check must not hoist";
+    EXPECT_EQ(text(x, 6), 0x14000004u) << "entered RET after check must not hoist";
+    // B f0 at word 15 had target 0; hoisted to word 11 targets 0 (-11 words = 0x17FFFFF5).
+    EXPECT_EQ(text(x, 11), 0x17FFFFF5u) << "B terminator hoisted with adjusted displacement";
+    EXPECT_EQ(text(x, 16), 0xD61F0200u) << "BR x16 hoisted into slot 0 of 6-word check";
+    // Verifier must catch a corrupted hoisted terminator.
+    std::vector<uint8_t> bad = x.out;
+    put32(bad, kTextOff + 16 * 4, 0xD61F0220u);  // br x17 instead of br x16
+    uint64_t so, ss;
+    uint8_t h[A64X_CDHASH_SIZE];
+    ASSERT_EQ(a64x_cs_find(bad.data(), bad.size(), &so, &ss), 0);
+    ASSERT_EQ(a64x_cs_rehash(bad.data(), bad.size(), so, ss, h, x.err, sizeof(x.err)), 0);
+    a64x_pt_check v{};
+    EXPECT_LT(a64x_pt_verify(&x.m, bad.data(), &v, x.err, sizeof(x.err)), 0);
+}
+
+TEST(Pretranslate, SplitFailPathInlineCasAndTinyNonLseInlineAndSingleScratchShared)
+{
+    const uint32_t check4[] = {kAutibsp, 0xCA1E07D0, 0xB6F00050, 0xD4388E20};
+    // 1. Split-fail-path inline CAS: CAS x1, x2, [x0] (0xC8A17C02, needs 5w fast + 3w cold fail)
+    // adjacent to a 4w dead check (5w window: too small for 7w full inline CAS) plus a 2nd dead check for cold fail.
+    {
+        constexpr uint32_t kCas64 = 0xC8A17C02u;
+        Spec s;
+        s.code = {
+            kCas64,    check4[0], check4[1], check4[2], check4[3], kAdd, kRet,
+            check4[0], check4[1], check4[2], check4[3], kAdd,      kRet,
+        };
+        s.starts = {0, 7};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 1) << x.err;
+        EXPECT_EQ(x.r.inline_sites, 1u);
+        // Decode the cbnz fail branch at word 2 of the fast path to locate the cold fail stub and corrupt its return.
+        bool isb = false;
+        const int64_t foff = a64x_branch_offset(text(x, 2), &isb);
+        ASSERT_TRUE(isb);
+        const uint64_t fail_off = static_cast<uint64_t>(static_cast<int64_t>(kTextOff + 8) + foff);
+        std::vector<uint8_t> bad = x.out;
+        put32(bad, fail_off + 8, 0x14000001u);  // wrong target instead of win_hi
+        uint64_t so, ss;
+        uint8_t h[A64X_CDHASH_SIZE];
+        ASSERT_EQ(a64x_cs_find(bad.data(), bad.size(), &so, &ss), 0);
+        ASSERT_EQ(a64x_cs_rehash(bad.data(), bad.size(), so, ss, h, x.err, sizeof(x.err)), 0);
+        a64x_pt_check v{};
+        EXPECT_LT(a64x_pt_verify(&x.m, bad.data(), &v, x.err, sizeof(x.err)), 0);
+    }
+    // 2. Tiny non-LSE inline: SB (2w) next to 1 PAC NOP + far LDRA (2w) next to 1 PAC NOP.
+    {
+        constexpr uint32_t kSb = 0xD50330FFu;
+        constexpr uint32_t kFarLdra = 0xF87C1C20u;  // ldraa x0, [x1, #-504]!
+        Spec s;
+        s.code = {kSb, kPacda, kFarLdra, kPacda, kRet};
+        s.starts = {0};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 2) << x.err;
+        EXPECT_EQ(x.r.inline_sites, 2u);
+        EXPECT_EQ(text(x, 0), 0xD503379Fu);  // dsb sy
+        EXPECT_EQ(text(x, 1), 0xD5033FDFu);  // isb
+        uint64_t tail_lo = 0, tail_hi = 0;
+        a64x_pt_tail(&x.m, &tail_lo, &tail_hi);
+        EXPECT_EQ(get32(x.out.data() + tail_lo), 0u) << "both tiny sites inlined without touching tail";
+    }
+    // 3. Single-scratch shared BL variant: SWP with x16 live & x17 dead uses 4-word spill-free shared stub.
+    {
+        Spec s;
+        s.code = {
+            kStpFp, kSwpXzr, 0xAA1003E9u /* mov x9, x16 */, kLdpFp, kRet,
+            kStpFp, kSwpXzr, 0xAA1003E9u /* mov x9, x16 */, kLdpFp, kRet,
+        };
+        s.starts = {0, 5};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 2) << x.err;
+        EXPECT_EQ(x.r.shared_sites, 2u);
+        uint64_t t = target(text(x, 1), kTextOff + 4);
+        EXPECT_FALSE(a64x_stub_spills(reinterpret_cast<const uint32_t *>(x.out.data() + t), 1));
+    }
+    // 4. Spill-free local LSE overrides spilling shared BL stub when an extra dead GPR (x9) exists.
+    {
+        constexpr uint32_t kLdaddalAlias = 0xF8E80008u;  // ldaddal x8, x8, [x0] (needs 3 scratch regs)
+        Spec s;
+        s.code = {kStpFp, kLdaddalAlias, 0xD2800009u /* mov x9, #0 */, kLdpFp, kRet};
+        s.starts = {0};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 1) << x.err;
+        // Took local spill-free B stub instead of spilling shared BL stub.
+        EXPECT_EQ(text(x, 1) & 0xFC000000u, 0x14000000u);
+        uint64_t t = target(text(x, 1), kTextOff + 4);
+        EXPECT_FALSE(a64x_stub_spills(reinterpret_cast<const uint32_t *>(x.out.data() + t), 1));
+    }
 }
 
 }  // namespace

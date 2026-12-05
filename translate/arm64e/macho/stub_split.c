@@ -116,8 +116,34 @@ bool a64x_inline_is_start(uint32_t w)
     return a64x_inline_is_ldxr(w) || (w & 0xFFFFFFE0u) == 0xD53B4200u;
 }
 
-bool a64x_inline_follow(uint64_t win_lo, uint64_t win_hi, bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w),
-                        const void *ctx)
+static bool follow_cold_fail(uint64_t start, uint64_t win_hi,
+                             bool (*freed_word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx)
+{
+    uint64_t pc = start;
+    for (int step = 0; step < 8; step++) {
+        uint32_t x;
+        if (!freed_word_at(ctx, pc, &x))
+            return false;
+        if (a64x_class_is_baseline(a64x_classify(x)))
+            return false;
+        if ((x & 0xFE000000u) == 0xD6000000u || (x & 0xFC000000u) == 0x94000000u)
+            return false;
+        bool isb;
+        int64_t off = a64x_branch_offset(x, &isb);
+        if (!isb) {
+            pc += 4;
+            continue;
+        }
+        if ((x & 0xFC000000u) != 0x14000000u)
+            return false;
+        return pc + (uint64_t)off == win_hi;
+    }
+    return false;
+}
+
+bool a64x_inline_follow_ext(uint64_t win_lo, uint64_t win_hi,
+                            bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w),
+                            bool (*freed_word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx)
 {
     if (win_hi <= win_lo || (win_hi - win_lo) % 4 || (win_hi - win_lo) / 4 > A64X_STUB_MAX)
         return false;
@@ -158,9 +184,13 @@ bool a64x_inline_follow(uint64_t win_lo, uint64_t win_hi, bool (*word_at)(const 
                 continue;
             }
             uint64_t t = pc + (uint64_t)off;
-            if (t < win_lo || t > win_hi)
-                return false;
             bool uncond = (x & 0xFC000000u) == 0x14000000u || (x & 0xFF00000Fu) == 0x5400000Eu;
+            if (t < win_lo || t > win_hi) {
+                if (uncond || !freed_word_at || !follow_cold_fail(t, win_hi, freed_word_at, ctx))
+                    return false;
+                pc += 4;
+                continue;
+            }
             if (!uncond) {
                 if (nw == 64)
                     return false;
@@ -170,6 +200,39 @@ bool a64x_inline_follow(uint64_t win_lo, uint64_t win_hi, bool (*word_at)(const 
         }
     }
     return saw_ldxr && saw_stxr && saw_exit;
+}
+
+bool a64x_inline_follow(uint64_t win_lo, uint64_t win_hi, bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w),
+                        const void *ctx)
+{
+    return a64x_inline_follow_ext(win_lo, win_hi, word_at, NULL, ctx);
+}
+
+bool a64x_inline_tiny_follow(uint64_t win_lo, uint64_t win_hi, int body_len,
+                             bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx)
+{
+    if (body_len < 2 || body_len > 3 || win_hi <= win_lo || (win_hi - win_lo) % 4)
+        return false;
+    uint64_t nw = (win_hi - win_lo) / 4;
+    if (nw < (uint64_t)body_len || nw > 7)
+        return false;
+    for (uint64_t i = 0; i < nw; i++) {
+        uint32_t x;
+        if (!word_at(ctx, win_lo + 4 * i, &x))
+            return false;
+        if (i >= (uint64_t)body_len) {
+            if (x != 0xD503201Fu)
+                return false;
+            continue;
+        }
+        if (a64x_class_is_baseline(a64x_classify(x)) || a64x_unallocated(x) || !(x >> 16))
+            return false;
+        bool isb;
+        (void)a64x_branch_offset(x, &isb);
+        if (isb || (x & 0xFE000000u) == 0xD6000000u || (x & 0xFF000000u) == 0xD4000000u)
+            return false;
+    }
+    return true;
 }
 
 bool a64x_inline_ordered(uint32_t was, uint64_t win_lo, uint64_t win_hi,

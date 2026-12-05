@@ -457,4 +457,32 @@ TEST_F(A64Plan2Test, CloserLocalIslandBeatsDistantSingleHoleForSmallStub)
     EXPECT_FALSE(dup);
 }
 
+TEST_F(A64Plan2Test, SingleScratchSharedVariantAndHoistedFourSixWordHoles)
+{
+    const uint64_t site = kBase + 10 * kMiB;
+    plan2_test_add_hole(site + 0x100, 4);
+    plan2_test_add_hole(site + 0x200, 6);
+    plan2_test_finalize_layout();
+
+    int pieces = 0;
+    bool spills = false;
+    // variant 4 = x16-only dead: SWP needs only 1 scratch reg -> 4-word spill-free shared BL stub fits in the 4w hole.
+    uint64_t va_swp = plan2_test_shared_stub(kSwpW, 4, site, true, &pieces, &spills);
+    ASSERT_EQ(va_swp, site + 0x100);
+    EXPECT_EQ(pieces, 1);
+    EXPECT_FALSE(spills);
+
+    // 6-word hole fits a 6-word LDADDAL shared stub in 1 piece instead of splitting across two holes.
+    uint64_t va_add = plan2_test_shared_stub(kLdaddal, 1, site + 0x20, true, &pieces, &spills);
+    ASSERT_EQ(va_add, site + 0x200);
+    EXPECT_EQ(pieces, 1);
+    EXPECT_FALSE(spills);
+
+    bool dup = false;
+    EXPECT_TRUE(plan2_test_verify_site(site, kSwpW, va_swp, true, &dup));
+    EXPECT_FALSE(dup);
+    EXPECT_TRUE(plan2_test_verify_site(site + 0x20, kLdaddal, va_add, true, &dup));
+    EXPECT_FALSE(dup);
+}
+
 }  // namespace
