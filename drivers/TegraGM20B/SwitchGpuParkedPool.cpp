@@ -406,10 +406,18 @@ bool AGXDeviceUserClient::reclaimParkedBo(uint64_t handle)
 		}
 		retiredTail_ = at;
 		if (idle) {
+			bool needsL2Flush = false;
 			IOLockLock(unmapLock_);
-			for (RetiredBinding *record = idle; record; record = record->next)
+			for (RetiredBinding *record = idle; record; record = record->next) {
+				if (record->needsL2Flush ||
+				    switch_gpu_mapping_needs_ltc_flush(record->mapping))
+					needsL2Flush = true;
+				switch_gpu_mapping_mark_l2_flushed(record->mapping);
 				switch_gpu_vm_unmap(vm_, &record->mapping);
+			}
 			IOLockUnlock(unmapLock_);
+			if (needsL2Flush)
+				tgm_ltc_flush();
 			while (idle) {
 				RetiredBinding *next = idle->next;
 				noteBind(TGM_BIND_GONE, idle->va, idle->range, idle->bo, 0,

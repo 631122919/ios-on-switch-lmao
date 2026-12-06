@@ -223,6 +223,7 @@ static void chan_unbind(struct nvkm_chan *chan)
 			tgm_engine_reset_locked(runl, engn, chan->id, "still on unbound");
 	}
 	mutex_unlock(&runl->mutex);
+	tgm_sched_runl_unlocked(device, runl);
 	ctxsw.chan_nvkm->unbind(chan);
 }
 
@@ -256,6 +257,7 @@ int tgm_recover_copy_reset(int chid, void (*mark)(void), uint32_t *status)
 				reset = 1;
 			}
 			mutex_unlock(&runl->mutex);
+			tgm_sched_runl_unlocked(device, runl);
 		}
 	}
 	return reset;
@@ -317,6 +319,7 @@ static void ctxsw_work(void *arg)
 							  "unknown or idle kernel");
 				}
 				mutex_unlock(&runl->mutex);
+				tgm_sched_runl_unlocked(device, runl);
 				if (verdict == TGM_CTXSW_REDO && TGM_STATS)
 					__atomic_fetch_add(&ctxsw.redone, 1, __ATOMIC_RELAXED);
 				break;
@@ -329,6 +332,7 @@ static void ctxsw_work(void *arg)
 						"stuck loading the context of live");
 				}
 				mutex_unlock(&runl->mutex);
+				tgm_sched_runl_unlocked(device, runl);
 				break;
 			case TGM_CTXSW_WAIT:
 			case TGM_CTXSW_FATAL:

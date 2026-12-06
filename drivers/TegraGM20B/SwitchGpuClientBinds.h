@@ -52,8 +52,8 @@ IOReturn AGXDeviceUserClient::cutOverlaps(uint64_t va, uint64_t range, bool now,
 				return nullptr;
 			auto *kept = *spare;
 			*spare++ = nullptr;
-			*kept = {nullptr,     from, bytes, b.bo, part,  {},   record->kind,
-				 record->vol, 0,    0,     0,    false, false};
+			*kept = {nullptr,     from, bytes, b.bo, part,  {},    record->kind,
+				 record->vol, 0,    0,     0,    false, false, false};
 			if (b.bo)
 				++b.bo->bindings;
 			const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, from);
@@ -74,6 +74,9 @@ IOReturn AGXDeviceUserClient::cutOverlaps(uint64_t va, uint64_t range, bool now,
 		retire(record);
 		// Pure unmaps defer L2 flush and TLB invalidation to retireBatch off lock_ and submitGate_.
 		if (now && replace) {
+			if (switch_gpu_mapping_needs_ltc_flush(record->mapping))
+				record->needsL2Flush = true;
+			switch_gpu_mapping_mark_l2_flushed(record->mapping);
 			switch_gpu_vm_unmap(vm_, &record->mapping);
 			switch_gpu_mapping *const parts[] = {below, above};
 			for (auto *part : parts)
@@ -119,7 +122,8 @@ IOReturn AGXDeviceUserClient::mapRange(const TegraGM20BAbiBindOp &op, Bo *bo,
 		IODelete(record, RetiredBinding, 1);
 		return ioreturn(err);
 	}
-	*record = {nullptr, op.va, op.range, bo, mapping, {}, kind, vol, 0, 0, 0, false, false};
+	*record = {nullptr, op.va, op.range, bo, mapping, {},    kind,
+		   vol,     0,     0,        0,  false,   false, false};
 	if (bo)
 		++bo->bindings;
 	const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, op.va);

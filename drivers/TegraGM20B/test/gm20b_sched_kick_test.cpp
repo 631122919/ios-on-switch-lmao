@@ -362,3 +362,46 @@ TEST_F(SchedKick, PendingPreemptFallbackWorkDrainsOnceHardwareClearsPendingBit)
 	EXPECT_EQ(preempts, 1u);
 	EXPECT_EQ(regs[PFIFO_PREEMPT], kApp);
 }
+
+TEST_F(SchedKick, RunlUnlockedImmediatelyDrainsDeferredPreemptWithoutWork)
+{
+	unsigned read = 0;
+	switch_gpu_busy_kick(&tgm_busy, kApp, 1);
+	regs[PFIFO_ENG_STATUS(0)] = PFIFO_ENG_BUSY | (PFIFO_ENG_CTX_VALID << 13) | kApp;
+
+	m.runl.mutex.held = 1;
+	EXPECT_EQ(kick(&read), TGM_KICK_DEFERRED);
+	EXPECT_EQ(preempts, 0u);
+	EXPECT_EQ(workSchedules, 1u);
+
+	m.runl.mutex.held = 0;
+	tgm_sched_runl_unlocked(&m.device, &m.runl);
+	EXPECT_EQ(preempts, 1u);
+	EXPECT_EQ(regs[PFIFO_PREEMPT], kApp);
+	EXPECT_EQ(m.runl.mutex.held, 0);
+
+	const unsigned locksBefore = locks;
+	const unsigned readsBefore = reads;
+	tgm_sched_runl_unlocked(&m.device, &m.runl);
+	EXPECT_EQ(locks, locksBefore) << "no-op when no deferred preempt is pending";
+	EXPECT_EQ(reads, readsBefore);
+}
+
+TEST_F(SchedKick, RunlUnlockedSkipsContendedMutexAndSuspendWithoutBlocking)
+{
+	unsigned read = 0;
+	switch_gpu_busy_kick(&tgm_busy, kApp, 1);
+	regs[PFIFO_ENG_STATUS(0)] = PFIFO_ENG_BUSY | (PFIFO_ENG_CTX_VALID << 13) | kApp;
+
+	m.runl.mutex.held = 1;
+	EXPECT_EQ(kick(&read), TGM_KICK_DEFERRED);
+	EXPECT_EQ(preempts, 0u);
+
+	tgm_sched_runl_unlocked(&m.device, &m.runl);
+	EXPECT_EQ(preempts, 0u) << "trylock must not block or steal contended mutex";
+
+	m.runl.mutex.held = 0;
+	tgm_sched_suspend();
+	tgm_sched_runl_unlocked(&m.device, &m.runl);
+	EXPECT_EQ(preempts, 0u) << "suspend clears pending state and blocks post-unlock MMIO";
+}

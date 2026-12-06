@@ -152,11 +152,41 @@ struct Device {
 	void *ltc;
 } device;
 
+struct nvkm_instobj_batch {
+	unsigned pending;
+	void *deferred_frees;
+};
+
 unsigned flushes;
+unsigned batchBegins, batchEnds, batchFlushes;
+unsigned batchDepth;
+std::function<void()> onBatchFlush;
 
 void nvkm_ltc_flush(void *)
 {
 	++flushes;
+}
+
+void nvkm_instobj_batch_begin(Device *)
+{
+	++batchBegins;
+	++batchDepth;
+}
+
+nvkm_instobj_batch nvkm_instobj_batch_end(Device *)
+{
+	++batchEnds;
+	if (batchDepth)
+		--batchDepth;
+	return {1u, nullptr};
+}
+
+void nvkm_instobj_batch_flush(Device *, nvkm_instobj_batch batch)
+{
+	++batchFlushes;
+	if (onBatchFlush)
+		onBatchFlush();
+	(void)batch;
 }
 
 struct {

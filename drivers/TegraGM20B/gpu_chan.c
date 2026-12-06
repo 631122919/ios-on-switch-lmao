@@ -70,7 +70,7 @@ static void chan_free_tail(struct tgm_chan *chan)
 static void chan_free(struct tgm_chan *chan)
 {
 	u64 held = 0;
-	unsigned ltc_pending = 0;
+	struct nvkm_instobj_batch ltc_batch = {0, NULL};
 	int i = 0;
 
 	tgm_gate_enter();
@@ -83,15 +83,15 @@ static void chan_free(struct tgm_chan *chan)
 		nvif_object_dtor(&chan->obj[i]);
 	nvif_object_unmap(&chan->user);
 	nvif_object_dtor(&chan->user);
-	ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 	mutex_unlock(&tgm_gpu.chan_lock);
-	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 	mutex_lock(&chan->vm->map_lock);
 	nvkm_instobj_batch_begin(tgm_gpu.device);
 	nvif_vmm_put(&chan->vm->vmm, &chan->ring_vma);
-	ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 	mutex_unlock(&chan->vm->map_lock);
-	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 	if (chan->ring_mem) {
 		struct tgm_mem *m = chan->ring_mem;
 		mutex_lock(&tgm_gpu.mem_lock);
@@ -185,7 +185,7 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 		chan->ring_pas[i] = chan->ring_pa + ((u64)i << PAGE_SHIFT);
 
 	{
-		unsigned ltc_pending = 0;
+		struct nvkm_instobj_batch ltc_batch = {0, NULL};
 		struct nvif_mem_ram_v0 rargs = {.version = 0, .dma = (dma_addr_t *)chan->ring_pas};
 
 		chan->ring_mem->bytes = CHAN_BYTES;
@@ -208,9 +208,9 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 					   sizeof(margs), &chan->ring_mem->mem, 0);
 			chan->ring_va = chan->ring_vma.addr;
 		}
-		ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 		mutex_unlock(&vm->map_lock);
-		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 		if (ret)
 			goto fail;
 
@@ -262,14 +262,14 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 		if (ret)
 			goto fail_chan;
 	fail_chan:
-		ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 		if (stats_on()) {
 			__atomic_fetch_add(&tgm_stats.lock_new, 1, __ATOMIC_RELAXED);
 			stats_add(&tgm_stats.lock_new_sum, &tgm_stats.lock_new_max,
 				  nvxnu_nanotime() - locked);
 		}
 		mutex_unlock(&tgm_gpu.chan_lock);
-		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 		if (ret)
 			goto fail;
 		ret = nvif_chan906f_ctor(&chan->chan, chan->user.map.ptr,
@@ -330,7 +330,7 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 
 fail:
 	{
-		unsigned ltc_pending = 0;
+		struct nvkm_instobj_batch ltc_batch = {0, NULL};
 		int j = 0;
 
 		mutex_lock(&tgm_gpu.chan_lock);
@@ -340,15 +340,15 @@ fail:
 			nvif_object_dtor(&chan->obj[j]);
 		nvif_object_unmap(&chan->user);
 		nvif_object_dtor(&chan->user);
-		ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 		mutex_unlock(&tgm_gpu.chan_lock);
-		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 		mutex_lock(&chan->vm->map_lock);
 		nvkm_instobj_batch_begin(tgm_gpu.device);
 		nvif_vmm_put(&chan->vm->vmm, &chan->ring_vma);
-		ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 		mutex_unlock(&chan->vm->map_lock);
-		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 		if (chan->ring_mem) {
 			struct tgm_mem *m = chan->ring_mem;
 			mutex_lock(&tgm_gpu.mem_lock);

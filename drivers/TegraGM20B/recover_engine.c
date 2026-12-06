@@ -11,6 +11,7 @@
 #include "TegraGM20BGpu.h"
 #include "TegraGM20BHost.h"
 #include "TegraGM20BRecover.h"
+#include "TegraGM20BSched.h"
 
 #define PGRAPH_STATUS 0x400700
 
@@ -353,6 +354,7 @@ int tgm_recover_reload(struct nvkm_device *device, int chid)
 			}
 		}
 		mutex_unlock(&runl->mutex);
+		tgm_sched_runl_unlocked(device, runl);
 	}
 	return reset;
 }

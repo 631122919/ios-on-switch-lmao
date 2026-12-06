@@ -306,7 +306,7 @@ void AGXDeviceUserClient::retireBatch()
 		const bool external = idx ? clean[--idx] : false;
 		if (external)
 			switch_gpu_mapping_mark_l2_clean(record->mapping);
-		if (switch_gpu_mapping_needs_ltc_flush(record->mapping))
+		if (record->needsL2Flush || switch_gpu_mapping_needs_ltc_flush(record->mapping))
 			needsL2Flush = true;
 		switch_gpu_mapping_mark_l2_flushed(record->mapping);
 		switch_gpu_vm_unmap(vm_, &record->mapping);
@@ -338,19 +338,20 @@ void AGXDeviceUserClient::retireBatch()
 	if (!deferredFlush)
 		finishRetiredLocked(ready);
 #else
-	bool flushed = false;
+	bool needsL2Flush = false;
 	IOLockLock(unmapLock_);
 	for (auto *record = ready; record; record = record->next) {
 		const bool external = idx ? clean[--idx] : false;
-		if (flushed)
-			switch_gpu_mapping_mark_l2_flushed(record->mapping);
-		else if (external)
+		if (external)
 			switch_gpu_mapping_mark_l2_clean(record->mapping);
-		if (!flushed && switch_gpu_mapping_needs_ltc_flush(record->mapping))
-			flushed = true;
+		if (record->needsL2Flush || switch_gpu_mapping_needs_ltc_flush(record->mapping))
+			needsL2Flush = true;
+		switch_gpu_mapping_mark_l2_flushed(record->mapping);
 		switch_gpu_vm_unmap(vm_, &record->mapping);
 	}
 	IOLockUnlock(unmapLock_);
+	if (needsL2Flush)
+		tgm_ltc_flush();
 	IOLockLock(lock_);
 	unmapping_ = nullptr;
 	finishRetiredLocked(ready);
@@ -519,6 +520,9 @@ void AGXDeviceUserClient::takeRetiredOverlaps(uint64_t va, uint64_t bytes)
 	for (auto *list : lists)
 		for (auto *record = list; record; record = record->next)
 			if (record->mapping && overlaps(record)) {
+				if (switch_gpu_mapping_needs_ltc_flush(record->mapping))
+					record->needsL2Flush = true;
+				switch_gpu_mapping_mark_l2_flushed(record->mapping);
 				switch_gpu_vm_unmap(vm_, &record->mapping);
 				noteBind(TGM_BIND_GONE, record->va, record->range, record->bo, 0,
 					 record->kind);
@@ -543,6 +547,7 @@ void AGXDeviceUserClient::retire(RetiredBinding *record)
 	record->submitWaitMask = 0;
 	record->submitWaitGen = 0;
 	record->unsealed = true;
+	record->needsL2Flush = false;
 	record->next = nullptr;
 	*retiredTail_ = record;
 	retiredTail_ = &record->next;
@@ -554,23 +559,28 @@ void AGXDeviceUserClient::reap(bool force)
 {
 	if (!force)
 		return;
-	bool flushed = false;
-	while (retired_) {
-		auto *record = retired_;
-		retired_ = record->next;
-		if (flushed)
-			switch_gpu_mapping_mark_l2_flushed(record->mapping);
-		else if (switch_gpu_mapping_needs_ltc_flush(record->mapping))
-			flushed = true;
+	bool needsL2Flush = false;
+	RetiredBinding *reaped = retired_;
+	retired_ = nullptr;
+	retiredTail_ = &retired_;
+	retiredCount_ = retireRemaining_ = 0;
+	for (auto *record = reaped; record; record = record->next) {
+		if (record->needsL2Flush || switch_gpu_mapping_needs_ltc_flush(record->mapping))
+			needsL2Flush = true;
+		switch_gpu_mapping_mark_l2_flushed(record->mapping);
 		switch_gpu_vm_unmap(vm_, &record->mapping);
+	}
+	if (needsL2Flush)
+		tgm_ltc_flush();
+	while (reaped) {
+		auto *record = reaped;
+		reaped = record->next;
 		if (record->bo) {
 			--record->bo->bindings;
 			readyBo(record->bo);
 		}
 		IODelete(record, RetiredBinding, 1);
 	}
-	retiredTail_ = &retired_;
-	retiredCount_ = retireRemaining_ = 0;
 	while (readyBos_) {
 		auto *bo = readyBos_;
 		readyBos_ = bo->next;

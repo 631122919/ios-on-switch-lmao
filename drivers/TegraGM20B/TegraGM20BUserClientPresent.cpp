@@ -135,8 +135,11 @@ void dropSurface(PresentSurface &s)
 {
 	if (!s.memory)
 		return;
-	if (s.vm && s.mapping)
+	if (s.vm && s.mapping) {
+		if (s.ownsMemory && s.mem && tgm_mem_is_smmu(s.mem))
+			switch_gpu_mapping_mark_l2_flushed(s.mapping);
 		switch_gpu_vm_unmap(s.vm, &s.mapping);
+	}
 	if (s.ownsMemory)
 		tgm_mem_del(&s.mem);
 	else

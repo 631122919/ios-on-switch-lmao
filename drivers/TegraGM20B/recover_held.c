@@ -11,6 +11,7 @@
 #include "TegraGM20BGpu.h"
 #include "TegraGM20BHost.h"
 #include "TegraGM20BRecover.h"
+#include "TegraGM20BSched.h"
 
 static int add_once(int *chids, int n, int max, int chid)
 {
@@ -103,6 +104,7 @@ int tgm_recover_residue(struct nvkm_device *device, int chid)
 			}
 		}
 		mutex_unlock(&runl->mutex);
+		tgm_sched_runl_unlocked(device, runl);
 	}
 	return reset;
 }
@@ -117,6 +119,7 @@ int tgm_recover_kernel(struct nvkm_device *device, int chid, int all)
 	mutex_lock(&runl->mutex);
 	reset = reset_for(device, runl, chid, all, "reset under stuck kernel");
 	mutex_unlock(&runl->mutex);
+	tgm_sched_runl_unlocked(device, runl);
 	return reset;
 }
 

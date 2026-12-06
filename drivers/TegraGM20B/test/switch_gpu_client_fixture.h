@@ -337,7 +337,15 @@ bool newWorkBlocked()
 	return bindWord && int32_t(*bindWord - bindTarget) < 0;
 }
 
-unsigned unmapFlushes = 0;
+std::atomic<unsigned> unmapFlushes{0};
+std::function<void()> onLtcFlush;
+
+void tgm_ltc_flush()
+{
+	++unmapFlushes;
+	if (onLtcFlush)
+		onLtcFlush();
+}
 
 int switch_gpu_mapping_needs_ltc_flush(const switch_gpu_mapping *mapping)
 {
@@ -450,6 +458,7 @@ public:
 		uint64_t submitWaitGen;
 		bool unmapped;
 		bool unsealed;
+		bool needsL2Flush;
 	};
 
 	struct Binding {
@@ -683,8 +692,8 @@ public:
 		bos_ = bo;
 		auto *mapping = new switch_gpu_mapping{id, va, bytes, buffer, 0, false, big};
 		installPtes(mapping);
-		auto *record = new RetiredBinding{nullptr, va, bytes, bo, mapping, {},   0,
-						  0,       0,  0,     0,  false,   false};
+		auto *record = new RetiredBinding{nullptr, va, bytes, bo, mapping, {},    0,
+						  0,       0,  0,     0,  false,   false, false};
 		const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, va);
 		memmove(&binds_[at + 1], &binds_[at], sizeof(Binding) * (nbinds_ - at));
 		binds_[at] = {va, bytes, bo, 0, record};

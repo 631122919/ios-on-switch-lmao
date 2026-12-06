@@ -377,6 +377,7 @@ class AGXDeviceUserClient : public IOUserClient
 		uint64_t submitWaitGen;
 		bool unmapped;  // its install failed: logged once, tried again at each retirement
 		bool unsealed;
+		bool needsL2Flush;
 	};
 
 	struct Binding {

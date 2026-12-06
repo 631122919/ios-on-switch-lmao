@@ -153,7 +153,7 @@ int tgm_vm_new(struct tgm_vm **pvm)
 	INIT_LIST_HEAD(&vm->kmaps);
 	tgm_tlb_space_init(&vm->tlb);
 	{
-		unsigned ltc_pending = 0;
+		struct nvkm_instobj_batch ltc_batch = {0, NULL};
 		tgm_gate_enter();
 		mutex_lock(&tgm_gpu.vm_lock);
 		nvkm_instobj_batch_begin(tgm_gpu.device);
@@ -194,9 +194,9 @@ int tgm_vm_new(struct tgm_vm **pvm)
 				nvkm_vmm_unref(&vmm);
 			}
 		}
-		ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 		mutex_unlock(&tgm_gpu.vm_lock);
-		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 		gate_leave();
 	}
 	if (ret) {
@@ -317,7 +317,7 @@ void tgm_vm_del(struct tgm_vm **pvm)
 	struct tgm_vm *vm = *pvm;
 	struct tgm_kmap *k = NULL;
 	struct tgm_kmap *t = NULL;
-	unsigned ltc_pending = 0;
+	struct nvkm_instobj_batch ltc_batch = {0, NULL};
 	u32 pd_addr = 0;
 	if (!vm)
 		return;
@@ -331,17 +331,17 @@ void tgm_vm_del(struct tgm_vm **pvm)
 		list_del(&k->head);
 		kfree(k);
 	}
-	ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 	mutex_unlock(&vm->map_lock);
 	/* mmu_invalidate_pdb performs nvkm_ltc_invalidate before PDB_ONLY TLB invalidate. */
-	(void)ltc_pending;
 	mmu_invalidate_pdb(pd_addr);
+	nvkm_instobj_batch_release(ltc_batch);
 	mutex_lock(&tgm_gpu.vm_lock);
 	nvkm_instobj_batch_begin(tgm_gpu.device);
 	nvif_vmm_dtor(&vm->vmm);
-	ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 	mutex_unlock(&tgm_gpu.vm_lock);
-	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 	gate_leave();
 	mutex_destroy(&vm->map_lock);
 	kfree(vm);

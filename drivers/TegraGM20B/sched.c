@@ -176,7 +176,6 @@ static void sched_chan_preempt(struct nvkm_chan *chan)
 		break;
 	}
 	orig_chan_preempt(chan);
-	sched_preempt_drain_locked(device, chan->cgrp->runl);
 }
 
 /* 1 if `runl` now lists its channel groups with sched_update; its next update writes them so */
@@ -222,6 +221,7 @@ static int interleave(struct nvkm_device *device, struct nvkm_runl *runl)
 	runl->func = &rl[runl->id].func;
 	atomic_set(&runl->changed, 1);
 	mutex_unlock(&runl->mutex);
+	tgm_sched_runl_unlocked(device, runl);
 	if (TGM_STATS)
 		__atomic_fetch_add(&st.interleaved, 1, __ATOMIC_RELAXED);
 	return 1;
@@ -318,6 +318,7 @@ void tgm_sched_init(struct nvkm_device *device)
 			mutex_lock(&runl->mutex);
 			nvkm_runl_update_locked(runl, true);
 			mutex_unlock(&runl->mutex);
+			tgm_sched_runl_unlocked(device, runl);
 		}
 	}
 }
@@ -339,6 +340,7 @@ void tgm_sched_level(struct nvkm_device *device, unsigned int chid, unsigned int
 		atomic_set(&runl->changed, 1);
 		nvkm_runl_update_locked(runl, true);
 		mutex_unlock(&runl->mutex);
+		tgm_sched_runl_unlocked(device, runl);
 	}
 }
 
@@ -435,9 +437,11 @@ static int ramfc_own(void *arg)
 static void ramfc_release(void *arg)
 {
 	struct nvkm_runl *runl = ((struct ramfc_chan *)arg)->chan->cgrp->runl;
+	struct nvkm_device *device = runl->fifo->engine.subdev.device;
 
-	sched_preempt_drain_locked(runl->fifo->engine.subdev.device, runl);
+	sched_preempt_drain_locked(device, runl);
 	mutex_unlock(&runl->mutex);
+	tgm_sched_runl_unlocked(device, runl);
 }
 
 static void ramfc_disable(void *arg)
@@ -552,6 +556,19 @@ static void sched_preempt_drain_locked(struct nvkm_device *device, struct nvkm_r
 	tgm_hold_asked(victim, tgm_clock_ptimer_now());
 	if (TGM_STATS)
 		__atomic_fetch_add(&st.preempted, 1, __ATOMIC_RELAXED);
+}
+
+void tgm_sched_runl_unlocked(struct nvkm_device *device, struct nvkm_runl *runl)
+{
+	if (!device || !runl || runl->id < 0 || runl->id >= SCHED_RUNLS ||
+	    !tgm_preempt_state_pending(&rl[runl->id].preempt) ||
+	    __atomic_load_n(&sched_suspended, __ATOMIC_ACQUIRE))
+		return;
+	if (!mutex_trylock(&runl->mutex))
+		return;
+	if (!__atomic_load_n(&sched_suspended, __ATOMIC_ACQUIRE))
+		sched_preempt_drain_locked(device, runl);
+	mutex_unlock(&runl->mutex);
 }
 
 static enum tgm_sched_kick sched_kick_runl(struct nvkm_device *device, struct nvkm_runl *runl,

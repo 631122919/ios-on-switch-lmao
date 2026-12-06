@@ -2282,5 +2282,49 @@ TEST(GM20BInstmemBatchSource, HardwareHandoffsSyncAndFlushInstobjLtcState)
 
 	const CodeText dtorDma = Block(SourceText("../nouveau/nvkm/subdev/instmem/gk20a.c"),
 				       "gk20a_instobj_dtor_dma(struct nvkm_memory *memory)");
+	EXPECT_TRUE(dtorDma.before("gk20a_instobj_batch_defer_dma_free(&imem->base, node)",
+				   "nvkm_ltc_invalidate(device->ltc);"));
 	EXPECT_TRUE(dtorDma.before("nvkm_ltc_invalidate(device->ltc);", "dma_free_attrs("));
+
+	const CodeText batchFlush = Block(SourceText("../nouveau/nvkm/subdev/instmem/gk20a.c"),
+					  "nvkm_instobj_batch_flush(struct nvkm_device *device,");
+	EXPECT_TRUE(batchFlush.before("nvkm_ltc_invalidate(device->ltc);",
+				      "nvkm_instobj_batch_release(batch);"));
+
+	const CodeText kmapRaw = Block(gpu(), "int tgm_vm_kmap_raw(");
+	EXPECT_TRUE(kmapRaw.before("mutex_lock(&vm->map_lock);",
+				   "nvkm_instobj_batch_begin(tgm_gpu.device);"));
+	EXPECT_TRUE(kmapRaw.before("ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);",
+				   "mutex_unlock(&vm->map_lock);"));
+	EXPECT_TRUE(kmapRaw.afterLast("mutex_unlock(&vm->map_lock);")
+			    .before("nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);",
+				    "gate_leave();"));
+
+	const CodeText takeRetired =
+		Block(SourceText("../SwitchGpuClientRetirement.h"),
+		      "void AGXDeviceUserClient::takeRetiredOverlaps(uint64_t va, uint64_t bytes)");
+	EXPECT_TRUE(takeRetired.before("record->needsL2Flush = true;",
+				       "switch_gpu_mapping_mark_l2_flushed(record->mapping);"));
+	EXPECT_TRUE(takeRetired.before("switch_gpu_mapping_mark_l2_flushed(record->mapping);",
+				       "switch_gpu_vm_unmap(vm_, &record->mapping);"));
+
+	const CodeText cutOverlaps = Block(SourceText("../SwitchGpuClientBinds.h"),
+					   "IOReturn AGXDeviceUserClient::cutOverlaps(");
+	EXPECT_TRUE(cutOverlaps.before("record->needsL2Flush = true;",
+				       "switch_gpu_mapping_mark_l2_flushed(record->mapping);"));
+	EXPECT_TRUE(cutOverlaps.before("switch_gpu_mapping_mark_l2_flushed(record->mapping);",
+				       "switch_gpu_vm_unmap(vm_, &record->mapping);"));
+
+	const std::string fifoRunl = SourceText("../nouveau/nvkm/engine/fifo/runl.c");
+	for (const char *sig : {"nvkm_chan_preempt(struct nvkm_chan *chan, bool wait)",
+				"nvkm_chan_remove(struct nvkm_chan *chan, bool preempt)",
+				"nvkm_chan_insert(struct nvkm_chan *chan)"}) {
+		const CodeText fn = Block(fifoChan, sig);
+		EXPECT_TRUE(
+			fn.afterLast("mutex_unlock(&runl->mutex);").has("tgm_sched_runl_unlocked("))
+			<< sig;
+	}
+	const CodeText runlWork = Block(fifoRunl, "nvkm_runl_work(struct work_struct *work)");
+	EXPECT_TRUE(
+		runlWork.afterLast("mutex_unlock(&runl->mutex);").has("tgm_sched_runl_unlocked("));
 }

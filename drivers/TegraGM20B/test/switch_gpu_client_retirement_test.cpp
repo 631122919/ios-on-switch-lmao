@@ -19,6 +19,7 @@ protected:
 		onCallEnter = {};
 		installError = 0;
 		unmapFlushes = 0;
+		onLtcFlush = {};
 		logs.clear();
 		client.chans_[0] = &chan;
 	}
@@ -27,6 +28,7 @@ protected:
 	{
 		onBindPublished = {};
 		onUnmap = {};
+		onLtcFlush = {};
 		onChanDel = {};
 		onCallEnter = {};
 		client.onRelease = {};
@@ -93,9 +95,9 @@ TEST_F(ClientRetirement, MultipleBindingsKeepTheirBoUntilLastRetirement)
 {
 	auto *bo = client.add(4);
 	auto *record = new AGXDeviceUserClient::RetiredBinding{
-		nullptr, 0x20000, 4096, bo, new switch_gpu_mapping{5, 0x20000, 4096},
-		{},      0,       0,    0,  0,
-		0,       false,   false};
+		nullptr, 0x20000, 4096,  bo,   new switch_gpu_mapping{5, 0x20000, 4096},
+		{},      0,       0,     0,    0,
+		0,       false,   false, false};
 	client.binds_[client.nbinds_++] = {0x20000, 4096, bo, 0, record};
 	++bo->bindings;
 	free(4);
@@ -865,4 +867,81 @@ TEST_F(ClientRetirement, PureUnmapDefersL2AndTlbTeardownToRetireBatch)
 	client.retireBatch();
 	EXPECT_EQ(unmapped.size(), 2u);
 	EXPECT_EQ(unmapFlushes, 1u);
+}
+
+TEST_F(ClientRetirement, TakeRetiredOverlapsDefersL2FlushToRetireBatchBeforeBoRelease)
+{
+	for (unsigned i = 0; i < 3; ++i) {
+		client.add(92 + i, 0x70000 + i * 4096);
+		if (i == 2)
+			client.binds_[client.nbinds_ - 1].retirement->mapping->compressed = true;
+		free(92 + i);
+	}
+	IOLockLock(client.lock_);
+	client.takeRetiredOverlaps(0x70000, 3 * 4096);
+	IOLockUnlock(client.lock_);
+	EXPECT_EQ(unmapped.size(), 3u);
+	EXPECT_EQ(unmapFlushes.load(), 0u);
+	EXPECT_EQ(client.releases.load(), 0u);
+
+	unsigned releasesAtFlush = 99u;
+	onLtcFlush = [&] {
+		releasesAtFlush = client.releases.load();
+	};
+	chan.completed = chan.submitted;
+	chan.visible = 0;
+	client.retireBatch();
+	EXPECT_EQ(unmapFlushes.load(), 1u);
+	EXPECT_EQ(releasesAtFlush, 0u);
+	EXPECT_EQ(client.releases.load(), 3u);
+}
+
+TEST_F(ClientRetirement, TakeRetiredOverlapsDefersL2FlushToReapBeforeBoRelease)
+{
+	for (unsigned i = 0; i < 2; ++i) {
+		client.add(96 + i, 0x80000 + i * 4096);
+		free(96 + i);
+	}
+	IOLockLock(client.lock_);
+	client.takeRetiredOverlaps(0x80000, 2 * 4096);
+	IOLockUnlock(client.lock_);
+	EXPECT_EQ(unmapped.size(), 2u);
+	EXPECT_EQ(unmapFlushes.load(), 0u);
+
+	unsigned releasesAtFlush = 99u;
+	onLtcFlush = [&] {
+		releasesAtFlush = client.releases.load();
+	};
+	client.reap(true);
+	EXPECT_EQ(unmapFlushes.load(), 1u);
+	EXPECT_EQ(releasesAtFlush, 0u);
+	EXPECT_EQ(client.releases.load(), 2u);
+}
+
+TEST_F(ClientRetirement, CutOverlapsReplaceDefersL2FlushToRetireBatchBeforeBoRelease)
+{
+	auto a = bytesOf(0xa1), b = bytesOf(0xb2), freshBytes = bytesOf(0xc3);
+	client.add(98, 0x90000, 0x4000, &a);
+	client.add(99, 0x94000, 0x4000, &b);
+	auto *fresh = client.add(100, 0x100000, 0x4000, &freshBytes);
+	chan.completed = chan.submitted;
+	chan.visible = 0;
+
+	ASSERT_EQ(client.bind(0x90000, 0x4000, fresh), kIOReturnSuccess);
+	ASSERT_EQ(client.bind(0x94000, 0x4000, fresh), kIOReturnSuccess);
+	EXPECT_EQ(unmapped.size(), 2u);
+	EXPECT_EQ(unmapFlushes.load(), 0u);
+
+	free(98);
+	free(99);
+	EXPECT_EQ(client.releases.load(), 0u);
+
+	unsigned releasesAtFlush = 99u;
+	onLtcFlush = [&] {
+		releasesAtFlush = client.releases.load();
+	};
+	client.retireBatch();
+	EXPECT_EQ(unmapFlushes.load(), 1u);
+	EXPECT_EQ(releasesAtFlush, 0u);
+	EXPECT_EQ(client.releases.load(), 2u);
 }

@@ -1302,6 +1302,7 @@ host_test(
         "//drivers/TegraGM20B:recover_held.c",
         "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/chan.c",
         "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/gk104.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/runl.c",
         "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgf100.c",
         "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gm20b.c",
         "//drivers/TegraGM20B:nouveau/nvkm/subdev/instmem/base.c",
@@ -3981,5 +3982,72 @@ host_test(
     deps = [
         ":vm_compress_emit",
         "//kits/SwitchGM20B:classes",
+    ],
+)
+
+genrule(
+    name = "instmem_batch_source",
+    testonly = True,
+    srcs = ["//drivers/TegraGM20B:nouveau/nvkm/subdev/instmem/gk20a.c"],
+    outs = ["instmem_batch_source.h"],
+    cmd = """
+set -e
+awk '
+{
+	if (/^struct gk20a_instobj \\{/ || /^struct gk20a_instmem \\{/) {
+		on = 1
+		blocks++
+	} else if (/^gk20a_instobj_batch_need_flush\\(/ || /^gk20a_instobj_release_dma\\(/ || /^gk20a_instobj_dtor_dma\\(/) {
+		print prev
+		on = 1
+		blocks++
+	}
+	if (on) print
+	if (/container_of\\(gk20a_instobj\\(p\\), struct gk20a_instobj_dma, base\\)/ || /^#define gk20a_instmem\\(p\\)/) {
+		on = 0
+	} else if (on && /^}$$/) {
+		if (in_acquire || in_single) {
+			on = 0
+			in_acquire = 0
+			in_single = 0
+		}
+	}
+	if (/^gk20a_instobj_acquire_dma\\(/) in_acquire = 1
+	if (/^gk20a_instobj_release_dma\\(/ || /^gk20a_instobj_dtor_dma\\(/) in_single = 1
+	prev = $$0
+}
+END { if (blocks != 5) exit 1 }
+' $< > $@
+grep -q 'nvkm_instobj_batch_release(' $@
+grep -q 'gk20a_instobj_dtor_dma(' $@
+""",
+)
+
+host_shims(
+    name = "instmem_batch_kernel",
+    headers = ["core/subdev.h"],
+    stubs = "gm20b_instmem_batch_stubs.h",
+)
+
+host_library(
+    name = "instmem_batch_unit",
+    srcs = [
+        "gm20b_instmem_batch_unit.c",
+        ":instmem_batch_source",
+    ],
+    hdrs = [
+        "gm20b_instmem_batch_stubs.h",
+        "//drivers/TegraGM20B:nouveau/include/nvkm/subdev/instmem.h",
+    ],
+    c_std = "gnu11",
+    deps = [":instmem_batch_kernel"],
+)
+
+host_test(
+    name = "gm20b_instmem_batch_test",
+    srcs = ["gm20b_instmem_batch_test.cpp"],
+    deps = [
+        ":instmem_batch_kernel",
+        ":instmem_batch_unit",
     ],
 )

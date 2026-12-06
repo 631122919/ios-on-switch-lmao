@@ -32,6 +32,8 @@ protected:
 		mapHook = {};
 		failGet = failMap = -1;
 		getCount = mapCount = invalidations = constructors = flushes = 0;
+		batchBegins = batchEnds = batchFlushes = batchDepth = 0;
+		onBatchFlush = {};
 		gateInside = gateWaiting = 0;
 		gateShut = false;
 		statsOn = 0;
@@ -255,6 +257,29 @@ TEST_F(VmMap, OrdinaryAndKernelMappingsKeepSynchronousVisibility)
 	EXPECT_EQ(va, TGM_KERNEL_VA);
 	EXPECT_FALSE(calls.back().deferred);
 	EXPECT_EQ(a.kmaps.nodes.size(), 1u);
+}
+
+TEST_F(VmMap, KmapRawBatchesInstobjFlushOutsideMapLockInsideGate)
+{
+	bool mapBatchActive = false;
+	mapHook = [&](unsigned) {
+		mapBatchActive = batchDepth > 0u;
+	};
+	bool flushUnlocked = false;
+	bool flushInGate = false;
+	onBatchFlush = [&] {
+		flushUnlocked = mutex_available(&a.map_lock);
+		flushInGate = gateDepth > 0u;
+	};
+	u64 va = 0;
+	ASSERT_EQ(tgm_vm_kmap(&a, &memory, 4096, &va), 0);
+	EXPECT_TRUE(mapBatchActive);
+	EXPECT_EQ(batchBegins, 1u);
+	EXPECT_EQ(batchEnds, 1u);
+	EXPECT_EQ(batchFlushes, 1u);
+	EXPECT_EQ(batchDepth, 0u);
+	EXPECT_TRUE(flushUnlocked);
+	EXPECT_TRUE(flushInGate);
 }
 
 TEST_F(VmMap, PhysicalInteriorUsesItsOwnBigViewOffset)

@@ -49,16 +49,16 @@ void nvkm_instobj_batch_begin(struct nvkm_device *dev)
 	(void)dev;
 }
 
-unsigned nvkm_instobj_batch_end(struct nvkm_device *dev)
+struct nvkm_instobj_batch nvkm_instobj_batch_end(struct nvkm_device *dev)
 {
 	(void)dev;
-	return 0;
+	return (struct nvkm_instobj_batch){0, NULL};
 }
 
-void nvkm_instobj_batch_flush(struct nvkm_device *dev, unsigned pending)
+void nvkm_instobj_batch_flush(struct nvkm_device *dev, struct nvkm_instobj_batch batch)
 {
 	(void)dev;
-	(void)pending;
+	(void)batch;
 }
 
 __attribute__((constructor)) static void switch_chan_new_device(void)

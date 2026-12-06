@@ -700,11 +700,13 @@ int tgm_vm_kmap_raw(struct tgm_vm *vm, struct tgm_mem *mem, uint64_t bytes, int 
 	struct gf100_vmm_map_v0 args = {
 		.version = 0, .vol = 1, .ro = !!read_only, .priv = 0, .kind = 0};
 	struct tgm_kmap *k = kzalloc(sizeof(*k), GFP_KERNEL);
+	struct nvkm_instobj_batch ltc_batch = {0, NULL};
 	int ret = 0;
 	if (!k)
 		return -ENOMEM;
 	tgm_gate_enter();
 	mutex_lock(&vm->map_lock);
+	nvkm_instobj_batch_begin(tgm_gpu.device);
 	ret = nvif_vmm_get(&vm->vmm, ADDR, false, PAGE_SHIFT, 0, bytes, &k->vma);
 	if (!ret) {
 		ret = nvif_vmm_map(&vm->vmm, k->vma.addr, bytes, &args, sizeof(args), &mem->mem, 0);
@@ -713,7 +715,9 @@ int tgm_vm_kmap_raw(struct tgm_vm *vm, struct tgm_mem *mem, uint64_t bytes, int 
 	}
 	if (!ret)
 		list_add(&k->head, &vm->kmaps);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 	mutex_unlock(&vm->map_lock);
+	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 	gate_leave();
 	if (ret) {
 		kfree(k);
