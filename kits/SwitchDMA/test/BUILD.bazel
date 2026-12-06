@@ -83,3 +83,41 @@ host_test(
         ":pages_kernel",
     ],
 )
+
+host_shims(
+    name = "slab4m_kernel",
+    headers = [
+        "IOKit/IOBufferMemoryDescriptor.h",
+        "IOKit/IOLib.h",
+    ],
+    stubs = "switch_slab4m_stubs.h",
+    deps = [":dcache_recorder"],
+)
+
+host_library(
+    name = "slab4m",
+    srcs = [
+        "//kits/SwitchDMA:SwitchDMABuffer.cpp",
+        "//kits/SwitchDMA:SwitchDMAOrder.h",
+        "//kits/SwitchDMA:SwitchDMAPages.cpp",
+        "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchDMA:SwitchHwPage.h",
+        "//kits/SwitchDMA:SwitchSlab4M.cpp",
+    ],
+    hdrs = [
+        "//kits/SwitchDMA:SwitchDMABuffer.h",
+        "//kits/SwitchDMA:SwitchDMAPages.h",
+        "//kits/SwitchDMA:SwitchSlab4M.h",
+    ],
+    force_includes = ["dcache_recorder.h"],
+    deps = [":slab4m_kernel"],
+)
+
+host_test(
+    name = "switch_slab4m_test",
+    srcs = ["switch_slab4m_test.cpp"],
+    deps = [
+        ":slab4m",
+        ":slab4m_kernel",
+    ],
+)

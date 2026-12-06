@@ -34,8 +34,11 @@ void attachScanoutDomain()
 {
     lockDomain();
     bool ready = probeDomain.init(probeTables.va, probeTables.pa, kProbeTables);
-    for (unsigned i = 0; ready && i < ring.buffers; ++i)
-        ready = probeDomain.identity(surfaceAddress(static_cast<int>(i)), kNativeBlockBytes, false);
+    for (unsigned i = 0; ready && i < ring.buffers; ++i) {
+        const uint64_t bytes =
+            i > 0 && scanBuffers[i].size >= kNativeBlockBytes ? scanBuffers[i].size : kNativeBlockBytes;
+        ready = probeDomain.identity(surfaceAddress(static_cast<int>(i)), bytes, false);
+    }
     if (ready && tapeAttached)
         ready = probeDomain.identity(tapeAddress, kTapeBytes, false);
     ready =

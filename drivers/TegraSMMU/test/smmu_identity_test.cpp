@@ -335,4 +335,15 @@ TEST_F(SmmuIdentity, ManyStaleGroupsAcrossTablesCollapseToOneAsidFlush)
     EXPECT_EQ(std::count(events.begin(), events.end(), std::string("read back")), 0)
         << "must collapse to one ASID flush instead of chunked table flushes";
 }
+
+TEST_F(SmmuIdentity, RejectsTablePhysicalAddressPast4GiBOrUnaligned)
+{
+    env.nextPa = 0x1'0000'0000ULL;
+    EXPECT_FALSE(core.hold(0x90000000ULL, 0x1000));
+    EXPECT_EQ(core.translate(0x90000000ULL), UINT64_MAX);
+
+    env.nextPa = 0x90000800ULL;
+    EXPECT_FALSE(core.hold(0x90000000ULL, 0x1000));
+    EXPECT_EQ(core.translate(0x90000000ULL), UINT64_MAX);
+}
 }  // namespace

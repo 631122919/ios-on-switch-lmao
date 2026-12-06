@@ -451,6 +451,54 @@ TEST(SmmuFlushRangeFields, FlushTablesStaysTargetedThrough128LinesAndCollapsesAb
     EXPECT_EQ(io.events.size(), 1u + 18u + 1u + 1u);
     EXPECT_EQ(io.events[io.events.size() - 2], mcWrite(kTlbFlush, (1u << 31) | (120u << 24)));
 }
+
+// Promoting a reserved empty L2 table to a 4 MiB section and unmapping/splitting it cleans the PDE (and split table)
+// to DRAM before issuing PTC_FLUSH + ASID TLB_FLUSH, with no blocking calls under the MC lock.
+TEST_F(SmmuFlushRange, ReservedSectionPromotionUnmapAndSplitCleanBeforePtcTlbFlush)
+{
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+
+    ASSERT_TRUE(domain.map(kWindow, pages.data(), 1024, true));
+    const uint32_t pdi = static_cast<uint32_t>(kWindow >> 22);
+    ASSERT_EQ(gTables[pdi] & TegraSMMUDomain::kNext, 0u);
+    switch_smmu_publish_fresh(domain, kAsid, SWITCH_DCACHE_CLEAN);
+
+    const std::vector<Event> fullFlush = {mcWrite(kPtcFlush, kPtcNoWaitIdle), mcRead(kPtbAsid),
+                                          mcWrite(kTlbFlush, kAsidMatch), mcRead(kPtbAsid)};
+    EXPECT_EQ(mcAccesses(), fullFlush) << "table -> section transition must flush PTC and ASID TLB";
+    const uintptr_t pdeLine = reinterpret_cast<uintptr_t>(&gTables[pdi]) & ~uintptr_t{63};
+    ASSERT_GE(gEvents.size(), 2u);
+    EXPECT_EQ(gEvents[0], (Event{"cvac", pdeLine, 0}));
+    EXPECT_EQ(gEvents[1], (Event{"dsb", 0, 0}));
+
+    // Partial unmap splits the section back into its saved L2 table and cleans both the PDE and the split table.
+    gEvents.clear();
+    domain.unmap(kWindow + 4096, 1);
+    ASSERT_EQ(gTables[pdi] & TegraSMMUDomain::kNext, TegraSMMUDomain::kNext);
+    switch_smmu_publish_granules(domain, kAsid, SWITCH_DCACHE_CLEAN);
+    EXPECT_EQ(mcAccesses(), fullFlush) << "section -> split table transition must flush PTC and ASID TLB";
+    EXPECT_TRUE(switch_test_under_spinlock.empty());
+    EXPECT_EQ(gUnlocked, 0u);
+
+    // Finish unmapping the remaining pages, re-promote, then full-unmap back to the empty reserved table.
+    domain.unmap(kWindow, 1024);
+    switch_smmu_publish_granules(domain, kAsid, SWITCH_DCACHE_CLEAN);
+    gEvents.clear();
+    ASSERT_TRUE(domain.map(kWindow, pages.data(), 1024, true));
+    ASSERT_EQ(gTables[pdi] & TegraSMMUDomain::kNext, 0u);
+    switch_smmu_publish_fresh(domain, kAsid, SWITCH_DCACHE_CLEAN);
+    EXPECT_EQ(mcAccesses(), fullFlush);
+
+    gEvents.clear();
+    domain.unmap(kWindow, 1024);
+    ASSERT_EQ(gTables[pdi] & TegraSMMUDomain::kNext, TegraSMMUDomain::kNext);
+    switch_smmu_publish_granules(domain, kAsid, SWITCH_DCACHE_CLEAN);
+    EXPECT_EQ(mcAccesses(), fullFlush) << "section -> empty table transition must flush PTC and ASID TLB";
+    EXPECT_TRUE(switch_test_under_spinlock.empty());
+    EXPECT_EQ(gUnlocked, 0u);
+}
 }  // namespace
 
 void switch_test_dcache(const char *op, uintptr_t line)

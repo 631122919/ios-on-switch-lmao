@@ -357,6 +357,124 @@ TEST_F(SmmuEngineTest, InvalidUnmapDoesNotFlushOrUnmapLiveEntries)
 
     engine.release();
 }
+
+TEST_F(SmmuEngineTest, FourMiBContiguousMapPromotesToSectionFlushesUnmapsAndSurvivesSc7)
+{
+    gRegisters[TEGRA_SMMU_TRANSLATION_ENABLE_0] = 1u << 28;
+    gRegisters[TEGRA_SMMU_TRANSLATION_ENABLE_1] = 1u << 11;
+
+    TegraSMMUEngine engine;
+    ASSERT_TRUE(engine.init(TEGRA_SMMU_ASID_NVENC, kWindowBase, 16ULL << 20, 0));
+    char line[160] = {};
+    ASSERT_EQ(engine.attach(kNvencGroups, 2, line, sizeof(line)), 0) << line;
+    const uint32_t expectedPtb = engine.domain.ptb();
+
+    // Occupy the first 64 KiB of the window so the 4 MiB map must skip to the next 4 MiB-aligned slot.
+    uint64_t smallPages[16];
+    for (uint32_t i = 0; i < 16; ++i)
+        smallPages[i] = 0x80000000ULL + (static_cast<uint64_t>(i) << 12);
+    const uint64_t smallIova = engine.map(smallPages, 16, true);
+    ASSERT_EQ(smallIova, kWindowBase);
+
+    std::vector<uint64_t> sectionPages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        sectionPages[i] = 0x1'0040'0000ULL + (static_cast<uint64_t>(i) << 12);
+
+    gFlushes.clear();
+    const uint64_t secIova = engine.map(sectionPages.data(), 1024, true);
+    ASSERT_EQ(secIova, kWindowBase + (4ULL << 20)) << "4 MiB contiguous map must align IOVA to 4 MiB";
+
+    const uint32_t pdi = static_cast<uint32_t>(secIova >> 22);
+    const uint32_t pde = engine.domain.va[pdi];
+    EXPECT_EQ(pde & TegraSMMUDomain::kNext, 0u) << "reserved window PDE must promote to 4 MiB section";
+    EXPECT_EQ(pde, TegraSMMUDomain::entry(0x1'0040'0000ULL, true));
+    EXPECT_NE(engine.domain.savedTable[pdi], 0u);
+    EXPECT_EQ(engine.domain.translate(secIova + 0x123456ULL), 0x1'0052'3456ULL);
+
+    uint32_t ptcWrites = 0, tlbWrites = 0;
+    for (const auto &[offset, value] : gFlushes) {
+        if (offset == 0x34)
+            ++ptcWrites;
+        else if (offset == 0x30)
+            ++tlbWrites;
+    }
+    EXPECT_GE(ptcWrites, 1u) << "PDE transition table -> section must flush PTC";
+    EXPECT_GE(tlbWrites, 1u) << "PDE transition table -> section must flush ASID TLB";
+
+    // Simulate SC7 reset + resume: directory and 4 MiB section survive intact.
+    gRegisters.erase(TEGRA_SMMU_NVENC_ASID);
+    gPtbByAsid.clear();
+    EXPECT_EQ(tegra_smmu_resume(), 0);
+    EXPECT_EQ(gRegisters[TEGRA_SMMU_NVENC_ASID], (1u << 31) | TEGRA_SMMU_ASID_NVENC);
+    EXPECT_EQ(gPtbByAsid[TEGRA_SMMU_ASID_NVENC], expectedPtb);
+    EXPECT_EQ(engine.domain.va[pdi] & TegraSMMUDomain::kNext, 0u);
+    EXPECT_EQ(engine.domain.translate(secIova + 0x123456ULL), 0x1'0052'3456ULL);
+
+    // Full unmap restores the saved empty L2 table and flushes PTC + TLB.
+    gFlushes.clear();
+    engine.unmap(secIova, 1024);
+    EXPECT_EQ(engine.domain.va[pdi] & TegraSMMUDomain::kNext, TegraSMMUDomain::kNext);
+    EXPECT_EQ(engine.domain.savedTable[pdi], 0u);
+    EXPECT_EQ(engine.domain.translate(secIova), UINT64_MAX);
+    ptcWrites = tlbWrites = 0;
+    for (const auto &[offset, value] : gFlushes) {
+        if (offset == 0x34)
+            ++ptcWrites;
+        else if (offset == 0x30)
+            ++tlbWrites;
+    }
+    EXPECT_GE(ptcWrites, 1u);
+    EXPECT_GE(tlbWrites, 1u);
+
+    engine.unmap(smallIova, 16);
+    engine.detach();
+    engine.release();
+}
+
+TEST_F(SmmuEngineTest, FourMiBContiguousMapFallsBackTo64KiBAlignmentWhenSectionSlotsFragmented)
+{
+    TegraSMMUEngine engine;
+    ASSERT_TRUE(engine.init(TEGRA_SMMU_ASID_NVDEC, kWindowBase, 8ULL << 20, 0));
+
+    std::vector<uint64_t> smallPages(16);
+    for (uint32_t i = 0; i < 16; ++i)
+        smallPages[i] = 0x80000000ULL + (static_cast<uint64_t>(i) << 12);
+    const uint64_t pinLow = engine.map(smallPages.data(), 16, true);
+    ASSERT_EQ(pinLow, kWindowBase);
+
+    std::vector<uint64_t> filler(126 * 16);
+    for (size_t i = 0; i < filler.size(); ++i)
+        filler[i] = 0x81000000ULL + (static_cast<uint64_t>(i) << 12);
+    const uint64_t mid = engine.map(filler.data(), static_cast<uint32_t>(filler.size()), true);
+    ASSERT_EQ(mid, kWindowBase + TegraSMMUSpace::kGranule);
+    const uint64_t pinHigh = engine.map(smallPages.data(), 16, true);
+    ASSERT_EQ(pinHigh, kWindowBase + (8ULL << 20) - TegraSMMUSpace::kGranule);
+    engine.unmap(mid, static_cast<uint32_t>(filler.size()));
+
+    std::vector<uint64_t> sectionPages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        sectionPages[i] = 0x1'0040'0000ULL + (static_cast<uint64_t>(i) << 12);
+
+    const uint64_t iova = engine.map(sectionPages.data(), 1024, true);
+    ASSERT_EQ(iova, kWindowBase + TegraSMMUSpace::kGranule);
+    EXPECT_EQ(engine.domain.translate(iova + 0x12345ULL), 0x1'0041'2345ULL);
+
+    engine.unmap(iova, 1024);
+    engine.unmap(pinHigh, 16);
+    engine.unmap(pinLow, 16);
+    engine.release();
+}
+
+TEST_F(SmmuEngineTest, EngineIdentityPromotesFourMiBSlabWithoutIdentityTables)
+{
+    TegraSMMUEngine engine;
+    ASSERT_TRUE(engine.init(TEGRA_SMMU_ASID_NVDEC, kWindowBase, 4ULL << 20, 0));
+    ASSERT_TRUE(engine.identity(0x9000'0000ULL, 4ULL << 20, false));
+    const uint32_t pdi = 0x9000'0000u >> 22;
+    EXPECT_EQ(engine.domain.va[pdi] & TegraSMMUDomain::kNext, 0u);
+    EXPECT_EQ(engine.domain.translate(0x9012'3456ULL), 0x9012'3456ULL);
+    engine.release();
+}
 }  // namespace
 
 bool switch_dma_alloc(switch_dma_buffer *out, size_t size, uint64_t, IOOptionBits)

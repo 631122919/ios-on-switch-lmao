@@ -25,6 +25,7 @@
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchDMA/SwitchDMABuffer.h"
+#include "../../kits/SwitchDMA/SwitchSlab4M.h"
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
 #include "../../kits/SwitchEntitlement/SwitchEntitlement.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
@@ -2741,7 +2742,10 @@ private:
         // this, so no dirty line can land on a frame the write-combined mapping wrote around the cache.
         switch_dma_buffer buffer = {};
         IOMemoryMap *mapping = nullptr;
-        if (switch_dma_alloc(&buffer, kNativeBlockBytes, 0x00000000fffe0000ULL) && !(buffer.pa & 0x1ffff)) {
+        const bool allocated =
+            switch_slab4m_alloc(&buffer, kSwitchSlab4MBytes, kSwitchSlab4MBelow4G) ||
+            (switch_dma_alloc(&buffer, kNativeBlockBytes, 0x00000000fffe0000ULL) && !(buffer.pa & 0x1ffff));
+        if (allocated) {
             mapping = mapScanout(buffer.pa);
             if (mapping && (!mapping->getVirtualAddress() || mapping->getLength() < kNativeBlockBytes))
                 OSSafeReleaseNULL(mapping);

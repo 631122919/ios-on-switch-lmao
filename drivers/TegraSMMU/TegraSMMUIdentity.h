@@ -63,6 +63,9 @@ template <class Env> struct TegraSMMUIdentityCore {
     Half halves[2] = {};
     TegraSMMUIdentityTable *tables[kTables] = {};
     TegraSMMUIdentityTable *dirty = nullptr;
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+    uint32_t activeSections = 0;
+#endif
 
     // Directories: two zeroed 4 KiB pages below 4 GiB, low's for PA below 4 GiB, high's for the rest.
     bool init(Env *e, uint32_t asidLow, uint32_t *low, uint64_t lowPa, uint32_t asidHigh, uint32_t *high,
@@ -74,6 +77,9 @@ template <class Env> struct TegraSMMUIdentityCore {
         env = e;
         halves[0] = {asidLow, low, lowPa, false};
         halves[1] = {asidHigh, high, highPa, false};
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+        activeSections = 0;
+#endif
         return true;
     }
 
@@ -132,9 +138,7 @@ template <class Env> struct TegraSMMUIdentityCore {
                 if (t->users[e] == kMaxUsers)
                     return undo(first, at, false);
                 if (t->users[e]++ == 0)
-                    write(t, e,
-                          static_cast<uint32_t>(at >> 12) | TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
-                              TegraSMMUDomain::kNonSecure);
+                    write(t, e, TegraSMMUDomain::entry(at, true));
             }
         }
         return true;
@@ -266,7 +270,7 @@ private:
         if (slot || !create)
             return slot;
         TegraSMMUIdentityTable *made = env->makeTable();
-        if (!made)
+        if (!made || !TegraSMMUDomain::validPa(made->pa) || made->pa >= TegraSMMUDomain::kLimit)
             return nullptr;
         made->base = pa & ~(kSpan - 1);
         made->dirtyLow = kEntries;
@@ -297,11 +301,12 @@ private:
             t->held |= group;
             if (t->validPages == kEntries && !t->section) {
                 Half &h = halves[t->base >> 32];
-                h.directory[(t->base >> 22) & (kEntries - 1)] = static_cast<uint32_t>(t->base >> 12) |
-                                                                TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
-                                                                TegraSMMUDomain::kNonSecure;
+                h.directory[(t->base >> 22) & (kEntries - 1)] = TegraSMMUDomain::entry(t->base, true);
                 h.directoryDirty = true;
                 t->section = true;
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+                ++activeSections;
+#endif
             }
         } else {
             --t->validPages;
@@ -314,6 +319,10 @@ private:
                                                                 TegraSMMUDomain::kNonSecure | TegraSMMUDomain::kNext;
                 h.directoryDirty = true;
                 t->section = false;
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+                if (activeSections)
+                    --activeSections;
+#endif
             }
         }
         t->touched |= group;

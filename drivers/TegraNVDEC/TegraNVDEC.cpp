@@ -215,8 +215,8 @@ bool loadImage()
                  static_cast<unsigned long>(length));
         return false;
     }
-    if (!gFirmware.memory) {  // kept for resume: the falcon is reloaded from it after SC7
-        if (!switch_dma_alloc(&gFirmware, gImage.size)) {
+    if (!gFirmware.va) {  // kept for resume: the falcon is reloaded from it after SC7
+        if (!tegra_nvdec_static_alloc(gImage.size, &gFirmware)) {
             snprintf(gLine, sizeof(gLine), "N1 FAIL no contiguous %u-byte firmware buffer below 4 GiB", gImage.size);
             return false;
         }
@@ -408,7 +408,7 @@ void bringUpStages()
     }
     bool wasOn = false;
     gLine[0] = 0;
-    if (!switch_dma_alloc(&gSetup, static_cast<size_t>(kSetupSlots) * kSetupSlotBytes) || !loadImage()) {
+    if (!tegra_nvdec_static_alloc(static_cast<size_t>(kSetupSlots) * kSetupSlotBytes, &gSetup) || !loadImage()) {
         IOLog("TegraNVDEC: %s\n", gLine[0] ? gLine : "N1 FAIL no contiguous setup slots below 4 GiB");
         giveUp();
         return;

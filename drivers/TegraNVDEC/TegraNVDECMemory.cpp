@@ -10,12 +10,14 @@
 #include "../TegraSMMU/TegraSMMUEngine.h"
 #include "../TegraGM20B/SwitchGpuBacking.h"
 #include "../../kits/SwitchDMA/SwitchDMABuffer.h"
+#include "../../kits/SwitchDMA/SwitchSlab4M.h"
 
 namespace {
 constexpr uint64_t kWindowBase = 1ULL << 30, kWindowBytes = 1ULL << 30;
 constexpr uint32_t kIdentityTables = 4;  // the firmware and the setup slots: at most two 4 MiB sections each
 constexpr uint64_t kWiredLimit = 512ULL << 20;
 constexpr uint32_t kTranslation = (1u << 24) | (1u << 25);  // nvdecsrd, nvdecswr
+constexpr uint32_t kMaxStaticSlices = 4;
 
 // NVDEC's only memory clients are nvdecsrd and nvdecswr, both in swgroup "nvdec". MC_SMMU_NVDEC1_ASID (0xae0) has no
 // client, and on the T210B01 it drops ENABLE when written, which failed N1 on every boot.
@@ -24,6 +26,10 @@ const TegraSMMUSwgroup kGroups[] = {
 };
 
 TegraSMMUEngine gSpace;
+SwitchSlab4M gStaticSlab;
+SwitchSlab4MSlice gStaticSlices[kMaxStaticSlices];
+uint32_t gStaticSliceCount;
+bool gStaticSlabTried;
 uint64_t gWired;  // atomic: bytes of every live buffer
 
 struct SwitchNVDECAllocation {
@@ -41,6 +47,26 @@ void releaseAllocation(void *context)
 }
 }  // namespace
 
+extern "C" bool tegra_nvdec_static_alloc(size_t bytes, switch_dma_buffer *out)
+{
+    *out = {};
+    if (!bytes)
+        return false;
+    if (!gStaticSlabTried) {
+        gStaticSlabTried = true;
+        (void)gStaticSlab.init(kSwitchSlab4MBelow4G);
+    }
+    if (gStaticSlab.valid() && gStaticSliceCount < kMaxStaticSlices) {
+        SwitchSlab4MSlice slice = {};
+        if (gStaticSlab.allocSlice(bytes, &slice)) {
+            gStaticSlices[gStaticSliceCount++] = slice;
+            *out = {nullptr, slice.va, slice.pa, bytes};
+            return true;
+        }
+    }
+    return switch_dma_alloc(out, bytes);
+}
+
 extern "C" int tegra_nvdec_memory_init(const switch_dma_buffer *firmware, const switch_dma_buffer *setup, char *line,
                                        size_t size)
 {
@@ -48,7 +74,12 @@ extern "C" int tegra_nvdec_memory_init(const switch_dma_buffer *firmware, const 
         snprintf(line, size, "N1 FAIL no contiguous memory below 4 GiB for NVDEC's SMMU tables");
         return -1;
     }
-    if (!gSpace.identity(firmware->pa, firmware->size, false) || !gSpace.identity(setup->pa, setup->size, false)) {
+    const bool identityOk =
+        gStaticSlab.valid() && gStaticSlab.contains(firmware->pa, firmware->size) &&
+                gStaticSlab.contains(setup->pa, setup->size)
+            ? gSpace.identity(gStaticSlab.buffer.pa, kSwitchSlab4MBytes, false)
+            : (gSpace.identity(firmware->pa, firmware->size, false) && gSpace.identity(setup->pa, setup->size, false));
+    if (!identityOk) {
         snprintf(line, size, "N1 FAIL the firmware and setup slots need more than %u identity tables", kIdentityTables);
         gSpace.release();
         return -1;
@@ -75,6 +106,11 @@ extern "C" void tegra_nvdec_memory_release(void)
 {
     gSpace.detach();
     gSpace.release();
+    for (uint32_t i = 0; i < gStaticSliceCount; ++i)
+        (void)gStaticSlab.freeSlice(&gStaticSlices[i]);
+    gStaticSliceCount = 0;
+    gStaticSlab.release();
+    gStaticSlabTried = false;
 }
 
 extern "C" int tegra_nvdec_buffer_alloc(uint64_t size, TegraNVDECBlock *block)
@@ -87,7 +123,12 @@ extern "C" int tegra_nvdec_buffer_alloc(uint64_t size, TegraNVDECBlock *block)
         __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
         return -12;
     }
-    if (!switch_dma_pages_alloc(&block->pages, (size_t)bytes, kIOMemoryKernelUserShared)) {
+    const bool allocated =
+        bytes >= kSwitchSlab4MBytes
+            ? switch_slab4m_alloc_pages(&block->pages, static_cast<size_t>(bytes), kSwitchSlab4M34Bit,
+                                        kIOMemoryKernelUserShared, true)
+            : switch_dma_pages_alloc(&block->pages, static_cast<size_t>(bytes), kIOMemoryKernelUserShared);
+    if (!allocated) {
         __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
         return -12;
     }
