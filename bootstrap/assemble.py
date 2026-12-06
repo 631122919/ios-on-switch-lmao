@@ -11,7 +11,7 @@ from pathlib import Path
 from bootstrap import packages
 from bootstrap.development import read_package
 from bootstrap.launchctl.package import adapt_launchctl
-from bootstrap.signing import sign, sign_bundle
+from bootstrap.signing import check_signature, sign, sign_bundle
 from tools.common import macho
 from tools.install_policy.installd import DYLIB_COMMANDS
 
@@ -151,6 +151,19 @@ def validate_linkage(entries: dict) -> None:
                 raise ValueError(f'{name}: unresolved bootstrap dependency {dependency}')
 
 
+def validate_executables(entries: dict) -> None:
+    """Every bootstrap executable needs platform-application so Sandbox allows non-launchd parents to spawn it."""
+    for name, (member, data) in entries.items():
+        if not member.isfile() or len(data) < 32 or data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
+            continue
+        image = macho.macho(data)
+        if image['kind'] == macho.MH_EXECUTE:
+            try:
+                check_signature(data, image, require_platform_application=True)
+            except ValueError as error:
+                raise ValueError(f'{name}: {error}') from error
+
+
 def control_package(package: str, version: str, text: str = '') -> dict:
     result = {}
     packages.add_file(
@@ -260,6 +273,7 @@ def assemble(args: argparse.Namespace) -> None:
     refresh_checksums(entries)
     packages.ensure_directories(entries)
     validate_linkage(entries)
+    validate_executables(entries)
     args.out.write_bytes(packages.tar_bytes(entries))
     managed = managed_package_manifest(args.debs, args.development, development)
     generation = hashlib.sha256(

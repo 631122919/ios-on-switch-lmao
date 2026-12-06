@@ -60,7 +60,10 @@ py_test(
     size = "small",
     srcs = ["signing_test.py"],
     exec_compatible_with = ["@platforms//os:macos"],
-    deps = [":signing"],
+    deps = [
+        ":signing",
+        "//tools/common:macho",
+    ],
 )
 
 py_binary(

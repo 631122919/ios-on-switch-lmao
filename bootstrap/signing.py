@@ -99,7 +99,7 @@ def sign(entries: dict, work: Path, entitlements: Mapping[str, Mapping[str, obje
         raise ValueError('entitlements for members that are not Mach-O images: ' + ', '.join(sorted(pending)))
 
 
-def check_signature(data: bytes, image: dict, expected_identifier: str | None = None) -> None:
+def signature_superblob(data: bytes, image: dict) -> tuple[bytes, int, int]:
     commands = [offset for command, offset, _ in image['commands'] if command == macho.LC_CODE_SIGNATURE]
     if len(commands) != 1:
         raise ValueError('signed bootstrap image lacks one code signature')
@@ -110,7 +110,14 @@ def check_signature(data: bytes, image: dict, expected_identifier: str | None = 
     magic, size, count = struct.unpack_from('>III', blob)
     if magic != 0xFADE0CC0 or size > len(blob) or 12 + 8 * count > size:
         raise ValueError('invalid signature superblob')
-    slots, sha256 = set(), False
+    return blob, size, count
+
+
+def check_signature(
+    data: bytes, image: dict, expected_identifier: str | None = None, require_platform_application: bool = False
+) -> None:
+    blob, size, count = signature_superblob(data, image)
+    slots, sha256, entitlements = set(), False, None
     for index in range(count):
         slot, start = struct.unpack_from('>II', blob, 12 + 8 * index)
         slots.add(slot)
@@ -124,8 +131,17 @@ def check_signature(data: bytes, image: dict, expected_identifier: str | None = 
                 raise ValueError('bootstrap CodeDirectory requires 4K code pages')
             sha256 |= blob[start + 37] in (2, 3)
             check_identifier(blob, start, extent, expected_identifier)
+        elif slot == 5 and kind == 0xFADE7171:
+            entitlements = plistlib.loads(blob[start + 8 : start + extent])
     if not sha256 or (5 in slots and 7 not in slots):
         raise ValueError('bootstrap signature requires SHA256 and DER entitlements')
+    if require_platform_application:
+        check_platform_application(entitlements)
+
+
+def check_platform_application(entitlements: object) -> None:
+    if not isinstance(entitlements, dict) or entitlements.get('platform-application') is not True:
+        raise ValueError('bootstrap executable requires platform-application entitlement')
 
 
 def check_identifier(blob: bytes, start: int, extent: int, expected: str | None) -> None:
