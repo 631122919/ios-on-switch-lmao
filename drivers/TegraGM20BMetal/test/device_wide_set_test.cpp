@@ -35,6 +35,13 @@ std::vector<Method> methods(const std::vector<uint32_t> &words)
         }
         if (op != 1 && op != 3 && op != 5)
             continue;
+        if (op == 5 && subc == 0 && i + count <= words.size() &&
+            kernel_model::expandBindMacro(method, words.data() + i, count, [&](uint32_t em, uint32_t ev) {
+                out.push_back({em, ev});
+            })) {
+            i += count;
+            continue;
+        }
         for (uint32_t k = 0; k < count && i < words.size(); k++, i++)
             if (subc == 0)
                 out.push_back({method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i]});

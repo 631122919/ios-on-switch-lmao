@@ -641,7 +641,8 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             }
             if (!samplesDrawn(pl->samples, samples_, pl->samplePasses) ||
                 !sampleShadingMasks(samples_, pl->samples == samples_ ? pl->samplePasses : 1, compatibleSampleMasks_)) {
-                *why = "a state whose samples a pixel or per-sample shading the pass's attachments do not take: skipped";
+                *why =
+                    "a state whose samples a pixel or per-sample shading the pass's attachments do not take: skipped";
                 cb_->skipped = {RefSamples, pl->samples, samples_, pl->samplePasses};
                 cb_->skips++;
                 skipDraw_ = true;
@@ -649,9 +650,10 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             }
             compatibleRasterMask_ = sampleMaskFor(pl->samples, samples_);
             if (rot_.turned() && pl->turnRefused) {
-                *why =
-                    "a state drawn into a turned plane whose record holds no turned fragment program (PipelineTurnRefused)";
-                cb_->refusal = {RefTurnRefused, uint32_t(pl->rec->keyHash), uint32_t(pl->rec->keyHash >> 32), rot_.turn};
+                *why = "a state drawn into a turned plane whose record holds no turned fragment program "
+                       "(PipelineTurnRefused)";
+                cb_->refusal = {RefTurnRefused, uint32_t(pl->rec->keyHash), uint32_t(pl->rec->keyHash >> 32),
+                                rot_.turn};
                 return false;
             }
             compatible_ = pl;
@@ -1120,8 +1122,8 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
                 streamsBound_ |= 1u;
             }
             if (__builtin_expect(b.buffer && b.buffer->hostVisible && !b.buffer->wc && r.vertexStride, 0)) {
-                const uint64_t from = std::min(b.offset + (indexed ? 0 : uint64_t(vFirst) * r.vertexStride),
-                                               b.buffer->length);
+                const uint64_t from =
+                    std::min(b.offset + (indexed ? 0 : uint64_t(vFirst) * r.vertexStride), b.buffer->length);
                 const uint64_t cleaned =
                     std::min<uint64_t>(indexed ? b.size : uint64_t(count) * r.vertexStride, b.buffer->length - from);
                 cb_->clean(b.buffer->cpu + from, cleaned);
@@ -1130,35 +1132,16 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             bindStreams(p, *pl, indexed, vFirst, count);
         }
     }
-    bool selected = false;
-    if (descriptorBinding_.changed(pl, setVa)) {
-        const HeapSet *heap = pl->heapSet;
-        const uint64_t heapVa = heap ? heap->memory.va : 0;
-        const uint32_t s[4] = {uint32_t(setVa), uint32_t(setVa >> 32), setBytes, 0};
-        p.m(LOAD_CB_OFFSET, 0x38);
-        p.nonInc(LOAD_CB, s, 4);
-        if (heap && descriptorBinding_.heapRootChanged(heapVa, r.heapBytes)) {
-            const uint32_t h[4] = {uint32_t(heapVa), uint32_t(heapVa >> 32), r.heapBytes, 0};
-            p.m(LOAD_CB_OFFSET, 0x48);
-            p.nonInc(LOAD_CB, h, 4);
-        }
-        if (heap && (pl->heapSlot[0] || pl->heapSlot[1] || pl->heapSlot[2] || pl->heapSlot[3]) &&
-            descriptorBinding_.heapBindChanged(pl, heapVa, r.heapBytes)) {
-            p.inc(CB_SELECTOR_A, {cbufBindBytes(r.heapBytes), uint32_t(heapVa >> 32), uint32_t(heapVa)});
-            for (uint32_t k = 0; k < 4; k++)
-                if (pl->heapSlot[k])
-                    p.m(BIND_GROUP_CB + 0x20 * kSetGroups[k], 1 | uint32_t(pl->heapSlot[k]) << 4);
-            selected = true;
-        }
-        const bool setRead = pl->setSlot[0] || pl->setSlot[1] || pl->setSlot[2] || pl->setSlot[3];
-        if (setRead) {
-            p.inc(CB_SELECTOR_A, {cbufBindBytes(setBytes), uint32_t(setVa >> 32), uint32_t(setVa)});
-            for (uint32_t k = 0; k < 4; k++)
-                if (pl->setSlot[k])
-                    p.m(BIND_GROUP_CB + 0x20 * kSetGroups[k], 1 | uint32_t(pl->setSlot[k]) << 4);
-            selected = true;
-        }
-    }
+
+    struct PendingUbo {
+        uint32_t lo, hi, bytes;
+        uint8_t group, slot;
+    };
+
+    PendingUbo pendingUbos[4 * (sizeof(PackProgram::cbufType) - 1)];
+    uint32_t pendingUboCount = 0;
+    int lastBoundUbo = -1;
+    const bool setChanged = descriptorBinding_.changed(pl, setVa);
     // NVK_MME_BIND_CBUF_DESC's bindings, read from cached CPU words rather than the WC upload.
     if (pl->uboCount && (!sameBoundPipeline || isWide || movedMask)) {
         for (uint8_t u = 0; u < pl->uboCount; u++) {
@@ -1168,13 +1151,56 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             const uint32_t *desc = set + entries[c.entry].offset / 4;
             if (!descriptorBinding_.uboMoved(u, desc))
                 continue;
-            if (desc[2]) {
-                p.inc(CB_SELECTOR_A, {cbufBindBytes(desc[2]), desc[1], desc[0]});
-                p.m(BIND_GROUP_CB + 0x20 * c.group, 1 | uint32_t(c.slot) << 4);
+            if (desc[2])
+                lastBoundUbo = int(pendingUboCount);
+            pendingUbos[pendingUboCount++] = {desc[0], desc[1], desc[2], c.group, c.slot};
+        }
+    }
+    bool selected = false;
+    if (setChanged) {
+        const HeapSet *heap = pl->heapSet;
+        const uint64_t heapVa = heap ? heap->memory.va : 0;
+        if (heap && descriptorBinding_.heapRootChanged(heapVa, r.heapBytes)) {
+            const uint32_t h[4] = {uint32_t(heapVa), uint32_t(heapVa >> 32), r.heapBytes, 0};
+            p.m(LOAD_CB_OFFSET, 0x48);
+            p.nonInc(LOAD_CB, h, 4);
+        }
+        const bool bindHeap = heap && (pl->heapSlot[0] || pl->heapSlot[1] || pl->heapSlot[2] || pl->heapSlot[3]) &&
+                              descriptorBinding_.heapBindChanged(pl, heapVa, r.heapBytes);
+        const bool setRead = pl->setSlot[0] || pl->setSlot[1] || pl->setSlot[2] || pl->setSlot[3];
+        if (!bindHeap && (setBytes & 255u) == 0 && setBytes <= kCbufMaxBytes) {
+            const bool reselect = setRead && lastBoundUbo < 0;
+            mme::bindSet0(p, setVa, setBytes, pl->setSlot, reselect);
+            if (setRead && !reselect)
                 selected = true;
-            } else {
-                p.m(BIND_GROUP_CB + 0x20 * c.group, uint32_t(c.slot) << 4);
+        } else {
+            const uint32_t s[4] = {uint32_t(setVa), uint32_t(setVa >> 32), setBytes, 0};
+            p.m(LOAD_CB_OFFSET, 0x38);
+            p.nonInc(LOAD_CB, s, 4);
+            if (bindHeap) {
+                p.inc(CB_SELECTOR_A, {cbufBindBytes(r.heapBytes), uint32_t(heapVa >> 32), uint32_t(heapVa)});
+                for (uint32_t k = 0; k < 4; k++)
+                    if (pl->heapSlot[k])
+                        p.m(BIND_GROUP_CB + 0x20 * kSetGroups[k], 1 | uint32_t(pl->heapSlot[k]) << 4);
+                selected = true;
             }
+            if (setRead) {
+                p.inc(CB_SELECTOR_A, {cbufBindBytes(setBytes), uint32_t(setVa >> 32), uint32_t(setVa)});
+                for (uint32_t k = 0; k < 4; k++)
+                    if (pl->setSlot[k])
+                        p.m(BIND_GROUP_CB + 0x20 * kSetGroups[k], 1 | uint32_t(pl->setSlot[k]) << 4);
+                selected = true;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < pendingUboCount; i++) {
+        const PendingUbo &u = pendingUbos[i];
+        if (u.bytes) {
+            const bool reselect = int(i) == lastBoundUbo;
+            mme::bindCbuf(p, u.lo, u.hi, cbufBindBytes(u.bytes), u.group, u.slot, reselect);
+            selected = !reselect;
+        } else {
+            p.m(BIND_GROUP_CB + 0x20 * u.group, uint32_t(u.slot) << 4);
         }
     }
     if (selected)

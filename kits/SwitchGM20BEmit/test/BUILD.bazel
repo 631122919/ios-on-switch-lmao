@@ -233,7 +233,10 @@ cc_library(
     name = "method_checks",
     testonly = True,
     hdrs = ["method_checks.h"],
-    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
+    visibility = [
+        "//drivers/TegraGM20BMetal/plan/test:__pkg__",
+        "//drivers/TegraGM20BMetal/test:__pkg__",
+    ],
     deps = [
         "//kits/SwitchGM20B:methods",
         "//kits/SwitchGM20BEmit:macros_h",

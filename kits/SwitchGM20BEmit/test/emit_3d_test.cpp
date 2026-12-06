@@ -87,7 +87,7 @@ TEST(Emit3D, ViewportAndScissorAsRawWritesThem)
     expectRawSays("switch_gm20b_viewport_state v = viewportState(viewport_);\n            turnViewport(rot_, v);\n"
                   "            kit(p, switch_gm20b_viewport, 0u, &v);");
     expectRawSays("p.inc(SCISSOR_ENABLE, {1u, uint32_t(uint16_t(s.x0)) | uint32_t(uint16_t(s.x1)) << 16,\n"
-                  "                               uint32_t(uint16_t(s.y0)) | uint32_t(uint16_t(s.y1)) << 16});");
+                  "                                   uint32_t(uint16_t(s.y0)) | uint32_t(uint16_t(s.y1)) << 16});");
     expectRawSays("kit(p, switch_gm20b_scissor, 0u, uint16_t(s.x0), uint16_t(s.x1), uint16_t(s.y0), uint16_t(s.y1));");
     const switch_gm20b_viewport_state v = {{640.0f, -360.0f, 1.0f}, {640.0f, 360.0f, 0.0f}, 0, 1280, 0, 720};
     const uint32_t viewport_[8] = {bits(640.0f), bits(-360.0f), bits(1.0f),  bits(640.0f),
@@ -242,7 +242,7 @@ TEST(Emit3D, RenderTargetsAsRawWritesThem)
         "    const uint32_t third = bl ? std::max(layers, 1u) : 1u;\n"
         "    const uint32_t arrayPitch = bl ? uint32_t(t.layerBytes >> 2) : 0u;\n"
         "    p.inc(NVB197_SET_COLOR_TARGET_A(index), {uint32_t(t.va >> 32), uint32_t(t.va), width, rows,\n"
-        "                                             uint32_t(formatInfo(t.format)->rt), memory, third, arrayPitch, "
+        "                                             colorTargetRtFormat(t.format), memory, third, arrayPitch, "
         "0u});\n"
         "    p.m(NVB197_SET_COLOR_COMPRESSION(index), t.comptags ? 1u : 0u);");
     expectRawSays("    p.inc(NVB197_SET_COLOR_TARGET_A(index), {0u, 0u, 64u, 0u, 0u, 0u, layers, 0u, 0u});\n"

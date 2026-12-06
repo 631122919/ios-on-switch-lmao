@@ -126,6 +126,13 @@ std::vector<Sample> conversionSamples(size_t first)
             }
             if (op != 1 && op != 3 && op != 5)
                 continue;
+            if (op == 5 && subchannel == gm20b::SUBC_3D && i + count <= words.size() &&
+                kernel_model::expandBindMacro(method, words.data() + i, count, [&](uint32_t em, uint32_t ev) {
+                    write(subchannel, em, ev, j);
+                })) {
+                i += count;
+                continue;
+            }
             for (uint32_t k = 0; k < count && i < words.size(); ++k, ++i)
                 write(subchannel, method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i], j);
         }
