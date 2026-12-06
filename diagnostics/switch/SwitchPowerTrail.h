@@ -50,6 +50,22 @@ enum {
     SWITCH_MARK_HALT_CPU = 0x6d,            // the CPU off the DFLL
     SWITCH_MARK_HALT_PMIC = 0x6e,     // the panel dark, the MAX77620 soft reset next: what a power-off that took leaves
     SWITCH_MARK_HALT_NOT_OFF = 0x6f,  // the soft reset written, the console still running 2 s later
+    SWITCH_MARK_HALT_ENTER_PROCS = 0x70,    // entering proc_shutdown
+    SWITCH_MARK_HALT_ENTER_UNMOUNT = 0x71,  // entering vfs_unmountall
+    SWITCH_MARK_HALT_DEV_DISPLAY = 0x72,    // runShutdownDevices: backlight / ALS / display audio / DP
+    SWITCH_MARK_HALT_DEV_PANEL = 0x73,      // runShutdownDevices: tegra_panel_shutdown_off
+    SWITCH_MARK_HALT_DEV_DISP_HALT = 0x74,  // runShutdownDevices: tegra_display_shutdown
+    SWITCH_MARK_HALT_DEV_GPU = 0x75,        // runShutdownDevices: media / GM20B / Host1x
+    SWITCH_MARK_HALT_DEV_HID = 0x76,        // runShutdownDevices: touch / motion / Joy-Con
+    SWITCH_MARK_HALT_DEV_WLAN = 0x77,       // runShutdownDevices: WLAN
+    SWITCH_MARK_HALT_DEV_BT = 0x78,         // runShutdownDevices: Bluetooth
+    SWITCH_MARK_HALT_DEV_USB = 0x79,        // runShutdownDevices: USB
+    SWITCH_MARK_HALT_DEV_AUDIO = 0x7a,      // runShutdownDevices: audio
+    SWITCH_MARK_HALT_DEV_MISC = 0x7b,       // runShutdownDevices: sensors / SE / buttons
+    SWITCH_MARK_HALT_DEV_POWER = 0x7c,      // runShutdownDevices: battery / thermal
+    SWITCH_MARK_HALT_DEV_BLOCK = 0x7d,      // runShutdownDevices: block storage
+    SWITCH_MARK_HALT_DEV_DMA = 0x7e,        // runShutdownDevices: APBDMA
+    SWITCH_MARK_HALT_DEV_DONE = 0x7f,       // runShutdownDevices complete
 };
 
 // Flags on the mark in the RTC, set with interrupts off, keeping the code of the step that was running.

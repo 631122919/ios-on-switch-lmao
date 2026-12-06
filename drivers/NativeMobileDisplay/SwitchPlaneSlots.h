@@ -128,6 +128,14 @@ void planeHoldScanoutBacking(unsigned k, switch_gpu_backing *backing)
     planeSlots[k].scanoutBacking = backing;
 }
 
+void planeReleaseLayout(unsigned k)
+{
+    if (!planeSlots[k].layout)
+        return;
+    tegra_gm20b_surface_unhold(planeSlots[k].layout);
+    planeSlots[k].layout = nullptr;
+}
+
 // The slot holding [low, high) of the surface's memory (mapped now, if not yet, where planeSlotPlace puts it): -1 when
 // no slot or room can be had, the pages cannot be had, or the layout the GPU holds the surface in is not the one the
 // window's registers were made for (`tiled`: block-linear). A surface the CPU may have written (RGB: an image decoded
@@ -279,8 +287,10 @@ void planeDropSlot(unsigned k)
         cleanDomainGranules();
         unlockDomain();
         planeSpace.release(slot.iova, slot.high - slot.low);
-        if (slot.layout)
+        if (slot.layout) {
             tegra_gm20b_surface_unhold(slot.layout);
+            slot.layout = nullptr;
+        }
         if (slot.memory) {
             slot.memory->complete(kIODirectionOut);
             slot.memory->release();
@@ -290,6 +300,7 @@ void planeDropSlot(unsigned k)
             switch_native_scanout_release(slot.native);
         }
     }
+    planeReleaseLayout(k);
     OSSafeReleaseNULL(slot.surface);
     auto *storage = slot.native;
     slot = {};
@@ -300,6 +311,7 @@ void planeReleaseLease(unsigned k)
 {
     planeUseRelease(k);
     planeReleaseScanoutBacking(k);
+    planeReleaseLayout(k);
     auto *native = planeSlots[k].native;
     if (native && native->lease) {
         switch_native_scanout_deliver(native);
@@ -328,11 +340,11 @@ void planeReleaseIdle()
             continue;
         }
         if (engine) {
-            if ((slot.native && slot.native->lease) || planeUseNotes(k) || slot.scanoutBacking)
+            if ((slot.native && slot.native->lease) || planeUseNotes(k) || slot.scanoutBacking || slot.layout)
                 planeReleaseLease(k);
             continue;
         }
-        if (slot.scanoutBacking || planeUseNotes(k))
+        if (slot.scanoutBacking || planeUseNotes(k) || slot.layout)
             planeReleaseLease(k);
         if (idle) {
             if (++slot.idleFrames >= kPlaneIdleDropFrames)

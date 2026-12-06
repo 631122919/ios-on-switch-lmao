@@ -15,6 +15,7 @@
 #include <kern/clock.h>
 #include <kern/debug.h>
 #include <kern/thread_call.h>
+#include <libkern/libkern.h>
 #include <mach/vm_param.h>
 #include <string.h>
 #include <sys/errno.h>
@@ -31,25 +32,48 @@ extern void switch_gpu_pack_shutdown_request(void) __attribute__((weak));
 extern void switch_gpu_pack_shutdown(void) __attribute__((weak));
 
 #if DEVELOPMENT || DEBUG
-#define DEADLINE_S 45u
-#define WATCHDOG_S 65u
+#include <machine/machine_routines.h>
+
+extern int get_preemption_level(void);
+extern void switch_display_shutdown_snapshot(const char *stage, char *summary, size_t size) __attribute__((weak));
+
+#define DEADLINE_S 30u
+#define WATCHDOG_S 50u
 
 static int shutdown_howto;
 static const char *volatile last_step = "none";
+static const char *volatile active_step;
+static uint64_t volatile active_step_at;
+static char stuck_proc[48];
 static unsigned procs_done, unmounts_done;
 
 /* A mark in the RTC before the caller's next step. */
 static void switch_shutdown_mark_sync(unsigned code)
 {
     switch_power_trail_mark(code);
-    switch_power_trail_mark_flush();
+    if (ml_get_interrupts_enabled() && get_preemption_level() == 0)
+        switch_power_trail_mark_flush();
 }
 
 static void switch_shutdown_stalled(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 {
     switch_power_trail_flag_now(SWITCH_MARK_FLAG_DEADLINE);
-    panic("SwitchShutdown: reboot(%#x) still running %u s after it began; last step done: %s", shutdown_howto,
-          DEADLINE_S, last_step);
+    const char *active = active_step;
+    const uint64_t started = active_step_at;
+    uint64_t active_ms = 0;
+    if (active && started) {
+        uint64_t ns = 0;
+        const uint64_t now = mach_absolute_time();
+        if (now > started) {
+            absolutetime_to_nanoseconds(now - started, &ns);
+            active_ms = ns / NSEC_PER_MSEC;
+        }
+    }
+    char disp[220] = "";
+    if (switch_display_shutdown_snapshot != NULL)
+        switch_display_shutdown_snapshot("stalled", disp, sizeof(disp));
+    panic("SwitchShutdown: reboot(%#x) stalled %u s; active: %s (%llu ms), last done: %s%s", shutdown_howto, DEADLINE_S,
+          active ? active : "none", active_ms, last_step, disp);
 }
 
 /* The durable mark for a halt_log_enter step (reboot_kernel and IOPMrootDomain.cpp name them). */
@@ -102,7 +126,11 @@ void switch_shutdown_begin(int howto)
     switch_shutdown_mark_sync(SWITCH_MARK_HALT_BEGAN);
     switch_power_trail_watch(WATCHDOG_S, "shutdown");
     switch_shutdown_arm_deadline();
+    if (switch_display_shutdown_snapshot != NULL)
+        switch_display_shutdown_snapshot("reboot_begin", NULL, 0);
     last_step = "reboot(2) began; stopping the boot replay and the GPU pack";
+    active_step = "prefetch_and_gpu_pack";
+    active_step_at = mach_absolute_time();
     if (switch_gpu_pack_shutdown_request != NULL)
         switch_gpu_pack_shutdown_request();
     if (switch_prefetch_shutdown != NULL)
@@ -111,13 +139,42 @@ void switch_shutdown_begin(int howto)
         switch_app_prefetch_shutdown();
     if (switch_gpu_pack_shutdown != NULL)
         switch_gpu_pack_shutdown();
+    active_step = NULL;
     last_step = "boot replay and GPU pack stopped";
+}
+
+void switch_shutdown_enter(const char *what, unsigned mark)
+{
+    if (!what)
+        return;
+    active_step = what;
+    active_step_at = mach_absolute_time();
+    switch_power_trail("enter %s", what);
+    if (mark == 0u) {
+        if (!strncmp(what, "proc_shutdown", 13))
+            mark = SWITCH_MARK_HALT_ENTER_PROCS;
+        else if (!strncmp(what, "vfs_unmountall", 14))
+            mark = SWITCH_MARK_HALT_ENTER_UNMOUNT;
+    }
+    if (mark != 0u)
+        switch_shutdown_mark_sync(mark);
+}
+
+void switch_shutdown_proc_stuck(const char *stage, const char *comm, int pid)
+{
+    (void)snprintf(stuck_proc, sizeof(stuck_proc), "%s:%s[%d]", stage ? stage : "proc", comm ? comm : "?", pid);
+    switch_power_trail("%s", stuck_proc);
+    if (stage && !strcmp(stage, "exit1")) {
+        active_step = stuck_proc;
+        active_step_at = mach_absolute_time();
+    }
 }
 
 void switch_shutdown_step(const char *what, const void *pc, uint64_t elapsed)
 {
     if (!get_system_inshutdown())
         return;
+    active_step = NULL;
     last_step = what;
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(elapsed, &ns);

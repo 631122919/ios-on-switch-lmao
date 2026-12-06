@@ -7,7 +7,9 @@ import SwiftUI
 import UIKit
 
 public enum UISceneTests {
-    static let all: [any HWTest] = [UITextTest(), UIBlurTest(), UIListTest(), UIRenderBoxTest(), CompressedImageTest()]
+    static let all: [any HWTest] = [
+        UITextTest(), UIBlurTest(), UIListTest(), UIRenderBoxTest(), CompressedImageTest(), UISpinnerTest(),
+    ]
 
     /// Shows `build`'s views full screen, waits for them to reach the screen, and returns what `measure` makes of them.
     public static func staged<V, R>(
@@ -251,5 +253,129 @@ struct RenderBoxPicture: View {
                 Circle().stroke(.white, lineWidth: 3).frame(width: 60, height: 60)
             }
         }
+    }
+}
+
+/// Centered white spinners on black (UIActivityIndicatorView and CAReplicatorLayer): compares the render server's
+/// composite against CPU rendering, then animates a full-screen shutdown-style spinner and reads back Window A's live
+/// scanout buffer to verify the displayed pixels match the compositor's framebuffer.
+struct UISpinnerTest: HWTest {
+    let id = "ui.spinner"
+    let name = "Activity spinner rendering and Window A scanout on black"
+    let subsystem = Subsystem.compositor
+
+    func run(_ context: TestContext) async throws -> Outcome {
+        let checks = await UISceneTests.staged(context) { stage, screen -> [UIView] in
+            let half = screen.height / 2
+            let indicatorPanel = UIView(frame: Snapshots.aligned(CGRect(x: 0, y: 0, width: screen.width, height: half)))
+            indicatorPanel.backgroundColor = .black
+            let small = UIActivityIndicatorView(style: .large)
+            small.color = .white
+            small.hidesWhenStopped = false
+            small.center = CGPoint(x: indicatorPanel.bounds.midX - 70, y: indicatorPanel.bounds.midY)
+            small.startAnimating()
+            small.stopAnimating()
+            indicatorPanel.addSubview(small)
+
+            let large = UIActivityIndicatorView(style: .large)
+            large.color = .white
+            large.hidesWhenStopped = false
+            large.transform = CGAffineTransform(scaleX: 2.5, y: 2.5)
+            large.center = CGPoint(x: indicatorPanel.bounds.midX + 60, y: indicatorPanel.bounds.midY)
+            large.startAnimating()
+            large.stopAnimating()
+            indicatorPanel.addSubview(large)
+            stage.addSubview(indicatorPanel)
+
+            let replicatorPanel = UIView(
+                frame: Snapshots.aligned(CGRect(x: 0, y: half, width: screen.width, height: screen.height - half))
+            )
+            replicatorPanel.backgroundColor = .black
+            let rep = CAReplicatorLayer()
+            let box: CGFloat = 104
+            rep.frame = Snapshots.aligned(
+                CGRect(
+                    x: replicatorPanel.bounds.midX - box / 2, y: replicatorPanel.bounds.midY - box / 2,
+                    width: box, height: box
+                )
+            )
+            rep.instanceCount = 12
+            rep.instanceTransform = CATransform3DMakeRotation(2 * .pi / 12, 0, 0, 1)
+            rep.instanceAlphaOffset = -0.075
+            let spoke = CALayer()
+            spoke.backgroundColor = UIColor.white.cgColor
+            spoke.frame = CGRect(x: box / 2 - 4, y: 4, width: 8, height: 28)
+            spoke.cornerRadius = 4
+            rep.addSublayer(spoke)
+            replicatorPanel.layer.addSublayer(rep)
+            stage.addSubview(replicatorPanel)
+            return [indicatorPanel, replicatorPanel]
+        } _: { panels in
+            zip(["indicator", "replicator"], panels).map { name, panel in
+                (name, CompositeCheck(label: name, composited: Snapshots.composited(panel), cpu: Snapshots.cpu(panel)))
+            }
+        }
+
+        var metrics = Metrics()
+        var reasons: [String] = []
+        for (prefix, check) in checks {
+            let lit = Self.litPixels(check.composited)
+            metrics.set(prefix + "_lit", lit)
+            let before = reasons.count
+            check.judge(&metrics, &reasons, prefix)
+            if lit < 80 { reasons.append("\(prefix): spinner rendered blank (\(lit) lit pixels)") }
+            if reasons.count > before { check.save(to: context.documents, id: id, stem: prefix) }
+        }
+
+        let live = await context.onStage(fullScreen: true) { stage -> UIView in
+            let root = UIView(frame: Snapshots.aligned(UIScreen.main.bounds))
+            root.backgroundColor = .black
+            let spinner = UIActivityIndicatorView(style: .large)
+            spinner.color = .white
+            spinner.transform = CGAffineTransform(scaleX: 2.5, y: 2.5)
+            spinner.center = CGPoint(x: root.bounds.midX, y: root.bounds.midY)
+            spinner.startAnimating()
+            root.addSubview(spinner)
+            let tick = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
+            tick.backgroundColor = UIColor(white: 0.05, alpha: 1)
+            tick.tag = 1
+            root.addSubview(tick)
+            stage.addSubview(root)
+            return root
+        }
+        await Snapshots.settle()
+        switch await ScanoutReadback.capture(includeRasters: true, nudge: {
+            if let tick = live.viewWithTag(1) { tick.alpha = tick.alpha > 0.5 ? 0.25 : 1.0 }
+        }) {
+        case .frame(let frame):
+            metrics.set("scanout_direct", frame.direct ? 1 : 0)
+            metrics.set("scanout_copy_rows", frame.copyRows)
+            let center = frame.scanout.cropped(
+                x: max(0, frame.scanout.width / 2 - 120), y: max(0, frame.scanout.height / 2 - 120),
+                width: min(240, frame.scanout.width), height: min(240, frame.scanout.height)
+            )
+            let centerLit = Self.litPixels(center)
+            metrics.set("scanout_center_lit", centerLit)
+            let before = reasons.count
+            if frame.copyRows > 0 { reasons.append("scanout differs from framebuffer on \(frame.copyRows) rows") }
+            if centerLit < 80 { reasons.append("scanout center blank (\(centerLit) lit pixels)") }
+            if reasons.count > before {
+                let dir = context.documents.appendingPathComponent("ui").appendingPathComponent(id)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? frame.framebuffer.png()?.place(at: dir.appendingPathComponent("scanout-fb.png"))
+                try? frame.scanout.png()?.place(at: dir.appendingPathComponent("scanout-winA.png"))
+            }
+        case .unavailable(let why):
+            metrics.set("scanout_unavailable", why)
+        }
+        return reasons.isEmpty ? .pass(metrics) : .fail(LogLine.fitted(reasons), metrics)
+    }
+
+    static func litPixels(_ raster: Raster) -> Int {
+        var count = 0
+        for y in 0 ..< raster.height {
+            for x in 0 ..< raster.width where raster.pixel(x, y).contains(where: { $0 > 0.2 }) { count += 1 }
+        }
+        return count
     }
 }

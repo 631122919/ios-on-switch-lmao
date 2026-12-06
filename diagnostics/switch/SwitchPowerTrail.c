@@ -227,6 +227,29 @@ static const char *halt_name(unsigned code)
     return halt[code & 0xfu];
 }
 
+static const char *halt_dev_name(unsigned code)
+{
+    static const char *const devs[] = {
+        "entering proc_shutdown",
+        "entering vfs_unmountall",
+        "shutdown: backlight/als/dp",
+        "shutdown: panel off",
+        "shutdown: display halt",
+        "shutdown: media/gpu/host1x",
+        "shutdown: touch/motion/joycon",
+        "shutdown: wlan",
+        "shutdown: bluetooth",
+        "shutdown: usb",
+        "shutdown: audio",
+        "shutdown: sensors/se/buttons",
+        "shutdown: battery/thermal",
+        "shutdown: block storage",
+        "shutdown: apbdma",
+        "shutdown: devices done",
+    };
+    return devs[code & 0xfu];
+}
+
 static const char *mark_name(unsigned code)
 {
     switch (code) {
@@ -247,6 +270,8 @@ static const char *mark_name(unsigned code)
     }
     if ((code & 0x70u) == SWITCH_MARK_HALT_BEGAN)
         return halt_name(code);
+    if ((code & 0x70u) == SWITCH_MARK_HALT_ENTER_PROCS)
+        return halt_dev_name(code);
     if (switch_sleep_step_name(code))
         return switch_sleep_step_name(code);
     switch (code & 0x70u) {

@@ -54,17 +54,33 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
         switch_native_scanout_release(&scanout);
         return -95;
     }
+    const bool wantTiled = image.surfaceKind != 0;
+    const uint64_t basePage = scanout.pitchOffset >> 12;
+    const uint64_t firstPa = basePage < allocation.page_count ? (allocation.pages[basePage] & ~0xfffULL) : 0;
     switch_gpu_backing *const backing = scanout.view.native;
     for (unsigned k = 0; k < kPlaneSlots; ++k) {
         auto &slot = planeSlots[k];
         if (int(k) == avoid || !slot.native || slot.mappedAllocation != allocation.allocation_id ||
             slot.mappedGeneration != allocation.allocation_generation || slot.low != image.readLow ||
-            slot.high != image.readHigh)
+            slot.high != image.readHigh || slot.tiled != wantTiled)
             continue;
         if (slot.native->lease && slot.native->allocation.content_generation == allocation.content_generation &&
             (!scanout.promiseCount || switch_native_scanout_same_promises(*slot.native, scanout)) &&
             (!backing || slot.scanoutBacking == backing)) {
-            if (allocation.page_count && tegra_gm20b_surface_compressed(allocation.pages[0] & ~0xfffULL)) {
+            if (firstPa && !slot.layout) {
+                int held = 0;
+                void *heldLayout = tegra_gm20b_surface_hold(firstPa, &held);
+                if (heldLayout && (held != 0) != wantTiled) {
+                    tegra_gm20b_surface_unhold(heldLayout);
+                    switch_native_scanout_release(&scanout);
+                    return -95;
+                }
+                slot.layout = heldLayout;
+                slot.firstPa = firstPa;
+            }
+            if (firstPa && planeSlotCompressed(slot.layout, firstPa)) {
+                if (!planeSlotBusy(int(k)))
+                    planeDropSlot(k);
                 switch_native_scanout_release(&scanout);
                 return -95;
             }
@@ -73,18 +89,26 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
             return int(k);
         }
     }
-    const auto releaseLocalBacking = [&] {
-        if (!backing)
-            return;
-        switch_gpu_backing_scanout(backing, 0);
-        switch_gpu_backing_release(backing);
-    };
-    if (backing) {
-        switch_gpu_backing_retain(backing);
-        switch_gpu_backing_scanout(backing, 1);
+    switch_gpu_backing *heldBacking = backing;
+    if (heldBacking) {
+        switch_gpu_backing_retain(heldBacking);
+        switch_gpu_backing_scanout(heldBacking, 1);
     }
-    if (allocation.page_count && tegra_gm20b_surface_compressed(allocation.pages[0] & ~0xfffULL)) {
-        releaseLocalBacking();
+    int held = 0;
+    void *layout = firstPa ? tegra_gm20b_surface_hold(firstPa, &held) : nullptr;
+    const auto releaseLocal = [&] {
+        if (layout) {
+            tegra_gm20b_surface_unhold(layout);
+            layout = nullptr;
+        }
+        if (heldBacking) {
+            switch_gpu_backing_scanout(heldBacking, 0);
+            switch_gpu_backing_release(heldBacking);
+            heldBacking = nullptr;
+        }
+    };
+    if ((layout && (held != 0) != wantTiled) || (firstPa && planeSlotCompressed(layout, firstPa))) {
+        releaseLocal();
         switch_native_scanout_release(&scanout);
         return -95;
     }
@@ -95,10 +119,20 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
             slot.mappedGeneration != allocation.allocation_generation || slot.low != image.readLow ||
             slot.high != image.readHigh)
             continue;
-        if (slot.native->lease && slot.native->allocation.content_generation == allocation.content_generation &&
+        if (slot.tiled == wantTiled && slot.native->lease &&
+            slot.native->allocation.content_generation == allocation.content_generation &&
             (!scanout.promiseCount || switch_native_scanout_same_promises(*slot.native, scanout))) {
+            if (!slot.scanoutBacking && heldBacking) {
+                slot.scanoutBacking = heldBacking;
+                heldBacking = nullptr;
+            }
+            if (!slot.layout && layout) {
+                slot.layout = layout;
+                slot.firstPa = firstPa;
+                layout = nullptr;
+            }
             slot.used = ++planeSlotUses;
-            releaseLocalBacking();
+            releaseLocal();
             switch_native_scanout_release(&scanout);
             return int(k);
         }
@@ -111,16 +145,19 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
         switch_native_scanout_deliver(slot.native);
         switch_native_scanout_release(slot.native);
         planeReleaseScanoutBacking(unsigned(mapped));
-        slot.scanoutBacking = backing;
+        planeReleaseLayout(unsigned(mapped));
+        slot.scanoutBacking = heldBacking;
+        slot.layout = layout;
+        slot.firstPa = firstPa;
         *slot.native = scanout;
         scanout = {};
-        slot.tiled = image.surfaceKind != 0;
+        slot.tiled = wantTiled;
         slot.used = ++planeSlotUses;
         return mapped;
     }
     const int placed = planeSlotPlace(image.readLow, image.readHigh, avoid);
     if (placed < 0) {
-        releaseLocalBacking();
+        releaseLocal();
         switch_native_scanout_release(&scanout);
         return placed;
     }
@@ -134,7 +171,7 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
         cleanDomainFresh();
     unlockDomain();
     if (!mappedOk) {
-        releaseLocalBacking();
+        releaseLocal();
         planeDropSlot(unsigned(placed));
         switch_native_scanout_release(&scanout);
         return -1;
@@ -143,10 +180,12 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
     slot.mappedGeneration = allocation.allocation_generation;
     planeForgets.publish(unsigned(placed), slot.mappedAllocation);
     switch_gpu_backing_note_mapped(scanout.view.native, SWITCH_GPU_ENGINE_DISPLAY);
-    slot.scanoutBacking = backing;
+    slot.scanoutBacking = heldBacking;
+    slot.layout = layout;
+    slot.firstPa = firstPa;
     *slot.native = scanout;
     scanout = {};
-    slot.tiled = image.surfaceKind != 0;
+    slot.tiled = wantTiled;
     slot.used = ++planeSlotUses;
     planeNoteMapped(slot.mappedAllocation, slot.mappedGeneration);
     if (stats)

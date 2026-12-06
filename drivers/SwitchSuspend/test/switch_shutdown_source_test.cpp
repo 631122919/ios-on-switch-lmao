@@ -221,6 +221,25 @@ TEST(SwitchShutdownSource, PmicAndPanelShutdownContracts)
     const std::string finalRaw = rawBlock(i2c, "extern \"C\" int tegra_i2c_final_transfer(");
     for (const char *loop : {"for", "while", "do", "goto"})
         EXPECT_EQ(countKeyword(finalRaw, loop), 0u) << loop;
+
+    const CodeText takeFinal = Block(i2c, "void takeBusFinal(");
+    EXPECT_TRUE(takeFinal.before("if (!canSleep) {", "cancelThreadCall(b.pumpCall);"));
+    EXPECT_TRUE(takeFinal.before("waitBusIdle(b);", "thread_call_cancel_wait(b.pumpCall)"));
+
+    const std::string blk = SourceText("../../NativeSwitchBlock/NativeSwitchBlock.cpp");
+    const CodeText blkShut = Block(blk, "void NativeSwitchBlock::shutdown()");
+    EXPECT_TRUE(blkShut.before("IOLockUnlock(queueLock);", "__atomic_load_n(&submitInFlight"));
+    EXPECT_TRUE(blkShut.before("__atomic_load_n(&submitInFlight", "drainQueueLocked()"));
+    const CodeText blkStop = Block(blk, "void NativeSwitchBlock::stop(");
+    EXPECT_TRUE(blkStop.before("IOLockUnlock(queueLock);", "__atomic_load_n(&submitInFlight"));
+    EXPECT_TRUE(blkStop.before("__atomic_load_n(&submitInFlight", "drainQueueLocked()"));
+    const CodeText flushStep = Block(blk, "bool NativeSwitchBlock::flushCacheStep(");
+    EXPECT_TRUE(flushStep.has("abortWrites = true;"));
+
+    const std::string devices = SourceText("../SwitchSleepDevices.cpp");
+    const CodeText runShut = Block(devices, "bool runShutdownDevices(");
+    EXPECT_TRUE(runShut.has("switch_shutdown_enter(\"panel_off\", SWITCH_MARK_HALT_DEV_PANEL);"));
+    EXPECT_TRUE(runShut.has("switch_shutdown_enter(\"block_shutdown\", SWITCH_MARK_HALT_DEV_BLOCK);"));
 }
 
 }  // namespace

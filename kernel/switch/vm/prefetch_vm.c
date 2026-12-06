@@ -331,7 +331,8 @@ uint32_t switch_vm_prefetch_stop(uint32_t reason)
 {
     uint32_t first = 0u;
     if (reason == SWITCH_PREFETCH_STOP_SHUTDOWN) {
-        __atomic_store_n(&g_shutdown_requested, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_shutdown_requested, 1u, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
     (void)switch_pace_stop_boot(&g_pace, reason, &first);
     thread_wakeup((event_t)&g_pace_event);

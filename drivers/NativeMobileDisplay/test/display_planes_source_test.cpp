@@ -195,6 +195,7 @@ TEST(DisplayPlanesSource, PlaneSlotsHoldTheSurfaceTheyScan)
     const CodeText native(SourceText("../SwitchNativePlaneDisplay.h"));
     EXPECT_TRUE(native.before("switch_native_scanout_acquire(surface", "planeMapSnapshot(scanout, image)"));
     EXPECT_TRUE(native.has("surfaceLayout(surface, block, &scanout)"));
+    EXPECT_TRUE(native.before("tegra_gm20b_surface_hold(firstPa, &held)", "(held != 0) != wantTiled"));
     const CodeText layout = Block(planes, "static const tgm_layout *surfaceLayout(");
     EXPECT_TRUE(
         layout.before("scanout->allocation.pages[scanout->pitchOffset / 4096]", "memory->prepare(kIODirectionOut)"));

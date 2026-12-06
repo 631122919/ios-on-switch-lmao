@@ -1606,15 +1606,35 @@ void takeBusFinal(Bus &b, bool canSleep)
 {
     const LockState s = lockBus(b);
     b.finalOwned = true;
-    cancelThreadCall(b.timeoutCall);
-    cancelThreadCall(b.pumpCall);
     if (!canSleep) {
+        cancelThreadCall(b.timeoutCall);
+        cancelThreadCall(b.pumpCall);
         b.phase = kPhaseIdle;
         b.active = nullptr;
     }
     unlockBus(b, s);
     if (canSleep) {
         waitBusIdle(b);
+        bool wakeComplete = false;
+        const LockState s2 = lockBus(b);
+        tegra_i2c_request *abandoned = b.head;
+        b.head = b.tail = nullptr;
+        while (abandoned) {
+            tegra_i2c_request *next = abandoned->next;
+            abandoned->next = nullptr;
+            abandoned->status = TEGRA_I2C_ENOTREADY;
+            if (abandoned->internal_flags & kReqSync) {
+                abandoned->internal_done = 1;
+                thread_wakeup(reinterpret_cast<event_t>(&abandoned->internal_done));
+            } else {
+                enqueueDoneLocked(b, abandoned);
+                wakeComplete = true;
+            }
+            abandoned = next;
+        }
+        unlockBus(b, s2);
+        if (wakeComplete)
+            enterThreadCall(b.completeCall);
         if (b.timeoutCall)
             (void)thread_call_cancel_wait(b.timeoutCall);
         if (b.pumpCall)

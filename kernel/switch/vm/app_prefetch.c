@@ -436,10 +436,21 @@ void switch_app_prefetch_boot_complete(void)
             thread_call_allocate_with_options(app_capture_timer_fired, (thread_call_param_t)(uintptr_t)i,
                                               THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     }
-    if (!switch_vm_prefetch_start_thread(app_worker_main, NULL)) {
+    lck_spin_lock(&g_app_lock);
+    const bool stopping = os_atomic_load(&g_app.stopping, acquire) != 0u;
+    if (!stopping) {
+        os_atomic_store(&g_app.thread_active, 1u, seq_cst);
+    }
+    lck_spin_unlock(&g_app_lock);
+    if (stopping) {
         return;
     }
-    os_atomic_store(&g_app.thread_active, 1u, seq_cst);
+    if (!switch_vm_prefetch_start_thread(app_worker_main, NULL)) {
+        os_atomic_store(&g_app.thread_active, 0u, seq_cst);
+        os_atomic_store(&g_app.thread_done, 1u, seq_cst);
+        thread_wakeup((event_t)&g_app.done_event);
+        return;
+    }
     os_atomic_store(&g_app.armed, 1u, release);
     os_log(OS_LOG_DEFAULT, "SwitchAppPrefetch: armed (lru=%u max_runs=%u capture_ms=%u)", SWITCH_APP_PREFETCH_LRU_CAP,
            SWITCH_APP_PREFETCH_MAX_RUNS, SWITCH_APP_PREFETCH_CAPTURE_MS);
@@ -448,7 +459,9 @@ void switch_app_prefetch_boot_complete(void)
 void switch_app_prefetch_shutdown(void)
 {
     os_atomic_store(&g_app.armed, 0u, release);
+    lck_spin_lock(&g_app_lock);
     os_atomic_store(&g_app.stopping, 1u, seq_cst);
+    lck_spin_unlock(&g_app_lock);
     switch_cluster_set_app_capturing(false);
     for (uint32_t i = 0; i < SWITCH_APP_PREFETCH_SLOTS; ++i) {
         os_atomic_store(&g_app.slots[i].pid, 0, release);

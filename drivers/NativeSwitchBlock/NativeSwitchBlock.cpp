@@ -997,8 +997,8 @@ class NativeSwitchBlock : public IOService {
     bool trySynchronizeRootCache(bool barrierOnly, IOReturn *outStatus);
     bool issueCacheFlushRunAdma(const SwitchCacheFlushRun &run, const uint32_t *runSlots, bool *outBounceFallback);
     bool issueCacheFlushRun(const SwitchCacheFlushRun &run, const uint32_t *runSlots);
-    void finishCacheFlushRun(const SwitchCacheFlushBatch &batch, uint32_t index, bool perEpochCardFlush,
-                             bool *outNeedReclaim);
+    bool finishCacheFlushRun(const SwitchCacheFlushBatch &batch, uint32_t index, bool perEpochCardFlush,
+                             bool abortWrites, bool *outNeedReclaim);
     bool flushCacheStep(uint64_t nowNs, bool lowBattery);
     bool tryCacheFlushTurnLocked(bool pipeIdle, bool *shouldWaitHw);
     void drainHostCacheSync();
@@ -4346,17 +4346,17 @@ bool NativeSwitchBlock::issueCacheFlushRun(const SwitchCacheFlushRun &run, const
     return true;
 }
 
-void NativeSwitchBlock::finishCacheFlushRun(const SwitchCacheFlushBatch &batch, uint32_t index, bool perEpochCardFlush,
-                                            bool *outNeedReclaim)
+bool NativeSwitchBlock::finishCacheFlushRun(const SwitchCacheFlushBatch &batch, uint32_t index, bool perEpochCardFlush,
+                                            bool abortWrites, bool *outNeedReclaim)
 {
     const SwitchCacheFlushRun &run = batch.runs[index];
     const uint32_t *const runSlots = batch.slots + run.slotOffset;
-    const bool ok = issueCacheFlushRun(run, runSlots);
+    const bool ok = !abortWrites && issueCacheFlushRun(run, runSlots);
     if (ok) {
         IOLockLock(queueLock);
         writesDirty = true;
         IOLockUnlock(queueLock);
-    } else {
+    } else if (!abortWrites) {
         switch_refusal_k(kFlushRefusal, "SwitchSD", "cache writeback", "host cache flush write failed lba=%llu n=%u",
                          run.lba512, run.sectorCount);
     }
@@ -4380,6 +4380,7 @@ void NativeSwitchBlock::finishCacheFlushRun(const SwitchCacheFlushBatch &batch, 
         }
         cacheHost->noteCardFlushedAndWake(cardOk, switch_now_ns());
     }
+    return ok;
 }
 
 bool NativeSwitchBlock::flushCacheStep(uint64_t nowNs, bool lowBattery)
@@ -4417,8 +4418,11 @@ bool NativeSwitchBlock::flushCacheStep(uint64_t nowNs, bool lowBattery)
     }
 
     bool needReclaim = false;
-    for (uint32_t i = 0; i < runCount; ++i)
-        finishCacheFlushRun(batch, i, dec.issuePerEpochCardFlush, &needReclaim);
+    bool abortWrites = false;
+    for (uint32_t i = 0; i < runCount; ++i) {
+        if (!finishCacheFlushRun(batch, i, dec.issuePerEpochCardFlush, abortWrites, &needReclaim))
+            abortWrites = true;
+    }
     if (needReclaim)
         (void)cacheHost->reclaimDrained();
     return true;
@@ -6632,8 +6636,11 @@ void NativeSwitchBlock::stop(IOService *provider)
             IOLockWakeup(queueLock, &head, false);
             IOLockSleep(queueLock, &workerExited, THREAD_UNINT);
         }
+        // Fallback submit() increments submitInFlight before locking queueLock, so drain it off queueLock.
+        IOLockUnlock(queueLock);
         while (__atomic_load_n(&submitInFlight, __ATOMIC_ACQUIRE) != 0)
             __asm__ volatile("yield");
+        IOLockLock(queueLock);
         Request *const abandoned = drainQueueLocked();
         IOLockUnlock(queueLock);
         if (cacheHost)
@@ -6767,8 +6774,11 @@ void NativeSwitchBlock::shutdown()
     while (working)
         IOLockSleep(queueLock, &working, THREAD_UNINT);
     --suspendWaiters;
+    // Fallback submit() increments submitInFlight before locking queueLock, so drain it off queueLock.
+    IOLockUnlock(queueLock);
     while (__atomic_load_n(&submitInFlight, __ATOMIC_ACQUIRE) != 0)
         __asm__ volatile("yield");
+    IOLockLock(queueLock);
     Request *const abandoned = drainQueueLocked();
     IOLockUnlock(queueLock);
     if (cacheHost)

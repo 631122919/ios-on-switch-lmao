@@ -113,7 +113,8 @@ inline bool switch_is_memory_descriptor(const IOMemoryDescriptor *memory)
             (object)->release();  \
         (object) = nullptr;       \
     } while (0)
-inline unsigned unholds;
+inline unsigned holds, unholds;
+inline uint64_t lastHoldPa;
 inline void *nextSurfaceHoldPtr;
 inline int nextSurfaceHoldTiled;
 inline bool surfaceCompressedFlag;
@@ -127,9 +128,12 @@ extern "C" void tegra_gm20b_surface_unhold(void *)
     ++unholds;
 }
 
-extern "C" void *tegra_gm20b_surface_hold(uint64_t, int *held)
+extern "C" void *tegra_gm20b_surface_hold(uint64_t pa, int *held)
 {
+    lastHoldPa = pa;
     *held = nextSurfaceHoldTiled;
+    if (nextSurfaceHoldPtr)
+        ++holds;
     return nextSurfaceHoldPtr;
 }
 
@@ -439,7 +443,8 @@ protected:
     void SetUp() override
     {
         leases = acquisitions = pitchAcquisitions = deliveries = 0;
-        unholds = 0;
+        holds = unholds = 0;
+        lastHoldPa = 0;
         mapCalls = hwPageCleanCalls = hwPageCleanPages = dcacheSyncCalls = 0;
         nextSurfaceHoldPtr = nullptr;
         nextSurfaceHoldTiled = 0;

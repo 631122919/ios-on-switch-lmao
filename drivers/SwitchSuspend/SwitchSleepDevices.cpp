@@ -23,6 +23,7 @@
 #include "../TegraSE/TegraSE.h"
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../../kernel/switch/include/switch/idle.h"
+#include "../../kernel/switch/include/switch/shutdown.h"
 #include "SwitchSc7Wake.h"
 #include "SwitchSleepDevices.h"
 #include "SwitchSleepSteps.h"
@@ -211,37 +212,71 @@ IOLock *onceLock(IOLock *volatile *slot)
     return none;
 }
 
+#if DEVELOPMENT || DEBUG
+extern "C" void switch_display_shutdown_snapshot(const char *stage, char *summary, size_t size) __attribute__((weak));
+#endif
+
 bool runShutdownDevices(bool restart)
 {
     (void)restart;
     switch_idle_set_c7_paused(true);
+    switch_shutdown_enter("paging_off", 0);
     switch_shutdown_paging_off();
+    switch_shutdown_enter("backlight", SWITCH_MARK_HALT_DEV_DISPLAY);
     const bool alreadyDark = switch_backlight_shutdown();
+    switch_shutdown_enter("als", 0);
     switch_als_suspend();
+    switch_shutdown_enter("display_audio", 0);
     switch_display_audio_shutdown();
+    switch_shutdown_enter("displayport", 0);
     switch_displayport_shutdown();
+#if DEVELOPMENT || DEBUG
+    if (switch_display_shutdown_snapshot != nullptr)
+        switch_display_shutdown_snapshot("pre_panel_off", nullptr, 0);
+#endif
     bool dark = alreadyDark;
-    if (!alreadyDark)
+    if (!alreadyDark) {
+        switch_shutdown_enter("panel_off", SWITCH_MARK_HALT_DEV_PANEL);
         dark = tegra_panel_shutdown_off() == 0;
+    }
+    switch_shutdown_enter("display_shutdown", SWITCH_MARK_HALT_DEV_DISP_HALT);
     tegra_display_shutdown();
     __atomic_store_n(&gShutdownPanelDark, dark, __ATOMIC_RELEASE);
+    switch_shutdown_enter("media_suspend", SWITCH_MARK_HALT_DEV_GPU);
     tegra_media_suspend();
+    switch_shutdown_enter("gm20b_shutdown", 0);
     tegra_gm20b_shutdown();
+    switch_shutdown_enter("host1x_suspend", 0);
     tegra_host1x_suspend();
+    switch_shutdown_enter("touch_suspend", SWITCH_MARK_HALT_DEV_HID);
     switch_touch_suspend();
+    switch_shutdown_enter("motion_suspend", 0);
     switch_motion_suspend();
+    switch_shutdown_enter("joycon_shutdown", 0);
     switch_joycon_shutdown();
+    switch_shutdown_enter("wlan_shutdown", SWITCH_MARK_HALT_DEV_WLAN);
     switch_wlan_shutdown();
+    switch_shutdown_enter("bluetooth_shutdown", SWITCH_MARK_HALT_DEV_BT);
     switch_bluetooth_shutdown();
+    switch_shutdown_enter("usb_shutdown", SWITCH_MARK_HALT_DEV_USB);
     switch_usb_shutdown();
+    switch_shutdown_enter("audio_shutdown", SWITCH_MARK_HALT_DEV_AUDIO);
     switch_audio_shutdown();
+    switch_shutdown_enter("sensors_suspend", SWITCH_MARK_HALT_DEV_MISC);
     switch_sensors_suspend();
+    switch_shutdown_enter("se_suspend", 0);
     tegra_se_suspend();
+    switch_shutdown_enter("buttons_suspend", 0);
     switch_buttons_suspend();
+    switch_shutdown_enter("battery_shutdown", SWITCH_MARK_HALT_DEV_POWER);
     switch_battery_shutdown();
+    switch_shutdown_enter("thermal_shutdown", 0);
     switch_thermal_shutdown();
+    switch_shutdown_enter("block_shutdown", SWITCH_MARK_HALT_DEV_BLOCK);
     switch_block_shutdown();
+    switch_shutdown_enter("apbdma_suspend", SWITCH_MARK_HALT_DEV_DMA);
     tegra_apbdma_suspend();
+    switch_shutdown_enter("devices_done", SWITCH_MARK_HALT_DEV_DONE);
     return dark;
 }
 }  // namespace

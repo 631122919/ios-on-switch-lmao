@@ -3809,6 +3809,7 @@ public:
         resumeLit = false;
         setScanout(false);
         idleFlipDeadline();
+        cancelGpuDeadline();
         return dc && vblankSource && !beginWaitScanoutHalted(asked, deadline);
     }
 
@@ -3828,6 +3829,9 @@ public:
 
     friend void tegra_display_suspend(void);
     friend void tegra_display_shutdown(void);
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+    friend struct SwitchShutdownDisplayDiag;
+#endif
 
     // SC7, step 2b (under the gate, after off-gate waitScanoutHaltedOffGate): save DC A state and mark DC A unclocked
     // under intMaskLock BEFORE disabling vblankSource and gating clocks.
@@ -6902,6 +6906,10 @@ extern "C" void tegra_display_shutdown(void)
         return true;
     });
 }
+
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+#include "SwitchShutdownDisplayDiag.h"
+#endif
 
 IOService *native_legacy_display_allocate(void)
 {

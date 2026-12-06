@@ -31,7 +31,10 @@ kernel_headers()
 # wake guarantee's stackshot) and the power journal (SwitchWake.cpp).
 kernel_driver(
     name = "SwitchSuspend",
-    hdrs = ["//kernel/switch:include/switch/idle.h"],
+    hdrs = [
+        "//kernel/switch:include/switch/idle.h",
+        "//kernel/switch:include/switch/shutdown.h",
+    ],
     hdr_deps = [
         "diagnostics/switch",
         "drivers/NativeMobileDisplay",

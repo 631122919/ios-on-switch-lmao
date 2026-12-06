@@ -80,6 +80,7 @@ host_test(
     name = "switch_shutdown_source_test",
     srcs = ["switch_shutdown_source_test.cpp"],
     data = [
+        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
         "//drivers/SwitchBrightness:TegraPanel.cpp",
         "//drivers/SwitchNVRAM:SwitchNVRAM.cpp",
         "//drivers/SwitchPower:SwitchPMIC.cpp",

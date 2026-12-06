@@ -175,6 +175,8 @@ TEST(TegraI2CSource, Sc7SuspendAvoidsHoldingIOLocksAndPreservesI2C5Clock)
 
     const CodeText takeFinal = Block(source, "void takeBusFinal(");
     EXPECT_TRUE(takeFinal.has("cancelThreadCall(b.pumpCall);"));
+    EXPECT_TRUE(takeFinal.before("if (!canSleep) {", "cancelThreadCall(b.pumpCall);"));
+    EXPECT_TRUE(takeFinal.before("waitBusIdle(b);", "thread_call_cancel_wait(b.pumpCall)"));
 }
 
 TEST(TegraI2CSource, WaitClearUsesMmioHelperOpenDmaSkipsWorkLoopAndInitPublishesAtomically)
