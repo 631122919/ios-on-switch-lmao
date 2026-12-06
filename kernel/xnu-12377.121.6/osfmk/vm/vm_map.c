@@ -5843,7 +5843,7 @@ a64x_vm_map_alloc_jit_slab(vm_map_t map, vm_map_offset_t pc, vm_map_size_t size,
 	vm_object_reference(obj);
 
 	vm_map_offset_t kva = 0;
-	vm_map_kernel_flags_t kflags = VM_MAP_KERNEL_FLAGS_ANYWHERE(.vm_tag = VM_KERN_MEMORY_OSFMK);
+	vm_map_kernel_flags_t kflags = VM_MAP_KERNEL_FLAGS_DATA_SHARED_ANYWHERE(.vm_tag = VM_KERN_MEMORY_OSFMK);
 	kern_return_t kr = vm_map_enter(kernel_map, &kva, size, 0, kflags, obj, 0, FALSE,
 	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
 	if (kr != KERN_SUCCESS) {

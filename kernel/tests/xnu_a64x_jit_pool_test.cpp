@@ -122,6 +122,8 @@ TEST(XnuA64xJitPoolSource, KernelInvariantsHold)
     // vm_map maps user slabs strictly R-X with CS bypass set before unlocking, and tears down on map destroy.
     const std::string alloc_fn = switch_ios::test::Body(vm_map, "a64x_vm_map_alloc_jit_slab(");
     ASSERT_FALSE(alloc_fn.empty());
+    EXPECT_THAT(alloc_fn, HasSubstr("VM_MAP_KERNEL_FLAGS_DATA_SHARED_ANYWHERE("));
+    EXPECT_EQ(alloc_fn.find("VM_MAP_KERNEL_FLAGS_ANYWHERE("), std::string::npos);
     EXPECT_THAT(alloc_fn, HasSubstr("VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE"));
     EXPECT_THAT(alloc_fn, HasSubstr("vmkf_keep_map_ilocked = true"));
     EXPECT_THAT(alloc_fn, HasSubstr("entry->vme_resilient_codesign = TRUE"));
