@@ -1,0 +1,69 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load("//kernel/rules:package.bzl", "ios_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files([
+    "com.brunostjohn.switch.aotd.plist",
+])
+
+ios_binary(
+    name = "switch-aotd",
+    srcs = [
+        "aot_index.c",
+        "aotd.c",
+        "//translate/arm64e:a64x_c_srcs",
+        "//translate/arm64e:macho_aot_c_srcs",
+    ],
+    out = "switch-aotd",
+    hdrs = [
+        "aot_index.h",
+        "//kernel/switch:include/switch/a64x_aot.h",
+        "//translate/arm64e:a64x_hdrs",
+        "//translate/arm64e:macho_hdrs",
+    ],
+    copts = [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Ikernel/switch/include",
+        "-Itranslate/arm64e/a64x",
+        "-Itranslate/arm64e/macho",
+    ],
+    pagesize = "4096",
+    sign_identifier = "com.brunostjohn.switch.aotd",
+)
+
+filegroup(
+    name = "overlay_files",
+    srcs = [
+        "com.brunostjohn.switch.aotd.plist",
+    ],
+)
+
+host_library(
+    name = "aot_index",
+    srcs = ["aot_index.c"],
+    hdrs = ["aot_index.h"],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    includes = ["."],
+)
+
+host_test(
+    name = "aot_index_test",
+    srcs = ["aot_index_test.cpp"],
+    deps = [
+        ":aot_index",
+        "//translate/arm64e:macho",
+    ],
+)

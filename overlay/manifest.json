@@ -224,6 +224,12 @@
       "trust": true
     },
     {
+      "path": "/usr/libexec/switch-aotd",
+      "source": "build/switch-aot/switch-aotd",
+      "trust": true,
+      "kind": "24B119"
+    },
+    {
       "path": "/usr/libexec/switch-sdwake",
       "source": "build/switch-block/switch-sdwake",
       "trust": true
@@ -253,6 +259,12 @@
     {
       "path": "/private/preboot/Cryptexes/Supplemental/System/Library/LaunchDaemons/com.brunostjohn.switch.bootstrap-apps.plist",
       "source": "drivers/SwitchAppRegistration/com.brunostjohn.switch.bootstrap-apps.plist",
+      "union": "/private/preboot/Cryptexes/Supplemental",
+      "kind": "24B119"
+    },
+    {
+      "path": "/private/preboot/Cryptexes/Supplemental/System/Library/LaunchDaemons/com.brunostjohn.switch.aotd.plist",
+      "source": "drivers/SwitchAOT/com.brunostjohn.switch.aotd.plist",
       "union": "/private/preboot/Cryptexes/Supplemental",
       "kind": "24B119"
     },

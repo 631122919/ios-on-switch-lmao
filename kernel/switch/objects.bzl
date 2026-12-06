@@ -65,6 +65,8 @@ SWITCH_OBJECTS = {
         ("bsd/vm/vm_unix.c", "vm/shared_cache.c", []),
         # The translator's core is //translate/arm64e's (its host tools and tests build the same files).
         ("bsd/kern/mach_loader.c", "translate/a64x_xnu.c", _A64X_COPTS, ["12377.121.6"]),
+        ("bsd/kern/mach_loader.c", "translate/a64x_jit.c", _A64X_COPTS, ["12377.121.6"]),
+        ("bsd/kern/mach_loader.c", "translate/a64x_aot.c", _A64X_COPTS, ["12377.121.6"]),
         ("bsd/kern/mach_loader.c", "translate/a64x_traps.c", [], ["12377.121.6"]),
         ("bsd/kern/mach_loader.c", "//translate/arm64e/a64x/a64x_classify.c", _A64X_COPTS, ["12377.121.6"]),
         ("bsd/kern/mach_loader.c", "//translate/arm64e/a64x/a64x_rewrite.c", _A64X_COPTS, ["12377.121.6"]),
@@ -268,6 +270,7 @@ _STATS_IO_OBJECTS = {
         "bsd/vfs/vfs_cluster.c",
         "bsd/vm/vnode_pager.c",
         "switch:translate/a64x_xnu.c",
+        "switch:translate/a64x_jit.c",
         "switch:translate/a64x_traps.c",
         "switch:vm/prefetch.c",
     ],

@@ -51,6 +51,25 @@ filegroup(
     ],
 )
 
+filegroup(
+    name = "a64x_c_srcs",
+    srcs = [
+        "a64x/a64x_classify.c",
+        "a64x/a64x_image.c",
+        "a64x/a64x_refs.c",
+        "a64x/a64x_rewrite.c",
+    ],
+)
+
+filegroup(
+    name = "a64x_hdrs",
+    srcs = [
+        "a64x/a64x.h",
+        "a64x/a64x_fp16.h",
+        "a64x/a64x_vlive.h",
+    ],
+)
+
 MACHO_SRCS = [
     "macho/codesign.c",
     "macho/dsc.c",
@@ -81,6 +100,26 @@ MACHO_HDRS = [
 filegroup(
     name = "macho_srcs",
     srcs = MACHO_SRCS + MACHO_HDRS,
+)
+
+filegroup(
+    name = "macho_aot_c_srcs",
+    srcs = [
+        "macho/codesign.c",
+        "macho/fips.c",
+        "macho/macho.c",
+        "macho/pretranslate.c",
+        "macho/pt_edits.c",
+        "macho/pt_entries.c",
+        "macho/pt_verify.c",
+        "macho/sha256.c",
+        "macho/stub_split.c",
+    ],
+)
+
+filegroup(
+    name = "macho_hdrs",
+    srcs = MACHO_HDRS,
 )
 
 cc_library(
@@ -114,7 +153,10 @@ cc_binary(
         "tools/*.h",
     ]),
     copts = COPTS,
-    deps = [":macho"],
+    deps = [
+        ":macho",
+        "//translate/arm64e/opt:a64opt",
+    ],
 )
 
 # The classifier and translated words against LLVM's disassembler (needs llvm-mc: LLVM_MC=...).

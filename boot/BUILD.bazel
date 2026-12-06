@@ -216,6 +216,11 @@ boot_package(
     }) | {
         "//drivers/SwitchInstallPolicy:installd": "build/switch-apps/installd",
     } | select({
+        "//ipsw:24B119": {
+            "//drivers/SwitchAOT:switch-aotd": "build/switch-aot/switch-aotd",
+        },
+        "//conditions:default": {},
+    }) | select({
         ":local_debug": {
             "//drivers/TegraGM20BMetal:fetchform": "build/switch-gpu/fetchform",
         },

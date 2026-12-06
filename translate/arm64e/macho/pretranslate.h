@@ -45,6 +45,7 @@ struct a64x_pt_edit {
 
 /* out: m->size bytes, the slice translated (or copied unchanged). 0, or -1 with a message (unreadable slice). */
 int a64x_pretranslate(const struct a64x_macho *m, uint8_t *out, struct a64x_pt_result *r, char *err, size_t errlen);
+int a64x_pretranslate_aot(const struct a64x_macho *m, uint8_t *out, struct a64x_pt_result *r, char *err, size_t errlen);
 int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits, size_t nedits,
                             struct a64x_pt_result *r, char *err, size_t errlen);
 
@@ -62,6 +63,8 @@ struct a64x_pt_check {
 };
 
 long a64x_pt_verify(const struct a64x_macho *m, const uint8_t *out, struct a64x_pt_check *v, char *err, size_t errlen);
+long a64x_pt_verify_aot(const struct a64x_macho *m, const uint8_t *out, struct a64x_pt_check *v, char *err,
+                        size_t errlen);
 long a64x_pt_verify_edits(const struct a64x_macho *m, const uint8_t *out, const struct a64x_pt_edit *edits,
                           size_t nedits, struct a64x_pt_check *v, char *err, size_t errlen);
 

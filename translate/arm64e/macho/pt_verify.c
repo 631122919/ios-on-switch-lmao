@@ -437,12 +437,12 @@ static int check_words(struct vctx *c, bool no_pac, struct a64x_pt_check *v, cha
     return 0;
 }
 
-long a64x_pt_verify_edits(const struct a64x_macho *m, const uint8_t *out, const struct a64x_pt_edit *edits,
-                          size_t nedits, struct a64x_pt_check *v, char *err, size_t errlen)
+static long verify_impl(const struct a64x_macho *m, const uint8_t *out, const struct a64x_pt_edit *edits, size_t nedits,
+                        bool check_cs, struct a64x_pt_check *v, char *err, size_t errlen)
 {
     memset(v, 0, sizeof(*v));
-    uint64_t sig_off, sig_size, tlo, thi;
-    if (a64x_cs_find(out, m->size, &sig_off, &sig_size))
+    uint64_t sig_off = 0, sig_size = 0, tlo, thi;
+    if (check_cs && a64x_cs_find(out, m->size, &sig_off, &sig_size))
         return fail(err, errlen, "no code signature");
     if (rd32(out + 28) != A64X_PRETRANSLATED)
         return fail(err, errlen, "not marked");
@@ -457,8 +457,8 @@ long a64x_pt_verify_edits(const struct a64x_macho *m, const uint8_t *out, const 
     }
     for (uint64_t at = 0; at < m->size; at++) {
         bool exec = at >= m->exec_fileoff && at < m->exec_fileoff + m->exec_filesize;
-        if (exec || (at >= 28 && at < 32) || (at >= sig_off && at < sig_off + sig_size) ||
-            (at >= mac_lo && at < mac_hi))
+        bool in_sig = check_cs && at >= sig_off && at < sig_off + sig_size;
+        if (exec || (at >= 28 && at < 32) || in_sig || (at >= mac_lo && at < mac_hi))
             continue;
         if (out[at] != m->base[at])
             return fail(err, errlen, "byte 0x%llx outside the code changed", (unsigned long long)at);
@@ -530,7 +530,7 @@ long a64x_pt_verify_edits(const struct a64x_macho *m, const uint8_t *out, const 
         rc = fail(err, errlen, "%llu stub words where something branches", (unsigned long long)v->entered_stub_words);
     if (!rc && v->left_baseline)
         rc = fail(err, errlen, "%llu A12-baseline words left", (unsigned long long)v->left_baseline);
-    if (!rc)
+    if (!rc && check_cs)
         rc = a64x_cs_check(out, m->size, sig_off, sig_size, v->cdhash, err, errlen);
     free(c.freed);
     free(c.dead_head);
@@ -541,7 +541,19 @@ long a64x_pt_verify_edits(const struct a64x_macho *m, const uint8_t *out, const 
     return rc ? -1 : (long)v->sites;
 }
 
+long a64x_pt_verify_edits(const struct a64x_macho *m, const uint8_t *out, const struct a64x_pt_edit *edits,
+                          size_t nedits, struct a64x_pt_check *v, char *err, size_t errlen)
+{
+    return verify_impl(m, out, edits, nedits, true, v, err, errlen);
+}
+
 long a64x_pt_verify(const struct a64x_macho *m, const uint8_t *out, struct a64x_pt_check *v, char *err, size_t errlen)
 {
-    return a64x_pt_verify_edits(m, out, NULL, 0, v, err, errlen);
+    return verify_impl(m, out, NULL, 0, true, v, err, errlen);
+}
+
+long a64x_pt_verify_aot(const struct a64x_macho *m, const uint8_t *out, struct a64x_pt_check *v, char *err,
+                        size_t errlen)
+{
+    return verify_impl(m, out, NULL, 0, false, v, err, errlen);
 }

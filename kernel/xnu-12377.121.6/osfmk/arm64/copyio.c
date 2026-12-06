@@ -495,7 +495,8 @@ a64x_pc_is_jit(user_addr_t pc)
 	vm_map_ilk_lock_shared(map);
 	vm_map_entry_t entry = vm_map_store_lookup_entry(map, pc, false);
 	bool jit = entry != VM_MAP_ENTRY_NULL && entry != vm_map_to_entry(map) &&
-	    entry->vme_start <= pc && pc < entry->vme_end && entry->used_for_jit;
+	    entry->vme_start <= pc && pc < entry->vme_end && entry->used_for_jit &&
+	    (entry->max_protection & VM_PROT_WRITE);
 	vm_map_ilk_unlock_shared(map);
 	return jit;
 }

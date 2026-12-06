@@ -11,6 +11,7 @@ exports_files([
     "supplemental/com.brunostjohn.switch.shadercompiler.jetsam.plist",
     "supplemental/com.brunostjohn.switch.bootstrap.jetsam.plist",
     "supplemental/com.brunostjohn.switch.appregd.jetsam.plist",
+    "supplemental/com.brunostjohn.switch.aotd.jetsam.plist",
 ])
 
 selects.config_setting_group(
@@ -32,6 +33,7 @@ genrule(
         "supplemental/com.brunostjohn.switch.shadercompiler.jetsam.plist",
         "supplemental/com.brunostjohn.switch.bootstrap.jetsam.plist",
         "supplemental/com.brunostjohn.switch.appregd.jetsam.plist",
+        "supplemental/com.brunostjohn.switch.aotd.jetsam.plist",
     ] + select({
         ":with_hwtest": ["//apps/hwtest:peer/com.brunostjohn.switch.texpeer.jetsam.plist"],
         "//conditions:default": [],
@@ -49,6 +51,7 @@ filegroup(
         ":jetsam_properties",
         "//drivers/NativeMobileDisplay:overlay_files",
         "//drivers/NativeSwitchBlock:overlay_files",
+        "//drivers/SwitchAOT:overlay_files",
         "//drivers/SwitchAppRegistration:overlay_files",
         "//drivers/SwitchBootstrap:overlay_files",
         "//drivers/SwitchAudio:overlay_files",

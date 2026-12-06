@@ -2954,3 +2954,42 @@ host_test(
     ],
     includes = ["."],
 )
+
+copy_file(
+    name = "switch_a64x_jit_pool",
+    src = "//kernel/switch:include/switch/a64x_jit_pool.h",
+    out = "switch/a64x_jit_pool.h",
+)
+
+host_test(
+    name = "xnu_a64x_jit_pool_test",
+    srcs = [
+        "switch/a64x_jit_pool.h",
+        "xnu_a64x_jit_pool_test.cpp",
+    ],
+    data = [
+        "//kernel/switch:translate/a64x_jit.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm64/copyio.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_map.c",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_a64x_aot",
+    src = "//kernel/switch:include/switch/a64x_aot.h",
+    out = "switch/a64x_aot.h",
+)
+
+host_test(
+    name = "xnu_a64x_aot_test",
+    srcs = [
+        "switch/a64x_aot.h",
+        "xnu_a64x_aot_test.cpp",
+    ],
+    data = [
+        "//kernel/switch:translate/a64x_aot.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_map.c",
+    ],
+    includes = ["."],
+)

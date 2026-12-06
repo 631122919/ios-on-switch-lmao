@@ -1085,12 +1085,12 @@ static int fallback(struct a64x_pt_result *r, const char *fmt, ...)
     return 0;
 }
 
-int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits, size_t nedits,
-                            struct a64x_pt_result *r, char *err, size_t errlen)
+static int pretranslate_impl(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits, size_t nedits,
+                             bool require_adhoc_cs, struct a64x_pt_result *r, char *err, size_t errlen)
 {
     memset(r, 0, sizeof(*r));
     memcpy(out, m->base, m->size);
-    uint64_t sig_off, sig_size;
+    uint64_t sig_off = 0, sig_size = 0;
     bool signed_ok = !a64x_cs_find(m->base, m->size, &sig_off, &sig_size) &&
                      !a64x_cs_check(m->base, m->size, sig_off, sig_size, r->cdhash_in, NULL, 0);
     enum a64x_kind kind = a64x_kind_of(m->cputype, m->cpusubtype, m->marked);
@@ -1100,7 +1100,7 @@ int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const stru
         r->status = A64X_PT_UNCHANGED;
         return 0;
     }
-    if (!signed_ok) {
+    if (require_adhoc_cs && !signed_ok) {
         if (nedits)
             return fail(err, errlen, "no valid ad hoc SHA-256 signature");
         return fallback(r, "no valid ad hoc SHA-256 signature");
@@ -1174,7 +1174,7 @@ int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const stru
         r->fips_mac = a64x_fips_rewrite(m->base + fips.text_fileoff, out + fips.text_fileoff, fips.text_size,
                                         out + fips.mac_fileoff);
     wr32(out + 28, A64X_PRETRANSLATED);
-    if (a64x_cs_rehash(out, m->size, sig_off, sig_size, r->cdhash_out, r->why, sizeof(r->why))) {
+    if (require_adhoc_cs && a64x_cs_rehash(out, m->size, sig_off, sig_size, r->cdhash_out, r->why, sizeof(r->why))) {
         memcpy(out, m->base, m->size);
         if (nedits)
             return fail(err, errlen, "%s", r->why);
@@ -1186,7 +1186,18 @@ int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const stru
     return 0;
 }
 
+int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits, size_t nedits,
+                            struct a64x_pt_result *r, char *err, size_t errlen)
+{
+    return pretranslate_impl(m, out, edits, nedits, true, r, err, errlen);
+}
+
 int a64x_pretranslate(const struct a64x_macho *m, uint8_t *out, struct a64x_pt_result *r, char *err, size_t errlen)
 {
-    return a64x_pretranslate_edits(m, out, NULL, 0, r, err, errlen);
+    return pretranslate_impl(m, out, NULL, 0, true, r, err, errlen);
+}
+
+int a64x_pretranslate_aot(const struct a64x_macho *m, uint8_t *out, struct a64x_pt_result *r, char *err, size_t errlen)
+{
+    return pretranslate_impl(m, out, NULL, 0, false, r, err, errlen);
 }

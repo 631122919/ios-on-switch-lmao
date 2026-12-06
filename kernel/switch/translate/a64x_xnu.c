@@ -1138,27 +1138,45 @@ static int a64x_map_translation(vm_map_t map, struct vnode *vp, off_t slice_off,
     if (!lay->cs_size) {
         return ENOENT;
     }
-    struct vnode *copy = switch_pretranslated_translation(vp, slice_off, slice_off + lay->cs_off, lay->cs_size);
-    if (copy == NULLVP) {
-        return ENOENT;
-    }
     const uint64_t exec_bytes = MIN(lay->exec_filesize, lay->exec_vmsize);
     const vm_map_size_t map_size = MIN(vm_map_round_page(exec_bytes, vm_map_page_mask(map)),
                                        vm_map_round_page(lay->exec_vmsize, vm_map_page_mask(map)));
-    if (map_size == 0) {
+    struct vnode *copy = switch_pretranslated_translation(vp, slice_off, slice_off + lay->cs_off, lay->cs_size);
+    if (copy != NULLVP) {
+        if (map_size == 0) {
+            vnode_put(copy);
+            return 0;
+        }
+        vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
+        vmk_flags.vmkf_no_copy_on_read = 1;
+        vm_map_offset_t va = exec_va;
+        kern_return_t kr = vm_map_enter_mem_object_control(
+            map, &va, map_size, 0, vmk_flags, ubc_getobject(copy, UBC_FLAGS_NONE), lay->exec_fileoff, TRUE,
+            VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_DEFAULT);
         vnode_put(copy);
+        if (kr != KERN_SUCCESS) {
+            printf("a64x: %s: the translation's text not mapped (kr %d)\n", vp->v_name ? vp->v_name : "?", kr);
+            return EIO;
+        }
+        A64X_INC(a64x_images_installed);
         return 0;
     }
-    vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
-    vmk_flags.vmkf_no_copy_on_read = 1;
-    vm_map_offset_t va = exec_va;
-    kern_return_t kr = vm_map_enter_mem_object_control(
-        map, &va, map_size, 0, vmk_flags, ubc_getobject(copy, UBC_FLAGS_NONE), lay->exec_fileoff, TRUE,
-        VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_DEFAULT);
-    vnode_put(copy);
+    const struct cs_blob *blob = ubc_cs_blob_get(vp, CPU_TYPE_ANY, CPU_SUBTYPE_ANY, slice_off);
+    if (blob == NULL || lay->exec_filesize == 0) {
+        return ENOENT;
+    }
+    struct vnode *aot_vp = a64x_aot_lookup_vnode(blob->csb_cdhash, lay->exec_filesize);
+    if (aot_vp == NULLVP) {
+        return ENOENT;
+    }
+    if (map_size == 0) {
+        vnode_put(aot_vp);
+        return 0;
+    }
+    kern_return_t kr = a64x_vm_map_enter_aot_text(map, exec_va, map_size, ubc_getobject(aot_vp, UBC_FLAGS_NONE));
+    vnode_put(aot_vp);
     if (kr != KERN_SUCCESS) {
-        printf("a64x: %s: the translation's text not mapped (kr %d)\n", vp->v_name ? vp->v_name : "?", kr);
-        return EIO;
+        return ENOENT;
     }
     A64X_INC(a64x_images_installed);
     return 0;
@@ -1296,6 +1314,9 @@ static int a64x_map_image(vm_map_t map, struct vnode *vp, off_t slice_off, const
         a64x_image_release(im);
         A64X_INC(a64x_images_native);
         return 0;
+    }
+    if (lay->cs_size && lay->exec_filesize > 0) {
+        a64x_aot_note_miss(vp, slice_off);
     }
 
     int error = 0;
@@ -1888,6 +1909,13 @@ int a64x_emulate_user(arm_saved_state_t *state, uint32_t w)
                 }
             }
         }
+    } else if (!(pc & 3) && a64x_xnu_is_stub_class(c, w)) {
+        is_jit = a64x_pc_is_jit(pc);
+        if (is_jit && a64x_jit_patch_stub(pc, w)) {
+            A64X_INC(a64x_jit_patches);
+            switch_a64x_trap_noted(c, true);
+            return 1;
+        }
     }
 
     uint32_t rs = (w >> 16) & 31, rn = (w >> 5) & 31, rt = w & 31, size = w >> 30;
@@ -2099,8 +2127,8 @@ int a64x_emulate_user(arm_saved_state_t *state, uint32_t w)
     return 1;
 }
 
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 SYSCTL_NODE(_kern, OID_AUTO, a64x, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, 0, "arm64e translation");
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 SYSCTL_QUAD(_kern_a64x, OID_AUTO, images, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &a64x_images, "");
 SYSCTL_QUAD(_kern_a64x, OID_AUTO, text_pages, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &a64x_pages, "");
 SYSCTL_QUAD(_kern_a64x, OID_AUTO, cache_pages, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &a64x_cache_pages, "");
