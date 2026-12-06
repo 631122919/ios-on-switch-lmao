@@ -70,6 +70,11 @@ class SwitchSuspend : public IOService {
     int32_t lastAvgMa = 0;
     bool lastGaugeOk = false;
     uint64_t lastPmcArmed = 0;
+    uint32_t sc7Aborts = 0;
+    int32_t lastSmmuLost = 0;
+    uint32_t lastSleepMs = 0;
+    uint32_t lastWakeMs = 0;
+    uint64_t lastSteps = 0;
 #endif
     IONotifier *powerNotifier = nullptr;
     static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);

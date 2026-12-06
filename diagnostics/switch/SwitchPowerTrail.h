@@ -15,6 +15,7 @@
 // `idevicesyslog archive` gets them over USB. Each line also goes to os_log as it is written, when interrupts are on.
 #ifndef SWITCH_POWER_TRAIL_H
 #define SWITCH_POWER_TRAIL_H
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -93,6 +94,7 @@ void switch_power_trail_flag_now(unsigned flag);
 void switch_power_trail_init(volatile uint8_t *slice, uint32_t bytes);
 void switch_power_trail_report(void);
 void switch_power_trail_durable(int code, unsigned count, unsigned flags);
+bool switch_power_trail_last_durable(int *code, unsigned *count, unsigned *flags, const char **name);
 // The RTC's writer behind the marks (SwitchPowerMark.cpp), as the calls above describe.
 void switch_pmic_mark(uint8_t code);
 void switch_pmic_mark_flush(void);
@@ -100,18 +102,19 @@ void switch_pmic_mark_now(uint8_t code);
 void switch_pmic_flag_now(uint8_t flag);
 #else
 int switch_power_trail_unused(const char *format, ...) __attribute__((format(printf, 1, 2)));
-#define switch_power_trail(...)                        ((void)sizeof(switch_power_trail_unused(__VA_ARGS__)))
-#define switch_power_trail_watch(seconds, why)         ((void)sizeof((seconds) + sizeof(why)))
-#define switch_power_trail_beat(uptime_ns)             ((void)sizeof(uptime_ns))
-#define switch_power_trail_beat_interrupt(uptime_ns)   ((void)sizeof(uptime_ns))
-#define switch_power_trail_last_beat(interrupt_ns)     ((void)sizeof(interrupt_ns), (uint64_t)0)
-#define switch_power_trail_mark(code)                  ((void)sizeof(code))
-#define switch_power_trail_mark_flush()                ((void)0)
-#define switch_power_trail_mark_now(code)              ((void)sizeof(code))
-#define switch_power_trail_flag_now(flag)              ((void)sizeof(flag))
-#define switch_power_trail_init(slice, bytes)          ((void)0)
-#define switch_power_trail_report()                    ((void)0)
-#define switch_power_trail_durable(code, count, flags) ((void)0)
+#define switch_power_trail(...)                                   ((void)sizeof(switch_power_trail_unused(__VA_ARGS__)))
+#define switch_power_trail_watch(seconds, why)                    ((void)sizeof((seconds) + sizeof(why)))
+#define switch_power_trail_beat(uptime_ns)                        ((void)sizeof(uptime_ns))
+#define switch_power_trail_beat_interrupt(uptime_ns)              ((void)sizeof(uptime_ns))
+#define switch_power_trail_last_beat(interrupt_ns)                ((void)sizeof(interrupt_ns), (uint64_t)0)
+#define switch_power_trail_mark(code)                             ((void)sizeof(code))
+#define switch_power_trail_mark_flush()                           ((void)0)
+#define switch_power_trail_mark_now(code)                         ((void)sizeof(code))
+#define switch_power_trail_flag_now(flag)                         ((void)sizeof(flag))
+#define switch_power_trail_init(slice, bytes)                     ((void)0)
+#define switch_power_trail_report()                               ((void)0)
+#define switch_power_trail_durable(code, count, flags)            ((void)0)
+#define switch_power_trail_last_durable(code, count, flags, name) (false)
 #endif
 
 #ifdef __cplusplus

@@ -316,6 +316,22 @@ void switch_power_trail_durable(int code, unsigned count, unsigned flags)
     log_durable("");
 }
 
+bool switch_power_trail_last_durable(int *code, unsigned *count, unsigned *flags, const char **name)
+{
+    const int code_val = __atomic_load_n(&durable_code, __ATOMIC_ACQUIRE);
+    if (code_val < 0)
+        return false;
+    if (code)
+        *code = code_val;
+    if (count)
+        *count = __atomic_load_n(&durable_count, __ATOMIC_RELAXED);
+    if (flags)
+        *flags = __atomic_load_n(&durable_flags, __ATOMIC_RELAXED);
+    if (name)
+        *name = mark_name((unsigned)code_val);
+    return true;
+}
+
 void switch_power_trail_report(void)
 {
     static uint32_t reported;

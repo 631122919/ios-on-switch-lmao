@@ -374,8 +374,12 @@ void SwitchSuspend::sleepDevices()
         if (pasrErr && pasrErr != -TEGRA_BPMP_ENOSYS && pasrErr != -TEGRA_BPMP_ENODEV)
             switch_power_journal("SwitchSuspend: sleep bpmp pasr full-retain skipped (%d)", pasrErr);
         const int err = tegra_bpmp_sc7_suspend(line, sizeof(line));
-        if (err)
+        if (err) {
             __atomic_store_n(&sc7Aborted, true, __ATOMIC_RELEASE);
+#if DEVELOPMENT || DEBUG
+            __atomic_fetch_add(&sc7Aborts, 1u, __ATOMIC_RELAXED);
+#endif
+        }
         switch_power_journal("SwitchSuspend: sleep bpmp: %llu us: %s%s", switch_ns_since(at) / 1000, line,
                              err ? " (aborting SC7 entry)" : "");
 #if !(DEVELOPMENT || DEBUG)
@@ -388,6 +392,9 @@ void SwitchSuspend::sleepDevices()
     switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);
     switch_pmic_suspend();
     const uint64_t us = switch_ns_since(start) / 1000;
+#if DEVELOPMENT || DEBUG
+    __atomic_store_n(&lastSleepMs, static_cast<uint32_t>(us / 1000), __ATOMIC_RELEASE);
+#endif
     switch_power_journal("SwitchSuspend: sleep i2c (last; devices took %llu.%03llu ms)", us / 1000, us % 1000);
     tegra_i2c_suspend();
     tegra_apbdma_suspend();
@@ -534,12 +541,13 @@ void SwitchSuspend::wakeDevices()
         switch_power_journal("SwitchSuspend: wake rtc: %llu us%s", switch_ns_since(at) / 1000,
                              rtcWake != SWITCH_RTC_WAKE_NONE ? " (alarm)" : "");
     }
+    int smmuLost = 0;
     {
         switch_sleep_mark(SWITCH_STEP_WAKE_SMMU);
         const uint64_t at = mach_absolute_time();
-        const int lost = tegra_smmu_resume();  // before any translated client (host1x engines, display) runs
+        smmuLost = tegra_smmu_resume();  // before any translated client (host1x engines, display) runs
         switch_power_journal("SwitchSuspend: wake smmu: %llu us%s", switch_ns_since(at) / 1000,
-                             lost ? " (a swgroup was not restored)" : "");
+                             smmuLost ? " (a swgroup was not restored)" : "");
     }
     const uint32_t status[2] = {wakeStatus, wake2Status};
     const char *reason = rtcWake != SWITCH_RTC_WAKE_NONE ? "rtc" : switch_wake_pmc_reason(status, wakeArmed);
@@ -570,6 +578,10 @@ void SwitchSuspend::wakeDevices()
     lastAvgMa = avgMa;
     lastGaugeOk = gaugeOk;
     lastPmcArmed = wakeArmed;
+    lastSmmuLost = smmuLost;
+    lastWakeMs = static_cast<uint32_t>(switch_ns_since(start) / 1000000);
+    lastSteps = switch_sleep_last_steps() |
+                (UINT64_C(1) << (static_cast<unsigned>(SWITCH_STEP_AWAKE) - static_cast<unsigned>(SWITCH_STEP_SLEEP)));
     __atomic_store_n(&statusGen, nextGen + 1u, __ATOMIC_RELEASE);
 #else
     ++sleeps;

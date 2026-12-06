@@ -167,7 +167,7 @@ public enum Registry {
             MediaCompletionFlipGatedTest(), ScanReturnedTest(), BrightnessTest(),
             ColourPipelineTest(), PlanesTest(), SmallDrawableTest(), PresentAtTimeTest(), DisplayRefreshTest(),
             PlaneInUseTest(),
-            ScanoutRoutesTest(), PlainSurfacesTest(), DisplaySnapshotTest(), WakeTest(),
+            ScanoutRoutesTest(), PlainSurfacesTest(), DisplaySnapshotTest(), WakeTest(), DeepSleepTest(),
             PlanesCroppedTest(), PlaneTagsTest(),
         ] + DisplayWindowProbeTest.all + [LandscapeVideoTest(), LandscapeDownscaleTest()]
         // Holds the swaps for a second or two each; the forced producer failure last.
@@ -187,7 +187,8 @@ public enum Registry {
     static let cpuAndSystem: [any HWTest] = [
         CPUSingleTest(), CPUMultiTest(), A64XSelfTest(), CryptoKitTest(), CommonCryptoTest(), KeychainTest(),
         CPUAtomicsTest(),
-        LocalAuthenticationTest(), IdentityTest(), PowerStateTest(), ThermalTest(), SocThermThrottleTest(),
+        LocalAuthenticationTest(), IdentityTest(), PowerStateTest(), PowerSC7ReadyTest(), PowerLastBootCleanTest(),
+        ThermalTest(), SocThermThrottleTest(),
         MemoryTest(), UnionDirectoryTest(), OverlayAppsTest(), OverlayAppRecordsTest(), IconCacheTest(),
         IconCacheResetTest(), IconBurstTest(), CPUClockTest(), CPUDfllLandingTest(), CPUSustainedTest(), CPUSchedTest(),
         CPUIPIPingPongTest(), HogPacingTest(), OSPulseTest(),

@@ -70,6 +70,8 @@
 		<string>kern.switch_audio</string>
 		<string>kern.switch_joycon</string>
 		<string>kern.switch_soctherm</string>
+		<string>kern.switch_suspend_status</string>
+		<string>kern.switch_power_policy</string>
 		<string>kern.switch_sd</string>
 		<string>kern.switch_gpu_paths</string>
 		<string>kern.switch_gpu_promises</string>

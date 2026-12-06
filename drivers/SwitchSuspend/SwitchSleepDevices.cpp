@@ -42,10 +42,24 @@ void switch_buttons_resume(void);
 }
 
 #if DEVELOPMENT || DEBUG
+namespace {
+uint64_t gSleepStepMask;
+}
+
 extern "C" void switch_sleep_mark(unsigned step)
 {
+    if (step == SWITCH_STEP_SLEEP) {
+        __atomic_store_n(&gSleepStepMask, UINT64_C(1), __ATOMIC_RELEASE);
+    } else if (step > SWITCH_STEP_SLEEP && step < SWITCH_STEP_SLEEP + 64u) {
+        __atomic_fetch_or(&gSleepStepMask, UINT64_C(1) << (step - SWITCH_STEP_SLEEP), __ATOMIC_RELEASE);
+    }
     switch_power_trail_mark(step);
     switch_power_trail_mark_flush();
+}
+
+extern "C" uint64_t switch_sleep_last_steps(void)
+{
+    return __atomic_load_n(&gSleepStepMask, __ATOMIC_ACQUIRE);
 }
 #endif
 
