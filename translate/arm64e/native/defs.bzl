@@ -67,18 +67,21 @@ def _a64x_dsc_splice_impl(ctx):
     pack_args.add("--out", out)
     pack_inputs = [spec]
 
-    if ctx.files.srcs:
+    if ctx.files.srcs or ctx.files.extra_objs:
         inc_flags = []
         for d in _include_dirs(ctx):
             inc_flags.extend(["-I", d])
 
-        objs = []
+        objs = list(ctx.files.extra_objs)
         hdr_inputs = ctx.files.hdrs + [ctx.file._xcode_identity]
         for idx, src in enumerate(ctx.files.srcs):
             obj = ctx.actions.declare_file("{}_objs/{}_{}.o".format(ctx.label.name, idx, src.basename))
             is_asm = src.extension in ("s", "S")
+            is_cpp = src.extension == "cpp"
             args = ctx.actions.args()
             args.add_all(_COMMON_FLAGS)
+            if is_cpp:
+                args.add("-fno-rtti")
             if not is_asm:
                 args.add("-O3")
                 if ctx.attr.lto:
@@ -88,7 +91,7 @@ def _a64x_dsc_splice_impl(ctx):
             args.add("-c", src)
             args.add("-o", obj)
             ctx.actions.run(
-                executable = XCODE_TOOLCHAIN + "/clang",
+                executable = XCODE_TOOLCHAIN + ("/clang++" if is_cpp else "/clang"),
                 arguments = [args],
                 inputs = [src] + hdr_inputs,
                 outputs = [obj],
@@ -148,7 +151,8 @@ a64x_dsc_splice = rule(
     implementation = _a64x_dsc_splice_impl,
     doc = "Compile, verify (ARMv8.0-only, 0 writable globals, 0 undeclared imports) and pack one DSC splice unit.",
     attrs = {
-        "srcs": attr.label_list(allow_files = [".c", ".s", ".S"]),
+        "srcs": attr.label_list(allow_files = [".c", ".cpp", ".s", ".S"]),
+        "extra_objs": attr.label_list(allow_files = [".o"]),
         "hdrs": attr.label_list(allow_files = True),
         "includes": attr.string_list(),
         "copts": attr.string_list(),

@@ -2821,10 +2821,12 @@ static void apply_splices(const uint8_t *m, const char *splice_path, const struc
             }
             va = (uint64_t)((int64_t)va + im->addend);
             imp_va[j] = va;
-            if (va < ref_lo)
-                ref_lo = va;
-            if (va > ref_hi)
-                ref_hi = va;
+            if (im->is_call <= A64X_SPLICE_IMP_BL) {
+                if (va < ref_lo)
+                    ref_lo = va;
+                if (va > ref_hi)
+                    ref_hi = va;
+            }
         }
 
         uint64_t align = u->align < 64u ? 64u : u->align;
@@ -2877,9 +2879,17 @@ static void apply_splices(const uint8_t *m, const char *splice_path, const struc
         for (uint32_t j = 0; j < u->nimports; j++) {
             const struct a64x_splice_import *im = &sb.imports[u->first_import + j];
             uint32_t out_w = 0;
-            if (!a64x_splice_patch_branch26(best_va + im->insn_off, imp_va[j], im->is_call != 0, &out_w)) {
-                fprintf(stderr, "a64plan2: splice unit %s import %u out of +-128 MiB range (%llx -> %llx)\n", uname, j,
-                        (unsigned long long)(best_va + im->insn_off), (unsigned long long)imp_va[j]);
+            uint64_t pc = best_va + im->insn_off;
+            bool ok = false;
+            if (im->is_call == A64X_SPLICE_IMP_B || im->is_call == A64X_SPLICE_IMP_BL)
+                ok = a64x_splice_patch_branch26(pc, imp_va[j], im->is_call == A64X_SPLICE_IMP_BL, &out_w);
+            else if (im->is_call == A64X_SPLICE_IMP_PAGE21)
+                ok = a64x_splice_patch_adrp(u32(buf, im->insn_off), pc, imp_va[j], &out_w);
+            else if (im->is_call == A64X_SPLICE_IMP_PAGEOFF12)
+                ok = a64x_splice_patch_pageoff12(u32(buf, im->insn_off), imp_va[j], &out_w);
+            if (!ok) {
+                fprintf(stderr, "a64plan2: splice unit %s import %u (kind %u) failed (%llx -> %llx)\n", uname, j,
+                        im->is_call, (unsigned long long)pc, (unsigned long long)imp_va[j]);
                 exit(1);
             }
             memcpy(buf + im->insn_off, &out_w, 4);

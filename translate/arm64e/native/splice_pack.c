@@ -275,8 +275,42 @@ static int cmd_pack(int argc, char **argv)
                         wr32(code.data + unit_base + insn_off, patched);
                     }
                 } else if (r_type == ARM64_RELOC_PAGE21 || r_type == ARM64_RELOC_PAGEOFF12) {
-                    if (undef || sym->sect == 0 || sym->sect > nsects || sects[sym->sect - 1].kind == 0) {
-                        fprintf(stderr, "splice_pack: PAGE21/PAGEOFF12 to external/ignored symbol '%s'\n", sym->name);
+                    if (undef) {
+                        const struct spec_import *found = NULL;
+                        for (size_t k = 0; k < sp.nimports; k++)
+                            if (!strcmp(sp.imports[k].obj_sym, sym->name)) {
+                                found = &sp.imports[k];
+                                break;
+                            }
+                        if (!found) {
+                            fprintf(stderr, "splice_pack: undeclared external data/symbol '%s' referenced at +%x\n",
+                                    sym->name, insn_off);
+                            return 1;
+                        }
+                        uint32_t canon = 0;
+                        bool ok = r_type == ARM64_RELOC_PAGE21 ? a64x_splice_patch_adrp(insn, 0, 0, &canon)
+                                                               : a64x_splice_patch_pageoff12(insn, 0, &canon);
+                        if (!ok) {
+                            fprintf(stderr, "splice_pack: unexpected instruction %08x for ext reloc %u at +%x\n", insn,
+                                    r_type, insn_off);
+                            return 1;
+                        }
+                        wr32(code.data + unit_base + insn_off, canon);
+                        imports = realloc(imports, (nimports + 1) * sizeof(*imports));
+                        imports[nimports++] = (struct a64x_splice_import){
+                            strbuf_add(&sb, found->dylib),
+                            strbuf_add(&sb, found->dsc_sym),
+                            found->target_va,
+                            found->addend + addend,
+                            found->stock_word,
+                            insn_off,
+                            r_type == ARM64_RELOC_PAGE21 ? A64X_SPLICE_IMP_PAGE21 : A64X_SPLICE_IMP_PAGEOFF12,
+                            0,
+                        };
+                        continue;
+                    }
+                    if (sym->sect == 0 || sym->sect > nsects || sects[sym->sect - 1].kind == 0) {
+                        fprintf(stderr, "splice_pack: PAGE21/PAGEOFF12 to ignored symbol '%s'\n", sym->name);
                         return 1;
                     }
                     const struct obj_sect *ts = &sects[sym->sect - 1];

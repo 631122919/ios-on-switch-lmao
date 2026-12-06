@@ -112,6 +112,8 @@ int a64x_splice_open(const uint8_t *buf, size_t size, struct a64x_splice_bundle 
                 return fail(err, errlen, "splice import %u has invalid string", u->first_import + j);
             if ((imp->insn_off & 3u) || imp->insn_off >= u->text_size)
                 return fail(err, errlen, "splice import %u offset out of bounds", u->first_import + j);
+            if (imp->is_call > A64X_SPLICE_IMP_PAGEOFF12)
+                return fail(err, errlen, "splice import %u has unknown kind %u", u->first_import + j, imp->is_call);
         }
         for (uint32_t j = 0; j < u->nrelocs; j++) {
             const struct a64x_splice_reloc *r = &b->relocs[u->first_reloc + j];

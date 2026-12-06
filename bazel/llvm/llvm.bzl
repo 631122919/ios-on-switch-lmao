@@ -9,8 +9,9 @@ LLVM_RELEASE = {
 }
 
 # ld.lld, the loader's linker (a symlink to lld); llvm-objcopy (late objects, loader.bin); llvm-readelf (a symlink to
-# llvm-readobj) and llvm-objdump (the loader builder's checks); clang-format and clang-tidy (//bazel/lint).
-TOOLS = ["lld", "ld.lld", "llvm-objcopy", "llvm-readobj", "llvm-readelf", "llvm-objdump", "clang-format", "clang-tidy"]
+# llvm-readobj) and llvm-objdump (the loader builder's checks); clang-format and clang-tidy (//bazel/lint);
+# opt, llc, and llvm-as for Bazel-cached Cortex-A57 IR optimization and lifting (//translate/arm64e/lift).
+TOOLS = ["lld", "ld.lld", "llvm-objcopy", "llvm-readobj", "llvm-readelf", "llvm-objdump", "clang-format", "clang-tidy", "opt", "llc", "llvm-as"]
 
 # clang's own headers (stddef.h, stdarg.h, arm_acle.h, ...), which clang-tidy parses every unit with: the resource
 # directory of this release's clang.

@@ -18,6 +18,13 @@ enum a64x_splice_reloc_kind {
     A64X_SPLICE_RELOC_ADR21 = 3,
 };
 
+enum a64x_splice_import_kind {
+    A64X_SPLICE_IMP_B = 0,
+    A64X_SPLICE_IMP_BL = 1,
+    A64X_SPLICE_IMP_PAGE21 = 2,
+    A64X_SPLICE_IMP_PAGEOFF12 = 3,
+};
+
 struct a64x_splice_hdr {
     char magic[8];
     uint32_t version, flags;
