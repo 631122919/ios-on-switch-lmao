@@ -158,6 +158,14 @@ inline size_t jobsOfDrawn(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRen
     return jobCount() - before;
 }
 
+inline size_t warmChannel(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRenderPipelineState> state)
+{
+    const size_t jobs = jobsOfDrawn(queue, t, state, nil);
+    std::lock_guard<std::mutex> l(kernel_model::callLock);
+    kernel_model::model.promiseCalls.clear();
+    return jobs;
+}
+
 // Pauses the first `n` accepted SubmitJob calls after kernel_model::callLock is released so concurrent recording or
 // promise calls cannot deadlock behind a held SubmitJob, and stale-set retries are not double-counted.
 struct SubmitPauseGate {

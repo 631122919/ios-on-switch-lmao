@@ -80,6 +80,22 @@ static void appendSurfaceHandles(void *object, const SwitchMetalResourceFacts *f
             appendImportHandle(plane->import, handles);
 }
 
+static void appendResidencySurfaceHandles(SwitchMetalCommandBuffer *cb, std::vector<uint64_t> &handles)
+{
+    for (const auto &snapshot : cb->_residencySnapshots)
+        for (const SwitchMetalResidencyEntry &entry : snapshot->hostVisible) {
+            if (entry.kind == SwitchMetalResidencyEntry::Kind::Buffer) {
+                SwitchMetalBuffer *buffer = (SwitchMetalBuffer *)entry.allocation;
+                appendImportHandle(buffer->_raw.import, handles);
+            } else if (entry.kind == SwitchMetalResidencyEntry::Kind::Texture && entry.write) {
+                SwitchMetalTexture *texture = (SwitchMetalTexture *)entry.allocation;
+                if (texture->_idNamed.load(std::memory_order_acquire) ||
+                    texture->_viewIdNamed.load(std::memory_order_acquire))
+                    appendSurfaceHandles((__bridge void *)texture, nullptr, handles);
+            }
+        }
+}
+
 // The imports of the IOSurfaces it writes. Only while the submit thread cannot take it: under the schedule lock, or on
 // the submit thread.
 static std::vector<uint64_t> writtenSurfaces(SwitchMetalCommandBuffer *cb)
@@ -93,6 +109,8 @@ static std::vector<uint64_t> writtenSurfaces(SwitchMetalCommandBuffer *cb)
     cb->_plan.forEachWritten(0, cb->_plan.size(), [&](void *object) {
         appendSurfaceHandles(object, cb->_plan.factsOf(object, gm20bStampSlot((__bridge id)object)), handles);
     });
+    if (!cb->_residencySnapshots.empty())
+        appendResidencySurfaceHandles(cb, handles);
     return handles;
 }
 
@@ -393,6 +411,7 @@ static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
 }
 
 static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit);
+static void promiseDeferredSurfaceWrites(SwitchMetalCommandBuffer *cb);
 
 void commitBuffer(SwitchMetalCommandBuffer *cb)
 {
@@ -418,7 +437,10 @@ void commitBuffer(SwitchMetalCommandBuffer *cb)
     }
 #endif
     armEventWaits(cb);
-    const bool scheduledEarly = r.raw->role() != gm20b::Device::Role::RenderServer && scheduleAppEarly(cb, true);
+    const bool nonCompositor = r.raw->role() != gm20b::Device::Role::RenderServer;
+    const bool scheduledEarly = nonCompositor && scheduleAppEarly(cb, true);
+    if (!scheduledEarly && nonCompositor)
+        promiseDeferredSurfaceWrites(cb);
     SWITCH_METAL_DIAGNOSTIC(r.stats.deferred++);
     if (!scheduledEarly)
         if (const uint32_t submitter = r.submitThread.load(std::memory_order_acquire))
@@ -577,20 +599,26 @@ static void markQueueScheduled(SwitchMetalCommandBuffer *cb)
 static void earlyWrittenSurfaces(SwitchMetalCommandBuffer *cb, std::vector<uint64_t> &handles)
 {
     handles.clear();
-    if (!cb->_hasImportedResource)
+    if (!cb->_hasImportedResource && cb->_residencySnapshots.empty())
         return;
-    const SwitchMetalCommandPlan &plan = cb->_plan;
-    plan.forEachOperationUseSlot(0, plan.size(), [&](void *object, uint8_t access, uint32_t slot) {
-        if (access & gm20b::ResourceUse::Write)
-            appendSurfaceHandles(object, plan.factsOf(object, slot ? slot : gm20bStampSlot((__bridge id)object)),
-                                 handles);
-    });
+    if (cb->_hasImportedResource) {
+        const SwitchMetalCommandPlan &plan = cb->_plan;
+        plan.forEachOperationUseSlot(0, plan.size(), [&](void *object, uint8_t access, uint32_t slot) {
+            if (access & gm20b::ResourceUse::Write)
+                appendSurfaceHandles(object, plan.factsOf(object, slot ? slot : gm20bStampSlot((__bridge id)object)),
+                                     handles);
+        });
+    }
+    if (!cb->_residencySnapshots.empty())
+        appendResidencySurfaceHandles(cb, handles);
 }
 
 // A refusal the kernel answered once per process: an early schedule it refuses leaves Core Animation waiting for the
 // submit worker's encode every frame
 static void noteEarlyRefused(int kr, size_t surfaces)
 {
+    if (gRM->raw->role() != gm20b::Device::Role::RenderServer)
+        return;
     static std::atomic<bool> told{false};
     if (!told.exchange(true, std::memory_order_relaxed))
         os_log_error(
@@ -711,6 +739,24 @@ static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit)
     if (!atCommit)
         markQueueScheduled(cb);
     return true;
+}
+
+// Non-presenting IOSurface writes that fell off tryCommitDirect must be visible to the kernel before commit returns, so
+// an immediate cross-engine reader (VIC, NVDEC, IOSurfaceLock) orders behind the deferred job without early scheduling
+// waitUntilScheduled.
+static void promiseDeferredSurfaceWrites(SwitchMetalCommandBuffer *cb)
+{
+    if (cb->_presents.load(std::memory_order_acquire) || cb->_segError.set() || cb->_segs.empty() ||
+        cb->_promised.load(std::memory_order_acquire) || waitsForEvent(cb))
+        return;
+    static thread_local std::vector<uint64_t> handles;
+    earlyWrittenSurfaces(cb, handles);
+    if (handles.empty())
+        return;
+    if (!reserveEarlyPromised(cb, handles))
+        return;
+    if (!promiseWritesEarly(cb, handles))
+        releaseEarlyPromised(cb);
 }
 
 static bool tryEarlySchedule(GM20BState &r, SwitchMetalCommandBuffer *cb, bool queueHead, bool workerBusy,

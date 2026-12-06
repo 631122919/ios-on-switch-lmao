@@ -257,7 +257,7 @@ void refusedCommandBufferPresentsNothing()
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
     kernel_model::Model &m = kernel_model::model;
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
     CountingDrawable *refused = [CountingDrawable new];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     drawInto(cb, frame, o.state);
@@ -300,7 +300,7 @@ void heldCommandBufferWithdrawsItsPromise()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
     id<MTLSharedEvent> event = [o.device newSharedEvent];
     ASSERT_TRUE(event != nil);
     kernel_model::Model &m = kernel_model::model;
@@ -356,7 +356,7 @@ void failedWaitReturnsOnceItsWriteIsWithdrawn()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
     MTLTextureDescriptor *td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kPacked width:64 height:64 mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
@@ -474,7 +474,7 @@ void nonRenderServerDefersAllThreePresentsUntilCompletion()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     kernel_model::Model &m = kernel_model::model;
     FenceGate gate;
@@ -526,7 +526,7 @@ void deferredPresentsKeepStrictQueueFifoOrder()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     OrderLog order;
     OrderLog *orderPtr = &order;
@@ -580,7 +580,7 @@ void postSubmitGpuFaultWithholdsDeferredPresents()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     kernel_model::Model &m = kernel_model::model;
     FenceGate gate;
@@ -611,7 +611,7 @@ void renderServerKeepsScheduledTimePresent()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     kernel_model::Model &m = kernel_model::model;
     FenceGate gate;
@@ -639,7 +639,7 @@ void postCommitPresentBeforeAndAfterCompletionAndDroppedUncommitted()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     __weak CountingDrawable *weakDropped = nil;
     @autoreleasepool {
@@ -683,17 +683,26 @@ void postCommitPresentBeforeAndAfterCompletionAndDroppedUncommitted()
     };
 
     Unblock unblock{gate, m, releaseFirstSubmit, releaseThirdSubmit};
+    std::atomic<size_t> afterCount{0};
     gate.install(m, [&](size_t count) {
         if (count == 1) {
             const auto &j = m.jobs.back();
             __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-            dispatch_semaphore_signal(firstInSubmit);
-            dispatch_semaphore_wait(releaseFirstSubmit, DISPATCH_TIME_FOREVER);
-        } else if (count == 3) {
-            dispatch_semaphore_signal(thirdInSubmit);
-            dispatch_semaphore_wait(releaseThirdSubmit, DISPATCH_TIME_FOREVER);
         }
     });
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        m.afterSubmitJob = [&afterCount, firstInSubmit, releaseFirstSubmit, thirdInSubmit, releaseThirdSubmit] {
+            const size_t n = afterCount.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n == 1) {
+                dispatch_semaphore_signal(firstInSubmit);
+                dispatch_semaphore_wait(releaseFirstSubmit, DISPATCH_TIME_FOREVER);
+            } else if (n == 3) {
+                dispatch_semaphore_signal(thirdInSubmit);
+                dispatch_semaphore_wait(releaseThirdSubmit, DISPATCH_TIME_FOREVER);
+            }
+        };
+    }
 
     id<MTLCommandBuffer> cb0 = [queue commandBuffer];
     drawInto(cb0, frame, o.state);
@@ -813,7 +822,7 @@ void compositorEarlyScheduledPresentsOnPromiseBeforeLastRangeSubmits()
     id<MTLTexture> frame = surfaceTarget(o.device);
     id<MTLTexture> scratch = plainTarget(o.device);
     ASSERT_TRUE(frame != nil && scratch != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     CountingDrawable *drawable = [CountingDrawable new];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -900,7 +909,7 @@ void compositorEarlyScheduledRefusedFrameWithdrawsPromiseAndEndsProcess()
     id<MTLTexture> frame = surfaceTarget(o.device);
     id<MTLTexture> scratch = plainTarget(o.device);
     ASSERT_TRUE(frame != nil && scratch != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     CountingDrawable *drawable = [CountingDrawable new];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -973,7 +982,7 @@ void compositorEarlyScheduledRefusedNonPresentingFrameWithdrawsPromise()
     id<MTLTexture> frame = surfaceTarget(o.device);
     id<MTLTexture> scratch = plainTarget(o.device);
     ASSERT_TRUE(frame != nil && scratch != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     drawManyInto(cb, frame, o.state, 15);
@@ -1048,7 +1057,7 @@ void nonCompositorClientSchedulesWithoutPromisesAndDefersPresent()
     id<MTLTexture> frame = surfaceTarget(o.device);
     id<MTLTexture> scratch = plainTarget(o.device);
     ASSERT_TRUE(frame != nil && scratch != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     CountingDrawable *drawable = [CountingDrawable new];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1121,7 +1130,7 @@ void nonCompositorSurfaceWriterWaitsForSubmissionBeforeScheduled()
     id<MTLTexture> frame = surfaceTarget(o.device);
     id<MTLTexture> scratch = plainTarget(o.device);
     ASSERT_TRUE(frame != nil && scratch != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     drawInto(cb, frame, o.state);
@@ -1129,33 +1138,26 @@ void nonCompositorSurfaceWriterWaitsForSubmissionBeforeScheduled()
     drawInto(blocker, scratch, o.state);
 
     kernel_model::Model &m = kernel_model::model;
-    dispatch_semaphore_t inBlock = dispatch_semaphore_create(0);
-    dispatch_semaphore_t releaseBlock = dispatch_semaphore_create(0);
-    std::atomic<int> jobNo{0};
     const kernel_model::HooksCleared cleared;
-    SemGuard blockGuard{releaseBlock};
+    SubmitPauseGate gate(1);
 
     {
         std::lock_guard<std::mutex> l(kernel_model::callLock);
-        m.jobAdded = [&m, &jobNo, inBlock, releaseBlock] {
+        m.jobAdded = [&m] {
             const auto &j = m.jobs.back();
             __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-            if (jobNo.fetch_add(1, std::memory_order_acq_rel) == 0) {
-                dispatch_semaphore_signal(inBlock);
-                dispatch_semaphore_wait(releaseBlock, DISPATCH_TIME_FOREVER);
-            }
         };
     }
 
     [blocker commit];
-    ASSERT_FALSE(dispatch_semaphore_wait(inBlock, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+    ASSERT_TRUE(gate.waitEntered(0));
     [cb commit];
 
     std::thread waiter;
     const bool early = waitScheduledWithin(cb, std::chrono::milliseconds(150), waiter);
     EXPECT_FALSE(early) << "non-presenting IOSurface writer scheduled before kernel submission";
 
-    blockGuard.release();
+    gate.release(0);
     waiter.join();
     [blocker waitUntilCompleted];
     [cb waitUntilCompleted];
@@ -1171,7 +1173,7 @@ void compositorSerializesEarlyPromisesOnSameSurface()
     id<MTLTexture> frame = surfaceTarget(o.device);
     id<MTLTexture> scratch = plainTarget(o.device);
     ASSERT_TRUE(frame != nil && scratch != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     id<MTLCommandBuffer> cb1 = [queue commandBuffer];
     drawManyInto(cb1, frame, o.state, 15);
@@ -1274,7 +1276,7 @@ void compositorEarlyPromisesCoverSurfaceBufferAndTextureBufferWrites()
     id<MTLTexture> frame = surfaceTarget(o.device);
     id<MTLTexture> scratch = plainTarget(o.device);
     ASSERT_TRUE(frame != nil && scratch != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     IOSurfaceRef bufSurface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
         (id)kIOSurfaceWidth : @64,
@@ -1375,7 +1377,7 @@ void clientSurfaceDrawablePresentsAtScheduledTimeWithWriterPromise()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     kernel_model::Model &m = kernel_model::model;
     FenceGate gate;
@@ -1429,7 +1431,7 @@ void clientSurfaceDrawableDirectCommitSubmitsBeforePresentingWithNoPromise()
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     kernel_model::Model &m = kernel_model::model;
     FenceGate gate;
@@ -1487,7 +1489,7 @@ void clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp()
     id<MTLTexture> frame = surfaceTarget(o.device);
     id<MTLTexture> scratch = plainTarget(o.device);
     ASSERT_TRUE(frame != nil && scratch != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
 
     kernel_model::Model &m = kernel_model::model;
     const auto makeNonDirect = [&](id<MTLCommandQueue> q, id<MTLTexture> tex, SurfaceDrawable *drawable) {
@@ -1608,6 +1610,151 @@ void clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp()
     }
 }
 
+void nonCompositorDeferredSurfaceWriterPromisesAtCommitBeforeWorkerRuns()
+{
+    const Opened o = openPacked(false);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLCommandQueue> blockQueue = [o.device newCommandQueue];
+    id<MTLTexture> frame = surfaceTarget(o.device);
+    id<MTLTexture> scratch = plainTarget(o.device);
+    ASSERT_TRUE(frame != nil && scratch != nil);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
+
+    kernel_model::Model &m = kernel_model::model;
+    const kernel_model::HooksCleared cleared;
+
+    {
+        size_t jobsBefore = 0, promisesBefore = 0;
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            jobsBefore = m.jobs.size();
+            promisesBefore = m.promiseCalls.size();
+        }
+        id<MTLCommandBuffer> direct = [queue commandBuffer];
+        drawInto(direct, frame, o.state);
+        [direct commit];
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            EXPECT_EQ(m.jobs.size(), jobsBefore + 1u);
+            EXPECT_EQ(m.promiseCalls.size(), promisesBefore);
+        }
+        [direct waitUntilCompleted];
+        ASSERT_EQ(direct.status, MTLCommandBufferStatusCompleted);
+    }
+
+    SubmitPauseGate gate(1);
+    size_t promisesBefore = 0, jobsAtBlocker = 0;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        promisesBefore = m.promiseCalls.size();
+        m.jobAdded = [&m] {
+            const auto &j = m.jobs.back();
+            __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
+        };
+    }
+
+    id<MTLCommandBuffer> blocker = [blockQueue commandBuffer];
+    drawInto(blocker, scratch, o.state);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    drawInto(cb, frame, o.state);
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit endEncoding];
+
+    [blocker commit];
+    ASSERT_TRUE(gate.waitEntered(0));
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        jobsAtBlocker = m.jobs.size();
+    }
+
+    [cb commit];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCommitted);
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        EXPECT_EQ(m.jobs.size(), jobsAtBlocker) << "worker is paused so cb's job has not submitted yet";
+        ASSERT_EQ(m.promiseCalls.size(), promisesBefore + 1u)
+            << "deferred non-presenting IOSurface writer must make a kernel writer promise before commit returns";
+        EXPECT_EQ(m.promiseCalls.back().op, uint32_t(TegraGM20BPromiseMake));
+        ASSERT_EQ(m.promiseCalls.back().handles.size(), 1u);
+        EXPECT_EQ(m.imports.count(m.promiseCalls.back().handles[0]), 1u);
+    }
+
+    std::thread waiter;
+    EXPECT_FALSE(waitScheduledWithin(cb, std::chrono::milliseconds(150), waiter))
+        << "commit-time promise must not early-schedule waitUntilScheduled for a non-presenting IOSurface writer";
+
+    gate.release(0);
+    waiter.join();
+    [blocker waitUntilCompleted];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        EXPECT_GT(m.jobs.size(), jobsAtBlocker);
+        EXPECT_NE(m.jobs.back().flags & TegraGM20BJobFulfills, 0u);
+    }
+}
+
+void nonCompositorDeferredSurfaceWriterRefusalWithdrawsPromiseAndFreesCap()
+{
+    const Opened o = openPacked(false);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLTexture> frame = surfaceTarget(o.device);
+    ASSERT_TRUE(frame != nil);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
+
+    kernel_model::Model &m = kernel_model::model;
+    const kernel_model::HooksCleared cleared;
+
+    // Exceed kMaxEarlyPromisesPerSurface (3) across sequential refused deferred writers on the same IOSurface so any
+    // leaked early-promised reservation causes the 4th writer to stop promising.
+    for (int round = 0; round < 4; ++round) {
+        SCOPED_TRACE(round);
+        size_t promisesBefore = 0;
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            promisesBefore = m.promiseCalls.size();
+            m.refuse = 1;
+        }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        drawInto(cb, frame, o.state);
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusError);
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            ASSERT_EQ(m.promiseCalls.size(), promisesBefore + 2u);
+            EXPECT_EQ(m.promiseCalls[promisesBefore].op, uint32_t(TegraGM20BPromiseMake));
+            EXPECT_EQ(m.promiseCalls[promisesBefore + 1].op, uint32_t(TegraGM20BPromiseWithdraw));
+            EXPECT_EQ(m.promiseCalls[promisesBefore + 1].promise, m.promiseCalls[promisesBefore].promise);
+            EXPECT_TRUE(m.promiseCalls[promisesBefore + 1].handles.empty());
+        }
+    }
+
+    size_t promisesBefore = 0;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        promisesBefore = m.promiseCalls.size();
+    }
+    id<MTLCommandBuffer> ok = [queue commandBuffer];
+    drawInto(ok, frame, o.state);
+    id<MTLBlitCommandEncoder> blit = [ok blitCommandEncoder];
+    [blit endEncoding];
+    [ok commit];
+    [ok waitUntilCompleted];
+    EXPECT_EQ(ok.status, MTLCommandBufferStatusCompleted);
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        ASSERT_EQ(m.promiseCalls.size(), promisesBefore + 1u);
+        EXPECT_EQ(m.promiseCalls.back().op, uint32_t(TegraGM20BPromiseMake));
+        EXPECT_NE(m.jobs.back().flags & TegraGM20BJobFulfills, 0u);
+    }
+}
+
 }  // namespace
 
 TEST(GM20BFacadePresent, TheRenderServersFailedFrameEndsItsProcessWithTheCause)
@@ -1717,4 +1864,14 @@ TEST(GM20BFacadePresent, ClientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndD
 {
     switch_ios::test::ExpectPassesInFreshProcess(
         clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp);
+}
+
+TEST(GM20BFacadePresent, NonCompositorDeferredSurfaceWriterPromisesAtCommitBeforeWorkerRuns)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(nonCompositorDeferredSurfaceWriterPromisesAtCommitBeforeWorkerRuns);
+}
+
+TEST(GM20BFacadePresent, NonCompositorDeferredSurfaceWriterRefusalWithdrawsPromiseAndFreesCap)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(nonCompositorDeferredSurfaceWriterRefusalWithdrawsPromiseAndFreesCap);
 }

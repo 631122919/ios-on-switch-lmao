@@ -6,6 +6,7 @@
 #include "facade_variant_compiler.h"
 #include "bazel/testing/fresh_process.h"
 
+#import <IOSurface/IOSurface.h>
 #include <objc/message.h>
 #include <algorithm>
 #include <thread>
@@ -211,6 +212,107 @@ void waitingOnParkedVariantEntersCompileWaitWithoutBlockingAnotherQueue()
     EXPECT_EQ(cbA.status, MTLCommandBufferStatusCompleted) << cbA.error.description.UTF8String;
 }
 
+void pendingVariantWritingIOSurfacePromisesAtCommitBeforeCompileFinishes()
+{
+    RenderCompiler compiler;
+    AsyncCompileTracker tracker;
+    const std::string directory = dir() + "/pending-surface-promise-" + std::to_string(getpid());
+    mkdir(directory.c_str(), 0700);
+    ASSERT_TRUE(compiler.serve(directory));
+    const auto held = std::make_shared<HeldCompile>();
+    kernel_model::model.compiler = [held, compile = kernel_model::model.compiler](const std::string &bytes) {
+        gm20b::CompileRequest request;
+        if (gm20b::decodeRequest(bytes, request) && !request.variant.cubic.empty()) {
+            std::unique_lock<std::mutex> l(held->lock);
+            held->opened.wait(l, [&] {
+                return !held->held;
+            });
+        }
+        return compile(bytes);
+    };
+    NSString *why = nil;
+    id<MTLDevice> device = metal_device_open(
+        writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {}, kSampled).c_str(), 0, 0, &why);
+    ASSERT_TRUE(device != nil) << (why ? why.UTF8String : "");
+    const std::string cache = directory + "/cache";
+    mkdir(cache.c_str(), 0700);
+    metal_complete_states(cache.c_str(), nullptr);
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
+    ASSERT_TRUE(library != nil);
+    id<MTLRenderPipelineState> state =
+        [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatBGRA8Unorm) error:nil];
+    id<MTLTexture> sampled = image(device, MTLTextureUsageShaderRead);
+    id<MTLSamplerState> cubic = cubicSampler(device);
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+        (id)kIOSurfaceWidth : @64,
+        (id)kIOSurfaceHeight : @64,
+        (id)kIOSurfaceBytesPerElement : @4,
+        (id)kIOSurfaceBytesPerRow : @256,
+        (id)kIOSurfaceAllocSize : @(64 * 256),
+        (id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
+    });
+    ASSERT_NE(surface, nullptr);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+    CFRelease(surface);
+    ASSERT_TRUE(state != nil && sampled != nil && target != nil && cubic != nil);
+
+    kernel_model::Model &m = kernel_model::model;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    // Warm the channel so canCommitDirect() is true and only the pending cubic variant forces cb off tryCommitDirect.
+    {
+        id<MTLCommandBuffer> warm = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc =
+            [warm renderCommandEncoderWithDescriptor:colourPass(target, MTLLoadActionClear)];
+        [enc setRenderPipelineState:state];
+        texture(enc, 2, sampled);
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [warm commit];
+        [warm waitUntilCompleted];
+        ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted);
+    }
+
+    size_t jobsBefore = 0, promisesBefore = 0;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        jobsBefore = m.jobs.size();
+        promisesBefore = m.promiseCalls.size();
+    }
+
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:colourPass(target, MTLLoadActionClear)];
+    [enc setRenderPipelineState:state];
+    texture(enc, 2, sampled);
+    sampler(enc, 2, cubic);
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb commit];
+
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        EXPECT_EQ(m.jobs.size(), jobsBefore);
+        ASSERT_EQ(m.promiseCalls.size(), promisesBefore + 1u);
+        EXPECT_EQ(m.promiseCalls.back().op, uint32_t(TegraGM20BPromiseMake));
+        ASSERT_EQ(m.promiseCalls.back().handles.size(), 1u);
+        EXPECT_EQ(m.imports.count(m.promiseCalls.back().handles[0]), 1u);
+    }
+
+    held->open();
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        ASSERT_GT(m.jobs.size(), jobsBefore);
+        EXPECT_NE(m.jobs.back().flags & TegraGM20BJobFulfills, 0u);
+    }
+}
+
 }  // namespace
 
 TEST(GM20BFacadePendingVariant, ABindingOfAVariantStillBeingMadeIsNotEncodedAhead)
@@ -231,5 +333,12 @@ TEST(GM20BFacadePendingVariant, WaitingOnParkedVariantEntersCompileWaitWithoutBl
 {
     switch_ios::test::ExpectPassesInFreshProcess([] {
         waitingOnParkedVariantEntersCompileWaitWithoutBlockingAnotherQueue();
+    });
+}
+
+TEST(GM20BFacadePendingVariant, PendingVariantWritingIOSurfacePromisesAtCommitBeforeCompileFinishes)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        pendingVariantWritingIOSurfacePromisesAtCommitBeforeCompileFinishes();
     });
 }
