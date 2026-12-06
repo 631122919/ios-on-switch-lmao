@@ -79,6 +79,7 @@ extern bool a64x_cache_pretranslated(struct vnode *vp);
 #include <vm/cpm_internal.h>
 #include <vm/vm_shared_region.h>
 #include <pexpert/pexpert.h>
+#include <switch/bolt_arena.h>
 #include <switch/fvariant_hooks.h>
 #include <switch/pmap_hint.h>
 #include <switch/pmap_l2_block.h>
@@ -2076,6 +2077,311 @@ vm_shared_region_map_file_final(
 	mach_vm_offset_t   sfm_max_address);
 
 #if !__ARM_16K_PG__
+#define SWITCH_BOLT_MAX_WIRED_CHUNKS 256u
+
+struct switch_bolt_wired_chunk {
+	vm_map_offset_t slid_va;
+	vm_size_t       size;
+	pmap_paddr_t    base_pa;
+	bool            is_l2;
+};
+
+struct switch_bolt_wired_plan {
+	struct switch_bolt_wired_chunk chunks[SWITCH_BOLT_MAX_WIRED_CHUNKS];
+	uint32_t count;
+	uint64_t wired_bytes;
+};
+
+static bool
+switch_bolt_plan_overlaps(
+	const struct switch_bolt_wired_plan *plan,
+	uint64_t                             start,
+	uint64_t                             end)
+{
+	if (plan == NULL) {
+		return false;
+	}
+	for (uint32_t i = 0; i < plan->count; ++i) {
+		const uint64_t cs = plan->chunks[i].slid_va;
+		const uint64_t ce = cs + plan->chunks[i].size;
+		if (cs < end && ce > start) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+switch_bolt_range_in_rx_mappings(
+	int                       sr_file_mappings_count,
+	struct _sr_file_mappings *sr_file_mappings,
+	uint64_t                  slid_start,
+	uint64_t                  slid_end)
+{
+	for (int f = 0; f < sr_file_mappings_count; ++f) {
+		const struct _sr_file_mappings *sf = &sr_file_mappings[f];
+		for (unsigned int j = 0; j < sf->mappings_count; ++j) {
+			const struct shared_file_mapping_slide_np *m = &sf->mappings[j];
+			if ((m->sms_init_prot & VM_PROT_EXECUTE) == 0 ||
+			    (m->sms_max_prot & VM_PROT_WRITE) != 0) {
+				continue;
+			}
+			uint64_t m_end = 0;
+			if (os_add_overflow(m->sms_address, m->sms_size, &m_end)) {
+				continue;
+			}
+			if (slid_start >= m->sms_address && slid_end <= m_end) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+switch_bolt_wire_chunk(
+	vm_map_t                       sr_map,
+	mach_vm_offset_t               sr_base_address,
+	uint64_t                       slid_va,
+	vm_size_t                      chunk_size,
+	bool                           is_l2,
+	struct switch_bolt_wired_plan *plan)
+{
+	if (plan->count >= SWITCH_BOLT_MAX_WIRED_CHUNKS ||
+	    plan->wired_bytes + chunk_size > SWITCH_BOLT_WIRED_CAP_BYTES ||
+	    slid_va < sr_base_address ||
+	    (slid_va & (chunk_size - 1ULL)) != 0ULL ||
+	    (chunk_size & PAGE_MASK) != 0ULL) {
+		return false;
+	}
+
+	vm_object_t obj = vm_object_allocate(chunk_size, sr_map->serial_id);
+	if (obj == VM_OBJECT_NULL) {
+		return false;
+	}
+
+	const ppnum_t align_mask = (ppnum_t)(atop(chunk_size) - 1u);
+	vm_page_t pages = VM_PAGE_NULL;
+	kern_return_t kr = cpm_allocate(chunk_size, &pages, 0, align_mask, TRUE, 0);
+	if (kr != KERN_SUCCESS || pages == VM_PAGE_NULL) {
+		vm_object_deallocate(obj);
+		return false;
+	}
+
+	const ppnum_t base_ppn = VM_PAGE_GET_PHYS_PAGE(pages);
+	const pmap_paddr_t base_pa = ptoa(base_ppn);
+	bool contig_ok = ((base_pa & (chunk_size - 1ULL)) == 0ULL);
+
+	vm_object_lock(obj);
+	obj->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+	obj->object_is_shared_cache = true;
+	vm_object_offset_t off = 0;
+	while (pages != VM_PAGE_NULL) {
+		vm_page_t m = pages;
+		pages = NEXT_PAGE(m);
+		*(NEXT_PAGE_PTR(m)) = VM_PAGE_NULL;
+		if (VM_PAGE_GET_PHYS_PAGE(m) != base_ppn + (ppnum_t)atop(off)) {
+			contig_ok = false;
+		}
+		m->vmp_cs_validated = VMP_CS_ALL_TRUE;
+		vm_page_insert_wired(m, obj, off, VM_KERN_MEMORY_OSFMK);
+		off += PAGE_SIZE;
+	}
+	vm_object_unlock(obj);
+
+	if (!contig_ok || off != chunk_size) {
+		vm_object_deallocate(obj);
+		return false;
+	}
+
+	for (vm_size_t copy_off = 0; copy_off < chunk_size; copy_off += PAGE_SIZE) {
+		const pmap_paddr_t pa = base_pa + copy_off;
+		if (copyin((user_addr_t)(slid_va + copy_off), (void *)phystokv(pa), PAGE_SIZE) != 0) {
+			vm_object_deallocate(obj);
+			return false;
+		}
+		pmap_sync_page_data_phys((ppnum_t)atop(pa));
+	}
+
+	vm_map_offset_t target_address = (vm_map_offset_t)(slid_va - sr_base_address);
+	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
+	vmk_flags.vmkf_overwrite_immutable = true;
+	vmk_flags.vmkf_no_copy_on_read = 1;
+	vmk_flags.vmf_permanent = true;
+
+	kr = vm_map_enter(sr_map, &target_address, chunk_size, 0, vmk_flags, obj, 0, FALSE,
+	    VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_SHARE);
+	if (kr != KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		return false;
+	}
+
+	struct switch_bolt_wired_chunk *c = &plan->chunks[plan->count++];
+	c->slid_va = slid_va;
+	c->size = chunk_size;
+	c->base_pa = base_pa;
+	c->is_l2 = is_l2;
+	plan->wired_bytes += chunk_size;
+	return true;
+}
+
+__attribute__((noinline))
+static struct switch_bolt_wired_plan *
+switch_shared_region_wire_bolt_arenas(
+	vm_shared_region_t        shared_region,
+	vm_map_t                  sr_map,
+	int                       sr_file_mappings_count,
+	struct _sr_file_mappings *sr_file_mappings,
+	mach_vm_offset_t          sfm_min_address,
+	mach_vm_offset_t          sfm_max_address)
+{
+	if (sr_map == NULL || shared_region->sr_first_mapping == (mach_vm_offset_t)-1 ||
+	    PAGE_SIZE > SWITCH_BOLT_HINT64_BYTES || (SWITCH_BOLT_HINT64_BYTES % PAGE_SIZE) != 0) {
+		return NULL;
+	}
+
+	const uint64_t first_slid_va = shared_region->sr_base_address + shared_region->sr_first_mapping;
+	uint64_t hdr_slid_va = 0;
+	uint64_t slide = shared_region->sr_slide;
+	for (int f = 0; f < sr_file_mappings_count && hdr_slid_va == 0; ++f) {
+		const struct _sr_file_mappings *sf = &sr_file_mappings[f];
+		for (unsigned int j = 0; j < sf->mappings_count; ++j) {
+			const struct shared_file_mapping_slide_np *m = &sf->mappings[j];
+			if (m->sms_address == first_slid_va && m->sms_file_offset == 0 &&
+			    (m->sms_init_prot & VM_PROT_EXECUTE) != 0 && m->sms_size >= 4096ULL) {
+				hdr_slid_va = m->sms_address + m->sms_size - 4096ULL;
+				slide = sf->slide;
+				break;
+			}
+		}
+	}
+	if (hdr_slid_va == 0 || hdr_slid_va < slide) {
+		return NULL;
+	}
+
+	struct switch_bolt_arena_table *tbl = kalloc_data(sizeof(*tbl), Z_WAITOK | Z_ZERO);
+	if (tbl == NULL) {
+		return NULL;
+	}
+	if (copyin((user_addr_t)hdr_slid_va, tbl, sizeof(*tbl)) != 0 ||
+	    !switch_bolt_arena_table_valid(tbl, hdr_slid_va - slide)) {
+		kfree_data(tbl, sizeof(*tbl));
+		return NULL;
+	}
+
+	struct switch_bolt_wired_plan *plan = kalloc_data(sizeof(*plan), Z_WAITOK | Z_ZERO);
+	if (plan == NULL) {
+		kfree_data(tbl, sizeof(*tbl));
+		return NULL;
+	}
+
+	uint32_t order[SWITCH_BOLT_ARENA_MAX];
+	for (uint32_t i = 0; i < tbl->count; ++i) {
+		order[i] = i;
+	}
+	for (uint32_t i = 1; i < tbl->count; ++i) {
+		const uint32_t key = order[i];
+		uint32_t j = i;
+		while (j > 0 && tbl->entries[order[j - 1]].hot_bytes < tbl->entries[key].hot_bytes) {
+			order[j] = order[j - 1];
+			--j;
+		}
+		order[j] = key;
+	}
+
+	const uint64_t sr_end = shared_region->sr_base_address + shared_region->sr_size;
+	for (uint32_t oi = 0; oi < tbl->count; ++oi) {
+		if (plan->count >= SWITCH_BOLT_MAX_WIRED_CHUNKS ||
+		    plan->wired_bytes + SWITCH_BOLT_HINT64_BYTES > SWITCH_BOLT_WIRED_CAP_BYTES) {
+			break;
+		}
+		const struct switch_bolt_arena_entry *e = &tbl->entries[order[oi]];
+		uint64_t slid_start = 0;
+		uint64_t slid_end = 0;
+		if (os_add_overflow(e->unslid_va, slide, &slid_start) ||
+		    os_add_overflow(slid_start, e->size, &slid_end)) {
+			continue;
+		}
+		if (slid_start < shared_region->sr_base_address || slid_end > sr_end ||
+		    slid_start < sfm_min_address || slid_end > sfm_max_address) {
+			continue;
+		}
+		if (!switch_bolt_range_in_rx_mappings(sr_file_mappings_count, sr_file_mappings,
+		    slid_start, slid_end)) {
+			continue;
+		}
+
+		const uint64_t align_start = (slid_start + SWITCH_BOLT_HINT64_BYTES - 1ULL) &
+		    ~(SWITCH_BOLT_HINT64_BYTES - 1ULL);
+		const uint64_t align_end = slid_end & ~(SWITCH_BOLT_HINT64_BYTES - 1ULL);
+		if (align_end <= align_start) {
+			continue;
+		}
+
+		uint64_t cur = align_start;
+		while (cur < align_end && plan->count < SWITCH_BOLT_MAX_WIRED_CHUNKS &&
+		    plan->wired_bytes + SWITCH_BOLT_HINT64_BYTES <= SWITCH_BOLT_WIRED_CAP_BYTES) {
+			if ((e->flags & SWITCH_BOLT_ARENA_FLAG_L2_2M) != 0u &&
+			    (cur & (SWITCH_BOLT_L2_BLOCK_BYTES - 1ULL)) == 0ULL &&
+			    cur + SWITCH_BOLT_L2_BLOCK_BYTES <= align_end &&
+			    plan->wired_bytes + SWITCH_BOLT_L2_BLOCK_BYTES <= SWITCH_BOLT_WIRED_CAP_BYTES) {
+				if (switch_bolt_wire_chunk(sr_map, shared_region->sr_base_address,
+				    cur, SWITCH_BOLT_L2_BLOCK_BYTES, true, plan)) {
+					cur += SWITCH_BOLT_L2_BLOCK_BYTES;
+					continue;
+				}
+			}
+			if (!switch_bolt_wire_chunk(sr_map, shared_region->sr_base_address,
+			    cur, SWITCH_BOLT_HINT64_BYTES, false, plan)) {
+				break;
+			}
+			cur += SWITCH_BOLT_HINT64_BYTES;
+		}
+	}
+
+	kfree_data(tbl, sizeof(*tbl));
+	if (plan->count == 0u) {
+		kfree_data(plan, sizeof(*plan));
+		return NULL;
+	}
+	return plan;
+}
+
+__attribute__((noinline))
+static void
+switch_shared_region_map_bolt_arenas(
+	pmap_t                               sr_pmap,
+	const struct switch_bolt_wired_plan *plan)
+{
+#if DEVELOPMENT || DEBUG
+	uint32_t mapped_l2 = 0u;
+	uint32_t mapped_hint64 = 0u;
+#endif
+	for (uint32_t i = 0; i < plan->count; ++i) {
+		const struct switch_bolt_wired_chunk *c = &plan->chunks[i];
+		pmap_remove(sr_pmap, c->slid_va, c->slid_va + c->size);
+		if (c->is_l2 &&
+		    pmap_enter_nested_l2_block(sr_pmap, c->slid_va, c->base_pa) == KERN_SUCCESS) {
+#if DEVELOPMENT || DEBUG
+			++mapped_l2;
+#endif
+			continue;
+		}
+		for (vm_size_t off = 0; off < c->size; off += PAGE_SIZE) {
+			(void)pmap_enter_options_addr(sr_pmap, c->slid_va + off, c->base_pa + off,
+			    VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE,
+			    VM_WIMG_USE_DEFAULT, TRUE, PMAP_OPTIONS_INTERNAL, NULL, PMAP_MAPPING_TYPE_INFER);
+		}
+#if DEVELOPMENT || DEBUG
+		mapped_hint64 += (uint32_t)(c->size / SWITCH_BOLT_HINT64_BYTES);
+#endif
+	}
+#if DEVELOPMENT || DEBUG
+	printf("SwitchBOLT: wired %llu KiB (%u L2-2M, %u HINT64)\n",
+	    (unsigned long long)(plan->wired_bytes >> 10), mapped_l2, mapped_hint64);
+#endif
+}
+
 struct switch_dsc_l2_chunk {
 	vm_map_offset_t slid_va;
 	vm_size_t       size;
@@ -2232,12 +2538,13 @@ switch_dsc_wire_l2_chunk(
 __attribute__((noinline))
 static struct switch_dsc_l2_plan *
 switch_shared_region_wire_dsc_l2_blocks(
-	vm_shared_region_t        shared_region,
-	vm_map_t                  sr_map,
-	int                       sr_file_mappings_count,
-	struct _sr_file_mappings *sr_file_mappings,
-	mach_vm_offset_t          sfm_min_address,
-	mach_vm_offset_t          sfm_max_address)
+	vm_shared_region_t                   shared_region,
+	vm_map_t                             sr_map,
+	int                                  sr_file_mappings_count,
+	struct _sr_file_mappings            *sr_file_mappings,
+	mach_vm_offset_t                     sfm_min_address,
+	mach_vm_offset_t                     sfm_max_address,
+	const struct switch_bolt_wired_plan *bolt_plan)
 {
 	if (!switch_pmap_l2_dsc_is_enabled() || sr_map == NULL ||
 	    shared_region->sr_driverkit || primary_system_shared_region != NULL ||
@@ -2315,6 +2622,9 @@ switch_shared_region_wire_dsc_l2_blocks(
 					    want_exec, pass_spillover[pass], avail_free)) {
 						goto next_pass;
 					}
+					if (switch_bolt_plan_overlaps(bolt_plan, cur, cur + SWITCH_PMAP_L2_BLOCK_SIZE)) {
+						continue;
+					}
 					if (pass == 2u && switch_dsc_plan_contains(plan, cur)) {
 						continue;
 					}
@@ -2376,7 +2686,6 @@ switch_shared_region_map_dsc_l2_blocks(
 #endif
 }
 #endif /* !__ARM_16K_PG__ */
-
 /*
  * Establish some mappings of a file in the shared region.
  * This is used by "dyld" via the shared_region_map_np() system call
@@ -2410,6 +2719,7 @@ vm_shared_region_map_file(
 	vm_map_switch_context_t switch_ctx;
 	bool                    map_switched = false;
 #if !__ARM_16K_PG__
+	struct switch_bolt_wired_plan *bolt_plan = NULL;
 	struct switch_dsc_l2_plan *dsc_l2_plan = NULL;
 #endif
 
@@ -2520,10 +2830,11 @@ vm_shared_region_map_file(
 	assert(kr == KERN_SUCCESS);
 
 #if !__ARM_16K_PG__
-	dsc_l2_plan = switch_shared_region_wire_dsc_l2_blocks(shared_region, sr_map,
+	bolt_plan = switch_shared_region_wire_bolt_arenas(shared_region, sr_map,
 	    sr_file_mappings_count, sr_file_mappings, sfm_min_address, sfm_max_address);
+	dsc_l2_plan = switch_shared_region_wire_dsc_l2_blocks(shared_region, sr_map,
+	    sr_file_mappings_count, sr_file_mappings, sfm_min_address, sfm_max_address, bolt_plan);
 #endif
-
 	/* adjust the map's "lowest_unnestable_start" */
 	lowest_unnestable_addr &= ~(pmap_shared_region_size_min(sr_map->pmap) - 1);
 	if (lowest_unnestable_addr != sr_map->lowest_unnestable_start) {
@@ -2562,6 +2873,13 @@ done:
 	}
 
 #if !__ARM_16K_PG__
+	if (bolt_plan != NULL) {
+		if (kr == KERN_SUCCESS && sr_map != NULL && sr_map->pmap != PMAP_NULL) {
+			switch_shared_region_map_bolt_arenas(sr_map->pmap, bolt_plan);
+		}
+		kfree_data(bolt_plan, sizeof(*bolt_plan));
+		bolt_plan = NULL;
+	}
 	if (dsc_l2_plan != NULL) {
 		if (kr == KERN_SUCCESS && sr_map != NULL && sr_map->pmap != PMAP_NULL) {
 			switch_shared_region_map_dsc_l2_blocks(sr_map->pmap, dsc_l2_plan);
@@ -2570,7 +2888,6 @@ done:
 		dsc_l2_plan = NULL;
 	}
 #endif
-
 	if (kr == KERN_SUCCESS) {
 		vm_shared_region_seal(shared_region);
 	}

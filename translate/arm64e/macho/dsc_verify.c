@@ -4,6 +4,7 @@
 #include "stub_split.h"
 
 #include "../a64x/a64x.h"
+#include "../opt/bolt_pack.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -64,6 +65,7 @@ struct cache {
     uint64_t *splice_ok_tab;   /* open-addressed memo set of verified splice/clone entry VAs */
     size_t splice_ok_cap;
     size_t splice_ok_len;
+    uint64_t bolt_table_lo, bolt_table_hi;
 };
 
 static void check_fips_mac(void *ctx, const struct a64x_fips *fips)
@@ -1027,6 +1029,51 @@ static int check_inline_map(const struct cache *c, const struct xmap *m, struct 
     return 0;
 }
 
+static int check_bolt_arena_table(struct cache *c, char *err, size_t errlen)
+{
+    for (int i = 0; i < c->n; i++) {
+        const struct xmap *m = &c->maps[i];
+        if (!m->is_main_hdr || m->size < PAGE)
+            continue;
+        uint64_t off = m->size - PAGE;
+        uint64_t va = m->addr + off;
+        if (rd64(m->out + off) != SWITCH_BOLT_ARENA_MAGIC)
+            return 0;
+        for (uint32_t k = 0; k < PAGE; k += 8) {
+            if (rd64(m->in + off + k) != 0)
+                return fail(err, errlen, "BOLT arena table page 0x%llx was non-zero in original cache",
+                            (unsigned long long)va);
+        }
+        struct switch_bolt_arena_table tbl;
+        memcpy(&tbl, m->out + off, sizeof(tbl));
+        if (!bolt_arena_table_valid(&tbl, va))
+            return fail(err, errlen, "BOLT arena table at 0x%llx is malformed (ver %u count %u)",
+                        (unsigned long long)va, tbl.version, tbl.count);
+        for (size_t k = sizeof(tbl); k < PAGE; k++) {
+            if (m->out[off + k] != 0)
+                return fail(err, errlen, "unexpected trailing byte at 0x%llx on BOLT table page",
+                            (unsigned long long)(va + k));
+        }
+        for (uint32_t ei = 0; ei < tbl.count; ei++) {
+            const struct switch_bolt_arena_entry *e = &tbl.entries[ei];
+            const uint8_t *bytes = splice_gap_bytes_at(c, e->unslid_va, e->size);
+            if (!bytes)
+                return fail(err, errlen, "BOLT arena[%u] 0x%llx+0x%llx lies outside splice_gap", ei,
+                            (unsigned long long)e->unslid_va, (unsigned long long)e->size);
+            for (uint64_t woff = 0; woff + 4 <= e->hot_bytes; woff += 4) {
+                uint32_t w = rd32(bytes + woff);
+                if (a64x_class_is_baseline(a64x_classify(w)))
+                    return fail(err, errlen, "BOLT arena[%u] contains A12-baseline word %08x at 0x%llx", ei, w,
+                                (unsigned long long)(e->unslid_va + woff));
+            }
+        }
+        c->bolt_table_lo = va;
+        c->bolt_table_hi = va + PAGE;
+        return 0;
+    }
+    return 0;
+}
+
 static int check_code(struct cache *c, const struct xmap *m, struct a64x_dsc_verify *v, char *err, size_t errlen)
 {
     for (uint64_t k = 0; k < m->size / 4; k++) {
@@ -1036,6 +1083,10 @@ static int check_code(struct cache *c, const struct xmap *m, struct a64x_dsc_ver
         if (!m->all_code && !a64x_plan_is_code(c->plan, va)) {
             if (was != now && !fips_mac_at(c, va)) {
                 if (m->splice_gap[k >> 3] & (1u << (k & 7))) {
+                    v->spliced_words++;
+                    continue;
+                }
+                if (va >= c->bolt_table_lo && va < c->bolt_table_hi) {
                     v->spliced_words++;
                     continue;
                 }
@@ -1152,6 +1203,8 @@ int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_
                       NULL,
                       NULL,
                       0,
+                      0,
+                      0,
                       0};
     int rc = c.maps ? 0 : fail(err, errlen, "out of memory");
     for (int f = 0; f < nfiles && !rc; f++) {
@@ -1187,6 +1240,8 @@ int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_
         mark_entries(&c);
     if (!rc)
         mark_splice_gaps(&c);
+    if (!rc)
+        rc = check_bolt_arena_table(&c, err, errlen);
     if (!rc)
         rc = mark_spliced_inplace(&c, orig, nfiles, splices, err, errlen);
     for (int i = 0; i < c.n && !rc; i++) {

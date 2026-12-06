@@ -116,4 +116,50 @@ TEST(XnuMadviseReusableSource, ReferenceOnlyDelayedWorkSkipsMemorystatusCheck)
     }
 }
 
+TEST(XnuMadviseReusableSource, ReuseAndDeactivateBatchTlbShootdownsEndToEnd)
+{
+    for (const char *tree : kTrees) {
+        SCOPED_TRACE(tree);
+        const std::string pmapC = SourceText(std::string(tree) + "/osfmk/arm/pmap/pmap.c");
+        const std::string vmObject = SourceText(std::string(tree) + "/osfmk/vm/vm_object.c");
+
+        const std::string reuse = Body(vmObject, "\nvm_object_reuse_pages(\n");
+        EXPECT_NE(reuse.find("pmap_flush_context_init(&pfc);"), std::string::npos);
+        EXPECT_NE(reuse.find("pmap_flush_context_bind_pmap(&pfc, cur_pmap);"), std::string::npos);
+        EXPECT_NE(reuse.find("pmap_flush(&pfc);"), std::string::npos);
+
+        const std::string deact = Body(vmObject, "\nvm_object_deactivate_pages(\n");
+        EXPECT_NE(deact.find("pmap_flush_context_bind_pmap(&pmap_flush_context_storage, pmap);"), std::string::npos);
+        EXPECT_NE(deact.find("pmap_flush(&pmap_flush_context_storage);"), std::string::npos);
+
+        const std::string flushFn = Body(pmapC, "\npmap_flush(\n");
+        EXPECT_EQ(flushFn.find("not implemented yet"), std::string::npos);
+        EXPECT_NE(flushFn.find("FLUSH_PTE_STRONG();"), std::string::npos);
+        EXPECT_NE(flushFn.find("flush_tlb_region_async("), std::string::npos);
+        EXPECT_NE(flushFn.find("sync_tlb_flush();"), std::string::npos);
+
+        const std::string clearFf = Body(pmapC, "\narm_clear_fast_fault_with_flush_range(\n");
+        EXPECT_NE(clearFf.find("deferred_flush_range = true;"), std::string::npos);
+        EXPECT_NE(clearFf.find("flush_range->ptfr_flush_needed = true;"), std::string::npos);
+
+        const std::string clearAttr = Body(pmapC, "\nphys_attribute_clear_with_flush_range(\n");
+        EXPECT_NE(clearAttr.find("pfc_fr.ptfr_pmap = pfc->pfc_pmap;"), std::string::npos);
+        EXPECT_NE(clearAttr.find("pfc_fr.ptfr_unfold_pn != 0"), std::string::npos);
+    }
+}
+
+TEST(XnuMadviseReusableSource, DeactivateCoalescesCompressedPmapRemoveRuns)
+{
+    for (const char *tree : kTrees) {
+        SCOPED_TRACE(tree);
+        const std::string vmObject = SourceText(std::string(tree) + "/osfmk/vm/vm_object.c");
+        const std::string body = Body(vmObject, "\ndeactivate_pages_in_object(\n");
+
+        EXPECT_NE(body.find("remove_run_start"), std::string::npos);
+        EXPECT_NE(body.find("remove_run_end == pmap_offset"), std::string::npos);
+        EXPECT_NE(body.find("pmap_remove_options(pmap, remove_run_start, remove_run_end, PMAP_OPTIONS_REMOVE);"),
+                  std::string::npos);
+    }
+}
+
 }  // namespace

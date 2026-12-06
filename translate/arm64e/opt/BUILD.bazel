@@ -26,10 +26,12 @@ cc_library(
         "a64opt_inline.c",
         "a64opt_internal.h",
         "a64opt_live.c",
+        "bolt_pack.c",
     ],
     hdrs = [
         "a64opt.h",
         "a64opt_clonemap.h",
+        "bolt_pack.h",
     ],
     copts = COPTS,
     deps = ["//translate/arm64e:a64x"],
@@ -38,6 +40,15 @@ cc_library(
 host_test(
     name = "a64opt_test",
     srcs = ["a64opt_test.cpp"],
+    deps = [
+        ":a64opt",
+        "//translate/arm64e:a64x",
+    ],
+)
+
+host_test(
+    name = "bolt_pack_test",
+    srcs = ["bolt_pack_test.cpp"],
     deps = [
         ":a64opt",
         "//translate/arm64e:a64x",

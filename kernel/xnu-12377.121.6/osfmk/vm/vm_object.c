@@ -2414,6 +2414,8 @@ deactivate_pages_in_object(
 	int             dw_count;
 	int             dw_limit;
 	unsigned int    reusable = 0;
+	vm_map_offset_t remove_run_start = 0;
+	vm_map_offset_t remove_run_end = 0;
 
 	/*
 	 * Examine each page in the chunk.  The variable 'p' is the page number relative to the start of the
@@ -2623,23 +2625,24 @@ deactivate_pages_in_object(
 					vm_object_compressor_pager_state_clr(object, offset);
 
 					if (pmap != PMAP_NULL) {
-						/*
-						 * Tell pmap that this page
-						 * is no longer mapped, to
-						 * adjust the footprint ledger
-						 * because this page is no
-						 * longer compressed.
-						 */
-						pmap_remove_options(
-							pmap,
-							pmap_offset,
-							(pmap_offset +
-							PAGE_SIZE),
-							PMAP_OPTIONS_REMOVE);
+						if (remove_run_end == pmap_offset) {
+							remove_run_end = pmap_offset + PAGE_SIZE;
+						} else {
+							if (remove_run_end > remove_run_start) {
+								pmap_remove_options(pmap, remove_run_start, remove_run_end, PMAP_OPTIONS_REMOVE);
+							}
+							remove_run_start = pmap_offset;
+							remove_run_end = pmap_offset + PAGE_SIZE;
+						}
 					}
 				}
 			}
 		}
+	}
+
+	if (remove_run_end > remove_run_start) {
+		pmap_remove_options(pmap, remove_run_start, remove_run_end, PMAP_OPTIONS_REMOVE);
+		remove_run_start = remove_run_end = 0;
 	}
 
 	if (reusable) {
@@ -2824,6 +2827,11 @@ vm_object_deactivate_pages(
 
 
 	pmap_flush_context_init(&pmap_flush_context_storage);
+#if defined(__arm64__) && !XNU_MONITOR
+	if (size > PAGE_SIZE && pmap != PMAP_NULL) {
+		pmap_flush_context_bind_pmap(&pmap_flush_context_storage, pmap);
+	}
+#endif
 
 	/*
 	 * If we're deactivating multiple pages, try to perform one bulk pmap operation.
@@ -2885,8 +2893,10 @@ vm_object_reuse_pages(
 	vm_object_offset_t      cur_offset;
 	vm_page_t               m;
 	unsigned int            reused, reusable;
+	pmap_flush_context      pfc;
+	void                   *pfc_arg = NULL;
 
-#define VM_OBJECT_REUSE_PAGE(object, m, reused)                         \
+#define VM_OBJECT_REUSE_PAGE(object, m, reused, pfc_arg)                \
 	MACRO_BEGIN                                                     \
 	        if ((m) != VM_PAGE_NULL &&                              \
 	            (m)->vmp_reusable) {                                \
@@ -2906,7 +2916,7 @@ vm_object_reuse_pages(
 	                                          0, /* refmod */       \
 	                                          (PMAP_OPTIONS_CLEAR_REUSABLE \
 	                                           | PMAP_OPTIONS_NOFLUSH), \
-	                                          NULL);                \
+	                                          (pfc_arg));           \
 	        }                                                       \
 	MACRO_END
 
@@ -2914,6 +2924,18 @@ vm_object_reuse_pages(
 	reusable = 0;
 
 	vm_object_lock_assert_exclusive(object);
+
+	pmap_flush_context_init(&pfc);
+#if defined(__arm64__) && !XNU_MONITOR
+	if ((end_offset - start_offset) > PAGE_SIZE_64 && object->reusable_page_count > 1) {
+		vm_map_t cur_map = current_map();
+		pmap_t cur_pmap = (cur_map != VM_MAP_NULL) ? vm_map_pmap(cur_map) : PMAP_NULL;
+		if (cur_pmap != PMAP_NULL && cur_pmap != kernel_pmap) {
+			pmap_flush_context_bind_pmap(&pfc, cur_pmap);
+			pfc_arg = (void *)&pfc;
+		}
+	}
+#endif
 
 	if (object->all_reusable) {
 		panic("object %p all_reusable: can't update pmap stats",
@@ -2949,7 +2971,7 @@ vm_object_reuse_pages(
 				break;
 			}
 			m = vm_page_lookup(object, cur_offset);
-			VM_OBJECT_REUSE_PAGE(object, m, reused);
+			VM_OBJECT_REUSE_PAGE(object, m, reused, pfc_arg);
 		}
 	} else {
 		vm_page_stats_reusable.partial_reuse_calls++;
@@ -2961,9 +2983,11 @@ vm_object_reuse_pages(
 			    m->vmp_offset >= end_offset) {
 				continue;
 			}
-			VM_OBJECT_REUSE_PAGE(object, m, reused);
+			VM_OBJECT_REUSE_PAGE(object, m, reused, pfc_arg);
 		}
 	}
+
+	pmap_flush(&pfc);
 
 	/* update global stats */
 	OSAddAtomic(reusable - reused, &vm_page_stats_reusable.reusable_count);

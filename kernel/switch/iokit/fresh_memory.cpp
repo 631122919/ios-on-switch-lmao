@@ -50,7 +50,18 @@ IOMemoryDescriptor *switch_iokit_fresh_memory(uint64_t bytes, uint64_t run, swit
     if (run) {
         kr = switch_kmem_alloc_runs(kernel_map, &va, size, (vm_size_t)run, flags, VM_KERN_MEMORY_IOKIT);
     } else {
-        kr = kernel_memory_allocate(kernel_map, &va, size, 0, flags, VM_KERN_MEMORY_IOKIT);
+#if XNU_12377_121_6
+        constexpr vm_size_t kHint64Bytes = 64ULL << 10;
+        if (size >= kHint64Bytes) {
+            kr = switch_kmem_alloc_runs(kernel_map, &va, size, kHint64Bytes, flags, VM_KERN_MEMORY_IOKIT);
+        } else {
+            kr = KERN_NO_SPACE;
+        }
+        if (kr != KERN_SUCCESS)
+#endif
+        {
+            kr = kernel_memory_allocate(kernel_map, &va, size, 0, flags, VM_KERN_MEMORY_IOKIT);
+        }
     }
     if (kr != KERN_SUCCESS) {
         return nullptr;

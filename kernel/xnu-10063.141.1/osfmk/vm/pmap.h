@@ -517,6 +517,12 @@ extern kern_return_t(pmap_attribute)(           /* Get/Set special memory
 struct pfc {
 	long    pfc_cpus;
 	long    pfc_invalid_global;
+#if defined(__arm64__) && !XNU_MONITOR
+	pmap_t                  pfc_pmap;
+	vm_map_address_t        pfc_flush_start;
+	vm_map_address_t        pfc_flush_end;
+	bool                    pfc_flush_needed;
+#endif
 };
 
 typedef struct pfc      pmap_flush_context;
@@ -557,6 +563,7 @@ pmap_clear_refmod_range_options(
 
 
 extern void pmap_flush_context_init(pmap_flush_context *);
+extern void pmap_flush_context_bind_pmap(pmap_flush_context *, pmap_t);
 extern void pmap_flush(pmap_flush_context *);
 
 /*

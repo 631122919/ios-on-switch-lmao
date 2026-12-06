@@ -867,6 +867,12 @@ static boolean_t arm_clear_fast_fault(
 	vm_prot_t fault_type,
 	pt_entry_t *pte_p);
 
+static boolean_t arm_clear_fast_fault_with_flush_range(
+	ppnum_t ppnum,
+	vm_prot_t fault_type,
+	pt_entry_t *pte_p,
+	pmap_tlb_flush_range_t *flush_range);
+
 #if !__ARM_16K_PG__
 static bool switch_pmap_l2_dsc_enabled = true;
 static lck_rw_t switch_pmap_l2_sync_rw;
@@ -882,7 +888,6 @@ static void switch_pmap_l2_sync_and_unlock(pmap_t subord, vm_map_address_t block
 static void switch_pmap_l2_disconnect_pa(pmap_paddr_t phys, bool remove, vm_prot_t prot);
 static bool switch_pmap_try_promote_l3_to_l2_block(pmap_t pmap, vm_map_address_t block_va);
 #endif
-
 static void pmap_trim_self(pmap_t pmap);
 static void pmap_trim_subord(pmap_t subord);
 
@@ -6559,6 +6564,11 @@ protect_retry:
 			goto protect_retry;
 		}
 	} else {
+		if (__improbable(flush_range != NULL && switch_hint_managed_test(phys))) {
+			flush_range->ptfr_unfold_pn = ppnum;
+			pvh_unlock(pai);
+			return;
+		}
 		const switch_pv_unfold_mode_t mode = (prot & VM_PROT_EXECUTE) ?
 		    SWITCH_PV_UNFOLD_PROTECT_RO : SWITCH_PV_UNFOLD_PROTECT_RONX;
 		(void)switch_pmap_pv_unfold_hints_ex(pai, mode, 0, false);
@@ -9472,10 +9482,49 @@ phys_attribute_clear_with_flush_range(
 
 	assert(pn != vm_page_fictitious_addr);
 
+#if !XNU_MONITOR
+	pmap_flush_context *pfc = NULL;
+	pmap_tlb_flush_range_t pfc_fr;
+	if (flush_range == NULL && arg != NULL) {
+		pfc = (pmap_flush_context *)arg;
+		if (pfc->pfc_pmap != PMAP_NULL) {
+			pfc_fr.ptfr_pmap = pfc->pfc_pmap;
+			pfc_fr.ptfr_start = pfc->pfc_pmap->min;
+			pfc_fr.ptfr_end = pfc->pfc_pmap->max;
+			pfc_fr.ptfr_flush_start = pfc->pfc_flush_needed ? pfc->pfc_flush_start : pfc->pfc_pmap->max;
+			pfc_fr.ptfr_flush_end = pfc->pfc_flush_needed ? pfc->pfc_flush_end : pfc->pfc_pmap->min;
+			pfc_fr.ptfr_flush_needed = pfc->pfc_flush_needed;
+#if !__ARM_16K_PG__
+			pfc_fr.ptfr_unfold_pn = 0;
+#endif
+			flush_range = &pfc_fr;
+		} else {
+			pfc = NULL;
+		}
+	}
+#endif
+
 	if (options & PMAP_OPTIONS_CLEAR_WRITE) {
 		assert(bits == PP_ATTR_MODIFIED);
 
 		pmap_page_protect_options_with_flush_range(pn, (VM_PROT_ALL & ~VM_PROT_WRITE), options, flush_range);
+#if !__ARM_16K_PG__
+		if (__improbable(flush_range != NULL && flush_range->ptfr_unfold_pn != 0)) {
+#if !XNU_MONITOR
+			if (pfc != NULL) {
+				phys_attribute_clear_with_flush_range(pn, bits, options, NULL, NULL);
+			}
+#endif
+			return;
+		}
+#endif
+#if !XNU_MONITOR
+		if (pfc != NULL && pfc_fr.ptfr_flush_needed) {
+			pfc->pfc_flush_start = pfc_fr.ptfr_flush_start;
+			pfc->pfc_flush_end = pfc_fr.ptfr_flush_end;
+			pfc->pfc_flush_needed = true;
+		}
+#endif
 		/*
 		 * We short circuit this case; it should not need to
 		 * invoke arm_force_fast_fault, so just clear the modified bit.
@@ -9504,7 +9553,28 @@ phys_attribute_clear_with_flush_range(
 	}
 
 	if (arm_force_fast_fault_with_flush_range(pn, allow_mode, options, flush_range)) {
+#if !XNU_MONITOR
+		if (pfc != NULL && pfc_fr.ptfr_flush_needed) {
+			pfc->pfc_flush_start = pfc_fr.ptfr_flush_start;
+			pfc->pfc_flush_end = pfc_fr.ptfr_flush_end;
+			pfc->pfc_flush_needed = true;
+		}
+#endif
 		ppattr_pa_clear_bits(pa, (pp_attr_t)bits);
+	} else {
+#if !XNU_MONITOR
+#if !__ARM_16K_PG__
+		if (__improbable(pfc != NULL && pfc_fr.ptfr_unfold_pn != 0)) {
+			phys_attribute_clear_with_flush_range(pn, bits, options, NULL, NULL);
+			return;
+		}
+#endif
+		if (pfc != NULL && pfc_fr.ptfr_flush_needed) {
+			pfc->pfc_flush_start = pfc_fr.ptfr_flush_start;
+			pfc->pfc_flush_end = pfc_fr.ptfr_flush_end;
+			pfc->pfc_flush_needed = true;
+		}
+#endif
 	}
 }
 
@@ -10462,7 +10532,7 @@ fff_finish:
 	 * fault on the mapping.
 	 */
 	if (clear_write_fault && !ref_aliases_mod) {
-		arm_clear_fast_fault(ppnum, VM_PROT_WRITE, PT_ENTRY_NULL);
+		arm_clear_fast_fault_with_flush_range(ppnum, VM_PROT_WRITE, PT_ENTRY_NULL, flush_range);
 	}
 	if (deferred_flush_range) {
 		flush_range->ptfr_flush_needed = true;
@@ -10546,11 +10616,24 @@ arm_clear_fast_fault(
 	vm_prot_t fault_type,
 	pt_entry_t *pte_p)
 {
+	return arm_clear_fast_fault_with_flush_range(ppnum, fault_type, pte_p, NULL);
+}
+
+MARK_AS_PMAP_TEXT static boolean_t
+arm_clear_fast_fault_with_flush_range(
+	ppnum_t ppnum,
+	vm_prot_t fault_type,
+	pt_entry_t *pte_p,
+	pmap_tlb_flush_range_t *flush_range)
+{
 	pmap_paddr_t    pa = ptoa(ppnum);
 	pv_entry_t     *pve_p;
 	unsigned int    pai;
 	boolean_t       result;
-	bool            tlb_flush_needed = false;
+	bool            issue_tlbi = false;
+	bool            deferred_flush_range = false;
+	pmap_t          single_pmap = PMAP_NULL;
+	vm_map_address_t single_va = 0;
 	pv_entry_t    **pv_h;
 	unsigned int    npve = 0;
 	unsigned int    pass1_updated = 0;
@@ -10608,7 +10691,9 @@ arm_clear_fast_fault(
 
 		const pt_desc_t * const ptdp = ptep_get_ptd(pte_p);
 		const pmap_t pmap = ptdp->pmap;
-		__assert_only const vm_map_address_t va = ptd_get_va(ptdp, pte_p);
+		const vm_map_address_t va = ptd_get_va(ptdp, pte_p);
+		const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+		const uint64_t amount = pt_attr_page_size(pt_attr) * PAGE_RATIO;
 
 		assert(va >= pmap->min && va < pmap->max);
 
@@ -10621,7 +10706,7 @@ arm_clear_fast_fault(
 					tmplate = ((spte & ~ARM_PTE_APMASK) | ARM_PTE_AP(AP_RWNA));
 				} else {
 					assert(pmap->type != PMAP_TYPE_NESTED);
-					tmplate = ((spte & ~ARM_PTE_APMASK) | pt_attr_leaf_rw(pmap_get_pt_attr(pmap)));
+					tmplate = ((spte & ~ARM_PTE_APMASK) | pt_attr_leaf_rw(pt_attr));
 				}
 			}
 
@@ -10654,12 +10739,28 @@ arm_clear_fast_fault(
 			assert((spte & ARM_PTE_HINT) == 0ULL);
 #endif
 			if (switch_pte_needs_tlbi(spte, tmplate)) {
+				if (!flush_range || (flush_range->ptfr_pmap != pmap) ||
+				    va >= flush_range->ptfr_end || va < flush_range->ptfr_start) {
+					if (orig_pve_p == PV_ENTRY_NULL) {
+						single_pmap = pmap;
+						single_va = va;
+					} else {
 #ifdef ARM_PTE_FF_MARKER
-				assert(!(spte & ARM_PTE_FF_MARKER));
-				tmplate |= ARM_PTE_FF_MARKER;
-				++pass1_updated;
+						assert(!(spte & ARM_PTE_FF_MARKER));
+						tmplate |= ARM_PTE_FF_MARKER;
+						++pass1_updated;
 #endif
-				tlb_flush_needed = true;
+					}
+					issue_tlbi = true;
+				} else {
+					deferred_flush_range = true;
+					if (va < flush_range->ptfr_flush_start) {
+						flush_range->ptfr_flush_start = va;
+					}
+					if (va + amount > flush_range->ptfr_flush_end) {
+						flush_range->ptfr_flush_end = va + amount;
+					}
+				}
 			}
 			write_pte_fast(pte_p, tmplate);
 			result = TRUE;
@@ -10677,12 +10778,19 @@ cff_skip_pve_pass1:
 		}
 	}
 
-	if (!tlb_flush_needed) {
-		FLUSH_PTE();
+	if (issue_tlbi) {
+		FLUSH_PTE_STRONG();
+		if (single_pmap != PMAP_NULL) {
+			pmap_get_pt_ops(single_pmap)->flush_tlb_region_async(single_va,
+			    pt_attr_page_size(pmap_get_pt_attr(single_pmap)) * PAGE_RATIO, single_pmap, true, false);
+			goto cff_finish;
+		}
+	} else {
+		if (!deferred_flush_range) {
+			FLUSH_PTE();
+		}
 		goto cff_finish;
 	}
-
-	FLUSH_PTE_STRONG();
 
 	/* Pass 2: Issue any required TLB invalidations */
 	pve_p = orig_pve_p;
@@ -10720,8 +10828,11 @@ cff_skip_pve_pass1:
 		const pmap_t pmap = ptdp->pmap;
 		const vm_map_address_t va = ptd_get_va(ptdp, pte_p);
 
-		pmap_get_pt_ops(pmap)->flush_tlb_region_async(va, pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO,
-		    pmap, true, false);
+		if (!flush_range || (flush_range->ptfr_pmap != pmap) ||
+		    (va >= flush_range->ptfr_end) || (va < flush_range->ptfr_start)) {
+			pmap_get_pt_ops(pmap)->flush_tlb_region_async(va, pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO,
+			    pmap, true, false);
+		}
 
 cff_skip_pve_pass2:
 		pte_p = PT_ENTRY_NULL;
@@ -10740,7 +10851,10 @@ cff_finish:
 		panic("%s: first pass (%u) and second pass (%u) disagree on updated mappings",
 		    __func__, pass1_updated, pass2_updated);
 	}
-	if (tlb_flush_needed) {
+	if (deferred_flush_range) {
+		flush_range->ptfr_flush_needed = true;
+	}
+	if (issue_tlbi) {
 		sync_tlb_flush();
 	}
 	return result;
@@ -14588,17 +14702,57 @@ dtrace_copyio_postflight(
 
 
 void
-pmap_flush_context_init(__unused pmap_flush_context *pfc)
+pmap_flush_context_init(pmap_flush_context *pfc)
 {
+#if !XNU_MONITOR
+	pfc->pfc_pmap = PMAP_NULL;
+	pfc->pfc_flush_start = 0;
+	pfc->pfc_flush_end = 0;
+	pfc->pfc_flush_needed = false;
+#else
+	(void)pfc;
+#endif
 }
 
+void
+pmap_flush_context_bind_pmap(pmap_flush_context *pfc, pmap_t pmap)
+{
+#if !XNU_MONITOR
+	pfc->pfc_pmap = pmap;
+	pfc->pfc_flush_start = 0;
+	pfc->pfc_flush_end = 0;
+	pfc->pfc_flush_needed = false;
+#else
+	(void)pfc;
+	(void)pmap;
+#endif
+}
 
 void
 pmap_flush(
-	__unused pmap_flush_context *cpus_to_flush)
+	pmap_flush_context *cpus_to_flush)
 {
-	/* not implemented yet */
-	return;
+#if !XNU_MONITOR
+	if (cpus_to_flush == NULL || !cpus_to_flush->pfc_flush_needed ||
+	    cpus_to_flush->pfc_pmap == PMAP_NULL) {
+		return;
+	}
+	if (cpus_to_flush->pfc_flush_end > cpus_to_flush->pfc_flush_start) {
+		FLUSH_PTE_STRONG();
+		pmap_get_pt_ops(cpus_to_flush->pfc_pmap)->flush_tlb_region_async(
+			cpus_to_flush->pfc_flush_start,
+			cpus_to_flush->pfc_flush_end - cpus_to_flush->pfc_flush_start,
+			cpus_to_flush->pfc_pmap,
+			true,
+			false);
+		sync_tlb_flush();
+	}
+	cpus_to_flush->pfc_flush_needed = false;
+	cpus_to_flush->pfc_flush_start = 0;
+	cpus_to_flush->pfc_flush_end = 0;
+#else
+	(void)cpus_to_flush;
+#endif
 }
 
 #if XNU_MONITOR

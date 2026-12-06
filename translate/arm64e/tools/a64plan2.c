@@ -17,7 +17,9 @@
 #include "../macho/stub_split.h"
 #include "../opt/a64opt.h"
 #include "../opt/a64opt_clonemap.h"
+#include "../opt/bolt_pack.h"
 #include <fcntl.h>
+#include <getopt.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3120,36 +3122,18 @@ static void apply_splices(const uint8_t *m, const char *splice_path, const struc
            sb.nunits, gap_bytes_used / 1024.0, nsgaps, total_entries, total_imports, sb.ninplace, inplace_words);
 }
 
-struct opt_prof {
-    uint64_t va;
-    uint64_t weight;
-};
-
-static int cmp_opt_prof(const void *a, const void *b)
-{
-    const struct opt_prof *x = a, *y = b;
-    return x->va < y->va ? -1 : x->va > y->va;
-}
-
-static uint64_t lookup_opt_prof(const struct opt_prof *prof, size_t nprof, uint64_t va)
-{
-    size_t lo = 0, hi = nprof;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (prof[mid].va < va)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo < nprof && prof[lo].va == va ? prof[lo].weight : 0;
-}
-
 struct opt_cand {
     uint64_t va;
     uint64_t ref_lo;
     uint64_t ref_hi;
     uint32_t nwords;
+    uint32_t tier;
+    uint32_t in_callers;
+    uint64_t base_score;
+    uint64_t prof_wt;
     uint64_t score;
+    uint64_t bolt_weight;
+    int64_t arena_idx;
 };
 
 static int cmp_opt_cand(const void *a, const void *b)
@@ -3165,6 +3149,8 @@ struct opt_clone {
     uint64_t clone_va;
     uint32_t nwords;
     size_t patch_idx;
+    size_t cold_patch_idx;
+    uint32_t cold_nwords;
 };
 
 static int cmp_opt_clone(const void *a, const void *b)
@@ -3453,38 +3439,240 @@ static bool has_backward_branch(uint32_t w)
     return false;
 }
 
-static int64_t pick_opt_gap(uint64_t fn_va, uint64_t ref_lo, uint64_t ref_hi, uint64_t min_bytes, size_t reserve_gap,
-                            uint64_t reserve_bytes, uint64_t *va_out, uint64_t *avail_out)
+struct img_tier_range {
+    uint64_t lo, hi;
+    uint32_t tier;
+};
+
+static int cmp_img_tier(const void *a, const void *b)
 {
-    int64_t best = -1;
-    uint64_t best_dist = UINT64_MAX;
-    uint64_t best_va = 0, best_avail = 0;
-    for (size_t gi = 0; gi < nsgaps; gi++) {
-        uint64_t cand = (sgaps[gi].va + sgaps[gi].used + 15ull) & ~15ull;
-        uint64_t lim = sgaps[gi].va + sgaps[gi].size;
-        uint64_t rsv = (gi == reserve_gap) ? reserve_bytes : 0;
-        if (cand >= lim || lim - cand <= rsv)
-            continue;
-        uint64_t avail = (lim - cand) - rsv;
-        if (avail < min_bytes)
-            continue;
-        uint64_t end_est = cand + min_bytes;
-        if (abs_diff_u64(cand, ref_lo) > (126ull << 20) || abs_diff_u64(cand, ref_hi) > (126ull << 20) ||
-            abs_diff_u64(end_est, ref_lo) > (126ull << 20) || abs_diff_u64(end_est, ref_hi) > (126ull << 20))
-            continue;
-        uint64_t d = abs_diff_u64(cand, fn_va);
-        if (d < best_dist) {
-            best_dist = d;
-            best = (int64_t)gi;
-            best_va = cand;
-            best_avail = avail;
+    const struct img_tier_range *x = a, *y = b;
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+
+static uint32_t lookup_img_tier(const struct img_tier_range *r, size_t n, uint64_t va)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (r[mid].hi <= va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < n && va >= r[lo].lo && va < r[lo].hi) ? r[lo].tier : 1u;
+}
+
+struct bolt_arena_slot {
+    uint64_t gap_lo, gap_hi;
+    uint64_t cold_pre_lo, cold_pre_hi, cold_pre_cur;
+    uint64_t hot_lo, hot_hi, hot_cur;
+    uint64_t cold_tail_lo, cold_tail_hi, cold_tail_cur;
+    uint64_t est_used;
+    uint64_t hot_bytes;
+    uint32_t hot_clones;
+    bool is_l2_2m;
+    bool is_hint64;
+};
+
+struct cand_va_ref {
+    uint64_t va;
+    uint64_t end;
+    uint32_t idx;
+};
+
+static int cmp_cand_va_ref(const void *a, const void *b)
+{
+    const struct cand_va_ref *x = a, *y = b;
+    return x->va < y->va ? -1 : x->va > y->va;
+}
+
+static int64_t find_cand_exact(const struct cand_va_ref *refs, size_t n, uint64_t va)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (refs[mid].va < va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < n && refs[lo].va == va) ? (int64_t)refs[lo].idx : -1;
+}
+
+static int64_t find_cand_containing(const struct cand_va_ref *refs, size_t n, uint64_t va)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (refs[mid].end <= va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < n && va >= refs[lo].va && va < refs[lo].end) ? (int64_t)refs[lo].idx : -1;
+}
+
+struct raw_cg_edge {
+    uint32_t caller;
+    uint32_t callee;
+    uint64_t weight;
+};
+
+static int cmp_raw_cg_edge(const void *a, const void *b)
+{
+    const struct raw_cg_edge *x = a, *y = b;
+    if (x->caller != y->caller)
+        return x->caller < y->caller ? -1 : 1;
+    return x->callee < y->callee ? -1 : x->callee > y->callee;
+}
+
+static int cmp_bolt_arena_entry(const void *a, const void *b)
+{
+    const struct switch_bolt_arena_entry *x = a, *y = b;
+    return x->unslid_va < y->unslid_va ? -1 : x->unslid_va > y->unslid_va;
+}
+
+static bool va_within_branch_range(uint64_t va, uint64_t end_va, uint64_t ref_lo, uint64_t ref_hi, uint64_t max_dist)
+{
+    return abs_diff_u64(va, ref_lo) <= max_dist && abs_diff_u64(va, ref_hi) <= max_dist &&
+           abs_diff_u64(end_va, ref_lo) <= max_dist && abs_diff_u64(end_va, ref_hi) <= max_dist;
+}
+
+static int64_t pick_bolt_arena_assign(const struct bolt_arena_slot *arenas, size_t narenas, uint64_t fn_va,
+                                      uint64_t ref_lo, uint64_t ref_hi, uint64_t est_bytes, size_t cm_gap,
+                                      uint64_t cm_reserve)
+{
+    int64_t best_l2 = -1, best_h64 = -1, best_fb = -1;
+    uint64_t dist_l2 = UINT64_MAX, dist_h64 = UINT64_MAX, dist_fb = UINT64_MAX;
+    const uint64_t max_d = (124ull << 20);
+    for (size_t gi = 0; gi < narenas; gi++) {
+        const struct bolt_arena_slot *a = &arenas[gi];
+        uint64_t hot_cap = a->hot_hi > a->hot_lo ? (a->hot_hi - a->hot_lo) : 0;
+        if (hot_cap > 0) {
+            uint64_t rsv = (gi == cm_gap && a->cold_pre_hi - a->cold_pre_lo < cm_reserve) ? cm_reserve : 0;
+            if (a->est_used + est_bytes + rsv <= hot_cap) {
+                uint64_t cand = a->hot_lo + a->est_used;
+                if (va_within_branch_range(cand, cand + est_bytes, ref_lo, ref_hi, max_d)) {
+                    uint64_t d = abs_diff_u64(cand, fn_va);
+                    if (a->is_l2_2m && d < dist_l2) {
+                        dist_l2 = d;
+                        best_l2 = (int64_t)gi;
+                    } else if (a->is_hint64 && d < dist_h64) {
+                        dist_h64 = d;
+                        best_h64 = (int64_t)gi;
+                    }
+                }
+            }
+        } else {
+            uint64_t pre_cap = a->cold_pre_hi > a->cold_pre_lo ? (a->cold_pre_hi - a->cold_pre_lo) : 0;
+            uint64_t rsv = (gi == cm_gap) ? cm_reserve : 0;
+            if (a->est_used + est_bytes + rsv <= pre_cap) {
+                uint64_t cand = a->cold_pre_lo + a->est_used;
+                if (va_within_branch_range(cand, cand + est_bytes, ref_lo, ref_hi, max_d)) {
+                    uint64_t d = abs_diff_u64(cand, fn_va);
+                    if (d < dist_fb) {
+                        dist_fb = d;
+                        best_fb = (int64_t)gi;
+                    }
+                }
+            }
         }
     }
-    if (best >= 0) {
-        *va_out = best_va;
-        *avail_out = best_avail;
+    if (best_l2 >= 0)
+        return best_l2;
+    if (best_h64 >= 0)
+        return best_h64;
+    return best_fb;
+}
+
+static bool alloc_bolt_cold_slot(struct bolt_arena_slot *arenas, size_t narenas, size_t pref_gi, uint64_t hot_va,
+                                 uint64_t need_bytes, size_t cm_gap, uint64_t cm_reserve, size_t *out_gi,
+                                 bool *out_is_pre, uint64_t *out_va)
+{
+    int64_t best_gi = -1;
+    bool best_pre = true;
+    uint64_t best_va = 0, best_dist = UINT64_MAX;
+    for (size_t gi = 0; gi < narenas; gi++) {
+        const struct bolt_arena_slot *a = &arenas[gi];
+        uint64_t pre_rsv = (gi == cm_gap) ? cm_reserve : 0;
+        uint64_t cand_pre = (a->cold_pre_cur + 15ull) & ~15ull;
+        if (cand_pre < a->cold_pre_hi && a->cold_pre_hi - cand_pre >= need_bytes + pre_rsv) {
+            uint64_t d = abs_diff_u64(cand_pre, hot_va);
+            if (gi == pref_gi && d <= (960ull << 10)) {
+                *out_gi = gi;
+                *out_is_pre = true;
+                *out_va = cand_pre;
+                return true;
+            }
+            if (d <= (125ull << 20) && d < best_dist) {
+                best_dist = d;
+                best_gi = (int64_t)gi;
+                best_pre = true;
+                best_va = cand_pre;
+            }
+        }
+        uint64_t cand_tail = (a->cold_tail_cur + 15ull) & ~15ull;
+        if (cand_tail < a->cold_tail_hi && a->cold_tail_hi - cand_tail >= need_bytes) {
+            uint64_t d = abs_diff_u64(cand_tail, hot_va);
+            if (gi == pref_gi && d <= (960ull << 10)) {
+                *out_gi = gi;
+                *out_is_pre = false;
+                *out_va = cand_tail;
+                return true;
+            }
+            if (d <= (125ull << 20) && d < best_dist) {
+                best_dist = d;
+                best_gi = (int64_t)gi;
+                best_pre = false;
+                best_va = cand_tail;
+            }
+        }
     }
-    return best;
+    if (best_gi < 0)
+        return false;
+    *out_gi = (size_t)best_gi;
+    *out_is_pre = best_pre;
+    *out_va = best_va;
+    return true;
+}
+
+static void append_sgap_free(uint64_t lo, uint64_t hi)
+{
+    lo = (lo + 15ull) & ~15ull;
+    if (hi <= lo || hi - lo < 64ull)
+        return;
+    if (nsgaps == capsgaps) {
+        capsgaps = capsgaps ? capsgaps * 2 : 64;
+        sgaps = realloc(sgaps, capsgaps * sizeof(*sgaps));
+    }
+    sgaps[nsgaps++] = (struct splice_gap){lo, hi - lo, 0};
+}
+
+static bool find_main_rx_bolt_slot(uint64_t *hdr_va_out)
+{
+    for (int q = 0; q < nfm; q++) {
+        if (fm[q].file != 0 || fm[q].off != 0 || !(fm[q].prot & 4) || fm[q].size < 4096ull)
+            continue;
+        uint64_t pg_off = fm[q].size - 4096ull;
+        uint64_t pg_va = fm[q].addr + pg_off;
+        const uint8_t *p = fb[0] + fm[q].off + pg_off;
+        bool ok = true;
+        for (uint32_t k = 0; k < 4096 && ok; k += 8) {
+            if (u64(p, k) != 0)
+                ok = false;
+        }
+        uint64_t x0 = (fm[q].off + pg_off) / 4;
+        for (uint32_t k = 0; k < 1024 && ok; k++) {
+            if (BITV(codebits[0], x0 + k) || (refbits[0] && BITV(refbits[0], x0 + k)))
+                ok = false;
+        }
+        if (ok) {
+            *hdr_va_out = pg_va;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char *profile_path,
@@ -3504,12 +3692,14 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
 
     struct vrange *extra_hot = NULL;
     size_t nextra = 0, capextra = 0;
+    struct img_tier_range *tiers = NULL;
+    size_t ntiers = 0, captiers = 0;
     {
         uint32_t img_off = u32(m, 0x1C0), img_cnt = u32(m, 0x1C4);
         for (uint32_t i = 0; i < img_cnt; i++) {
             const char *ipath = (const char *)(m + u32(m + img_off + 32 * i, 24));
-            if (!is_opt_extra_hot(ipath))
-                continue;
+            bool extra = is_opt_extra_hot(ipath);
+            uint32_t tier = bolt_framework_tier(ipath);
             uint64_t addr = u64(m + img_off + 32 * i, 0);
             const uint8_t *mh = vmptr(addr, 32);
             if (!mh)
@@ -3520,11 +3710,20 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                 if (u32(lc, 0) == 0x19 && (u32(lc, 60) & 4)) {
                     uint64_t vm = u64(lc, 24), vsz = u64(lc, 32);
                     if (vsz) {
-                        if (nextra == capextra) {
-                            capextra = capextra ? capextra * 2 : 256;
-                            extra_hot = realloc(extra_hot, capextra * sizeof(*extra_hot));
+                        if (extra) {
+                            if (nextra == capextra) {
+                                capextra = capextra ? capextra * 2 : 256;
+                                extra_hot = realloc(extra_hot, capextra * sizeof(*extra_hot));
+                            }
+                            extra_hot[nextra++] = (struct vrange){vm, vm + vsz};
                         }
-                        extra_hot[nextra++] = (struct vrange){vm, vm + vsz};
+                        if (tier > 1u) {
+                            if (ntiers == captiers) {
+                                captiers = captiers ? captiers * 2 : 512;
+                                tiers = realloc(tiers, captiers * sizeof(*tiers));
+                            }
+                            tiers[ntiers++] = (struct img_tier_range){vm, vm + vsz, tier};
+                        }
                     }
                 }
                 lc += u32(lc, 4);
@@ -3532,30 +3731,14 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         }
         if (nextra > 1)
             qsort(extra_hot, nextra, sizeof(*extra_hot), cmp_vrange);
+        if (ntiers > 1)
+            qsort(tiers, ntiers, sizeof(*tiers), cmp_img_tier);
     }
 
-    struct opt_prof *prof = NULL;
-    size_t nprof = 0, capprof = 0;
-    if (profile_path) {
-        FILE *pf = fopen(profile_path, "r");
-        if (!pf) {
-            fprintf(stderr, "a64plan2: cannot open profile %s\n", profile_path);
-            exit(1);
-        }
-        char line[256];
-        while (fgets(line, sizeof(line), pf)) {
-            unsigned long long va = 0, wt = 0;
-            if (sscanf(line, "%llx %llu", &va, &wt) == 2 && va && wt) {
-                if (nprof == capprof) {
-                    capprof = capprof ? capprof * 2 : 1024;
-                    prof = realloc(prof, capprof * sizeof(*prof));
-                }
-                prof[nprof++] = (struct opt_prof){va, wt};
-            }
-        }
-        fclose(pf);
-        if (nprof > 1)
-            qsort(prof, nprof, sizeof(*prof), cmp_opt_prof);
+    struct bolt_profile bprof = {0};
+    if (profile_path && !bolt_profile_load(profile_path, &bprof)) {
+        fprintf(stderr, "a64plan2: cannot open profile %s\n", profile_path);
+        exit(1);
     }
 
     struct opt_cand *cands = NULL;
@@ -3570,8 +3753,9 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         uint64_t x0 = (fm[q].off + fn_va - fm[q].addr) / 4;
         if (!BITV(codebits[f], x0) || !BITV(reachbits[f], x0) || BITV(splice_bits[f], x0))
             continue;
-        uint64_t pwt = prof ? lookup_opt_prof(prof, nprof, fn_va) : 0;
+        uint64_t pwt = bolt_profile_node_weight(&bprof, fn_va);
         bool is_hot = BITV(hotbits[f], x0) || in_vranges(extra_hot, nextra, fn_va);
+        uint32_t tier = lookup_img_tier(tiers, ntiers, fn_va);
 
         uint64_t raw_end = (i + 1 < nfstarts) ? fstarts[i + 1] : fm[q].addr + fm[q].size;
         if (raw_end > fm[q].addr + fm[q].size)
@@ -3682,117 +3866,578 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             capcands = capcands ? capcands * 2 : 4096;
             cands = realloc(cands, capcands * sizeof(*cands));
         }
-        cands[ncands++] = (struct opt_cand){fn_va, ref_lo, ref_hi, nwords, score};
+        cands[ncands++] = (struct opt_cand){fn_va, ref_lo, ref_hi, nwords, tier, 0, base_score, pwt, score, 0, -1};
     }
     free(extra_hot);
+    free(tiers);
 
-    if (ncands > 1)
-        qsort(cands, ncands, sizeof(*cands), cmp_opt_cand);
+    /* Build static direct BL/B call graph and incoming caller counts over candidates. */
+    struct cand_va_ref *va_refs = ncands ? malloc(ncands * sizeof(*va_refs)) : NULL;
+    struct raw_cg_edge *cg_edges = NULL;
+    size_t n_cg_edges = 0, cap_cg_edges = 0;
+    if (ncands > 0 && va_refs) {
+        for (size_t i = 0; i < ncands; i++) {
+            va_refs[i] = (struct cand_va_ref){cands[i].va, cands[i].va + 4ull * cands[i].nwords, (uint32_t)i};
+        }
+        qsort(va_refs, ncands, sizeof(*va_refs), cmp_cand_va_ref);
+        for (int xi = 0; xi < nxmaps; xi++) {
+            const struct fmap *q = &fm[xmaps[xi]];
+            int f = q->file;
+            const uint32_t *w = (const uint32_t *)(fb[f] + q->off);
+            uint64_t nw = q->size / 4;
+            for (uint64_t k = 0; k < nw; k++) {
+                uint64_t x = q->off / 4 + k;
+                if (!BITV(codebits[f], x) || BITV(chk_head[f], x) || BITV(chk_body[f], x))
+                    continue;
+                uint32_t insn = w[k];
+                if ((insn & 0x7C000000u) != 0x14000000u)
+                    continue;
+                uint64_t va = q->addr + 4ull * k;
+                uint64_t tgt = va + (uint64_t)((int64_t)((int32_t)(insn << 6) >> 6) * 4);
+                int64_t callee = find_cand_exact(va_refs, ncands, tgt);
+                if (callee < 0)
+                    continue;
+                if (cands[callee].in_callers < UINT32_MAX)
+                    cands[callee].in_callers++;
+                int64_t caller = find_cand_containing(va_refs, ncands, va);
+                if (caller >= 0 && caller != callee) {
+                    if (n_cg_edges == cap_cg_edges) {
+                        cap_cg_edges = cap_cg_edges ? cap_cg_edges * 2 : 4096;
+                        cg_edges = realloc(cg_edges, cap_cg_edges * sizeof(*cg_edges));
+                    }
+                    cg_edges[n_cg_edges++] = (struct raw_cg_edge){(uint32_t)caller, (uint32_t)callee, 1ull};
+                }
+            }
+        }
+        for (size_t ei = 0; ei < bprof.nedges; ei++) {
+            int64_t caller = find_cand_exact(va_refs, ncands, bprof.edges[ei].caller_va);
+            int64_t callee = find_cand_exact(va_refs, ncands, bprof.edges[ei].callee_va);
+            if (caller >= 0 && callee >= 0 && caller != callee) {
+                if (n_cg_edges == cap_cg_edges) {
+                    cap_cg_edges = cap_cg_edges ? cap_cg_edges * 2 : 4096;
+                    cg_edges = realloc(cg_edges, cap_cg_edges * sizeof(*cg_edges));
+                }
+                cg_edges[n_cg_edges++] =
+                    (struct raw_cg_edge){(uint32_t)caller, (uint32_t)callee, bprof.edges[ei].weight * 1000ull};
+            }
+        }
+        for (size_t i = 0; i < ncands; i++) {
+            uint64_t callers = cands[i].in_callers > 256u ? 256u : cands[i].in_callers;
+            uint64_t bonus = ((uint64_t)cands[i].tier * (1ull + callers) * 8ull) / ((uint64_t)cands[i].nwords + 16ull);
+            cands[i].score += bonus;
+            cands[i].bolt_weight = cands[i].prof_wt * 10000ull +
+                                   (1ull + callers) * (uint64_t)cands[i].tier * (cands[i].base_score ? cands[i].base_score : 1ull);
+        }
+    }
+    free(va_refs);
 
-    size_t reserve_gap = 0;
-    for (size_t gi = 1; gi < nsgaps; gi++) {
-        if (sgaps[gi].size - sgaps[gi].used > sgaps[reserve_gap].size - sgaps[reserve_gap].used)
-            reserve_gap = gi;
+    /* Partition every RX zero gap into aligned 2 MiB / 64 KiB hot super-arena + separate cold zone(s). */
+    size_t narenas = nsgaps;
+    struct bolt_arena_slot *arenas = calloc(narenas, sizeof(*arenas));
+    size_t cm_gap = 0;
+    uint64_t best_cm_space = 0;
+    for (size_t gi = 0; gi < narenas; gi++) {
+        uint64_t free_lo = (sgaps[gi].va + sgaps[gi].used + 4095ull) & ~4095ull;
+        uint64_t free_hi = sgaps[gi].va + sgaps[gi].size;
+        struct bolt_arena_slot *a = &arenas[gi];
+        a->gap_lo = free_lo;
+        a->gap_hi = free_hi;
+        if (free_hi <= free_lo)
+            continue;
+        uint64_t lo2m = (free_lo + SWITCH_BOLT_L2_BLOCK_BYTES - 1ull) & ~(SWITCH_BOLT_L2_BLOCK_BYTES - 1ull);
+        uint64_t hi2m = free_hi & ~(SWITCH_BOLT_L2_BLOCK_BYTES - 1ull);
+        uint64_t lo64 = (free_lo + SWITCH_BOLT_HINT64_BYTES - 1ull) & ~(SWITCH_BOLT_HINT64_BYTES - 1ull);
+        uint64_t hi64 = free_hi & ~(SWITCH_BOLT_HINT64_BYTES - 1ull);
+        if (lo2m + SWITCH_BOLT_L2_BLOCK_BYTES <= hi2m) {
+            a->is_l2_2m = true;
+            a->is_hint64 = true;
+            a->cold_pre_lo = free_lo;
+            a->cold_pre_hi = lo2m;
+            a->cold_pre_cur = free_lo;
+            a->hot_lo = lo2m;
+            a->hot_hi = hi2m;
+            a->hot_cur = lo2m;
+            a->cold_tail_lo = hi2m;
+            a->cold_tail_hi = free_hi;
+            a->cold_tail_cur = hi2m;
+        } else if (lo64 + SWITCH_BOLT_HINT64_BYTES <= hi64) {
+            a->is_hint64 = true;
+            a->cold_pre_lo = free_lo;
+            a->cold_pre_hi = lo64;
+            a->cold_pre_cur = free_lo;
+            if (lo64 == free_lo && hi64 == free_hi && (hi64 - lo64) >= 2ull * SWITCH_BOLT_HINT64_BYTES) {
+                hi64 -= SWITCH_BOLT_HINT64_BYTES;
+            }
+            a->hot_lo = lo64;
+            a->hot_hi = hi64;
+            a->hot_cur = lo64;
+            a->cold_tail_lo = hi64;
+            a->cold_tail_hi = free_hi;
+            a->cold_tail_cur = hi64;
+        } else {
+            a->cold_pre_lo = free_lo;
+            a->cold_pre_hi = free_hi;
+            a->cold_pre_cur = free_lo;
+            a->hot_lo = free_lo;
+            a->hot_hi = free_lo;
+            a->hot_cur = free_lo;
+            a->cold_tail_lo = free_hi;
+            a->cold_tail_hi = free_hi;
+            a->cold_tail_cur = free_hi;
+        }
+        uint64_t cm_avail = (a->cold_pre_hi - a->cold_pre_lo) >= (128ull << 10)
+                                ? (a->cold_pre_hi - a->cold_pre_lo)
+                                : (free_hi - free_lo);
+        if (cm_avail > best_cm_space) {
+            best_cm_space = cm_avail;
+            cm_gap = gi;
+        }
     }
 
+    /* Sort candidate indices by descending optimization priority, preserving original indices for call-graph edges. */
+    uint32_t *rank_ord = ncands ? malloc(ncands * sizeof(uint32_t)) : NULL;
+    if (ncands > 0 && rank_ord) {
+        struct opt_cand *orig_cands = cands;
+        uint32_t *old_to_new = malloc(ncands * sizeof(uint32_t));
+        for (size_t i = 0; i < ncands; i++)
+            rank_ord[i] = (uint32_t)i;
+        (void)orig_cands;
+        /* Sort cands directly, remapping cg_edges via sorted orig_va. */
+        qsort(cands, ncands, sizeof(*cands), cmp_opt_cand);
+        struct cand_va_ref *sorted_refs = malloc(ncands * sizeof(*sorted_refs));
+        for (size_t i = 0; i < ncands; i++)
+            sorted_refs[i] = (struct cand_va_ref){cands[i].va, cands[i].va + 4ull * cands[i].nwords, (uint32_t)i};
+        qsort(sorted_refs, ncands, sizeof(*sorted_refs), cmp_cand_va_ref);
+        /* Rebuild cg_edges against sorted candidate indices (fast single pass). */
+        free(old_to_new);
+        n_cg_edges = 0;
+        for (size_t ci = 0; ci < ncands; ci++) {
+            uint64_t fn_va = cands[ci].va;
+            int q = map_of(fn_va);
+            if (q < 0)
+                continue;
+            int f = fm[q].file;
+            uint64_t x0 = (fm[q].off + fn_va - fm[q].addr) / 4;
+            const uint32_t *wptr = (const uint32_t *)(fb[f] + 4 * x0);
+            uint32_t out_deg = 0;
+            for (uint32_t k = 0; k < cands[ci].nwords; k++) {
+                uint32_t insn = wptr[k];
+                if ((insn & 0x7C000000u) != 0x14000000u)
+                    continue;
+                uint64_t pc = fn_va + 4ull * k;
+                uint64_t tgt = pc + (uint64_t)((int64_t)((int32_t)(insn << 6) >> 6) * 4);
+                int64_t callee = find_cand_exact(sorted_refs, ncands, tgt);
+                if (callee >= 0 && (size_t)callee != ci)
+                    out_deg++;
+            }
+            if (out_deg == 0)
+                continue;
+            uint64_t ew = cands[ci].bolt_weight / out_deg;
+            if (ew == 0)
+                ew = 1ull;
+            for (uint32_t k = 0; k < cands[ci].nwords; k++) {
+                uint32_t insn = wptr[k];
+                if ((insn & 0x7C000000u) != 0x14000000u)
+                    continue;
+                uint64_t pc = fn_va + 4ull * k;
+                uint64_t tgt = pc + (uint64_t)((int64_t)((int32_t)(insn << 6) >> 6) * 4);
+                int64_t callee = find_cand_exact(sorted_refs, ncands, tgt);
+                if (callee >= 0 && (size_t)callee != ci) {
+                    if (n_cg_edges == cap_cg_edges) {
+                        cap_cg_edges = cap_cg_edges ? cap_cg_edges * 2 : 4096;
+                        cg_edges = realloc(cg_edges, cap_cg_edges * sizeof(*cg_edges));
+                    }
+                    cg_edges[n_cg_edges++] = (struct raw_cg_edge){(uint32_t)ci, (uint32_t)callee, ew};
+                }
+            }
+        }
+        for (size_t ei = 0; ei < bprof.nedges; ei++) {
+            int64_t caller = find_cand_exact(sorted_refs, ncands, bprof.edges[ei].caller_va);
+            int64_t callee = find_cand_exact(sorted_refs, ncands, bprof.edges[ei].callee_va);
+            if (caller >= 0 && callee >= 0 && caller != callee) {
+                if (n_cg_edges == cap_cg_edges) {
+                    cap_cg_edges = cap_cg_edges ? cap_cg_edges * 2 : 4096;
+                    cg_edges = realloc(cg_edges, cap_cg_edges * sizeof(*cg_edges));
+                }
+                cg_edges[n_cg_edges++] =
+                    (struct raw_cg_edge){(uint32_t)caller, (uint32_t)callee, bprof.edges[ei].weight * 10000ull};
+            }
+        }
+        free(sorted_refs);
+        if (n_cg_edges > 1) {
+            qsort(cg_edges, n_cg_edges, sizeof(*cg_edges), cmp_raw_cg_edge);
+            size_t w = 0;
+            for (size_t i = 0; i < n_cg_edges; i++) {
+                if (w && cg_edges[i].caller == cg_edges[w - 1].caller && cg_edges[i].callee == cg_edges[w - 1].callee)
+                    cg_edges[w - 1].weight += cg_edges[i].weight;
+                else
+                    cg_edges[w++] = cg_edges[i];
+            }
+            n_cg_edges = w;
+        }
+    }
+    free(rank_ord);
+
+    /* Assign top candidates up to budget_kb to reachable 2 MiB / 64 KiB super-arenas. */
     const uint64_t budget_bytes = budget_kb * 1024ull;
-    uint64_t used_bytes = 0;
+    uint64_t est_budget_used = 0;
+    size_t assigned_cnt = 0;
+    uint32_t *arena_counts = calloc(narenas, sizeof(uint32_t));
+    for (size_t ci = 0; ci < ncands && est_budget_used < budget_bytes; ci++) {
+        uint64_t cm_rsv = allow_calls ? (clonemap_table_bytes(assigned_cnt + 256u) + 8192ull) : 0;
+        uint64_t est_b = ((uint64_t)cands[ci].nwords * 4ull + 64ull + 15ull) & ~15ull;
+        int64_t gi = pick_bolt_arena_assign(arenas, narenas, cands[ci].va, cands[ci].ref_lo, cands[ci].ref_hi, est_b,
+                                            cm_gap, cm_rsv);
+        if (gi < 0)
+            continue;
+        cands[ci].arena_idx = gi;
+        arenas[gi].est_used += est_b;
+        arena_counts[gi]++;
+        est_budget_used += est_b;
+        assigned_cnt++;
+    }
+
+    uint64_t used_bytes = 0, tot_cold_bytes = 0;
     struct opt_clone *clones = NULL;
     size_t nclones = 0, capclones = 0;
     uint64_t tot_inlined = 0, tot_callees_inlined = 0;
     uint64_t tot_fp16_loops = 0, tot_fp16_scalar = 0, tot_fp16_mb = 0, tot_fp16_ops = 0;
     uint64_t tot_pac_nops = 0, tot_dead_chk = 0, tot_disc = 0, tot_cold = 0;
+    uint32_t tot_cold_split_fns = 0, tot_c3_merges = 0, tot_c3_clusters = 0;
+    uint64_t tot_c3_intra = 0, tot_c3_edges = 0;
+    int32_t *cand_to_local = ncands ? malloc(ncands * sizeof(int32_t)) : NULL;
 
-    for (size_t ci = 0; ci < ncands && used_bytes < budget_bytes; ci++) {
-        if (allow_calls) {
-            uint64_t need_cm = clonemap_table_bytes(nclones + 1) + 64ull;
-            if (sgaps[reserve_gap].size - sgaps[reserve_gap].used < need_cm)
-                break;
+    for (size_t gi = 0; gi < narenas && used_bytes < budget_bytes; gi++) {
+        uint32_t cnt = arena_counts[gi];
+        if (cnt == 0)
+            continue;
+        uint32_t *members = malloc((size_t)cnt * sizeof(uint32_t));
+        struct bolt_node *bnodes = malloc((size_t)cnt * sizeof(*bnodes));
+        uint32_t *border = malloc((size_t)cnt * sizeof(uint32_t));
+        if (!members || !bnodes || !border) {
+            free(members);
+            free(bnodes);
+            free(border);
+            break;
         }
-        uint64_t fn_va = cands[ci].va;
-        uint32_t nwords = cands[ci].nwords;
-        int q = map_of(fn_va);
-        if (q < 0)
-            continue;
-        int f = fm[q].file;
-        uint64_t x0 = (fm[q].off + fn_va - fm[q].addr) / 4;
-        if (BITV(splice_bits[f], x0))
-            continue;
+        for (size_t ci = 0; ci < ncands; ci++)
+            cand_to_local[ci] = -1;
+        uint32_t mpos = 0;
+        for (size_t ci = 0; ci < ncands; ci++) {
+            if (cands[ci].arena_idx == (int64_t)gi) {
+                cand_to_local[ci] = (int32_t)mpos;
+                members[mpos] = (uint32_t)ci;
+                bnodes[mpos] = (struct bolt_node){
+                    .orig_va = cands[ci].va,
+                    .size_bytes = cands[ci].nwords * 4u,
+                    .tier = cands[ci].tier,
+                    .weight = cands[ci].bolt_weight ? cands[ci].bolt_weight : 1ull,
+                };
+                mpos++;
+            }
+        }
+        struct bolt_edge *bedges = NULL;
+        size_t nbedges = 0, capbedges = 0;
+        for (size_t ei = 0; ei < n_cg_edges; ei++) {
+            int32_t lu = cand_to_local[cg_edges[ei].caller];
+            int32_t lv = cand_to_local[cg_edges[ei].callee];
+            if (lu >= 0 && lv >= 0 && lu != lv) {
+                if (nbedges == capbedges) {
+                    capbedges = capbedges ? capbedges * 2 : 512;
+                    bedges = realloc(bedges, capbedges * sizeof(*bedges));
+                }
+                bedges[nbedges++] = (struct bolt_edge){(uint32_t)lu, (uint32_t)lv, cg_edges[ei].weight};
+            }
+        }
+        struct bolt_cluster_stats cstats = {0};
+        if (bolt_cluster_order(bnodes, mpos, bedges, nbedges, border, &cstats)) {
+            tot_c3_merges += cstats.merges;
+            tot_c3_clusters += cstats.clusters_final;
+            tot_c3_intra += cstats.intra_cluster_weight;
+            tot_c3_edges += cstats.total_edge_weight;
+        } else {
+            for (uint32_t k = 0; k < mpos; k++)
+                border[k] = k;
+        }
+        free(bedges);
+        free(bnodes);
 
-        uint64_t cm_reserve =
-            allow_calls ? (clonemap_table_bytes(nclones + 1) + (budget_bytes - used_bytes) / 4ull + 4096ull) : 0;
-        uint64_t min_bytes = (uint64_t)nwords * 4ull + 256ull;
-        uint64_t best_va = 0, best_avail = 0;
-        int64_t best = pick_opt_gap(fn_va, cands[ci].ref_lo, cands[ci].ref_hi, min_bytes, reserve_gap, cm_reserve,
-                                    &best_va, &best_avail);
-        if (best < 0)
-            continue;
+        struct bolt_arena_slot *a = &arenas[gi];
+        const bool has_hot_zone = (a->hot_hi > a->hot_lo);
 
-        struct a64opt_fn_in in = {
-            .words = (const uint32_t *)(fb[f] + 4 * x0),
-            .nwords = nwords,
-            .orig_va = fn_va,
-            .clone_va = best_va,
-            .allow_calls = allow_calls,
-            .enable_fp16_loop = true,
-            .enable_cold_split = true,
-            .enable_tiny_inline = allow_calls,
-            .lookup_callee = allow_calls ? a64opt_dsc_lookup_callee : NULL,
-            .lookup_ctx = NULL,
-        };
-        struct a64opt_fn_out out;
-        if (a64opt_optimize_fn(&in, &out) != A64OPT_OK)
-            continue;
-
-        uint64_t out_bytes = (uint64_t)out.nwords * 4ull;
-        if (out_bytes > best_avail) {
-            a64opt_fn_out_free(&out);
-            best = pick_opt_gap(fn_va, cands[ci].ref_lo, cands[ci].ref_hi, out_bytes, reserve_gap, cm_reserve, &best_va,
-                                &best_avail);
-            if (best < 0)
+        for (uint32_t bi = 0; bi < mpos && used_bytes < budget_bytes; bi++) {
+            uint32_t ci = members[border[bi]];
+            uint64_t fn_va = cands[ci].va;
+            uint32_t nwords = cands[ci].nwords;
+            int q = map_of(fn_va);
+            if (q < 0)
                 continue;
-            in.clone_va = best_va;
+            int f = fm[q].file;
+            uint64_t x0 = (fm[q].off + fn_va - fm[q].addr) / 4;
+            if (BITV(splice_bits[f], x0))
+                continue;
+
+            uint64_t cm_rsv = allow_calls ? (clonemap_table_bytes(nclones + 64u) + 8192ull) : 0;
+            uint64_t zone_lo = has_hot_zone ? a->hot_lo : a->cold_pre_lo;
+            uint64_t zone_hi = has_hot_zone ? a->hot_hi : a->cold_pre_hi;
+            uint64_t zone_cur = has_hot_zone ? a->hot_cur : a->cold_pre_cur;
+            uint64_t rsv = (gi == cm_gap && (!has_hot_zone || (a->cold_pre_hi - a->cold_pre_lo < cm_rsv))) ? cm_rsv : 0;
+            uint64_t hot_va = (zone_cur + 15ull) & ~15ull;
+            if (hot_va >= zone_hi || zone_hi - hot_va <= rsv)
+                continue;
+            uint64_t avail = (zone_hi - hot_va) - rsv;
+            if (avail < (uint64_t)nwords * 4ull)
+                continue;
+            if (!va_within_branch_range(hot_va, hot_va + (uint64_t)nwords * 4ull, cands[ci].ref_lo, cands[ci].ref_hi,
+                                        (126ull << 20)))
+                continue;
+
+            struct a64opt_fn_in in = {
+                .words = (const uint32_t *)(fb[f] + 4 * x0),
+                .nwords = nwords,
+                .orig_va = fn_va,
+                .clone_va = hot_va,
+                .allow_calls = allow_calls,
+                .enable_fp16_loop = true,
+                .enable_cold_split = true,
+                .enable_tiny_inline = allow_calls,
+                .lookup_callee = allow_calls ? a64opt_dsc_lookup_callee : NULL,
+                .lookup_ctx = NULL,
+            };
+            struct a64opt_fn_out out;
             if (a64opt_optimize_fn(&in, &out) != A64OPT_OK)
                 continue;
-            out_bytes = (uint64_t)out.nwords * 4ull;
-        }
 
-        uint32_t entry_br = 0;
-        if (out_bytes > best_avail || !a64x_splice_patch_branch26(fn_va, best_va, false, &entry_br)) {
+            uint32_t entry_br = 0;
+            if (!a64x_splice_patch_branch26(fn_va, hot_va, false, &entry_br)) {
+                a64opt_fn_out_free(&out);
+                continue;
+            }
+
+            /* Try splitting sunk cold blocks out of hot super-arena into a dedicated cold zone. */
+            bool did_split = false;
+            uint32_t hot_nw = out.nwords, cold_nw = 0;
+            uint32_t *hot_buf = NULL, *cold_buf = NULL;
+            size_t cold_gi = 0;
+            bool cold_is_pre = true;
+            uint64_t cold_va = 0;
+            if (has_hot_zone && out.stats.cold_blocks_sunk > 0) {
+                uint32_t split = bolt_find_cold_split(out.words, out.nwords, out.stats.cold_blocks_sunk);
+                if (split > 0 && split < out.nwords) {
+                    uint64_t need_cold = 4ull * (out.nwords - split);
+                    if (alloc_bolt_cold_slot(arenas, narenas, gi, hot_va, need_cold, cm_gap, cm_rsv, &cold_gi,
+                                             &cold_is_pre, &cold_va)) {
+                        hot_buf = malloc(((size_t)split + 1) * sizeof(uint32_t));
+                        cold_buf = malloc((size_t)(out.nwords - split) * sizeof(uint32_t));
+                        if (hot_buf && cold_buf &&
+                            bolt_split_hot_cold(out.words, out.nwords, split, hot_va, cold_va, hot_buf, &hot_nw,
+                                                cold_buf, &cold_nw) &&
+                            4ull * hot_nw <= avail) {
+                            did_split = true;
+                        } else {
+                            free(hot_buf);
+                            free(cold_buf);
+                            hot_buf = NULL;
+                            cold_buf = NULL;
+                            hot_nw = out.nwords;
+                            cold_nw = 0;
+                        }
+                    }
+                }
+            }
+
+            uint64_t hot_bytes = 4ull * hot_nw;
+            if (hot_bytes > avail) {
+                free(hot_buf);
+                free(cold_buf);
+                a64opt_fn_out_free(&out);
+                continue;
+            }
+
+            const uint32_t *emit_hot = did_split ? hot_buf : out.words;
+            size_t clone_patch_idx = npatch;
+            for (uint32_t k = 0; k < hot_nw; k++)
+                add_patch(hot_va + 4ull * k, emit_hot[k]);
+            if (has_hot_zone) {
+                a->hot_cur = hot_va + hot_bytes;
+                a->hot_bytes += hot_bytes;
+                a->hot_clones++;
+            } else {
+                a->cold_pre_cur = hot_va + hot_bytes;
+            }
+            used_bytes += hot_bytes;
+
+            size_t cold_patch_idx = 0;
+            if (did_split) {
+                cold_patch_idx = npatch;
+                for (uint32_t k = 0; k < cold_nw; k++)
+                    add_patch(cold_va + 4ull * k, cold_buf[k]);
+                uint64_t cbytes = 4ull * cold_nw;
+                if (cold_is_pre)
+                    arenas[cold_gi].cold_pre_cur = cold_va + cbytes;
+                else
+                    arenas[cold_gi].cold_tail_cur = cold_va + cbytes;
+                tot_cold_bytes += cbytes;
+                tot_cold_split_fns++;
+            }
+            free(hot_buf);
+            free(cold_buf);
+
+            add_patch(fn_va, entry_br);
+            mark_spliced_range(fn_va, 1);
+
+            if (nclones == capclones) {
+                capclones = capclones ? capclones * 2 : 1024;
+                clones = realloc(clones, capclones * sizeof(*clones));
+            }
+            clones[nclones++] = (struct opt_clone){fn_va, hot_va, hot_nw, clone_patch_idx, cold_patch_idx, cold_nw};
+            clonemap_add_record(hot_va, hot_nw, fn_va, nwords);
+
+            tot_inlined += out.stats.inlined_sites;
+            tot_callees_inlined += out.stats.callees_inlined;
+            tot_fp16_loops += out.stats.fp16_loops_lifted;
+            tot_fp16_scalar += out.stats.fp16_scalar_loops_lifted;
+            tot_fp16_mb += out.stats.fp16_multiblock_loops_lifted;
+            tot_fp16_ops += out.stats.fp16_loop_ops_lifted;
+            tot_pac_nops += out.stats.pac_nops_deleted;
+            tot_dead_chk += out.stats.dead_checks_deleted;
+            tot_disc += out.stats.pac_disc_deleted;
+            tot_cold += out.stats.cold_blocks_sunk;
             a64opt_fn_out_free(&out);
+            (void)zone_lo;
+        }
+        free(members);
+        free(border);
+    }
+    free(cand_to_local);
+    free(arena_counts);
+    free(cg_edges);
+
+    /* Publish 2 MiB / 64 KiB BOLT super-arena descriptor onto main DSC RX trailing zero page. */
+    struct switch_bolt_arena_table tbl;
+    memset(&tbl, 0, sizeof(tbl));
+    uint32_t l2_cnt = 0, h64_cnt = 0;
+    uint64_t l2_bytes = 0, h64_bytes = 0;
+    uint64_t *hot_reserved_end = calloc(narenas, sizeof(uint64_t));
+    for (size_t gi = 0; gi < narenas; gi++) {
+        struct bolt_arena_slot *a = &arenas[gi];
+        hot_reserved_end[gi] = a->hot_cur;
+        if (!a->is_hint64 || a->hot_clones == 0 || a->hot_cur <= a->hot_lo)
             continue;
+        if (a->is_l2_2m) {
+            uint64_t cur = a->hot_lo;
+            uint64_t used_end = a->hot_cur;
+            uint64_t l2_start = 0, l2_len = 0, l2_hot = 0;
+            uint32_t l2_clones = 0;
+            while (cur < used_end) {
+                uint64_t rem = used_end - cur;
+                if (rem >= (512ull << 10) && cur + SWITCH_BOLT_L2_BLOCK_BYTES <= a->hot_hi) {
+                    if (!l2_len)
+                        l2_start = cur;
+                    l2_len += SWITCH_BOLT_L2_BLOCK_BYTES;
+                    l2_hot += rem < SWITCH_BOLT_L2_BLOCK_BYTES ? rem : SWITCH_BOLT_L2_BLOCK_BYTES;
+                    l2_clones = a->hot_clones;
+                    cur += SWITCH_BOLT_L2_BLOCK_BYTES;
+                } else {
+                    if (l2_len && tbl.count < SWITCH_BOLT_ARENA_MAX) {
+                        tbl.entries[tbl.count++] = (struct switch_bolt_arena_entry){
+                            .unslid_va = l2_start,
+                            .size = l2_len,
+                            .flags = SWITCH_BOLT_ARENA_FLAG_L2_2M | SWITCH_BOLT_ARENA_FLAG_HINT64,
+                            .clone_count = l2_clones,
+                            .hot_bytes = l2_hot,
+                        };
+                        l2_cnt++;
+                        l2_bytes += l2_len;
+                        l2_len = 0;
+                    }
+                    uint64_t end64 = (used_end + SWITCH_BOLT_HINT64_BYTES - 1ull) & ~(SWITCH_BOLT_HINT64_BYTES - 1ull);
+                    if (end64 > a->hot_hi)
+                        end64 = a->hot_hi;
+                    if (end64 > cur && tbl.count < SWITCH_BOLT_ARENA_MAX) {
+                        tbl.entries[tbl.count++] = (struct switch_bolt_arena_entry){
+                            .unslid_va = cur,
+                            .size = end64 - cur,
+                            .flags = SWITCH_BOLT_ARENA_FLAG_HINT64,
+                            .clone_count = a->hot_clones,
+                            .hot_bytes = rem,
+                        };
+                        h64_cnt++;
+                        h64_bytes += end64 - cur;
+                    }
+                    cur = end64;
+                    break;
+                }
+            }
+            if (l2_len && tbl.count < SWITCH_BOLT_ARENA_MAX) {
+                tbl.entries[tbl.count++] = (struct switch_bolt_arena_entry){
+                    .unslid_va = l2_start,
+                    .size = l2_len,
+                    .flags = SWITCH_BOLT_ARENA_FLAG_L2_2M | SWITCH_BOLT_ARENA_FLAG_HINT64,
+                    .clone_count = l2_clones,
+                    .hot_bytes = l2_hot,
+                };
+                l2_cnt++;
+                l2_bytes += l2_len;
+            }
+            hot_reserved_end[gi] = cur > a->hot_cur ? cur : a->hot_cur;
+        } else {
+            uint64_t end64 = (a->hot_cur + SWITCH_BOLT_HINT64_BYTES - 1ull) & ~(SWITCH_BOLT_HINT64_BYTES - 1ull);
+            if (end64 > a->hot_hi)
+                end64 = a->hot_hi;
+            if (end64 > a->hot_lo && tbl.count < SWITCH_BOLT_ARENA_MAX) {
+                tbl.entries[tbl.count++] = (struct switch_bolt_arena_entry){
+                    .unslid_va = a->hot_lo,
+                    .size = end64 - a->hot_lo,
+                    .flags = SWITCH_BOLT_ARENA_FLAG_HINT64,
+                    .clone_count = a->hot_clones,
+                    .hot_bytes = a->hot_bytes,
+                };
+                h64_cnt++;
+                h64_bytes += end64 - a->hot_lo;
+                hot_reserved_end[gi] = end64;
+            }
         }
-
-        size_t clone_patch_idx = npatch;
-        for (uint32_t k = 0; k < out.nwords; k++)
-            add_patch(best_va + 4ull * k, out.words[k]);
-        sgaps[best].used = (best_va + out_bytes) - sgaps[best].va;
-        used_bytes += out_bytes;
-
-        add_patch(fn_va, entry_br);
-        mark_spliced_range(fn_va, 1);
-
-        if (nclones == capclones) {
-            capclones = capclones ? capclones * 2 : 1024;
-            clones = realloc(clones, capclones * sizeof(*clones));
-        }
-        clones[nclones++] = (struct opt_clone){fn_va, best_va, out.nwords, clone_patch_idx};
-        clonemap_add_record(best_va, out.nwords, fn_va, nwords);
-
-        tot_inlined += out.stats.inlined_sites;
-        tot_callees_inlined += out.stats.callees_inlined;
-        tot_fp16_loops += out.stats.fp16_loops_lifted;
-        tot_fp16_scalar += out.stats.fp16_scalar_loops_lifted;
-        tot_fp16_mb += out.stats.fp16_multiblock_loops_lifted;
-        tot_fp16_ops += out.stats.fp16_loop_ops_lifted;
-        tot_pac_nops += out.stats.pac_nops_deleted;
-        tot_dead_chk += out.stats.dead_checks_deleted;
-        tot_disc += out.stats.pac_disc_deleted;
-        tot_cold += out.stats.cold_blocks_sunk;
-        a64opt_fn_out_free(&out);
     }
 
-    /* Redirect direct BL / B callers (both original DSC code and placed clones) straight to the optimized clone. */
+    /* Rebuild sgaps[] from remaining unused cold/tail ranges so clonemap_emit_and_link never touches hot super-arenas. */
+    nsgaps = 0;
+    for (size_t gi = 0; gi < narenas; gi++) {
+        const struct bolt_arena_slot *a = &arenas[gi];
+        append_sgap_free(a->cold_pre_cur, a->cold_pre_hi);
+        if (a->hot_hi > a->hot_lo) {
+            append_sgap_free(hot_reserved_end[gi], a->hot_hi);
+            append_sgap_free(a->cold_tail_cur, a->cold_tail_hi);
+        }
+    }
+    free(hot_reserved_end);
+    free(arenas);
+
+    uint64_t hdr_va = 0;
+    if (tbl.count > 0 && find_main_rx_bolt_slot(&hdr_va)) {
+        if (tbl.count > 1)
+            qsort(tbl.entries, tbl.count, sizeof(tbl.entries[0]), cmp_bolt_arena_entry);
+        tbl.magic = SWITCH_BOLT_ARENA_MAGIC;
+        tbl.version = SWITCH_BOLT_ARENA_VERSION;
+        tbl.hdr_unslid_va = hdr_va;
+        tbl.total_hot_bytes = used_bytes;
+        tbl.total_cold_bytes = tot_cold_bytes;
+        tbl.total_hot_funcs = (uint32_t)nclones;
+        tbl.total_cold_sunk = tot_cold_split_fns;
+        if (bolt_arena_table_valid(&tbl, hdr_va)) {
+            const uint8_t *raw = (const uint8_t *)&tbl;
+            for (size_t off = 0; off < sizeof(tbl); off += 4) {
+                uint32_t w = 0;
+                memcpy(&w, raw + off, 4);
+                if (w != 0)
+                    add_patch(hdr_va + off, w);
+            }
+        } else {
+            hdr_va = 0;
+        }
+    }
+
+    /* Redirect direct BL / B callers (original DSC code, hot clones, and split cold tails) straight to the clone. */
     uint64_t redirected = 0;
     if (nclones > 0) {
         qsort(clones, nclones, sizeof(*clones), cmp_opt_clone);
@@ -3837,6 +4482,23 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                 p->w = new_br;
                 redirected++;
             }
+            if (clones[ci].cold_nwords > 0) {
+                size_t cbase = clones[ci].cold_patch_idx;
+                for (uint32_t k = 0; k < clones[ci].cold_nwords; k++) {
+                    struct patch *p = &patches[cbase + k];
+                    if ((p->w & 0x7C000000u) != 0x14000000u)
+                        continue;
+                    uint64_t tgt = p->va + (uint64_t)((int64_t)((int32_t)(p->w << 6) >> 6) * 4);
+                    uint64_t cva = lookup_opt_clone(clones, nclones, tgt);
+                    if (!cva)
+                        continue;
+                    uint32_t new_br = 0;
+                    if (!a64x_splice_patch_branch26(p->va, cva, (p->w >> 31) != 0, &new_br))
+                        continue;
+                    p->w = new_br;
+                    redirected++;
+                }
+            }
         }
     }
 
@@ -3864,11 +4526,16 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
            nclones, used_bytes / 1024.0, budget_kb, allow_calls ? "on" : "off", skipped_unwind, redirected, tot_inlined,
            tot_callees_inlined, tot_fp16_loops, tot_fp16_scalar, tot_fp16_mb, tot_fp16_ops, tot_dead_chk, tot_pac_nops,
            tot_disc, tot_cold);
+    printf("bolt: %u super-arenas (%u L2-2M = %.1f MiB, %u HINT64 = %.1f KiB), %zu hot funcs (%.1f KiB hot, %.1f KiB "
+           "cold split across %u fns), C3 %u merges (%u clusters, %.1f%% intra-cluster edge wt), table @ 0x%llx\n",
+           tbl.count, l2_cnt, l2_bytes / (1024.0 * 1024.0), h64_cnt, h64_bytes / 1024.0, nclones, used_bytes / 1024.0,
+           tot_cold_bytes / 1024.0, tot_cold_split_fns, tot_c3_merges, tot_c3_clusters,
+           tot_c3_edges ? (100.0 * (double)tot_c3_intra / (double)tot_c3_edges) : 0.0, (unsigned long long)hdr_va);
 
     free_unwind_imgs();
     free(clones);
     free(cands);
-    free(prof);
+    bolt_profile_free(&bprof);
 }
 
 int a64x_cmd_plan2(int argc, char **argv)
@@ -3877,7 +4544,11 @@ int a64x_cmd_plan2(int argc, char **argv)
     const char *outp = NULL, *dump = NULL, *unplaced_path = NULL, *splice_path = NULL, *profile_path = NULL;
     uint64_t opt_budget_kb = 0;
     int no_shared = 0, no_hops = 0;
-    while ((ch = getopt(argc, argv, "o:d:u:p:O:P:SH")) != -1) {
+    static const struct option long_opts[] = {
+        {"bolt-profile", required_argument, NULL, 'B'},
+        {NULL, 0, NULL, 0},
+    };
+    while ((ch = getopt_long(argc, argv, "o:d:u:p:O:P:B:SH", long_opts, NULL)) != -1) {
         if (ch == 'u')
             unplaced_path = optarg;
         if (ch == 'o')
@@ -3888,7 +4559,7 @@ int a64x_cmd_plan2(int argc, char **argv)
             splice_path = optarg;
         if (ch == 'O')
             opt_budget_kb = strtoull(optarg, NULL, 10);
-        if (ch == 'P')
+        if (ch == 'P' || ch == 'B')
             profile_path = optarg;
         if (ch == 'S')
             no_shared = 1;

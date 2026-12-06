@@ -9374,24 +9374,47 @@ kern_return_t
 vm_page_alloc_list(vm_size_t page_count, kma_flags_t flags, vm_page_t *list)
 {
 	vm_page_t       page_list = VM_PAGE_NULL;
+	vm_page_t      *page_list_tail = &page_list;
 	vm_page_t       mem;
 	kern_return_t   kr = KERN_SUCCESS;
 	int             page_grab_count = 0;
+	vm_size_t       contig_pages = 0;
 #if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	const bool      switch_contig64_bulk = (PAGE_SHIFT == 14 && page_count >= SWITCH_CONTIG64_PAGES);
 
 	if (switch_contig64_bulk) {
 		os_atomic_inc(&switch_contig64_bulk_alloc, relaxed);
-		if (!(flags & KMA_LOMEM) && os_atomic_load(&switch_contig64_blocks, relaxed) > 0) {
-			unsigned int want = page_count >= (vm_size_t)(~0u - vm_page_free_target)
+		if (!(flags & (KMA_LOMEM | KMA_TAG | KMA_COMPRESSOR))) {
+			const vm_size_t want_blocks = page_count / SWITCH_CONTIG64_PAGES;
+			const vm_grab_options_t grab_opts = (flags & KMA_NOPAGEWAIT) ?
+			    VM_PAGE_GRAB_NOPAGEWAIT : VM_PAGE_GRAB_OPTIONS_NONE;
+			vm_page_t blk[SWITCH_CONTIG64_PAGES];
+			for (vm_size_t b = 0; b < want_blocks; ++b) {
+				if (!switch_contig64_pop_block(blk)) {
+					break;
+				}
+				for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+					vm_page_t m = vm_page_grab_finalize(grab_opts, blk[k]);
+					m->vmp_snext = VM_PAGE_NULL;
+					*page_list_tail = m;
+					page_list_tail = &m->vmp_snext;
+				}
+				contig_pages += SWITCH_CONTIG64_PAGES;
+				page_grab_count += (int)SWITCH_CONTIG64_PAGES;
+			}
+		}
+		if (contig_pages < page_count && !(flags & KMA_LOMEM) &&
+		    os_atomic_load(&switch_contig64_blocks, relaxed) > 0) {
+			const vm_size_t rem = page_count - contig_pages;
+			unsigned int want = rem >= (vm_size_t)(~0u - vm_page_free_target)
 			    ? ~0u
-			    : (unsigned int)(vm_page_free_target + page_count);
+			    : (unsigned int)(vm_page_free_target + rem);
 			(void)switch_vm_contig64_reclaim(want);
 		}
 	}
 #endif
 
-	for (vm_size_t i = 0; i < page_count; i++) {
+	for (vm_size_t i = contig_pages; i < page_count; i++) {
 		for (;;) {
 			vm_grab_options_t options = VM_PAGE_GRAB_OPTIONS_NONE;
 
@@ -9449,8 +9472,9 @@ vm_page_alloc_list(vm_size_t page_count, kma_flags_t flags, vm_page_t *list)
 		}
 
 		page_grab_count++;
-		mem->vmp_snext = page_list;
-		page_list = mem;
+		mem->vmp_snext = VM_PAGE_NULL;
+		*page_list_tail = mem;
+		page_list_tail = &mem->vmp_snext;
 	}
 
 	if ((KMA_ZERO | KMA_NOENCRYPT) & flags) {
