@@ -164,7 +164,10 @@ private:
     bool standInsGoStale(size_t encoderAt);
     void localShadows(std::vector<gm20b::KernelUse> &list);
     void shadowCopies(const std::vector<const void *> &back, const std::vector<const void *> &fill);
+    void clearKernelShadows();
     void beginKernelShadows(size_t encoderAt);
+    bool beforeKernelDispatch(size_t at, const SwitchMetalPlanDispatch &dispatch);
+    void afterKernelDispatch();
     void endKernelShadows();
     bool command(size_t at, const SwitchMetalPlanOperation &op);
     bool tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,

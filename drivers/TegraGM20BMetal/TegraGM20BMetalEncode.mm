@@ -856,29 +856,51 @@ void SwitchMetalRangeEncode::reset()
 {
     if (rc_ && !abandoned_ && !sealed_)
         rc_->abandon();
-    sealed_ = abandoned_ = ahead_ = producerPending_ = false;
-    veto_ = 0;
+    cb_ = nil;
+    d_ = nullptr;
+    rc_ = nullptr;
+    why_ = nullptr;
+    from_ = to_ = at_ = 0;
     ended_ = halt_ = 0;
+    whole_ = true;
+    ahead_ = abandoned_ = sealed_ = producerPending_ = false;
+    veto_ = 0;
+    sampledShadows_ = standIns_ = false;
+    generation_ = 0;
     firstContents_.reset();
     counters_.reset();
-    ceActive_ = false;
     re_ = nullptr;
     be_ = nullptr;
-    rc_ = nullptr;
-    cb_ = nil;
-    serialCompute_ = computeUnit_ = continuing_ = encoderShadows_ = encoderTracked_ = false;
-    kernelShadows_ = {};
+    ceActive_ = false;
+    serialCompute_ = computeUnit_ = unitWithheld_ = continuing_ = false;
+    clearKernelShadows();
     stateCursor_ = {};
     namedBytesChunk_ = UINT32_MAX;
     fused_ = {};
     fusedAt_ = renderBegin_ = encoder_ = freshAt_ = SIZE_MAX;
+    for (uint32_t j = 0; j < passDesc_.count && j < 8; ++j)
+        passDesc_.color[j] = {};
+    passDesc_.count = 0;
+    passDesc_.depthStencil = {};
+    passDesc_.separate = {};
+    if (__builtin_expect(passHadWrittenPlanes_, 0)) {
+        for (auto &w : passDesc_.writtenPlanes)
+            w = {};
+        passDesc_.morePlanes = nullptr;
+        passDesc_.morePlaneCount = 0;
+        passHadWrittenPlanes_ = false;
+    }
+    passDesc_.noWrittenPlanes = true;
+    passDraws_ = 0;
+    passDrew_ = false;
     standInLoads_.clear();
+    standInStores_.clear();
+    planarScratch_ = {};
     planesWritten_.clear();
     planarImagesCurrent_.clear();
     encoderPlanarCurrent_.clear();
     overlapStores_.clear();
     overlapLoaded_.clear();
-    standInStores_.clear();
     backings_ = {};
     planeLoads_.clear();
     loadedReach_ = {};
@@ -891,6 +913,7 @@ void SwitchMetalRangeEncode::reset()
     turned_ = {};
     depthResolve_ = {};
     stencilResolve_ = {};
+    bordered_.clear();
     converted_.clear();
     vicWaits_.clear();
     rewritten_.clear();

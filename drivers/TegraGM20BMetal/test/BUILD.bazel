@@ -2054,7 +2054,11 @@ host_test(
     data = [
         "//drivers/TegraGM20BMetal:TegraGM20BMetalCommandBuffer.mm",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalDevice.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalEncode.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalKernelShadows.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRangeEncode.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalRangeSeal.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRangeStep.mm",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderEncoder.mm",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalSplitPlan.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalStandIns.h",

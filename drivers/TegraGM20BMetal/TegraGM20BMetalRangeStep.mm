@@ -523,43 +523,8 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
                 gm20bComputeFails(cb, ce_.failure(), p, a, w);
             return fail(p, w, a);
         };
-        if (__builtin_expect(dispatch.surfaceSlots != 0 && !encoderShadows_, 0)) {
-            ce_.end();
-            ceActive_ = false;
-            beginKernelShadows(dispatch.encoderBegin);
-            ce_.open(*rc, *d_);
-            ceActive_ = true;
-            ce_.setSerial(serialCompute_);
-            stateCursor_.reset();
-        }
-        if (__builtin_expect(encoderTracked_, 0)) {
-            dispatchUses_.clear();
-            kernelUses(cb, at, dispatchUses_);
-            localShadows(dispatchUses_);
-        }
-        if (__builtin_expect(encoderShadows_ || !dispatchUses_.empty(), 0)) {
-            if (const auto &steps = kernelShadows_.before(dispatchUses_.data(), dispatchUses_.size()); !steps.empty()) {
-                ce_.end();
-                ceActive_ = false;
-                shadowCopies(steps.copyBack, steps.fill);
-                if (!steps.redraw.empty()) {
-                    std::vector<__unsafe_unretained SwitchMetalTexture *> redrawn;
-                    for (const void *o : steps.redraw) {
-                        __unsafe_unretained SwitchMetalTexture *holder =
-                            gm20bStandInHolder((__bridge SwitchMetalTexture *)o);
-                        standInFresh_.erase(holder);
-                        if (std::find(redrawn.begin(), redrawn.end(), holder) == redrawn.end())
-                            redrawn.push_back(holder);
-                    }
-                    if (!drawStandIns(redrawn))
-                        return false;
-                }
-                ce_.open(*rc, *d_);
-                ceActive_ = true;
-                ce_.setSerial(serialCompute_);
-                stateCursor_.reset();
-            }
-        }
+        if (!beforeKernelDispatch(at, dispatch))
+            return false;
         encodePlannedKernelState(cb, dispatch.state, *rc, &ce_, stateCursor_, own, &namedBytesChunk_);
         const auto &regions = dispatch.regions;
         ce_.setStageInRegion(dispatch.stageIn);
@@ -589,8 +554,7 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
                     return computeRefused(PredCompute, w, OpDispatch);
             }
         }
-        if (__builtin_expect(encoderShadows_ || !dispatchUses_.empty(), 0))
-            kernelShadows_.after(dispatchUses_.data(), dispatchUses_.size());
+        afterKernelDispatch();
         if (__builtin_expect(standIns_ && !standInFresh_.empty(), 0)) {
             const auto &state =
                 own ? cb->_plan.kernelStates.own(dispatch.state) : cb->_plan.kernelStates[dispatch.state];
@@ -660,43 +624,8 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
         const auto *kernels = static_cast<const gm20b::ComputeKernelSet<gm20b::ComputeState> *>(dispatch.kernel);
         const auto &state = cb->_plan.kernelStates[dispatch.state];
         const auto &textures = cb->_plan.kernelTextures[state.textures].objects;
-        dispatchUses_.clear();
-        if (dispatch.surfaceSlots && !encoderShadows_) {  // a range begun inside its encoder
-            ce_.end();
-            ceActive_ = false;
-            beginKernelShadows(dispatch.encoderBegin);
-            ce_.open(*rc, *d_);
-            ceActive_ = true;
-            ce_.setSerial(serialCompute_);
-            stateCursor_.reset();
-        }
-        if (encoderTracked_) {
-            kernelUses(cb, at, dispatchUses_);
-            localShadows(dispatchUses_);
-        }
-        if (encoderShadows_ || !dispatchUses_.empty()) {
-            if (const auto &steps = kernelShadows_.before(dispatchUses_.data(), dispatchUses_.size()); !steps.empty()) {
-                ce_.end();
-                ceActive_ = false;
-                shadowCopies(steps.copyBack, steps.fill);
-                if (!steps.redraw.empty()) {
-                    std::vector<__unsafe_unretained SwitchMetalTexture *> redrawn;
-                    for (const void *o : steps.redraw) {
-                        __unsafe_unretained SwitchMetalTexture *holder =
-                            gm20bStandInHolder((__bridge SwitchMetalTexture *)o);
-                        standInFresh_.erase(holder);
-                        if (std::find(redrawn.begin(), redrawn.end(), holder) == redrawn.end())
-                            redrawn.push_back(holder);
-                    }
-                    if (!drawStandIns(redrawn))
-                        return false;
-                }
-                ce_.open(*rc, *d_);
-                ceActive_ = true;
-                ce_.setSerial(serialCompute_);
-                stateCursor_.reset();
-            }
-        }
+        if (!beforeKernelDispatch(at, dispatch))
+            return false;
         encodePlannedKernelState(cb, dispatch.state, *rc, &ce_, stateCursor_, own, &namedBytesChunk_);
         const auto &regions = dispatch.regions;
         ce_.setStageInRegion(dispatch.stageIn);
@@ -726,8 +655,7 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
                                                              !region, region + 1 == regions.count, &w))
                 return computeRefused(PredCompute, w, c.op);
         }
-        if (encoderShadows_ || !dispatchUses_.empty())
-            kernelShadows_.after(dispatchUses_.data(), dispatchUses_.size());
+        afterKernelDispatch();
         if (standIns_ && !standInFresh_.empty())
             for (uint8_t region = 0; region < kernels->count; ++region) {
                 const auto &record = *kernels->jobs[region]->value()->rec;

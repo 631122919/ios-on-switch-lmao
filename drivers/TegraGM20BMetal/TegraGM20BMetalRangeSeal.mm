@@ -184,7 +184,7 @@ bool SwitchMetalRangeEncode::closeEncoders()
         } else {
             if (__builtin_expect(!fresh_.empty(), 0))
                 fresh_.clear();
-            encoderTracked_ = false;
+            clearKernelShadows();
         }
     }
     if (re_ && turned_.active() && !turned_.end(*rc_, why_)) {

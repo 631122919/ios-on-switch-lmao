@@ -71,6 +71,15 @@ id<MTLTexture> texture(MTLPixelFormat format, uint32_t width, uint32_t height, M
     return [gDevice newTextureWithDescriptor:d iosurface:from plane:0];
 }
 
+id<MTLTexture> privateTexture(MTLPixelFormat format, uint32_t width, uint32_t height, MTLTextureUsage usage)
+{
+    MTLTextureDescriptor *d =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];
+    d.usage = usage;
+    d.storageMode = MTLStorageModePrivate;
+    return [gDevice newTextureWithDescriptor:d];
+}
+
 // The copy engine's data copies (C) and the compute launches (L) of every job submitted from `first` on, in order
 std::string copiesAndLaunches(size_t first)
 {
@@ -103,10 +112,8 @@ struct Ran {
     std::string order;
 };
 
-Ran dispatch(id<MTLTexture> luma, id<MTLTexture> rgba, id<MTLTexture> chroma)
+void encodeCompute(id<MTLCommandBuffer> cb, id<MTLTexture> luma, id<MTLTexture> rgba, id<MTLTexture> chroma)
 {
-    const size_t jobs = kernel_model::model.jobs.size();
-    id<MTLCommandBuffer> cb = [[gDevice newCommandQueue] commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e setComputePipelineState:gState];
     [e setTexture:luma atIndex:0];
@@ -115,6 +122,13 @@ Ran dispatch(id<MTLTexture> luma, id<MTLTexture> rgba, id<MTLTexture> chroma)
     [e dispatchThreadgroups:MTLSizeMake(kWidth / 2, kHeight / 2, 1)
         threadsPerThreadgroup:MTLSizeMake(kThreads[0], kThreads[1], kThreads[2])];
     [e endEncoding];
+}
+
+Ran dispatch(id<MTLTexture> luma, id<MTLTexture> rgba, id<MTLTexture> chroma)
+{
+    const size_t jobs = kernel_model::model.jobs.size();
+    id<MTLCommandBuffer> cb = [[gDevice newCommandQueue] commandBuffer];
+    encodeCompute(cb, luma, rgba, chroma);
     [cb commit];
     [cb waitUntilCompleted];
     return {cb.status, cb.error.code, copiesAndLaunches(jobs)};
@@ -205,6 +219,69 @@ TEST_F(FacadeKernelShadow, AStoreToAMemorylessTextureFailsTheCommandBuffer)
     EXPECT_EQ(ran.status, MTLCommandBufferStatusError);
     EXPECT_EQ(ran.error, MTLCommandBufferErrorInvalidResource);
     EXPECT_EQ(ran.order.find('L'), std::string::npos) << ran.order;
+}
+
+TEST_F(FacadeKernelShadow, UnshadowedDispatchAfterDestroyedShadowedTexturesRunsWithoutCopies)
+{
+    ASSERT_TRUE(lumaRows && rgbaRows && chromaRows);
+    id<MTLTexture> privLuma = privateTexture(MTLPixelFormatR8Unorm, kWidth, kHeight, MTLTextureUsageShaderWrite);
+    id<MTLTexture> privRgba = privateTexture(MTLPixelFormatRGBA8Unorm, kWidth, kHeight, MTLTextureUsageShaderRead);
+    id<MTLTexture> privChroma =
+        privateTexture(MTLPixelFormatRG8Unorm, kWidth / 2, kHeight / 2, MTLTextureUsageShaderWrite);
+    ASSERT_TRUE(privLuma && privRgba && privChroma);
+    ASSERT_EQ(dispatch(privLuma, privRgba, privChroma).status, MTLCommandBufferStatusCompleted);
+
+    @autoreleasepool {
+        id<MTLTexture> luma = texture(MTLPixelFormatR8Unorm, kWidth, kHeight, MTLTextureUsageShaderWrite, lumaRows);
+        id<MTLTexture> rgba = texture(MTLPixelFormatRGBA8Unorm, kWidth, kHeight, MTLTextureUsageShaderRead, rgbaRows);
+        id<MTLTexture> chroma =
+            texture(MTLPixelFormatRG8Unorm, kWidth / 2, kHeight / 2, MTLTextureUsageShaderWrite, chromaRows);
+        ASSERT_TRUE(luma && rgba && chroma);
+        const Ran shadowed = dispatch(luma, rgba, chroma);
+        ASSERT_EQ(shadowed.status, MTLCommandBufferStatusCompleted);
+        const size_t launch = shadowed.order.find('L');
+        ASSERT_NE(launch, std::string::npos) << shadowed.order;
+        ASSERT_GE(launch, 3u) << shadowed.order;
+    }
+
+    // Reuse the instance-pooled SwitchMetalTexture slots of the dropped shadowed textures for ordinary Private textures
+    // so they have nonzero dimensions and sampled == nullptr, matching iconservicesagent's NULL + 0x1b0 crash.
+    id<MTLTexture> reused0 = privateTexture(MTLPixelFormatR8Unorm, kWidth, kHeight, MTLTextureUsageShaderWrite);
+    id<MTLTexture> reused1 = privateTexture(MTLPixelFormatRGBA8Unorm, kWidth, kHeight, MTLTextureUsageShaderRead);
+    id<MTLTexture> reused2 =
+        privateTexture(MTLPixelFormatRG8Unorm, kWidth / 2, kHeight / 2, MTLTextureUsageShaderWrite);
+    ASSERT_TRUE(reused0 && reused1 && reused2);
+
+    const Ran plain = dispatch(privLuma, privRgba, privChroma);
+    EXPECT_EQ(plain.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(plain.order, "L");
+}
+
+TEST_F(FacadeKernelShadow, UnshadowedEncoderAfterShadowedEncoderInOneCommandBufferHasNoSpuriousCopies)
+{
+    ASSERT_TRUE(lumaRows && rgbaRows && chromaRows);
+    id<MTLTexture> luma = texture(MTLPixelFormatR8Unorm, kWidth, kHeight, MTLTextureUsageShaderWrite, lumaRows);
+    id<MTLTexture> rgba = texture(MTLPixelFormatRGBA8Unorm, kWidth, kHeight, MTLTextureUsageShaderRead, rgbaRows);
+    id<MTLTexture> chroma =
+        texture(MTLPixelFormatRG8Unorm, kWidth / 2, kHeight / 2, MTLTextureUsageShaderWrite, chromaRows);
+    id<MTLTexture> privLuma = privateTexture(MTLPixelFormatR8Unorm, kWidth, kHeight, MTLTextureUsageShaderWrite);
+    id<MTLTexture> privRgba = privateTexture(MTLPixelFormatRGBA8Unorm, kWidth, kHeight, MTLTextureUsageShaderRead);
+    id<MTLTexture> privChroma =
+        privateTexture(MTLPixelFormatRG8Unorm, kWidth / 2, kHeight / 2, MTLTextureUsageShaderWrite);
+    ASSERT_TRUE(luma && rgba && chroma && privLuma && privRgba && privChroma);
+
+    ASSERT_EQ(dispatch(privLuma, privRgba, privChroma).status, MTLCommandBufferStatusCompleted);
+    const Ran single = dispatch(luma, rgba, chroma);
+    ASSERT_EQ(single.status, MTLCommandBufferStatusCompleted);
+
+    const size_t jobs = kernel_model::model.jobs.size();
+    id<MTLCommandBuffer> cb = [[gDevice newCommandQueue] commandBuffer];
+    encodeCompute(cb, luma, rgba, chroma);
+    encodeCompute(cb, privLuma, privRgba, privChroma);
+    [cb commit];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(copiesAndLaunches(jobs), single.order + "L");
 }
 
 }  // namespace
