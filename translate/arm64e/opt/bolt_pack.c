@@ -372,8 +372,7 @@ bool bolt_cluster_order(const struct bolt_node *nodes, uint32_t nnodes, const st
                     continue;
                 }
             }
-            if (best_u == UINT32_MAX || ew > best_w ||
-                (ew == best_w && nodes[u].weight > nodes[best_u].weight) ||
+            if (best_u == UINT32_MAX || ew > best_w || (ew == best_w && nodes[u].weight > nodes[best_u].weight) ||
                 (ew == best_w && nodes[u].weight == nodes[best_u].weight && nodes[u].orig_va < nodes[best_u].orig_va)) {
                 best_u = u;
                 best_w = ew;
@@ -734,8 +733,8 @@ bool bolt_split_hot_cold(const uint32_t *words, uint32_t nwords, uint32_t hot_nw
 
 bool bolt_arena_table_valid(const struct switch_bolt_arena_table *tbl, uint64_t expected_hdr_va)
 {
-    if (!tbl || tbl->magic != SWITCH_BOLT_ARENA_MAGIC || tbl->version != SWITCH_BOLT_ARENA_VERSION ||
-        tbl->count == 0 || tbl->count > SWITCH_BOLT_ARENA_MAX || tbl->hdr_unslid_va != expected_hdr_va) {
+    if (!tbl || tbl->magic != SWITCH_BOLT_ARENA_MAGIC || tbl->version != SWITCH_BOLT_ARENA_VERSION || tbl->count == 0 ||
+        tbl->count > SWITCH_BOLT_ARENA_MAX || tbl->hdr_unslid_va != expected_hdr_va) {
         return false;
     }
     uint64_t prev_end = 0;
@@ -747,7 +746,8 @@ bool bolt_arena_table_valid(const struct switch_bolt_arena_table *tbl, uint64_t 
         if ((e->flags & ~(SWITCH_BOLT_ARENA_FLAG_L2_2M | SWITCH_BOLT_ARENA_FLAG_HINT64)) != 0 || e->flags == 0) {
             return false;
         }
-        uint64_t align = (e->flags & SWITCH_BOLT_ARENA_FLAG_L2_2M) ? SWITCH_BOLT_L2_BLOCK_BYTES : SWITCH_BOLT_HINT64_BYTES;
+        uint64_t align =
+            (e->flags & SWITCH_BOLT_ARENA_FLAG_L2_2M) ? SWITCH_BOLT_L2_BLOCK_BYTES : SWITCH_BOLT_HINT64_BYTES;
         if ((e->unslid_va & (align - 1)) != 0 || (e->size & (align - 1)) != 0) {
             return false;
         }

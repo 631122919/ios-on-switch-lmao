@@ -653,14 +653,14 @@ TEST_F(FacadeBlits, BlockCompressedReplaceRegionSwizzlesThroughCopyEngine)
                                                     uint32_t(d.mipmapLevelCount), uint32_t(s.blockBytes), false, layout,
                                                     uint32_t(s.blockW), uint32_t(s.blockH)));
                 std::vector<uint8_t> got(src.size(), 0);
-                const uint32_t origin[3] = {0, 0, 0}, size[3] = {uint32_t(blocksW), uint32_t(blocksH), uint32_t(s.depth)};
+                const uint32_t origin[3] = {0, 0, 0},
+                               size[3] = {uint32_t(blocksW), uint32_t(blocksH), uint32_t(s.depth)};
                 gm20b::fx::readVolume(layout, gpuMem, uint32_t(level), origin, size, got.data(), rowBytes, planeBytes);
                 EXPECT_EQ(got, src);
             } else {
-                ASSERT_TRUE(gm20b::fx::blockChainLayout(uint32_t(s.width), uint32_t(s.height),
-                                                        uint32_t(d.mipmapLevelCount), uint32_t(s.layers),
-                                                        uint32_t(s.blockW), uint32_t(s.blockH), uint32_t(s.blockBytes),
-                                                        layout));
+                ASSERT_TRUE(gm20b::fx::blockChainLayout(
+                    uint32_t(s.width), uint32_t(s.height), uint32_t(d.mipmapLevelCount), uint32_t(s.layers),
+                    uint32_t(s.blockW), uint32_t(s.blockH), uint32_t(s.blockBytes), layout));
                 std::vector<uint8_t> got(src.size(), 0);
                 gm20b::fx::readElements(layout, gpuMem, uint32_t(slice), uint32_t(level), 0, 0, uint32_t(blocksW),
                                         uint32_t(blocksH), got.data(), rowBytes);

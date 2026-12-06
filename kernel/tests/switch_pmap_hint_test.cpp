@@ -524,8 +524,7 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
     EXPECT_NE(sr27.find("switch_shared_region_map_bolt_arenas("), std::string::npos);
     EXPECT_NE(sr27.find("pmap_enter_nested_l2_block("), std::string::npos);
     EXPECT_NE(sr27.find("SWITCH_BOLT_WIRED_CAP_BYTES"), std::string::npos);
-    const std::string srBolt =
-        Between(sr27, "switch_bolt_wire_chunk(", "vm_shared_region_map_file(\n");
+    const std::string srBolt = Between(sr27, "switch_bolt_wire_chunk(", "vm_shared_region_map_file(\n");
     EXPECT_FALSE(srBolt.empty());
     EXPECT_EQ(srBolt.find("Z_NOFAIL"), std::string::npos);
 
@@ -535,8 +534,8 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
     // Deadlock guard in pmap_page_protect_options_with_flush_range on both trees; iOS 17 stays isolated from user-RAM promotion.
     for (const char *tree : {"../xnu-12377.121.6", "../xnu-10063.141.1"}) {
         const std::string pmapC = SourceText(std::string(tree) + "/osfmk/arm/pmap/pmap.c");
-        const std::string pageProt = Between(pmapC, "pmap_page_protect_options_with_flush_range(",
-                                             "\nvoid\npmap_page_protect_options(");
+        const std::string pageProt =
+            Between(pmapC, "pmap_page_protect_options_with_flush_range(", "\nvoid\npmap_page_protect_options(");
         EXPECT_NE(pageProt.find("if (__improbable(flush_range != NULL && switch_hint_managed_test(phys)))"),
                   std::string::npos)
             << tree;
@@ -643,7 +642,8 @@ TEST(SwitchPmapL2Block, InstallRemoveSetNgAndDemoteFollowStrictBbm)
     const uint64_t blockTte = kPa | kL2RxBlockAttrs;
 
     EXPECT_FALSE(switch_pmap_l2_block_install(&h.tte, kVa + 4096ULL, blockTte, &L2BbmHarness::Ops(), &h));
-    EXPECT_FALSE(switch_pmap_l2_block_install(&h.tte, kVa, (kPa + 4096ULL) | kL2RxBlockAttrs, &L2BbmHarness::Ops(), &h));
+    EXPECT_FALSE(
+        switch_pmap_l2_block_install(&h.tte, kVa, (kPa + 4096ULL) | kL2RxBlockAttrs, &L2BbmHarness::Ops(), &h));
     EXPECT_FALSE(switch_pmap_l2_block_install(&h.tte, kVa, kPa | SWITCH_PMAP_TTE_TYPE_TABLE, &L2BbmHarness::Ops(), &h));
 
     h.reset(false);
@@ -668,8 +668,8 @@ TEST(SwitchPmapL2Block, InstallRemoveSetNgAndDemoteFollowStrictBbm)
     std::array<uint64_t, SWITCH_PMAP_L2_HW_PTES> l3 = {};
     constexpr uint64_t kTableTte = 0x81234000ULL | SWITCH_PMAP_TTE_TYPE_TABLE;
     h.reset(true);
-    ASSERT_TRUE(switch_pmap_l2_block_demote(&h.tte, kVa, kTableTte, l3.data(), kAttrRoRxGlobal,
-                                            &L2BbmHarness::Ops(), &h));
+    ASSERT_TRUE(
+        switch_pmap_l2_block_demote(&h.tte, kVa, kTableTte, l3.data(), kAttrRoRxGlobal, &L2BbmHarness::Ops(), &h));
     EXPECT_FALSE(h.conflict_detected);
     EXPECT_EQ(h.tte, kTableTte);
     for (uint32_t i = 0; i < SWITCH_PMAP_L2_HW_PTES; ++i) {

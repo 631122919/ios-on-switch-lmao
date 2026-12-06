@@ -1106,9 +1106,8 @@ TEST_F(CheckedCopy, TiledToTiledCopyEmulatesBetweenDistinctBlockLinearLayouts)
 	dstLayout.row_bytes = srcLayout.row_bytes + 64;
 	dstLayout.rows = 32;
 	dstLayout.align = 4096;
-	dstLayout.bytes =
-		(uint64_t(dstLayout.row_bytes) * dstLayout.rows + dstLayout.align - 1) /
-		dstLayout.align * dstLayout.align;
+	dstLayout.bytes = (uint64_t(dstLayout.row_bytes) * dstLayout.rows + dstLayout.align - 1) /
+			  dstLayout.align * dstLayout.align;
 
 	auto a = allocation(0, uint32_t((srcLayout.bytes + 4095) / 4096));
 	auto b = allocation(0, uint32_t((dstLayout.bytes + 4095) / 4096));

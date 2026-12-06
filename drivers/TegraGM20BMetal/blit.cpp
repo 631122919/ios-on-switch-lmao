@@ -84,9 +84,8 @@ TextureTransferResult Device::transferTexture(const Texture &texture, uint32_t l
     const bool blocks = t.blockW > 1 || t.blockH > 1;
     if (!t.va || (texture.zeta && !zetaCpuCopy(texture.format, zeta)) ||
         (t.samples > 1 && (!texture.zeta || !fx::msLayout(t.width, t.height, t.samples, t.bpp, grid))) ||
-        t.converted() || (blocks && (texture.zeta || t.samples > 1)) || xrForm(t.format) != XrForm::None ||
-        !size[0] || !size[1] || !size[2] || size[0] > UINT32_MAX - (t.blockW - 1) ||
-        size[1] > UINT32_MAX - (t.blockH - 1))
+        t.converted() || (blocks && (texture.zeta || t.samples > 1)) || xrForm(t.format) != XrForm::None || !size[0] ||
+        !size[1] || !size[2] || size[0] > UINT32_MAX - (t.blockW - 1) || size[1] > UINT32_MAX - (t.blockH - 1))
         return TextureTransferResult::Unsupported;
     uint32_t ex = origin[0], ey = origin[1], ew = size[0], eh = size[1];
     if (!toElements(t, ex, ey, ew, eh) || !ew || !eh || ex > t.width || ew > t.width - ex || ey > t.height ||

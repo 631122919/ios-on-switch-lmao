@@ -218,6 +218,7 @@ boot_package(
     } | select({
         "//ipsw:24B119": {
             "//drivers/SwitchAOT:switch-aotd": "build/switch-aot/switch-aotd",
+            "//drivers/TegraGM20BMetal/compute_offload:libSwitchAMX": "build/switch-gpu/libSwitchAMX.dylib",
         },
         "//conditions:default": {},
     }) | select({

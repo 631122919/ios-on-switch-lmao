@@ -318,7 +318,16 @@ struct VariantSet {
         // For a64opt, pre-relocate ADRP into local base+0x00000 space so a64opt's own ADRP relocator targets arena rodata!
         std::vector<uint32_t> opt_in_words(sp.words, sp.words + sp.nwords);
         patchAdrps(opt_in_words.data(), sp.nwords, sp.va, base + 0x00000ull);
-        a64opt_fn_in opt_in = {opt_in_words.data(), sp.nwords, base + 0x00000ull, base + 0x14000ull, false, true, true};
+        a64opt_fn_in opt_in = {opt_in_words.data(),
+                               sp.nwords,
+                               base + 0x00000ull,
+                               base + 0x14000ull,
+                               false,
+                               true,
+                               true,
+                               false,
+                               nullptr,
+                               nullptr};
         a64opt_fn_out opt_out{};
         opt_ok = (a64opt_optimize_fn(&opt_in, &opt_out) == A64OPT_OK);
         opt_words = opt_ok ? opt_out.nwords : a64x_words;

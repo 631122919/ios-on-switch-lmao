@@ -463,7 +463,7 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
                 ok = false;
                 break;
             }
-            if (x == RET || (x & 0xFFE0001Fu) == 0xD4200000u)
+            if (x == RET || (x & 0xFFE0001Fu) == 0xD4200000u || (x & 0xFFFFFC1Fu) == 0xD61F0000u)
                 break;
             if ((x & 0xFFFFFC1Fu) == 0xD63F0000u) {
                 /* BLR Xn: indirect call in a non-leaf clone returns to pc + 4. */

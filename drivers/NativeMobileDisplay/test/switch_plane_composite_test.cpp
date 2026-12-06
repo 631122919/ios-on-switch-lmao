@@ -541,8 +541,7 @@ TEST(PlaneCompositeGeometry, CompositeDemandDistinguishesSurfaceKindAndRotation)
     const auto dPitch = switch_display::compositeDemand(base);
 
     switch_display::Overlay block[2] = {base[0], base[1]};
-    block[0].image.surfaceKind =
-        native_planes::kSurfaceKindBlock | (1u << native_planes::kSurfaceKindBlockHeightShift);
+    block[0].image.surfaceKind = native_planes::kSurfaceKindBlock | (1u << native_planes::kSurfaceKindBlockHeightShift);
     const auto dBlock = switch_display::compositeDemand(block);
     EXPECT_FALSE(switch_display::sameDemand(dPitch, dBlock));
 

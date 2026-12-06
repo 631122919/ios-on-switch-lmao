@@ -74,12 +74,14 @@ int tegra_gm20b_ce_copy_plane_checked(
 	const struct switch_gpu_event_submission *events);
 
 /* Async constant fill (SET_REMAP_CONST_A) of a pitch plane, contiguous buffer range, or whole block-linear surface. */
-int tegra_gm20b_ce_fill_plane_checked(
-	const struct tegra_gm20b_ce_plane *dst, uint32_t row_bytes, uint32_t rows, uint32_t value,
-	int byte_fill, const struct tegra_gm20b_ce_wait *wait,
-	const struct tegra_gm20b_ce_done *done, struct switch_gpu_backing *dst_backing,
-	uint64_t dst_backing_offset, const struct switch_gpu_copy_ownership *ownership,
-	const struct switch_gpu_event_submission *events);
+int tegra_gm20b_ce_fill_plane_checked(const struct tegra_gm20b_ce_plane *dst, uint32_t row_bytes,
+				      uint32_t rows, uint32_t value, int byte_fill,
+				      const struct tegra_gm20b_ce_wait *wait,
+				      const struct tegra_gm20b_ce_done *done,
+				      struct switch_gpu_backing *dst_backing,
+				      uint64_t dst_backing_offset,
+				      const struct switch_gpu_copy_ownership *ownership,
+				      const struct switch_gpu_event_submission *events);
 
 #ifdef __cplusplus
 }

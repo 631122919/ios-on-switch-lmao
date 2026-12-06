@@ -586,10 +586,9 @@ static bool asyncTileCheck(CFDictionaryRef spec, char *line, size_t size)
     }
     gPresentOn = false;
     CFRelease(format);
-    snprintf(line, size,
-             "async tiles: create %d, %d answered, %d good, %d submit waits, %d async flags, %d rotated slots",
-             (int)created, atomic_load(&answers.answered), atomic_load(&answers.good), submitWaits, asyncFlags,
-             distinct);
+    snprintf(
+        line, size, "async tiles: create %d, %d answered, %d good, %d submit waits, %d async flags, %d rotated slots",
+        (int)created, atomic_load(&answers.answered), atomic_load(&answers.good), submitWaits, asyncFlags, distinct);
     return ok;
 }
 

@@ -357,9 +357,9 @@ TEST(Copy, BlockLinearToBlockLinearCopiesAcrossLayoutsAndBpp)
 		const uint32_t dstBlockRows = 8u << dstLayout.y_log2;
 		dstLayout.rows = (c.h + dstBlockRows - 1) / dstBlockRows * dstBlockRows;
 		dstLayout.align = std::max<uint64_t>(512ULL << dstLayout.y_log2, 4096);
-		dstLayout.bytes = ((uint64_t)dstLayout.row_bytes * dstLayout.rows +
-				   dstLayout.align - 1) /
-				  dstLayout.align * dstLayout.align;
+		dstLayout.bytes =
+			((uint64_t)dstLayout.row_bytes * dstLayout.rows + dstLayout.align - 1) /
+			dstLayout.align * dstLayout.align;
 
 		const uint32_t rowBytes = c.w * c.bpp;
 		const std::vector<uint8_t> rows = pattern(uint64_t(rowBytes) * c.h, c.w ^ c.bpp);
@@ -428,9 +428,8 @@ TEST(Copy, FillBytesCoversUnalignedAndMultiLineRanges)
 	}
 	uint32_t w[TGM_FILL_BYTES_DWORDS] = {};
 	EXPECT_EQ(tgm_fill_bytes(w, kDstVa, 0, 0), 0u);
-	EXPECT_EQ(tgm_fill_bytes(
-			  w, kDstVa,
-			  uint64_t(TGM_FILL_MAX_LINE_BYTES) * TGM_FILL_MAX_LINES + 1, 0),
+	EXPECT_EQ(tgm_fill_bytes(w, kDstVa,
+				 uint64_t(TGM_FILL_MAX_LINE_BYTES) * TGM_FILL_MAX_LINES + 1, 0),
 		  0u);
 }
 
@@ -439,8 +438,7 @@ TEST(Copy, FillWordsHandlesLargeMultiLinePatternsAndAlignmentGuards)
 	const uint32_t value = 0x11223344u;
 	for (const uint64_t bytes :
 	     {uint64_t(4), uint64_t(TEGRA_GM20B_CE_OFFLOAD_MIN_BYTES),
-	      uint64_t(TGM_FILL_MAX_LINE_BYTES),
-	      uint64_t(2u * TGM_FILL_MAX_LINE_BYTES + 20)}) {
+	      uint64_t(TGM_FILL_MAX_LINE_BYTES), uint64_t(2u * TGM_FILL_MAX_LINE_BYTES + 20)}) {
 		std::vector<uint8_t> dst(bytes + 64, kUntouched);
 		Memory memory;
 		memory.map(kDstVa, dst);
@@ -452,14 +450,12 @@ TEST(Copy, FillWordsHandlesLargeMultiLinePatternsAndAlignmentGuards)
 		CopyEngine ce(memory);
 		ce.run(w, n);
 		ASSERT_FALSE(ce.fault);
-		EXPECT_EQ(ce.launches,
-			  uint32_t(bytes >= TGM_FILL_MAX_LINE_BYTES) +
-				  uint32_t((bytes % TGM_FILL_MAX_LINE_BYTES) != 0));
+		EXPECT_EQ(ce.launches, uint32_t(bytes >= TGM_FILL_MAX_LINE_BYTES) +
+					       uint32_t((bytes % TGM_FILL_MAX_LINE_BYTES) != 0));
 		for (uint64_t i = 0; i < dst.size(); ++i) {
-			const uint8_t want =
-				(i >= 16 && i < 16 + bytes)
-					? uint8_t(value >> (8 * ((i - 16) & 3)))
-					: kUntouched;
+			const uint8_t want = (i >= 16 && i < 16 + bytes)
+						     ? uint8_t(value >> (8 * ((i - 16) & 3)))
+						     : kUntouched;
 			ASSERT_EQ(dst[i], want) << "at " << i;
 		}
 	}
@@ -485,8 +481,8 @@ TEST(Copy, FillRowsFillsAlignedAndUnalignedStridedRects)
 		ASSERT_FALSE(ce.fault);
 		EXPECT_EQ(ce.launches, 1u);
 		for (uint64_t i = 0; i < dst.size(); ++i) {
-			const bool inside = i >= 16 && (i - 16) / pitch < rows &&
-					    (i - 16) % pitch < rowBytes;
+			const bool inside =
+				i >= 16 && (i - 16) / pitch < rows && (i - 16) % pitch < rowBytes;
 			const uint8_t want =
 				inside ? uint8_t(value >> (8 * (((i - 16) % pitch) & 3)))
 				       : kUntouched;
@@ -506,8 +502,8 @@ TEST(Copy, FillRowsFillsAlignedAndUnalignedStridedRects)
 		ASSERT_FALSE(ce.fault);
 		EXPECT_EQ(ce.launches, 1u);
 		for (uint64_t i = 0; i < dst.size(); ++i) {
-			const bool inside = i >= 3 && (i - 3) / pitch < rows &&
-					    (i - 3) % pitch < rowBytes;
+			const bool inside =
+				i >= 3 && (i - 3) / pitch < rows && (i - 3) % pitch < rowBytes;
 			ASSERT_EQ(dst[i], inside ? 0x6b : kUntouched) << "at " << i;
 		}
 		EXPECT_EQ(tgm_fill_rows(w, kDstVa + 3, pitch, rowBytes, rows, 0x12345678u, 0), 0u);
@@ -520,9 +516,9 @@ TEST(Copy, FillTiledFillsAllBlockLinearFormats)
 		uint32_t w, h, bpp, value;
 	};
 
-	for (const Case c : {Case{33, 43, 1, 0x5au}, Case{64, 32, 2, 0x3344u},
-			     Case{96, 86, 4, 0x11223344u}, Case{48, 36, 8, 0x55667788u},
-			     Case{32, 24, 16, 0x99aabbccu}}) {
+	for (const Case c :
+	     {Case{33, 43, 1, 0x5au}, Case{64, 32, 2, 0x3344u}, Case{96, 86, 4, 0x11223344u},
+	      Case{48, 36, 8, 0x55667788u}, Case{32, 24, 16, 0x99aabbccu}}) {
 		tgm_layout layout = {};
 		ASSERT_TRUE(tgm_layout_tiled(c.w, c.h, c.bpp, &layout));
 		std::vector<uint8_t> dst(layout.bytes, kUntouched);

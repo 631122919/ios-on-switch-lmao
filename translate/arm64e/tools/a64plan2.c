@@ -3925,8 +3925,8 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             uint64_t callers = cands[i].in_callers > 256u ? 256u : cands[i].in_callers;
             uint64_t bonus = ((uint64_t)cands[i].tier * (1ull + callers) * 8ull) / ((uint64_t)cands[i].nwords + 16ull);
             cands[i].score += bonus;
-            cands[i].bolt_weight = cands[i].prof_wt * 10000ull +
-                                   (1ull + callers) * (uint64_t)cands[i].tier * (cands[i].base_score ? cands[i].base_score : 1ull);
+            cands[i].bolt_weight = cands[i].prof_wt * 10000ull + (1ull + callers) * (uint64_t)cands[i].tier *
+                                                                     (cands[i].base_score ? cands[i].base_score : 1ull);
         }
     }
     free(va_refs);
@@ -3985,9 +3985,8 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             a->cold_tail_hi = free_hi;
             a->cold_tail_cur = free_hi;
         }
-        uint64_t cm_avail = (a->cold_pre_hi - a->cold_pre_lo) >= (128ull << 10)
-                                ? (a->cold_pre_hi - a->cold_pre_lo)
-                                : (free_hi - free_lo);
+        uint64_t cm_avail = (a->cold_pre_hi - a->cold_pre_lo) >= (128ull << 10) ? (a->cold_pre_hi - a->cold_pre_lo)
+                                                                                : (free_hi - free_lo);
         if (cm_avail > best_cm_space) {
             best_cm_space = cm_avail;
             cm_gap = gi;

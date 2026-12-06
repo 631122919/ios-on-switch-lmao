@@ -22,7 +22,7 @@ enum {
     kCanvasSide = 8192,   // VIC's largest surface
     kRowAlignment = 256,  // VIC's pitch and plane alignment
     kCanvasRowBytes = 16384,
-    kTileRingMax = 4,     // rotated DPB slots so NVDEC tile N+1 overlaps VIC tile N
+    kTileRingMax = 4,  // rotated DPB slots so NVDEC tile N+1 overlaps VIC tile N
 };
 
 static CFDictionaryRef copyCanvasAttributes(bool fullRange, bool tenBit)
@@ -173,8 +173,7 @@ OSStatus avd_decode_tile(VTVideoDecoderRef ref, int64_t frameID, CMSampleBufferR
 #endif
     }
     if (!d->tile.answered) {
-        const OSStatus status =
-            ret <= -2 ? kVTVideoDecoderMalfunctionErr : ret < 0 ? kVTVideoDecoderBadDataErr : noErr;
+        const OSStatus status = ret <= -2 ? kVTVideoDecoderMalfunctionErr : ret < 0 ? kVTVideoDecoderBadDataErr : noErr;
         Output *out = avd_emitter_output(d->emitter, (VTVideoDecoderFrame)(intptr_t)frameID, 0, 0);
         if (out) {
             out->status = status;

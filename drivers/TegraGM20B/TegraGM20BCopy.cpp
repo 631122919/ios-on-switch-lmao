@@ -347,14 +347,14 @@ int submit(Job &job, const tgm_push &push, switch_gpu_backing *source,
 		uses[useCount++] = {destination, SWITCH_GPU_BACKING_WRITE, 0};
 		const auto *guards = ownership ? ownership->guards : nullptr;
 		const uint32_t guardCount = ownership ? ownership->guard_count : 0;
-		result = ownership && ownership->lease_count
-				 ? switch_gpu_backing_begin_conversion_checked(
-					   uses, useCount, ownership->leases,
-					   ownership->lease_count, guards, guardCount,
-					   &job.completion, &transaction)
-				 : switch_gpu_backing_begin_checked(uses, useCount, guards,
-								    guardCount, &job.completion,
-								    &transaction);
+		result =
+			ownership && ownership->lease_count
+				? switch_gpu_backing_begin_conversion_checked(
+					  uses, useCount, ownership->leases, ownership->lease_count,
+					  guards, guardCount, &job.completion, &transaction)
+				: switch_gpu_backing_begin_checked(uses, useCount, guards,
+								   guardCount, &job.completion,
+								   &transaction);
 		uint32_t count = 0;
 		if (!result)
 			result = switch_gpu_backing_dependencies(&transaction, queue.dependencies,
@@ -412,6 +412,7 @@ int submit(Job &job, const tgm_push &push, switch_gpu_backing *source,
 	switch_gpu_chan_submit_leave();
 	return result;
 }
+
 bool validOwnership(const switch_gpu_copy_ownership *ownership)
 {
 	return !ownership || (ownership->lease_count <= 4 && ownership->guard_count <= 8 &&
@@ -561,12 +562,12 @@ extern "C" int tegra_gm20b_ce_copy_plane_checked(
 	result = layout(source, sourceOffset, rowBytes, rows, from);
 	if (!result)
 		result = layout(destination, destinationOffset, rowBytes, rows, to);
-	if (!result && ((from.tiled && !tgm_layout_tiles_bpp(from.value.bpp)) ||
-			(to.tiled && !tgm_layout_tiles_bpp(to.value.bpp)) ||
-			(from.tiled && to.tiled && from.value.bpp != to.value.bpp) ||
-			(!from.tiled && src->pitch < rowBytes) ||
-			(!to.tiled && dst->pitch < rowBytes) ||
-			(wait && wait->predicated && (from.tiled || (wait->when & 15)))))
+	if (!result &&
+	    ((from.tiled && !tgm_layout_tiles_bpp(from.value.bpp)) ||
+	     (to.tiled && !tgm_layout_tiles_bpp(to.value.bpp)) ||
+	     (from.tiled && to.tiled && from.value.bpp != to.value.bpp) ||
+	     (!from.tiled && src->pitch < rowBytes) || (!to.tiled && dst->pitch < rowBytes) ||
+	     (wait && wait->predicated && (from.tiled || (wait->when & 15)))))
 		result = -22;
 	const uint64_t sourceBytes =
 		from.tiled ? from.value.bytes : uint64_t(src->pitch) * (rows - 1) + rowBytes;
@@ -637,8 +638,7 @@ extern "C" int tegra_gm20b_ce_fill_plane_checked(
 	result = layout(destination, destinationOffset, rowBytes, rows, to);
 	if (!result) {
 		if (to.tiled) {
-			if (!tgm_layout_tiles_bpp(to.value.bpp) ||
-			    (!byteFill && to.value.bpp < 4))
+			if (!tgm_layout_tiles_bpp(to.value.bpp) || (!byteFill && to.value.bpp < 4))
 				result = -22;
 		} else if (dst->pitch < rowBytes) {
 			result = -22;

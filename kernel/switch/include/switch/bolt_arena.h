@@ -18,8 +18,8 @@ extern "C" {
 #define SWITCH_BOLT_ARENA_FLAG_L2_2M  (1u << 0)
 #define SWITCH_BOLT_ARENA_FLAG_HINT64 (1u << 1)
 
-#define SWITCH_BOLT_L2_BLOCK_BYTES (2ULL << 20)
-#define SWITCH_BOLT_HINT64_BYTES   (64ULL << 10)
+#define SWITCH_BOLT_L2_BLOCK_BYTES  (2ULL << 20)
+#define SWITCH_BOLT_HINT64_BYTES    (64ULL << 10)
 #define SWITCH_BOLT_WIRED_CAP_BYTES (16ULL << 20)
 
 struct switch_bolt_arena_entry {

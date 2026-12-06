@@ -76,8 +76,7 @@ static inline uint32_t tgm_fill_push(uint32_t *w, const struct tgm_fill_job *j,
 		i += tgm_syncpt_wait(w + i, j->wait_syncpt, j->wait_threshold);
 	uint32_t pushed = 0;
 	if (j->dst_tiled) {
-		const uint32_t pattern =
-			j->byte_fill ? (j->value & 0xffu) * 0x01010101u : j->value;
+		const uint32_t pattern = j->byte_fill ? (j->value & 0xffu) * 0x01010101u : j->value;
 		pushed = tgm_fill_tiled(w + i, j->dst_tiled, j->dst_va, pattern);
 	} else if (j->rows == 1 || j->dst_pitch == j->row_bytes) {
 		const uint64_t total = (uint64_t)j->row_bytes * j->rows;

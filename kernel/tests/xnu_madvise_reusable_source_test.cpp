@@ -59,7 +59,8 @@ TEST(XnuMadviseReusableSource, ClearingAPagesBitsIsOnePassOneBarrierOneInvalidat
         EXPECT_EQ(Count(body, "write_pte_fast(pte_p, tmplate);"), 1u);
         EXPECT_EQ(Count(body, "write_pte_fast(pte_p, spte);"), 1u);
         EXPECT_NE(
-            body.find("if (orig_pve_p == PV_ENTRY_NULL) {\n\t\t\t\t\t\tsingle_pmap = pmap;\n\t\t\t\t\t\tsingle_va = va;"),
+            body.find(
+                "if (orig_pve_p == PV_ENTRY_NULL) {\n\t\t\t\t\t\tsingle_pmap = pmap;\n\t\t\t\t\t\tsingle_va = va;"),
             std::string::npos);
         EXPECT_NE(body.find("if (single_pmap != PMAP_NULL) {\n"
                             "\t\t\tpmap_get_pt_ops(single_pmap)->flush_tlb_region_async(single_va,"),

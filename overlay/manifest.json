@@ -169,6 +169,13 @@
       "trust": true
     },
     {
+      "path": "/usr/lib/Switch/libSwitchAMX.dylib",
+      "source": "build/switch-gpu/libSwitchAMX.dylib",
+      "union": "/usr/lib",
+      "trust": true,
+      "kind": "24B119"
+    },
+    {
       "path": "/usr/libexec/installd",
       "source": "build/switch-apps/installd",
       "trust": true

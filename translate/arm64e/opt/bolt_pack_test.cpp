@@ -57,12 +57,8 @@ TEST(BoltPack, C3ClustersCallChainsDeterministicallyByDensity)
 {
     /* Chain A: 0 -> 1 -> 2 (dense hot chain). Chain B: 3 -> 4 (colder). Unrelated huge node 5. */
     const struct bolt_node nodes[] = {
-        {0x180100000ull, 64, 16, 10000},
-        {0x180200000ull, 64, 16, 9500},
-        {0x180300000ull, 64, 16, 9000},
-        {0x180400000ull, 128, 10, 1000},
-        {0x180500000ull, 128, 10, 900},
-        {0x180600000ull, 4096, 1, 200},
+        {0x180100000ull, 64, 16, 10000}, {0x180200000ull, 64, 16, 9500}, {0x180300000ull, 64, 16, 9000},
+        {0x180400000ull, 128, 10, 1000}, {0x180500000ull, 128, 10, 900}, {0x180600000ull, 4096, 1, 200},
     };
     const struct bolt_edge edges[] = {
         {0, 1, 9500},
@@ -167,7 +163,8 @@ TEST(BoltPack, HotColdSplitRelocatesBranchesAndRejectsColdCallsOrOutOfRange)
     ASSERT_EQ(bolt_find_cold_split(fn_fall, 4, 1), 3u);
     ASSERT_TRUE(bolt_split_hot_cold(fn_fall2, 4, 2, hot_va, cold_va, hot_out, &hn, cold_out, &cn));
     EXPECT_EQ(hn, 3u);
-    EXPECT_EQ(hot_out[2], enc_b(static_cast<int32_t>((static_cast<int64_t>(cold_va) - static_cast<int64_t>(hot_va + 8)) / 4)));
+    EXPECT_EQ(hot_out[2],
+              enc_b(static_cast<int32_t>((static_cast<int64_t>(cold_va) - static_cast<int64_t>(hot_va + 8)) / 4)));
 }
 
 TEST(BoltPack, ArenaTableValidationRejectsOverlapAndMisalignment)
