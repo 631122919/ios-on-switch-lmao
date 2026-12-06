@@ -127,7 +127,8 @@ TEST(SwitchAotDaemonSource, BackgroundPriorityQuietWindowAndZeroCopyGuards)
 
     const switch_ios::test::CodeText plist(switch_ios::test::SourceText("com.brunostjohn.switch.aotd.plist"));
     EXPECT_TRUE(plist.has("<key>ProcessType</key><string>Background</string>"));
-    EXPECT_TRUE(plist.has("<key>LowPriorityBackgroundIO</key><true/>"));
+    EXPECT_TRUE(plist.has("<key>LowPriorityIO</key><true/>"));
+    EXPECT_FALSE(plist.has("LowPriorityBackgroundIO"));
     EXPECT_TRUE(plist.has("<key>Nice</key><integer>20</integer>"));
 }
 
