@@ -340,16 +340,21 @@ int submit(Job &job, const tgm_push &push, switch_gpu_backing *source,
 	switch_gpu_chan_submit_enter(chan);
 	for (; !result;) {
 		switch_gpu_chan_next_token(chan, &job.completion);
-		switch_gpu_backing_use uses[] = {{source, SWITCH_GPU_BACKING_READ, 0},
-						 {destination, SWITCH_GPU_BACKING_WRITE, 0}};
+		switch_gpu_backing_use uses[2];
+		uint32_t useCount = 0;
+		if (source)
+			uses[useCount++] = {source, SWITCH_GPU_BACKING_READ, 0};
+		uses[useCount++] = {destination, SWITCH_GPU_BACKING_WRITE, 0};
 		const auto *guards = ownership ? ownership->guards : nullptr;
 		const uint32_t guardCount = ownership ? ownership->guard_count : 0;
 		result = ownership && ownership->lease_count
 				 ? switch_gpu_backing_begin_conversion_checked(
-					   uses, 2, ownership->leases, ownership->lease_count,
-					   guards, guardCount, &job.completion, &transaction)
-				 : switch_gpu_backing_begin_checked(uses, 2, guards, guardCount,
-								    &job.completion, &transaction);
+					   uses, useCount, ownership->leases,
+					   ownership->lease_count, guards, guardCount,
+					   &job.completion, &transaction)
+				 : switch_gpu_backing_begin_checked(uses, useCount, guards,
+								    guardCount, &job.completion,
+								    &transaction);
 		uint32_t count = 0;
 		if (!result)
 			result = switch_gpu_backing_dependencies(&transaction, queue.dependencies,
@@ -406,6 +411,40 @@ int submit(Job &job, const tgm_push &push, switch_gpu_backing *source,
 	queue.events.clear();
 	switch_gpu_chan_submit_leave();
 	return result;
+}
+bool validOwnership(const switch_gpu_copy_ownership *ownership)
+{
+	return !ownership || (ownership->lease_count <= 4 && ownership->guard_count <= 8 &&
+			      (!ownership->lease_count || ownership->leases) &&
+			      (!ownership->guard_count || ownership->guards));
+}
+
+int acquireSlotLocked(uint32_t &slot)
+{
+	queue.turn.enter(queue.lock);
+	slot = 0;
+	while (slot < Jobs && queue.jobs[slot].busy)
+		++slot;
+	const int result = slot == Jobs ? -16 : channel();
+	if (!result)
+		// counted before its submission: an interrupt for it can come before this returns
+		__atomic_store_n(&queue.busyJobs, queue.busyJobs + 1, __ATOMIC_RELEASE);
+	return result;
+}
+
+void finishSubmitLocked(Job &job, const tegra_gm20b_ce_done *done, int result)
+{
+	if (!result) {
+		job.busy = true;
+		job.order = queue.order;
+		job.done = done ? *done
+				: tegra_gm20b_ce_done{TEGRA_GM20B_CE_NO_SYNCPT, nullptr, nullptr};
+		return;
+	}
+	switch_gpu_copy_mapping_put(job.source);
+	switch_gpu_copy_mapping_put(job.destination);
+	job = {};
+	__atomic_store_n(&queue.busyJobs, queue.busyJobs - 1, __ATOMIC_RELEASE);
 }
 }
 
@@ -505,31 +544,27 @@ extern "C" int tegra_gm20b_ce_copy_plane_checked(
 {
 	if (!src || !dst || !source || !destination || !src->memory || !dst->memory || !rowBytes ||
 	    !rows || ((src->offset | dst->offset | sourceOffset | destinationOffset) & 15) ||
-	    (ownership && (ownership->lease_count > 4 || ownership->guard_count > 8 ||
-			   (ownership->lease_count && !ownership->leases) ||
-			   (ownership->guard_count && !ownership->guards))))
+	    !validOwnership(ownership))
 		return -22;
 	if (!initialize())
 		return -12;
 	IOLockLock(queue.lock);
-	queue.turn.enter(queue.lock);
 	uint32_t slot = 0;
-	while (slot < Jobs && queue.jobs[slot].busy)
-		++slot;
-	int result = slot == Jobs ? -16 : channel();
+	int result = acquireSlotLocked(slot);
 	if (result) {
 		IOLockUnlock(queue.lock);
 		copyUnlocked();
 		return result;
 	}
 	auto &job = queue.jobs[slot];
-	// counted before its submission: an interrupt for it can come before this returns
-	__atomic_store_n(&queue.busyJobs, queue.busyJobs + 1, __ATOMIC_RELEASE);
 	Layout from, to;
 	result = layout(source, sourceOffset, rowBytes, rows, from);
 	if (!result)
 		result = layout(destination, destinationOffset, rowBytes, rows, to);
-	if (!result && ((from.tiled && to.tiled) || (!from.tiled && src->pitch < rowBytes) ||
+	if (!result && ((from.tiled && !tgm_layout_tiles_bpp(from.value.bpp)) ||
+			(to.tiled && !tgm_layout_tiles_bpp(to.value.bpp)) ||
+			(from.tiled && to.tiled && from.value.bpp != to.value.bpp) ||
+			(!from.tiled && src->pitch < rowBytes) ||
 			(!to.tiled && dst->pitch < rowBytes) ||
 			(wait && wait->predicated && (from.tiled || (wait->when & 15)))))
 		result = -22;
@@ -561,27 +596,93 @@ extern "C" int tegra_gm20b_ce_copy_plane_checked(
 					   wait ? wait->threshold : 0,
 					   done ? done->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
 					   wait && wait->predicated ? a->pitch + wait->when : 0};
-		const tgm_push push = {
-			PushVa + slot * Page,
-			tgm_copy_push(queue.space.words + slot * (Page / 4), &copy, nullptr, 0),
-			0,
-			0,
-			0,
-			0};
-		result = submit(job, push, source, destination, ownership, events);
-		job.dwords = push.dwords;
+		const uint32_t dwords =
+			tgm_copy_push(queue.space.words + slot * (Page / 4), &copy, nullptr, 0);
+		if (!dwords || dwords > Page / 4) {
+			result = -22;
+		} else {
+			const tgm_push push = {PushVa + slot * Page, dwords, 0, 0, 0, 0};
+			result = submit(job, push, source, destination, ownership, events);
+			job.dwords = dwords;
+		}
 	}
+	finishSubmitLocked(job, done, result);
+	IOLockUnlock(queue.lock);
+	copyUnlocked();
+	return result;
+}
+
+extern "C" int tegra_gm20b_ce_fill_plane_checked(
+	const tegra_gm20b_ce_plane *dst, uint32_t rowBytes, uint32_t rows, uint32_t value,
+	int byteFill, const tegra_gm20b_ce_wait *wait, const tegra_gm20b_ce_done *done,
+	switch_gpu_backing *destination, uint64_t destinationOffset,
+	const switch_gpu_copy_ownership *ownership, const switch_gpu_event_submission *events)
+{
+	if (!dst || !destination || !dst->memory || !rowBytes || !rows ||
+	    ((dst->offset | destinationOffset) & 15) || (wait && wait->predicated) ||
+	    !validOwnership(ownership))
+		return -22;
+	if (!initialize())
+		return -12;
+	IOLockLock(queue.lock);
+	uint32_t slot = 0;
+	int result = acquireSlotLocked(slot);
+	if (result) {
+		IOLockUnlock(queue.lock);
+		copyUnlocked();
+		return result;
+	}
+	auto &job = queue.jobs[slot];
+	Layout to;
+	result = layout(destination, destinationOffset, rowBytes, rows, to);
 	if (!result) {
-		job.busy = true;
-		job.order = queue.order;
-		job.done = done ? *done
-				: tegra_gm20b_ce_done{TEGRA_GM20B_CE_NO_SYNCPT, nullptr, nullptr};
-	} else {
-		switch_gpu_copy_mapping_put(job.source);
-		switch_gpu_copy_mapping_put(job.destination);
-		job = {};
-		__atomic_store_n(&queue.busyJobs, queue.busyJobs - 1, __ATOMIC_RELEASE);
+		if (to.tiled) {
+			if (!tgm_layout_tiles_bpp(to.value.bpp) ||
+			    (!byteFill && to.value.bpp < 4))
+				result = -22;
+		} else if (dst->pitch < rowBytes) {
+			result = -22;
+		} else if (rows == 1 || dst->pitch == rowBytes) {
+			const uint64_t total = uint64_t(rowBytes) * rows;
+			const uint64_t maxBytes =
+				uint64_t(TGM_FILL_MAX_LINE_BYTES) * TGM_FILL_MAX_LINES;
+			if (total > maxBytes || (!byteFill && (total & 3)))
+				result = -22;
+		} else if (rows > TGM_FILL_MAX_LINES || rowBytes > TGM_FILL_MAX_LINE_BYTES ||
+			   (!byteFill && ((dst->pitch | rowBytes) & 3))) {
+			result = -22;
+		}
 	}
+	const uint64_t destinationBytes =
+		to.tiled ? to.value.bytes : uint64_t(dst->pitch) * (rows - 1) + rowBytes;
+	if (!result)
+		result = switch_gpu_copy_mapping(queue.space.vm, &queue.mappings,
+						 static_cast<IOMemoryDescriptor *>(dst->memory),
+						 dst->offset, destination, destinationOffset,
+						 destinationBytes, to.tiled, &job.destination);
+	if (!result) {
+		const auto *b = job.destination->mapping;
+		const tgm_fill_job fill = {(to.tiled ? b->tiled : b->pitch) + destinationOffset,
+					   dst->pitch,
+					   rowBytes,
+					   rows,
+					   to.tiled ? &to.value : nullptr,
+					   value,
+					   byteFill ? 1u : 0u,
+					   wait ? wait->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
+					   wait ? wait->threshold : 0,
+					   done ? done->syncpt : TEGRA_GM20B_CE_NO_SYNCPT};
+		const uint32_t dwords =
+			tgm_fill_push(queue.space.words + slot * (Page / 4), &fill, nullptr, 0);
+		if (!dwords || dwords > Page / 4) {
+			result = -22;
+		} else {
+			const tgm_push push = {PushVa + slot * Page, dwords, 0, 0, 0, 0};
+			result = submit(job, push, nullptr, destination, ownership, events);
+			job.dwords = dwords;
+		}
+	}
+	finishSubmitLocked(job, done, result);
 	IOLockUnlock(queue.lock);
 	copyUnlocked();
 	return result;

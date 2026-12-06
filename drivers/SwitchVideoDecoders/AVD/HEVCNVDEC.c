@@ -95,6 +95,12 @@ void hevc_decoder_display_mode(HEVCDecoder *d, uint32_t mode)
     d->display_mode = (uint8_t)mode;
 }
 
+void hevc_decoder_set_tile_ring(HEVCDecoder *d, uint32_t slots)
+{
+    d->tile_slots = (uint8_t)(slots > SLOTS ? SLOTS : slots);
+    d->tile_next = 0;
+}
+
 // The 8-bit picture at framestride bytes a row: luma, then chroma at half the 16-bit luma's size. The kernel bounds a
 // display buffer as 16-bit planes (its unit is undocumented), so the buffer is the 16-bit luma's size.
 static int displaySurface(HEVCDecoder *d, Entry *e)
@@ -152,6 +158,7 @@ static int configure(HEVCDecoder *d, const HEVCSPS *sps)
             return -1;
     freeSurfaces(d);
     releaseBuffers(d);
+    d->tile_next = 0;
     d->width = sps->width, d->height = sps->height, d->pitch = pitch, d->rows = rows;
     d->sample_bytes = sampleBytes;
     d->luma_bytes = pitch * rows;
@@ -182,7 +189,8 @@ int hevc_decoder_configure(HEVCDecoder *d)
     if (ret)
         return ret;
     // Surfaces for the DPB the SPS declares (the current picture included), so NVDEC's memory is known to hold them.
-    for (unsigned i = 0; i < sps->max_dec_pic_buffering && i < SLOTS; i++) {
+    const unsigned required = sps->max_dec_pic_buffering < SLOTS ? sps->max_dec_pic_buffering : SLOTS;
+    for (unsigned i = 0; i < required; i++) {
         Entry *e = &d->dpb[i];
         void *va = NULL;
         if (e->handle)
@@ -192,6 +200,19 @@ int hevc_decoder_configure(HEVCDecoder *d)
             freeSurfaces(d);
             releaseBuffers(d);
             return -3;
+        }
+        e->va = va;
+    }
+    const unsigned extra = d->tile_slots < SLOTS ? d->tile_slots : SLOTS;
+    for (unsigned i = required; i < extra; i++) {
+        Entry *e = &d->dpb[i];
+        void *va = NULL;
+        if (e->handle)
+            continue;
+        if (d->b.alloc(d->b.ctx, d->surface_bytes, &e->handle, &va)) {
+            e->handle = 0;
+            d->tile_slots = (uint8_t)i;
+            break;
         }
         e->va = va;
     }
@@ -379,6 +400,17 @@ static int decodePicture(HEVCDecoder *d, const Span *seg, int count, const HEVCS
         return configured;
 
     int cur = -1;
+    if (d->tile_slots > 1) {
+        const unsigned limit = d->tile_slots < SLOTS ? d->tile_slots : SLOTS;
+        for (unsigned k = 0; k < limit; k++) {
+            const int slot = (int)((d->tile_next + k) % limit);
+            if (!d->dpb[slot].used) {
+                cur = slot;
+                d->tile_next = (uint8_t)((slot + 1) % limit);
+                break;
+            }
+        }
+    }
     for (int i = 0; i < SLOTS && cur < 0; i++)
         if (!d->dpb[i].used)
             cur = i;

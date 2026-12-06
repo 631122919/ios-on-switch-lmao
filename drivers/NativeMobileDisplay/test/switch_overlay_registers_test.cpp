@@ -9,6 +9,7 @@
 
 namespace {
 uint64_t reserved, reserveLimit = UINT64_MAX;
+uint32_t reserveBufferLimit = UINT32_MAX;
 switch_display_memory_head reservedHead;
 int reserveError;
 
@@ -21,6 +22,9 @@ int switch_emc_display_memory_reserve(const switch_display_memory_head *request)
 {
     reserved = request->peak_bytes_per_second;
     reservedHead = *request;
+    for (unsigned i = 0; i < 3; ++i)
+        if (request->windows[i].active && request->windows[i].required_buffering_bytes > reserveBufferLimit)
+            return -1;
     return request->peak_bytes_per_second > reserveLimit ? -1 : reserveError;
 }
 
@@ -89,6 +93,7 @@ struct Display {
         reserved = 0;
         reserveError = 0;
         reserveLimit = UINT64_MAX;
+        reserveBufferLimit = UINT32_MAX;
         switch_display_memory_head mode{};
         mode.pixel_clock_hz = 78000000;
         mode.active_width = 720;
@@ -411,7 +416,7 @@ TEST(OverlayRegisters, BandwidthRefusalOfTwoOverlaysDropsOnlyTheHeavierWhenOneFi
     reserveLimit = 0;
     display.stage(two);
     reserveLimit = UINT64_MAX;
-    EXPECT_GE(display.stPlaneDropped, 1u);
+    EXPECT_EQ(display.stPlaneDropped, 2u);
     Display fits;
     fits.stats = true;
     ASSERT_TRUE(fits.stage(video(native_planes::kBt709, 3)));
@@ -426,6 +431,66 @@ TEST(OverlayRegisters, BandwidthRefusalOfTwoOverlaysDropsOnlyTheHeavierWhenOneFi
     const auto &armed = fits.planeSetOf(fits.planeLatch.armed);
     EXPECT_TRUE(armed.window[0].on);
     EXPECT_FALSE(armed.window[1].on);
+}
+
+TEST(OverlayRegisters, BandwidthRefusalRanksByScanoutDemandNotDoubledYuvAdmission)
+{
+    Display display;
+    display.stats = true;
+    // Window 0: 1.5x downscaled NV12 (scanout 3 B/px = 234 MB/s; doubled admission 468 MB/s).
+    // Window 1: 1:1 BGRA (scanout 4 B/px = 312 MB/s; admission 312 MB/s).
+    auto both = video(native_planes::kBt709, 1);
+    both.window[0].image.prescaled = (1280u << 16) | 1080u;
+    both.window[1] = video(native_planes::kBt709, 2).window[0];
+    both.window[1].depth = 2;
+    both.window[1].image.yuv = false;
+    both.window[1].image.colorDepth = native_planes::kDepthB8G8R8A8;
+    both.window[1].image.prescaled = (1280u << 16) | (720u * 4u);
+
+    const uint64_t yuvScanout = display.planeDemand(both.window[0].image).bytesPerSecond;
+    const uint64_t rgbScanout = display.planeDemand(both.window[1].image).bytesPerSecond;
+    ASSERT_LT(yuvScanout, rgbScanout);
+    ASSERT_GT(display.planeAdmissionDemand(both.window[0].image), display.planeAdmissionDemand(both.window[1].image));
+
+    Display probe;
+    Display::PlaneSet yuvOnly = {};
+    yuvOnly.window[0] = both.window[0];
+    ASSERT_TRUE(probe.planeReserveBandwidth(yuvOnly));
+    const uint64_t yuvBudget = reserved;
+
+    reserveLimit = yuvBudget;
+    ASSERT_TRUE(display.stage(both));
+    EXPECT_EQ(display.stPlaneDropped, 1u);
+    const auto &armed = display.planeSetOf(display.planeLatch.armed);
+    EXPECT_TRUE(armed.window[0].on) << "lighter YUV video must stay when heavier RGB overlay is dropped";
+    EXPECT_FALSE(armed.window[1].on);
+}
+
+TEST(OverlayRegisters, BandwidthRefusalTriesKeepingHeavierOverlayWhenLighterAloneFails)
+{
+    Display display;
+    display.stats = true;
+    auto both = video(native_planes::kBt709, 1);
+    both.window[0].image.options |= switch_landscape::kScanColumn;
+    both.window[0].image.size = (640u << 16) | 360u;
+    both.window[0].image.prescaled = (640u << 16) | 360u;
+    both.window[0].image.surfaceKind = 2 | (1u << 4);
+
+    both.window[1] = video(native_planes::kBt601, 2).window[0];
+    both.window[1].depth = 2;
+    both.window[1].image.prescaled = (1280u << 16) | 1440u;
+    ASSERT_GT(display.planeDemand(both.window[1].image).bytesPerSecond,
+              display.planeDemand(both.window[0].image).bytesPerSecond);
+
+    // Rotated window 0 needs 16 lines of buffering (> 4 KiB) while unrotated UI + window 1 stay under 4 KiB.
+    reserveBufferLimit = 4096;
+    ASSERT_TRUE(display.stage(both));
+    reserveBufferLimit = UINT32_MAX;
+    EXPECT_EQ(display.stPlaneDropped, 1u) << "failed probe of heavier drop must not double-count stPlaneDropped";
+    const auto &armed = display.planeSetOf(display.planeLatch.armed);
+    EXPECT_FALSE(armed.window[0].on);
+    EXPECT_TRUE(armed.window[1].on) << "heavier overlay must be kept when dropping it leaves an un-admissible lighter "
+                                       "overlay";
 }
 
 TEST(OverlayRegisters, BandwidthRefusalWithALatchComingWaitsForItThenGoes)

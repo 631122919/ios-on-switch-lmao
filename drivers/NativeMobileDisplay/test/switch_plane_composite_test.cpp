@@ -535,6 +535,28 @@ TEST(PlaneCompositeGeometry, TheSurfaceIsTheUnionInWholeGobsAndBlocks)
     EXPECT_LE(image.readHigh, block.bytes);
 }
 
+TEST(PlaneCompositeGeometry, CompositeDemandDistinguishesSurfaceKindAndRotation)
+{
+    switch_display::Overlay base[2] = {overlay(1, 1, video(40, 100)), overlay(3, 2, video(40, 600))};
+    const auto dPitch = switch_display::compositeDemand(base);
+
+    switch_display::Overlay block[2] = {base[0], base[1]};
+    block[0].image.surfaceKind =
+        native_planes::kSurfaceKindBlock | (1u << native_planes::kSurfaceKindBlockHeightShift);
+    const auto dBlock = switch_display::compositeDemand(block);
+    EXPECT_FALSE(switch_display::sameDemand(dPitch, dBlock));
+
+    switch_display::Overlay rotated[2] = {base[0], base[1]};
+    rotated[1].image.options |= native_planes::kScanColumn;
+    const auto dRotated = switch_display::compositeDemand(rotated);
+    EXPECT_FALSE(switch_display::sameDemand(dPitch, dRotated));
+    EXPECT_FALSE(switch_display::sameDemand(dBlock, dRotated));
+
+    switch_display::Overlay flipped[2] = {base[0], base[1]};
+    flipped[0].image.options |= native_planes::kHDirection;
+    EXPECT_TRUE(switch_display::sameDemand(dPitch, switch_display::compositeDemand(flipped)));
+}
+
 TEST_F(PlaneComposite, OverlaysAdmissionTakesAreLeftAsTheyAre)
 {
     EXPECT_FALSE(display->planeComposeWaits(wanted, selected, 720, 1280));
