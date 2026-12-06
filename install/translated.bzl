@@ -28,13 +28,15 @@ def _pretranslated_delta_impl(ctx):
         args.add("--edits", info.edits)
     if info.splices:
         args.add("--splices", info.splices)
+    if info.bolt_profile:
+        args.add("--bolt-profile", info.bolt_profile)
     if info.opt_kb:
         args.add("--opt-kb", str(info.opt_kb))
     pairs = [delta[DeltaInfo] for delta in ctx.attr.pairs]
     for pair in pairs:
         args.add("--cdhash-pairs", "{}/{}.cdhash-pairs".format(pair.dir.path, pair.role))
     args.add("--out", out.path)
-    extra_inputs = [f for f in (info.edits, info.splices) if f]
+    extra_inputs = [f for f in (info.edits, info.splices, info.bolt_profile) if f]
     ctx.actions.run(
         executable = ctx.executable._translate,
         arguments = [args],

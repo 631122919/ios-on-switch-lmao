@@ -65,6 +65,8 @@ def make_delta(args: argparse.Namespace, log: host.Log) -> None:
             command += ['--edits', args.edits]
         if args.splices:
             command += ['--splices', args.splices]
+        if args.bolt_profile:
+            command += ['--bolt-profile', args.bolt_profile]
         if args.opt_kb:
             command += ['--opt-kb', str(args.opt_kb)]
         for pairs in args.cdhash_pairs:
@@ -105,6 +107,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     d.add_argument('--apple-trustcache', action='append', default=[])
     d.add_argument('--edits', help='checked byte-edit table JSON')
     d.add_argument('--splices', help='native arm64 DSC splice bundle')
+    d.add_argument('--bolt-profile', help='profile-guided BOLT layout profile for the main dyld cache')
     d.add_argument('--opt-kb', type=int, default=0, help='a64opt RX-gap clone budget in KiB for the main dyld cache')
     d.add_argument('--cdhash-pairs', action='append', default=[])
     d.add_argument('--out', required=True)

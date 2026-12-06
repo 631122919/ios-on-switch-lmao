@@ -78,7 +78,7 @@ bool bolt_profile_load(const char *path, struct bolt_profile *out)
     if (!fp) {
         return false;
     }
-    size_t capn = 0, cape = 0;
+    size_t capn = 0, capb = 0, cape = 0;
     char line[256];
     while (fgets(line, sizeof(line), fp)) {
         char *p = line;
@@ -103,6 +103,24 @@ bool bolt_profile_load(const char *path, struct bolt_profile *out)
                     cape = ncap;
                 }
                 out->edges[out->nedges++] = (struct bolt_prof_edge){caller, callee, wt};
+            }
+            continue;
+        }
+        if ((*p == 'B' || *p == 'b') && (p[1] == ' ' || p[1] == '\t')) {
+            unsigned long long va = 0, wt = 0;
+            if (sscanf(p + 1, "%llx %llu", &va, &wt) == 2 && va && wt) {
+                if (out->nbuckets == capb) {
+                    size_t ncap = capb ? capb * 2 : 1024;
+                    struct bolt_prof_node *nb = realloc(out->buckets, ncap * sizeof(*nb));
+                    if (!nb) {
+                        fclose(fp);
+                        bolt_profile_free(out);
+                        return false;
+                    }
+                    out->buckets = nb;
+                    capb = ncap;
+                }
+                out->buckets[out->nbuckets++] = (struct bolt_prof_node){va, wt};
             }
             continue;
         }
@@ -136,6 +154,18 @@ bool bolt_profile_load(const char *path, struct bolt_profile *out)
         }
         out->nnodes = w;
     }
+    if (out->nbuckets > 1) {
+        qsort(out->buckets, out->nbuckets, sizeof(*out->buckets), cmp_prof_node);
+        size_t w = 0;
+        for (size_t i = 0; i < out->nbuckets; i++) {
+            if (w && out->buckets[i].va == out->buckets[w - 1].va) {
+                out->buckets[w - 1].weight += out->buckets[i].weight;
+            } else {
+                out->buckets[w++] = out->buckets[i];
+            }
+        }
+        out->nbuckets = w;
+    }
     if (out->nedges > 1) {
         qsort(out->edges, out->nedges, sizeof(*out->edges), cmp_prof_edge);
         size_t w = 0;
@@ -158,6 +188,7 @@ void bolt_profile_free(struct bolt_profile *prof)
         return;
     }
     free(prof->nodes);
+    free(prof->buckets);
     free(prof->edges);
     memset(prof, 0, sizeof(*prof));
 }
@@ -177,6 +208,37 @@ uint64_t bolt_profile_node_weight(const struct bolt_profile *prof, uint64_t va)
         }
     }
     return (lo < prof->nnodes && prof->nodes[lo].va == va) ? prof->nodes[lo].weight : 0;
+}
+
+uint64_t bolt_profile_bucket_weight(const struct bolt_profile *prof, uint64_t fn_va, uint64_t fn_end)
+{
+    if (!prof || !prof->nbuckets || fn_end <= fn_va) {
+        return 0;
+    }
+    uint64_t min_va = fn_va >= SWITCH_BOLT_BUCKET_BYTES ? fn_va - (SWITCH_BOLT_BUCKET_BYTES - 1ull) : 0;
+    size_t lo = 0, hi = prof->nbuckets;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (prof->buckets[mid].va < min_va) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    uint64_t sum = 0;
+    for (size_t i = lo; i < prof->nbuckets && prof->buckets[i].va < fn_end; i++) {
+        uint64_t b_lo = prof->buckets[i].va;
+        uint64_t b_hi = b_lo + SWITCH_BOLT_BUCKET_BYTES;
+        uint64_t ov_lo = b_lo > fn_va ? b_lo : fn_va;
+        uint64_t ov_hi = b_hi < fn_end ? b_hi : fn_end;
+        if (ov_hi > ov_lo) {
+            uint64_t ov = ov_hi - ov_lo;
+            __uint128_t part = ((__uint128_t)prof->buckets[i].weight * ov + (SWITCH_BOLT_BUCKET_BYTES / 2ull)) /
+                               SWITCH_BOLT_BUCKET_BYTES;
+            sum += (uint64_t)part;
+        }
+    }
+    return sum;
 }
 
 uint64_t bolt_profile_edge_weight(const struct bolt_profile *prof, uint64_t caller_va, uint64_t callee_va)

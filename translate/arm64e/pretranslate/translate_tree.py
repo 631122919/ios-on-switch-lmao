@@ -252,6 +252,7 @@ def _arguments() -> argparse.Namespace:
     )
     ap.add_argument('--edits', type=Path, help='checked byte-edit table JSON applied before re-signing')
     ap.add_argument('--splices', type=Path, help='native arm64 DSC splice bundle for the main dyld cache')
+    ap.add_argument('--bolt-profile', type=Path, help='profile-guided BOLT layout profile for the main dyld cache')
     ap.add_argument('--opt-kb', type=int, default=0, help='a64opt RX-gap clone budget in KiB for the main dyld cache')
     ap.add_argument('--progress', action='store_true', help='print how far it is (progress DONE/TOTAL files)')
     return ap.parse_args()
@@ -377,12 +378,15 @@ def _plan_cache(
     is_main: bool,
 ) -> None:
     splices = args.splices if is_main else None
+    bolt_profile = args.bolt_profile if is_main else None
     opt_kb = args.opt_kb if is_main else 0
 
     def make_plan() -> dict:
         plan_args = ['plan']
         if splices:
             plan_args += ['-p', str(splices)]
+        if bolt_profile:
+            plan_args += ['-B', str(bolt_profile)]
         if opt_kb:
             plan_args += ['-O', str(opt_kb)]
         plan_args += ['-o', str(plan), str(main_cache)]
@@ -394,6 +398,9 @@ def _plan_cache(
         parts: list[str | None] = ['plan', key_sha256(main_cache), version]
         if splices:
             parts.append(key_sha256(splices))
+        if bolt_profile:
+            h = key_sha256(bolt_profile)
+            parts.append(f'bolt={h}' if h is not None else None)
         if opt_kb:
             parts.append(f'opt={opt_kb}')
         memo.run(parts, plan, make_plan)

@@ -1092,6 +1092,28 @@ TEST(A64Opt, RejectsFallthroughOffEndOnTrailingCondBranch)
     EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_REJECT_UNSAFE);
     a64opt_fn_out_free(&out);
 }
+
+TEST(A64Opt, AllowLayoutOnlyClonesPureArm64Function)
+{
+    const uint32_t fn[] = {
+        0x91000400u,  // add x0, x0, #1
+        0xD65F03C0u,  // ret
+    };
+    struct a64opt_fn_in in = {};
+    in.words = fn;
+    in.nwords = sizeof(fn) / sizeof(fn[0]);
+    in.orig_va = 0x190010000ull;
+    in.clone_va = 0x190020000ull;
+
+    struct a64opt_fn_out out = {};
+    EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_REJECT_NO_BENEFIT);
+
+    in.allow_layout_only = true;
+    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
+    AssertStrictlyArmv80(out);
+    EXPECT_EQ(out.nwords, 2u);
+    a64opt_fn_out_free(&out);
+}
 #endif
 
 }  // namespace

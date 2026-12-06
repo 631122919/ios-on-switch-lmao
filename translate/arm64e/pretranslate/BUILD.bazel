@@ -50,6 +50,10 @@ py_test(
         "//ipsw:ios27": trustcaches,
         "//conditions:default": [],
     }),
+    bolt_profile = select({
+        "//ipsw:ios27": "//translate/arm64e/opt:bolt_profile_24B119.txt",
+        "//conditions:default": None,
+    }) if role == "system_cryptex" else None,
     driver = ":translate_tree",
     edits = select({
         "//ipsw:ios27": "edits_24B119.json",

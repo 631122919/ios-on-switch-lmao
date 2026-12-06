@@ -3743,6 +3743,8 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
 
     struct opt_cand *cands = NULL;
     size_t ncands = 0, capcands = 0;
+    size_t prof_matched = 0, prof_cands = 0;
+    uint64_t prof_matched_wt = 0;
     uint64_t skipped_unwind = 0;
     for (size_t i = 0; i < nfstarts; i++) {
         uint64_t fn_va = fstarts[i];
@@ -3753,7 +3755,6 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         uint64_t x0 = (fm[q].off + fn_va - fm[q].addr) / 4;
         if (!BITV(codebits[f], x0) || !BITV(reachbits[f], x0) || BITV(splice_bits[f], x0))
             continue;
-        uint64_t pwt = bolt_profile_node_weight(&bprof, fn_va);
         bool is_hot = BITV(hotbits[f], x0) || in_vranges(extra_hot, nextra, fn_va);
         uint32_t tier = lookup_img_tier(tiers, ntiers, fn_va);
 
@@ -3778,6 +3779,11 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         bool has_loop = false;
         bool has_calls = false;
         uint64_t fn_end = fn_va + 4ull * nwords;
+        uint64_t pwt = bolt_profile_node_weight(&bprof, fn_va) + bolt_profile_bucket_weight(&bprof, fn_va, fn_end);
+        if (pwt > 0) {
+            prof_matched++;
+            prof_matched_wt += pwt;
+        }
         uint64_t ref_lo = fn_va, ref_hi = fn_end;
         uint32_t n_fp16_vec = 0, n_fp16_scal = 0, n_stubs = 0, n_pac = 0, n_chk = 0, n_tiny_bl = 0, n_pac_blr = 0;
         const uint32_t *wptr = (const uint32_t *)(fb[f] + 4 * x0);
@@ -3861,7 +3867,10 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             (uint64_t)n_tiny_bl * (has_loop ? 60ull : 15ull) + (uint64_t)n_pac_blr * (has_loop ? 24ull : 8ull) +
             (uint64_t)n_chk * 20ull + (uint64_t)n_pac * 3ull;
         uint64_t weighted = is_hot ? base_score * 4ull : base_score;
-        uint64_t score = pwt * 1000000ull + (weighted * 64ull) / ((uint64_t)nwords + 16ull);
+        uint64_t pwt_capped = pwt > 100000000ull ? 100000000ull : pwt;
+        uint64_t score = pwt_capped * 10000000ull + (weighted * 64ull) / ((uint64_t)nwords + 16ull);
+        if (pwt > 0)
+            prof_cands++;
         if (ncands == capcands) {
             capcands = capcands ? capcands * 2 : 4096;
             cands = realloc(cands, capcands * sizeof(*cands));
@@ -3925,8 +3934,9 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             uint64_t callers = cands[i].in_callers > 256u ? 256u : cands[i].in_callers;
             uint64_t bonus = ((uint64_t)cands[i].tier * (1ull + callers) * 8ull) / ((uint64_t)cands[i].nwords + 16ull);
             cands[i].score += bonus;
-            cands[i].bolt_weight = cands[i].prof_wt * 10000ull + (1ull + callers) * (uint64_t)cands[i].tier *
-                                                                     (cands[i].base_score ? cands[i].base_score : 1ull);
+            uint64_t pwt_capped = cands[i].prof_wt > 100000000ull ? 100000000ull : cands[i].prof_wt;
+            cands[i].bolt_weight = pwt_capped * 100000000ull + (1ull + callers) * (uint64_t)cands[i].tier *
+                                                                   (cands[i].base_score ? cands[i].base_score : 1ull);
         }
     }
     free(va_refs);
@@ -4058,8 +4068,9 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                     cap_cg_edges = cap_cg_edges ? cap_cg_edges * 2 : 4096;
                     cg_edges = realloc(cg_edges, cap_cg_edges * sizeof(*cg_edges));
                 }
+                uint64_t ew_capped = bprof.edges[ei].weight > 100000000ull ? 100000000ull : bprof.edges[ei].weight;
                 cg_edges[n_cg_edges++] =
-                    (struct raw_cg_edge){(uint32_t)caller, (uint32_t)callee, bprof.edges[ei].weight * 10000ull};
+                    (struct raw_cg_edge){(uint32_t)caller, (uint32_t)callee, ew_capped * 100000000ull};
             }
         }
         free(sorted_refs);
@@ -4099,6 +4110,8 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
     uint64_t used_bytes = 0, tot_cold_bytes = 0;
     struct opt_clone *clones = NULL;
     size_t nclones = 0, capclones = 0;
+    size_t prof_cloned = 0;
+    uint64_t prof_cloned_wt = 0;
     uint64_t tot_inlined = 0, tot_callees_inlined = 0;
     uint64_t tot_fp16_loops = 0, tot_fp16_scalar = 0, tot_fp16_mb = 0, tot_fp16_ops = 0;
     uint64_t tot_pac_nops = 0, tot_dead_chk = 0, tot_disc = 0, tot_cold = 0;
@@ -4200,6 +4213,7 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                 .enable_fp16_loop = true,
                 .enable_cold_split = true,
                 .enable_tiny_inline = allow_calls,
+                .allow_layout_only = (cands[ci].prof_wt > 0),
                 .lookup_callee = allow_calls ? a64opt_dsc_lookup_callee : NULL,
                 .lookup_ctx = NULL,
             };
@@ -4291,6 +4305,10 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             }
             clones[nclones++] = (struct opt_clone){fn_va, hot_va, hot_nw, clone_patch_idx, cold_patch_idx, cold_nw};
             clonemap_add_record(hot_va, hot_nw, fn_va, nwords);
+            if (cands[ci].prof_wt > 0) {
+                prof_cloned++;
+                prof_cloned_wt += cands[ci].prof_wt;
+            }
 
             tot_inlined += out.stats.inlined_sites;
             tot_callees_inlined += out.stats.callees_inlined;
@@ -4530,6 +4548,12 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
            tbl.count, l2_cnt, l2_bytes / (1024.0 * 1024.0), h64_cnt, h64_bytes / 1024.0, nclones, used_bytes / 1024.0,
            tot_cold_bytes / 1024.0, tot_cold_split_fns, tot_c3_merges, tot_c3_clusters,
            tot_c3_edges ? (100.0 * (double)tot_c3_intra / (double)tot_c3_edges) : 0.0, (unsigned long long)hdr_va);
+    if (bprof.nnodes || bprof.nbuckets) {
+        printf("bolt-profile: %zu nodes + %zu buckets loaded; %zu fns matched (%zu safe cands, %zu cloned = %.1f%% of "
+               "matched sample wt)\n",
+               bprof.nnodes, bprof.nbuckets, prof_matched, prof_cands, prof_cloned,
+               prof_matched_wt ? (100.0 * (double)prof_cloned_wt / (double)prof_matched_wt) : 0.0);
+    }
 
     free_unwind_imgs();
     free(clones);

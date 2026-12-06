@@ -1,10 +1,15 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_test")
 
 package(default_visibility = ["//visibility:public"])
 
 lint_files()
+
+exports_files(["bolt_profile_24B119.txt"])
 
 COPTS = [
     "-std=c11",
@@ -53,4 +58,22 @@ host_test(
         ":a64opt",
         "//translate/arm64e:a64x",
     ],
+)
+
+py_library(
+    name = "kprof_to_bolt_lib",
+    srcs = ["kprof_to_bolt.py"],
+)
+
+py_binary(
+    name = "kprof_to_bolt",
+    srcs = ["kprof_to_bolt.py"],
+    deps = [":kprof_to_bolt_lib"],
+)
+
+py_test(
+    name = "kprof_to_bolt_test",
+    size = "small",
+    srcs = ["kprof_to_bolt_test.py"],
+    deps = [":kprof_to_bolt_lib"],
 )

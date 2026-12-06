@@ -59,7 +59,7 @@ if sys.argv[1] == 'pretranslate':
     Path(report).write_text(json.dumps(dict(slices=[slice])))
 elif sys.argv[1] == 'plan':
     args = sys.argv[2:]
-    out_plan, splices, opt_kb = None, None, None
+    out_plan, splices, bolt_profile, opt_kb = None, None, None, None
     i = 0
     while i < len(args) and args[i].startswith('-'):
         if args[i] == '-o':
@@ -68,6 +68,9 @@ elif sys.argv[1] == 'plan':
         elif args[i] == '-p':
             splices = Path(args[i + 1])
             i += 2
+        elif args[i] == '-B':
+            bolt_profile = Path(args[i + 1])
+            i += 2
         elif args[i] == '-O':
             opt_kb = args[i + 1]
             i += 2
@@ -75,6 +78,8 @@ elif sys.argv[1] == 'plan':
             sys.exit(2)
     cache_sha = hashlib.sha1(Path(args[i]).read_bytes()).hexdigest().encode()
     extra = b'+' + hashlib.sha1(splices.read_bytes()).hexdigest().encode() if splices else b''
+    if bolt_profile:
+        extra += b'+bolt=' + hashlib.sha1(bolt_profile.read_bytes()).hexdigest().encode()
     if opt_kb:
         extra += b'+opt=' + opt_kb.encode()
     out_plan.write_bytes(b'plan of ' + cache_sha + extra)
@@ -169,17 +174,12 @@ class CachesTest(unittest.TestCase):
         role: str,
         *,
         out_name: str | None = None,
-        splices: Path | None = None,
-        opt_kb: int | None = None,
         memo: Path | None = None,
+        extra: tuple[str, ...] = (),
     ) -> Path:
         out = self.dir / (out_name or role)
         command = [sys.executable, str(DRIVER), '--role', role, '--tool', str(self.tool), '--volume', str(self.volume)]
-        command += ['--out', str(out), '--cdhash-pairs', str(self.pairs)]
-        if splices is not None:
-            command += ['--splices', str(splices)]
-        if opt_kb is not None:
-            command += ['--opt-kb', str(opt_kb)]
+        command += ['--out', str(out), '--cdhash-pairs', str(self.pairs), *extra]
         if memo is not None:
             command += ['--memo', str(memo)]
         subprocess.run(command, check=True, capture_output=True)
@@ -216,18 +216,18 @@ class CachesTest(unittest.TestCase):
         splices.write_bytes(b'splices-v1')
         memo = self.dir / 'memo'
 
-        first = self.run_driver('system_cryptex', out_name='spliced-1', splices=splices, memo=memo)
+        first = self.run_driver('system_cryptex', out_name='spliced-1', memo=memo, extra=('--splices', str(splices)))
         calls = self.plan_calls()
         self.assertEqual(len(calls), 2)
         self.assertIn(f'-p {splices}', calls[0])
         self.assertNotIn('-p', calls[1])
 
-        second = self.run_driver('system_cryptex', out_name='spliced-2', splices=splices, memo=memo)
+        second = self.run_driver('system_cryptex', out_name='spliced-2', memo=memo, extra=('--splices', str(splices)))
         self.assertEqual(len(self.plan_calls()), 2)
         self.assertEqual(tree(first), tree(second))
 
         splices.write_bytes(b'splices-v2')
-        third = self.run_driver('system_cryptex', out_name='spliced-3', splices=splices, memo=memo)
+        third = self.run_driver('system_cryptex', out_name='spliced-3', memo=memo, extra=('--splices', str(splices)))
         self.assertEqual(len(self.plan_calls()), 3)
         self.assertNotEqual(
             (first / 'system_cryptex.a64xplan').read_bytes(),
@@ -241,17 +241,45 @@ class CachesTest(unittest.TestCase):
     def test_opt_kb_applies_only_to_main_cache_and_busts_its_plan_memo(self):
         memo = self.dir / 'memo-opt'
 
-        first = self.run_driver('system_cryptex', out_name='opt-1', opt_kb=8192, memo=memo)
+        first = self.run_driver('system_cryptex', out_name='opt-1', memo=memo, extra=('--opt-kb', '8192'))
         calls = self.plan_calls()
         self.assertEqual(len(calls), 2)
         self.assertIn('-O 8192', calls[0])
         self.assertNotIn('-O', calls[1])
 
-        second = self.run_driver('system_cryptex', out_name='opt-2', opt_kb=8192, memo=memo)
+        second = self.run_driver('system_cryptex', out_name='opt-2', memo=memo, extra=('--opt-kb', '8192'))
         self.assertEqual(len(self.plan_calls()), 2)
         self.assertEqual(tree(first), tree(second))
 
-        third = self.run_driver('system_cryptex', out_name='opt-3', opt_kb=4096, memo=memo)
+        third = self.run_driver('system_cryptex', out_name='opt-3', memo=memo, extra=('--opt-kb', '4096'))
+        self.assertEqual(len(self.plan_calls()), 3)
+        self.assertNotEqual(
+            (first / 'system_cryptex.a64xplan').read_bytes(),
+            (third / 'system_cryptex.a64xplan').read_bytes(),
+        )
+        self.assertEqual(
+            (first / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+            (third / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+        )
+
+    def test_bolt_profile_applies_only_to_main_cache_and_busts_its_plan_memo(self):
+        profile = self.dir / 'bolt.txt'
+        profile.write_text('B 0x180405240 100\n')
+        memo = self.dir / 'memo-bolt'
+        extra = ('--bolt-profile', str(profile), '--opt-kb', '8192')
+
+        first = self.run_driver('system_cryptex', out_name='bolt-1', memo=memo, extra=extra)
+        calls = self.plan_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn(f'-B {profile}', calls[0])
+        self.assertNotIn('-B', calls[1])
+
+        second = self.run_driver('system_cryptex', out_name='bolt-2', memo=memo, extra=extra)
+        self.assertEqual(len(self.plan_calls()), 2)
+        self.assertEqual(tree(first), tree(second))
+
+        profile.write_text('B 0x180405240 200\n')
+        third = self.run_driver('system_cryptex', out_name='bolt-3', memo=memo, extra=extra)
         self.assertEqual(len(self.plan_calls()), 3)
         self.assertNotEqual(
             (first / 'system_cryptex.a64xplan').read_bytes(),

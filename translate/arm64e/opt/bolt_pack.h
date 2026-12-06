@@ -20,6 +20,7 @@ extern "C" {
 #define SWITCH_BOLT_L2_BLOCK_BYTES (2ull << 20)
 #define SWITCH_BOLT_HINT64_BYTES   (64ull << 10)
 #define SWITCH_BOLT_MAX_CLUSTER    (128ull << 10)
+#define SWITCH_BOLT_BUCKET_BYTES   64ull
 
 struct switch_bolt_arena_entry {
     uint64_t unslid_va;
@@ -55,6 +56,8 @@ struct bolt_prof_edge {
 struct bolt_profile {
     struct bolt_prof_node *nodes;
     size_t nnodes;
+    struct bolt_prof_node *buckets;
+    size_t nbuckets;
     struct bolt_prof_edge *edges;
     size_t nedges;
 };
@@ -85,6 +88,7 @@ uint32_t bolt_framework_tier(const char *image_path);
 bool bolt_profile_load(const char *path, struct bolt_profile *out);
 void bolt_profile_free(struct bolt_profile *prof);
 uint64_t bolt_profile_node_weight(const struct bolt_profile *prof, uint64_t va);
+uint64_t bolt_profile_bucket_weight(const struct bolt_profile *prof, uint64_t fn_va, uint64_t fn_end);
 uint64_t bolt_profile_edge_weight(const struct bolt_profile *prof, uint64_t caller_va, uint64_t callee_va);
 
 /*

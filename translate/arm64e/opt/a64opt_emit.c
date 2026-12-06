@@ -463,7 +463,7 @@ enum a64opt_rc a64opt_optimize_fn(const struct a64opt_fn_in *in, struct a64opt_f
             }
         }
     }
-    if (!benefited) {
+    if (!benefited && !in->allow_layout_only) {
         a64opt_func_free(&fn);
         return A64OPT_REJECT_NO_BENEFIT;
     }

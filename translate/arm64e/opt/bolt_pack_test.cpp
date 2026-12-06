@@ -108,6 +108,9 @@ TEST(BoltPack, ProfileLoadParsesNodesEdgesAndMergesDuplicates)
     const char *body = "# sample BOLT PMU profile\n"
                        "0x180100000 500\n"
                        "180100000 250\n"
+                       "B 0x180400040 80\n"
+                       "b 180400040 20\n"
+                       "B 0x180400080 64\n"
                        "E 0x180100000 0x180100040 1200\n"
                        "e 180100000 180100040 300\n"
                        "0x180200000 42\n";
@@ -121,6 +124,10 @@ TEST(BoltPack, ProfileLoadParsesNodesEdgesAndMergesDuplicates)
     EXPECT_EQ(bolt_profile_node_weight(&prof, 0x180100000ull), 750u);
     EXPECT_EQ(bolt_profile_node_weight(&prof, 0x180200000ull), 42u);
     EXPECT_EQ(bolt_profile_node_weight(&prof, 0x180300000ull), 0u);
+    EXPECT_EQ(bolt_profile_bucket_weight(&prof, 0x180400040ull, 0x1804000c0ull), 164u);
+    EXPECT_EQ(bolt_profile_bucket_weight(&prof, 0x180400040ull, 0x180400050ull), 25u);
+    EXPECT_EQ(bolt_profile_bucket_weight(&prof, 0x180400050ull, 0x180400080ull), 75u);
+    EXPECT_EQ(bolt_profile_bucket_weight(&prof, 0x1804000c0ull, 0x180400100ull), 0u);
     EXPECT_EQ(bolt_profile_edge_weight(&prof, 0x180100000ull, 0x180100040ull), 1500u);
     EXPECT_EQ(bolt_profile_edge_weight(&prof, 0x180100040ull, 0x180100000ull), 0u);
     bolt_profile_free(&prof);

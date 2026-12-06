@@ -29,6 +29,7 @@ struct a64opt_fn_in {
     bool enable_fp16_loop;   /* promote clean FP16 inner loops to native ARMv8.0 FP32 */
     bool enable_cold_split;  /* sink cold BRK/trap blocks to function tail */
     bool enable_tiny_inline; /* inline tiny leaf callees (<= 8 pure ARMv8.0 insns) at direct BL sites */
+    bool allow_layout_only;  /* allow cloning for BOLT hot-arena locality even without instruction rewrites */
     a64opt_callee_fn lookup_callee;
     void *lookup_ctx;
 };
