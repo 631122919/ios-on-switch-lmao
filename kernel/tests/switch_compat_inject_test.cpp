@@ -75,7 +75,7 @@ int exec_add_user_string(image_params *image, user_addr_t value, int, bool)
 #include "compat_environment_17.h"
 #include "compat_environment_27.h"
 
-TEST(CompatInjectRules, MatchesAllowlistedSystemExecutablesAndPretranslatedPaths)
+TEST(CompatInjectRules, MatchesBroadAppleIDTargetsAndPretranslatedPaths)
 {
     EXPECT_STREQ(switch_compat_library_for_path("/usr/libexec/locationd", false, false),
                  SWITCH_COMPAT_LOCATION_LIBRARY);
@@ -83,45 +83,90 @@ TEST(CompatInjectRules, MatchesAllowlistedSystemExecutablesAndPretranslatedPaths
         switch_compat_library_for_path("/private/var/Switch/pretranslated/usr/libexec/locationd", false, false),
         SWITCH_COMPAT_LOCATION_LIBRARY);
     EXPECT_STREQ(switch_compat_library_for_path("/usr/libexec/mobileactivationd", false, false),
-                 SWITCH_COMPAT_ACTIVATION_LIBRARY);
+                 SWITCH_COMPAT_APPLEID_AND_ACTIVATION_LIBRARIES);
     EXPECT_STREQ(
         switch_compat_library_for_path("/private/var/Switch/pretranslated/usr/libexec/mobileactivationd", false, false),
-        SWITCH_COMPAT_ACTIVATION_LIBRARY);
+        SWITCH_COMPAT_APPLEID_AND_ACTIVATION_LIBRARIES);
     for (const char *path : {
              "/System/Library/PrivateFrameworks/AuthKit.framework/akd",
              "/System/Library/Frameworks/Accounts.framework/accountsd",
              "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
              "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
+             "/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd",
              "/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
+             "/System/Library/PrivateFrameworks/AppleMediaServicesUI.framework/amsengagementd",
+             "/System/Library/Frameworks/StoreKit.framework/Support/storekitd",
+             "/System/Cryptexes/App/usr/libexec/AuthenticationServicesAgent",
              "/Applications/AppStore.app/AppStore",
+             "/Applications/Preferences.app/Preferences",
+             "/Applications/Podcasts.app/Podcasts",
+             "/Applications/Music.app/Music",
+             "/System/Applications/AppStore.app/AppStore",
              "/private/var/Switch/pretranslated/Applications/AppStore.app/AppStore",
+             "/usr/libexec/adid",
+             "/usr/libexec/appleaccountd",
+             "/usr/libexec/promotedcontentd",
              "/private/var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/AppStore.app/AppStore",
-             "/var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/AppStore.app/AppStore",
+             "/var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/Music.app/Music",
          }) {
         EXPECT_STREQ(switch_compat_library_for_path(path, false, false), SWITCH_COMPAT_APPLEID_LIBRARY) << path;
     }
 }
 
-TEST(CompatInjectRules, RejectsOtherPathsTraversalAndRespectsFeatureKillSwitches)
+TEST(CompatInjectRules, RejectsDeniedSystemPathsTraversalAndRespectsFeatureKillSwitches)
 {
     for (const char *path : {
              static_cast<const char *>(nullptr),
              "",
+             "/",
              "usr/libexec/locationd",
-             "/usr/libexec/locationd.extra",
+             "/sbin/launchd",
+             "/usr/bin/ssh",
+             "/usr/sbin/fairplayd.A2",
+             "/usr/sbin/cfprefsd",
              "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+             "/System/Library/CoreServices/ReportCrash",
+             "/System/Library/ExtensionKit/Extensions/com.apple.fskit.exfat.appex/com.apple.fskit.exfat",
+             "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.xpc/"
+             "com.apple.WebKit.WebContent",
+             "/System/Library/PrivateFrameworks/BlastDoor.framework/XPCServices/BlastDoorService.xpc/BlastDoorService",
+             "/System/Library/Frameworks/CryptoTokenKit.framework/ctkd",
+             "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd",
+             "/System/Library/PrivateFrameworks/UserFS.framework/userfsd",
+             "/System/Library/PrivateFrameworks/UVFSXPCService.framework/XPCServices/UVFSService.xpc/UVFSService",
+             "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd",
+             "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd",
+             "/System/Library/Frameworks/GSS.framework/Helpers/GSSCred",
+             "/System/Library/DriverExtensions/Example.dext/Example",
+             "/Applications/SwitchHWTest.app/SwitchHWTest",
+             "/usr/libexec/sapd",
+             "/usr/libexec/modern-adi",
+             "/usr/libexec/joyconpaird",
+             "/usr/libexec/SwitchShaderCompiler",
+             "/usr/libexec/switch-aotd",
+             "/usr/libexec/switch-appregd",
+             "/usr/libexec/securityd",
+             "/usr/libexec/trustd",
+             "/usr/libexec/keybagd",
+             "/usr/libexec/amfid",
+             "/usr/libexec/xpcproxy",
+             "/usr/libexec/logd",
+             "/usr/libexec/watchdogd",
+             "/usr/libexec/runningboardd",
+             "/usr/libexec/backboardd",
+             "/usr/libexec/containermanagerd",
+             "/usr/libexec/installd",
              "/private/var/containers/Bundle/Application/./AppStore.app/AppStore",
              "/private/var/containers/Bundle/Application/../AppStore.app/AppStore",
              "/private/var/containers/Bundle/Application//AppStore.app/AppStore",
-             "/private/var/containers/Bundle/Application/UUID/Nested/AppStore.app/AppStore",
-             "/private/var/containers/Bundle/Application/UUID/AppStore.app/AppStoreExtra",
+             "/Applications/AppStore.app/",
              "/private/var/Switch/pretranslated_other/usr/libexec/locationd",
          }) {
         EXPECT_EQ(switch_compat_library_for_path(path, false, false), nullptr) << (path ? path : "(null)");
     }
     EXPECT_EQ(switch_compat_library_for_path("/usr/libexec/locationd", true, false), nullptr);
     EXPECT_STREQ(switch_compat_library_for_path("/usr/libexec/mobileactivationd", true, false),
-                 SWITCH_COMPAT_ACTIVATION_LIBRARY);
+                 SWITCH_COMPAT_APPLEID_AND_ACTIVATION_LIBRARIES);
     EXPECT_STREQ(switch_compat_library_for_path("/usr/libexec/locationd", false, true), SWITCH_COMPAT_LOCATION_LIBRARY);
     EXPECT_EQ(switch_compat_library_for_path("/usr/libexec/mobileactivationd", false, true), nullptr);
     EXPECT_EQ(switch_compat_library_for_path("/System/Library/PrivateFrameworks/AuthKit.framework/akd", false, true),
@@ -129,8 +174,6 @@ TEST(CompatInjectRules, RejectsOtherPathsTraversalAndRespectsFeatureKillSwitches
     EXPECT_EQ(switch_compat_library_for_path("/private/var/containers/Bundle/Application/UUID/AppStore.app/AppStore",
                                              false, true),
               nullptr);
-    EXPECT_EQ(switch_compat_library_for_path("/usr/libexec/adid", false, false), nullptr);
-    EXPECT_EQ(switch_compat_library_for_path("/usr/sbin/fairplayd.A2", false, false), nullptr);
 }
 
 TEST(CompatInjectEnvironment, ComposesWithCallerAndBootstrapLibrariesWithoutDuplicates)

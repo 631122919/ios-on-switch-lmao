@@ -40,6 +40,7 @@ use_repo(
 
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "bazel_skylib_gazelle_plugin", version = "1.9.2")
 bazel_dep(name = "rules_cc", version = "0.2.27")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "rules_python", version = "2.4.6")
@@ -403,6 +404,31 @@ http_archive(
     sha256 = "85cf0cdef8eadb70f1b853cfc163ce1819c0af06c1703f8be7f88f403f4c246f",
     strip_prefix = "hekate-45cd81ed08e30a26ba380958c7e20b55c342834b",
     urls = ["https://github.com/CTCaer/hekate/archive/45cd81ed08e30a26ba380958c7e20b55c342834b.tar.gz"],
+)
+
+bazel_dep(name = "rules_go", version = "0.65.0")
+bazel_dep(name = "gazelle", version = "0.51.3")
+
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.from_file(go_mod = "//drivers/SwitchFairPlay/modern:go.mod")
+use_repo(go_sdk, "go_host_compatible_sdk_label")
+
+fairplay = use_extension("//drivers/SwitchFairPlay:repos.bzl", "fairplay")
+use_repo(fairplay, "fairplay_android", "fairplay_macos")
+
+go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
+go_deps.from_file(go_mod = "//drivers/SwitchFairPlay/modern:go.mod")
+use_repo(go_deps, "com_github_blacktop_go_macho", "com_github_bodgit_sevenzip", "com_github_deploymenttheory_go_macos_pkg", "com_github_ebitengine_purego", "com_github_go_compressions_lzfse", "com_github_google_uuid", "com_github_juju_persistent_cookiejar", "com_github_klauspost_compress", "com_github_majd_go_apfs", "com_github_pkg_sftp", "com_github_spf13_cobra", "net_howett_plist", "org_golang_x_crypto", "org_golang_x_mod", "org_golang_x_term", "org_golang_x_text")
+
+# Unicorn 2.1.4 (arm64-only static build for drivers/SwitchFairPlay/modern:modern-adi).
+http_archive(
+    name = "unicorn",
+    build_file = "//drivers/SwitchFairPlay/modern:unicorn.BUILD.bazel",
+    patch_args = ["-p1"],
+    patches = ["//drivers/SwitchFairPlay/modern:unicorn-ios.patch"],
+    sha256 = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4",
+    strip_prefix = "unicorn-2.1.4",
+    urls = ["https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz"],
 )
 
 # blacktop/ipsw, which the iPadOS 27 kext prelink runs on the kernelcache (C++ classes and vtables, symbolication).

@@ -34,6 +34,7 @@ genrule(
         "supplemental/com.brunostjohn.switch.bootstrap.jetsam.plist",
         "supplemental/com.brunostjohn.switch.appregd.jetsam.plist",
         "supplemental/com.brunostjohn.switch.aotd.jetsam.plist",
+        "//drivers/SwitchFairPlay:com.brunostjohn.switch.sapd.jetsam.plist",
     ] + select({
         ":with_hwtest": ["//apps/hwtest:peer/com.brunostjohn.switch.texpeer.jetsam.plist"],
         "//conditions:default": [],
@@ -53,6 +54,7 @@ filegroup(
         "//drivers/NativeSwitchBlock:overlay_files",
         "//drivers/SwitchAOT:overlay_files",
         "//drivers/SwitchAppRegistration:overlay_files",
+        "//drivers/SwitchFairPlay:overlay_files",
         "//drivers/SwitchBootstrap:overlay_files",
         "//drivers/SwitchAudio:overlay_files",
         "//drivers/SwitchCapture:overlay_files",

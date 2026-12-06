@@ -115,6 +115,7 @@ py_test(
     data = [
         "//drivers/NativeSwitchBlock:helper/com.brunostjohn.switch.sdwake.plist",
         "//drivers/SwitchAppRegistration:com.brunostjohn.switch.bootstrap-apps.plist",
+        "//drivers/SwitchFairPlay:com.brunostjohn.switch.sapd.plist",
     ],
     imports = ["."],
     deps = ["//tools/trustcache"],

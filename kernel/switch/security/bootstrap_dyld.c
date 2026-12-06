@@ -11,6 +11,7 @@
 #include <switch/bootstrap.h>
 #include <switch/compat_inject.h>
 #include "gpu_addon_rules.h"
+#include "sap_sandbox_rules.h"
 
 #if defined(SWITCH_IPSW_KIND_21H461)
 #include <switch/bootstrap_policy_21H461.h>
@@ -355,8 +356,7 @@ int switch_bootstrap_dyld_result(struct proc *p, const char *policy, int call, u
 
         if (!argument || copyin(argument, &request, sizeof(request)))
             return 0;
-        if (request.filter_type != SWITCH_SANDBOX_FILTER_PATH || !request.out_result || !request.operation ||
-            !request.filter_arg)
+        if (!request.out_result || !request.operation || !request.filter_arg)
             return 0;
         uint64_t verdict = 0;
         if (copyin(request.out_result, &verdict, sizeof(verdict)) || verdict == 0)
@@ -366,6 +366,21 @@ int switch_bootstrap_dyld_result(struct proc *p, const char *policy, int call, u
         size_t done = 0;
         if (copyinstr(request.operation, operation, sizeof(operation), &done) ||
             copyinstr(request.filter_arg, path, sizeof(path), &done))
+            return 0;
+        if (switch_sap_sandbox_check_allow(operation, path)) {
+#if defined(DEVELOPMENT) || defined(DEBUG)
+            static bool logged_sap_lookup;
+            if (!logged_sap_lookup) {
+                logged_sap_lookup = true;
+                printf("SwitchSAP: allowing %s of %s for pid %lld (filter_type %llu)\n", operation, path, request.pid,
+                       (unsigned long long)request.filter_type);
+            }
+#endif
+            const uint64_t allow = 0;
+            (void)copyout(&allow, request.out_result, sizeof(allow));
+            return 0;
+        }
+        if (request.filter_type != SWITCH_SANDBOX_FILTER_PATH)
             return 0;
         if (switch_gpu_addon_sandbox_check_allow(operation, path)) {
             const uint64_t allow = 0;

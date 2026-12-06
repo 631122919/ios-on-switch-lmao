@@ -13,6 +13,8 @@ APPS_LABEL = 'com.brunostjohn.switch.bootstrap-apps'
 APPS_JOB_PATH = f'/System/Library/LaunchDaemons/{APPS_LABEL}.plist'
 SDWAKE_LABEL = 'com.brunostjohn.switch.sdwake'
 SDWAKE_JOB_PATH = f'/System/Library/LaunchDaemons/{SDWAKE_LABEL}.plist'
+SAPD_LABEL = 'com.brunostjohn.switch.sapd'
+SAPD_JOB_PATH = f'/System/Library/LaunchDaemons/{SAPD_LABEL}.plist'
 FAIRPLAYD_PREFIX = 'com.apple.fairplayd.'
 FAIRPLAYD_THROTTLE = 600
 SDWAKE_MATCH = {
@@ -37,7 +39,9 @@ def quiet_fairplayd_jobs(jobs: dict) -> None:
             entry['ThrottleInterval'] = FAIRPLAYD_THROTTLE
 
 
-def add_bootstrap_jobs(catalog: bytes, job: dict, apps_job: dict, sdwake_job: dict | None = None) -> bytes:
+def add_bootstrap_jobs(
+    catalog: bytes, job: dict, apps_job: dict, sdwake_job: dict | None = None, sapd_job: dict | None = None
+) -> bytes:
     if (
         job.get('Label') != LABEL
         or job.get('ProgramArguments') != ['/usr/libexec/switch-bootstrap']
@@ -67,6 +71,18 @@ def add_bootstrap_jobs(catalog: bytes, job: dict, apps_job: dict, sdwake_job: di
         ):
             raise ValueError('invalid shared SD wake LaunchDaemon')
         entries.append((SDWAKE_JOB_PATH, sdwake_job))
+    if sapd_job is not None:
+        if (
+            sapd_job.get('Label') != SAPD_LABEL
+            or sapd_job.get('ProgramArguments') != ['/usr/libexec/sapd']
+            or sapd_job.get('UserName') != 'root'
+            or sapd_job.get('RunAtLoad') is not True
+            or sapd_job.get('MachServices') != {SAPD_LABEL: True}
+            or sapd_job['MachServices'].get(SAPD_LABEL) is not True
+            or sapd_job.get('KeepAlive') != {'SuccessfulExit': False}
+        ):
+            raise ValueError('invalid SAP daemon LaunchDaemon')
+        entries.append((SAPD_JOB_PATH, sapd_job))
     value = plistlib.loads(catalog, fmt=plistlib.FMT_BINARY)
     jobs = value['LaunchDaemons']
     if not isinstance(jobs, dict) or not jobs or any(not isinstance(existing, dict) for existing in jobs.values()):
@@ -141,6 +157,7 @@ def main() -> None:
         'job',
         'apps-job',
         'sdwake-job',
+        'sapd-job',
         'catalog',
         'signature',
         'trust',
@@ -153,11 +170,12 @@ def main() -> None:
     job = plistlib.loads(args.job.read_bytes())
     apps_job = plistlib.loads(args.apps_job.read_bytes())
     sdwake_job = plistlib.loads(args.sdwake_job.read_bytes())
+    sapd_job = plistlib.loads(args.sapd_job.read_bytes())
     catalog = read_pinned_catalog(
         args.native_catalog, args.native_signature, args.catalog_sha256, args.signature_sha256
     )
     args.catalog.parent.mkdir(parents=True, exist_ok=True)
-    revised = add_bootstrap_jobs(catalog, job, apps_job, sdwake_job)
+    revised = add_bootstrap_jobs(catalog, job, apps_job, sdwake_job, sapd_job)
     args.catalog.write_bytes(revised)
     cdhash = sign_catalog(args.catalog, args.signature)
     args.digest.write_bytes(hashlib.sha256(revised).digest() + hashlib.sha256(args.signature.read_bytes()).digest())

@@ -28,6 +28,7 @@ KERNEL_TOOLS = [
     "host_c_binary",
     "im4p",
     "ios_binary",
+    "ios_sign",
     "libpthread",
     "storage_abi",
     "unxz",

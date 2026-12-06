@@ -1865,6 +1865,43 @@ host_test(
 )
 
 genrule(
+    name = "app_entitlements_entry",
+    srcs = ["//kernel/switch:security/entitlements_factory.c"],
+    outs = ["app_entitlements_entry.h"],
+    cmd = """awk '
+        /^static bool switch_entitlements_entry_hint\\(/ { on = 1 }
+        /^static bool switch_entitlements_entry\\(/ { last = 1 }
+        on { print }
+        last && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""",
+)
+
+host_library(
+    name = "entitlements_entry_harness",
+    srcs = [
+        "switch_entitlements_entry_harness.c",
+        ":app_entitlements_entry",
+    ],
+    hdrs = ["switch_entitlements_entry_harness.h"],
+    copts = [
+        "-Wconversion",
+        "-Wsign-conversion",
+    ],
+    includes = ["."],
+)
+
+host_test(
+    name = "switch_entitlements_entry_test",
+    srcs = ["switch_entitlements_entry_test.cpp"],
+    additional_compiler_inputs = [
+        "//kernel/switch:include/switch/entitlements_factory_21H461.h",
+        "//kernel/switch:include/switch/entitlements_factory_24B119.h",
+    ],
+    deps = [":entitlements_entry_harness"],
+)
+
+genrule(
     name = "vfs_identity",
     srcs = ["//kernel/switch:vfs/identity.c"],
     outs = ["switch_vfs_identity.h"],

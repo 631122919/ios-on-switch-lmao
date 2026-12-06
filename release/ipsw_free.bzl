@@ -5,7 +5,7 @@ A file is Apple's when it belongs to the IPSW's repositories (@ipsw, @ipsw_<kind
 edges, so a check that reads the kernelcache and writes only a validation output leaves the kernel clean.
 """
 
-_APPLE_REPOS = ["gpu_apple_libs", "gpu_device_data"]
+_APPLE_REPOS = ["gpu_apple_libs", "gpu_device_data", "fairplay_android", "fairplay_macos"]
 
 # The one exception, by owner and path: files made from the IPSW that hold none of its bytes and ship on purpose. The
 # native loader compiles in the layout of a kernel window that holds Apple's kexts (sizes, offsets, a hash), which a Mac

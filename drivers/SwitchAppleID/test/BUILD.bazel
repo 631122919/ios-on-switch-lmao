@@ -10,7 +10,11 @@ lint_files()
     out = name + ".cpp",
 ) for name in [
     "SwitchActivation",
+    "SwitchAnisette",
     "SwitchAppleID",
+    "SwitchITunesCloud",
+    "SwitchMescal",
+    "SwitchPushToken",
 ]]
 
 [copy_file(
@@ -20,7 +24,13 @@ lint_files()
 ) for name in [
     "AbsintheBag",
     "SwitchActivation",
+    "SwitchAnisette",
     "SwitchAppleID",
+    "SwitchGrandSlam",
+    "SwitchITunesCloud",
+    "SwitchMescal",
+    "SwitchObjCABI",
+    "SwitchPushToken",
 ]]
 
 [copy_file(
@@ -29,7 +39,11 @@ lint_files()
     out = "host/" + name + ".cpp",
 ) for name in [
     "ActivationTests",
+    "AnisetteTests",
     "AppleIDTests",
+    "ITunesCloudTests",
+    "MescalTests",
+    "PushTokenTests",
 ]]
 
 host_test(
@@ -56,12 +70,117 @@ host_test(
 )
 
 host_test(
+    name = "anisette_test",
+    srcs = [
+        ":AnisetteTests",
+        ":SwitchAnisette_header",
+        ":SwitchAnisette_source",
+        ":SwitchObjCABI_header",
+        "//drivers/SwitchFairPlay:SAPClient.h",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    defines = ["SWITCH_APPLEID_TEST=1"],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+    ],
+)
+
+host_test(
+    name = "mescal_test",
+    srcs = [
+        ":MescalTests",
+        ":SwitchMescal_header",
+        ":SwitchMescal_source",
+        ":SwitchObjCABI_header",
+        "//drivers/SwitchFairPlay:SAPClient.h",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    defines = ["SWITCH_APPLEID_TEST=1"],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+    ],
+)
+
+host_test(
+    name = "itunescloud_test",
+    srcs = [
+        ":ITunesCloudTests",
+        ":SwitchITunesCloud_header",
+        ":SwitchITunesCloud_source",
+        ":SwitchObjCABI_header",
+        "//drivers/SwitchFairPlay:SAPClient.h",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    defines = ["SWITCH_APPLEID_TEST=1"],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+    ],
+)
+
+host_test(
+    name = "push_token_test",
+    srcs = [
+        ":PushTokenTests",
+        ":SwitchObjCABI_header",
+        ":SwitchPushToken_header",
+        ":SwitchPushToken_source",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    defines = ["SWITCH_APPLEID_TEST=1"],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+    ],
+)
+
+host_test(
     name = "appleid_test",
     srcs = [
         ":AbsintheBag_header",
         ":AppleIDTests",
+        ":SwitchAnisette_header",
         ":SwitchAppleID_header",
         ":SwitchAppleID_source",
+        ":SwitchGrandSlam_header",
+        ":SwitchITunesCloud_header",
+        ":SwitchMescal_header",
+        ":SwitchObjCABI_header",
+        ":SwitchPushToken_header",
     ],
     copts = [
         "-x",

@@ -10,6 +10,7 @@ from launchd_catalog import (
     FAIRPLAYD_THROTTLE,
     JOB_PATH,
     LABEL,
+    SAPD_JOB_PATH,
     SDWAKE_JOB_PATH,
     add_bootstrap_jobs,
     read_pinned_catalog,
@@ -54,6 +55,22 @@ class LaunchdCatalogTest(unittest.TestCase):
                 add_bootstrap_jobs(
                     plistlib.dumps(self.native, fmt=plistlib.FMT_BINARY), self.job, self.apps_job, self.sdwake_job
                 )
+
+    def test_sapd_job_is_mobile_and_kept_alive(self):
+        sapd = plistlib.loads(Path('drivers/SwitchFairPlay/com.brunostjohn.switch.sapd.plist').read_bytes())
+        result = add_bootstrap_jobs(self.catalog, self.job, self.apps_job, self.sdwake_job, sapd)
+        jobs = plistlib.loads(result, fmt=plistlib.FMT_BINARY)['LaunchDaemons']
+        self.assertEqual(jobs.pop(SAPD_JOB_PATH), sapd)
+        for change in (
+            {'UserName': 'mobile'},
+            {'ProgramArguments': ['/usr/libexec/other']},
+            {'RunAtLoad': False},
+            {'KeepAlive': False},
+            {'MachServices': {}},
+            {'MachServices': {'com.brunostjohn.switch.sapd': 1}},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'invalid SAP daemon'):
+                add_bootstrap_jobs(self.catalog, self.job, self.apps_job, self.sdwake_job, sapd | change)
 
     def test_app_registration_job_is_mobile_and_on_demand(self):
         for change in (
