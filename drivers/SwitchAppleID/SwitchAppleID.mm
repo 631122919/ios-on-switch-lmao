@@ -513,15 +513,23 @@ static void switch_appleid_apply(void)
     }
 }
 
+static bool switch_appleid_registering;
+
 static void switch_appleid_image_added(const struct mach_header *header, intptr_t slide)
 {
     (void)header;
     (void)slide;
+    if (__atomic_load_n(&switch_appleid_registering, __ATOMIC_ACQUIRE))
+        return;
     switch_appleid_apply();
 }
 
 __attribute__((constructor)) static void switch_appleid_start(void)
 {
+    // Collapse dyld's synchronous per-image callbacks for already-loaded images into one pass.
+    __atomic_store_n(&switch_appleid_registering, true, __ATOMIC_RELEASE);
     _dyld_register_func_for_add_image(switch_appleid_image_added);
+    __atomic_store_n(&switch_appleid_registering, false, __ATOMIC_RELEASE);
+    switch_appleid_apply();
 }
 #endif

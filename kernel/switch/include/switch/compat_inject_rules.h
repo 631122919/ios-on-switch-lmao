@@ -34,155 +34,194 @@ static inline bool switch_compat_path_clean(const char *path)
     return true;
 }
 
-static inline bool switch_compat_contains_case(const char *path, const char *word)
+static inline bool switch_compat_has_suffix(const char *str, size_t len, const char *suffix)
 {
-    for (; *path; ++path) {
-        size_t n = 0;
-        while (word[n]) {
-            unsigned char c = (unsigned char)path[n];
-            unsigned char w = (unsigned char)word[n];
-            if (c >= 'A' && c <= 'Z')
-                c += 'a' - 'A';
-            if (w >= 'A' && w <= 'Z')
-                w += 'a' - 'A';
-            if (!c || c != w)
-                break;
-            ++n;
-        }
-        if (!word[n])
-            return true;
-    }
-    return false;
+    const size_t suffix_len = strlen(suffix);
+    return len > suffix_len && !memcmp(str + len - suffix_len, suffix, suffix_len);
 }
 
-static inline bool switch_compat_has_appleid_root(const char *path)
+static inline bool switch_compat_is_app_executable(const char *rel)
 {
-    static const char *const roots[] = {
+    const char *slash = strchr(rel, '/');
+    if (!slash || slash == rel || slash[1] == '\0' || strchr(slash + 1, '/') != NULL)
+        return false;
+    const size_t bundle_len = (size_t)(slash - rel);
+    if (!switch_compat_has_suffix(rel, bundle_len, ".app"))
+        return false;
+    if (bundle_len == sizeof("SwitchHWTest.app") - 1 && !memcmp(rel, "SwitchHWTest.app", bundle_len))
+        return false;
+    return true;
+}
+
+static inline bool switch_compat_is_appleid_app(const char *path)
+{
+    static const char *const app_roots[] = {
         "/Applications/",
         "/System/Applications/",
+    };
+    for (size_t i = 0; i < sizeof(app_roots) / sizeof(app_roots[0]); ++i) {
+        const size_t len = strlen(app_roots[i]);
+        if (!strncmp(path, app_roots[i], len))
+            return switch_compat_is_app_executable(path + len);
+    }
+
+    static const char *const container_roots[] = {
         "/private/var/containers/Bundle/Application/",
         "/var/containers/Bundle/Application/",
-        "/System/Library/Frameworks/",
-        "/System/Library/PrivateFrameworks/",
-        "/System/Cryptexes/",
-        "/usr/libexec/",
     };
-    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
-        const size_t len = strlen(roots[i]);
-        if (!strncmp(path, roots[i], len) && path[len] != '\0')
+    for (size_t i = 0; i < sizeof(container_roots) / sizeof(container_roots[0]); ++i) {
+        const size_t len = strlen(container_roots[i]);
+        if (strncmp(path, container_roots[i], len))
+            continue;
+        const char *uuid = path + len;
+        const char *slash = strchr(uuid, '/');
+        if (!slash || slash == uuid || slash[1] == '\0')
+            return false;
+        return switch_compat_is_app_executable(slash + 1);
+    }
+    return false;
+}
+
+static inline bool switch_compat_is_appleid_libexec(const char *path)
+{
+    static const char prefix[] = "/usr/libexec/";
+    const size_t prefix_len = sizeof(prefix) - 1;
+    if (strncmp(path, prefix, prefix_len))
+        return false;
+    const char *name = path + prefix_len;
+    if (!name[0] || strchr(name, '/') != NULL)
+        return false;
+
+    static const char *const allowed_libexec[] = {
+        "adid",
+        "appleaccountd",
+        "promotedcontentd",
+        "akd",
+        "accountsd",
+        "amsaccountsd",
+        "amsengagementd",
+        "amsondevicestoraged",
+        "appstored",
+        "itunesstored",
+        "itunescloudd",
+        "storekitd",
+        "cloudd",
+        "cloudphotod",
+        "cdpd",
+        "followupd",
+        "bookassetd",
+        "bookdatastored",
+        "gamed",
+        "familycircled",
+        "familynotificationd",
+        "devicecheckd",
+        "fairplaydeviceidentityd",
+        "videosubscriptionsd",
+        "AppSSODaemon",
+        "AuthenticationServicesAgent",
+        "ind",
+        "passd",
+        "icloudmailagent",
+    };
+    for (size_t i = 0; i < sizeof(allowed_libexec) / sizeof(allowed_libexec[0]); ++i) {
+        if (!strcmp(name, allowed_libexec[i]))
             return true;
     }
     return false;
 }
 
-static inline bool switch_compat_appleid_excluded_path(const char *path)
+static inline bool switch_compat_is_appleid_framework(const char *path)
 {
-    static const char *const excluded_substrings[] = {
-        "WebKit.framework/",
-        "BlastDoor",
-        ".dext/",
-        "Security.framework/",
-        "CryptoTokenKit.framework/",
-        "LocalAuthentication.framework/",
-        "UserFS.framework/",
-        "UVFSXPCService.framework/",
-        "fskit",
-        "GSS.framework/",
-        "CoreSymbolication.framework/",
-        "MobileInstallation.framework/",
-        "TCC.framework/",
-        "CoreAnalytics.framework/",
-        "SwitchHWTest.app/",
+    static const char *const fw_roots[] = {
+        "/System/Library/Frameworks/",
+        "/System/Library/PrivateFrameworks/",
     };
-    for (size_t i = 0; i < sizeof(excluded_substrings) / sizeof(excluded_substrings[0]); ++i) {
-        if (switch_compat_contains_case(path, excluded_substrings[i]))
-            return true;
+    const char *rel = NULL;
+    for (size_t i = 0; i < sizeof(fw_roots) / sizeof(fw_roots[0]); ++i) {
+        const size_t len = strlen(fw_roots[i]);
+        if (!strncmp(path, fw_roots[i], len)) {
+            rel = path + len;
+            break;
+        }
     }
-
-    static const char libexec_prefix[] = "/usr/libexec/";
-    const size_t libexec_len = sizeof(libexec_prefix) - 1;
-    if (strncmp(path, libexec_prefix, libexec_len))
+    if (!rel)
         return false;
+    const char *slash = strchr(rel, '/');
+    if (!slash || slash == rel || slash[1] == '\0')
+        return false;
+    const size_t fw_len = (size_t)(slash - rel);
 
-    const char *name = path + libexec_len;
-    if (!strncmp(name, "switch-", 7))
-        return true;
-
-    static const char *const excluded_libexec[] = {
-        "sapd",
-        "modern-adi",
-        "joyconpaird",
-        "SwitchShaderCompiler",
-        "amfid",
-        "xpcproxy",
-        "securityd",
-        "secd",
-        "trustd",
-        "keybagd",
-        "sandboxd",
-        "driverkitd",
-        "fseventsd",
-        "fskitd",
-        "diskarbitrationd",
-        "online-auth-agent",
-        "logd",
-        "logd_helper",
-        "diagnosticd",
-        "syslogd",
-        "crash_mover",
-        "ASPCarryLog",
-        "watchdogd",
-        "runningboardd",
-        "backboardd",
-        "UserEventAgent",
-        "usermanagerd",
-        "containermanagerd",
-        "containermanagerd_system",
-        "splashboardd",
-        "configd",
-        "installd",
-        "lockdownd",
-        "remoted",
-        "MobileGestaltHelper",
-        "thermalmonitord",
-        "powerexceptionsd",
-        "powerexperienced",
-        "PowerUIAgent",
-        "PerfPowerServices",
-        "batterytrapd",
-        "locationd",
-        "ptpd",
-        "wifip2pd",
-        "nfcd",
-        "cameracaptured",
-        "audiomxd",
-        "audioanalyticsd",
-        "audioaccessoryd",
-        "bluetoothuserd",
-        "aned",
-        "aonsensed",
-        "videocodecd",
-        "mediaparserd",
-        "mediaplaybackd",
-        "lsd",
-        "pkd",
-        "nehelper",
-        "networkserviceproxy",
-        "nsurlsessiond",
-        "symptomsd",
-        "symptomsd-diag",
-        "dasd",
-        "coreduetd",
-        "duetexpertd",
-        "timed",
-        "milod",
-        "nearbyd",
+    static const char *const allowed_frameworks[] = {
+        "AuthKit.framework",
+        "AuthKitUI.framework",
+        "Accounts.framework",
+        "AccountsDaemon.framework",
+        "AppleAccount.framework",
+        "AppleAccountUI.framework",
+        "AppleMediaServices.framework",
+        "AppleMediaServicesUI.framework",
+        "AppleMediaServicesDynamic.framework",
+        "AppStoreDaemon.framework",
+        "AppStoreKit.framework",
+        "AppStoreComponents.framework",
+        "AppStoreOverlays.framework",
+        "StoreKit.framework",
+        "StoreServices.framework",
+        "StoreBookkeeper.framework",
+        "iTunesStore.framework",
+        "iTunesCloud.framework",
+        "HomeSharing.framework",
+        "AuthenticationServices.framework",
+        "AuthenticationServicesCore.framework",
+        "CoreCDP.framework",
+        "CoreCDPUI.framework",
+        "CoreFollowUp.framework",
+        "CloudKit.framework",
+        "CloudKitDaemon.framework",
+        "CloudServices.framework",
+        "CloudPhotoLibrary.framework",
+        "FamilyCircle.framework",
+        "FamilyCircleUI.framework",
+        "GameCenterFoundation.framework",
+        "GameKitServices.framework",
+        "PromotedContent.framework",
+        "AdPlatforms.framework",
+        "AdCore.framework",
+        "AppleIDSSOAuthentication.framework",
+        "AppleIDSetup.framework",
+        "AppleIDSetupDaemon.framework",
+        "SetupAssistant.framework",
+        "SetupAssistantUI.framework",
+        "BookLibraryCore.framework",
+        "VideosUI.framework",
+        "WatchListKit.framework",
+        "PodcastsFoundation.framework",
+        "FairPlayDeviceIdentity.framework",
+        "DeviceCheckInternal.framework",
     };
-    for (size_t i = 0; i < sizeof(excluded_libexec) / sizeof(excluded_libexec[0]); ++i) {
-        if (!strcmp(name, excluded_libexec[i]))
+    for (size_t i = 0; i < sizeof(allowed_frameworks) / sizeof(allowed_frameworks[0]); ++i) {
+        const size_t name_len = strlen(allowed_frameworks[i]);
+        if (fw_len == name_len && !memcmp(rel, allowed_frameworks[i], name_len))
             return true;
     }
     return false;
+}
+
+static inline bool switch_compat_is_appleid_target(const char *path)
+{
+    static const char *const cryptex_prefixes[] = {
+        "/System/Cryptexes/OS",
+        "/System/Cryptexes/App",
+    };
+    for (size_t i = 0; i < sizeof(cryptex_prefixes) / sizeof(cryptex_prefixes[0]); ++i) {
+        const size_t len = strlen(cryptex_prefixes[i]);
+        if (!strncmp(path, cryptex_prefixes[i], len) && path[len] == '/') {
+            path += len;
+            break;
+        }
+    }
+    return switch_compat_is_appleid_app(path) || switch_compat_is_appleid_libexec(path) ||
+           switch_compat_is_appleid_framework(path);
 }
 
 static inline const char *switch_compat_library_for_path(const char *path, bool location_disabled,
@@ -199,7 +238,7 @@ static inline const char *switch_compat_library_for_path(const char *path, bool 
         return NULL;
     if (!strcmp(path, "/usr/libexec/mobileactivationd"))
         return SWITCH_COMPAT_APPLEID_AND_ACTIVATION_LIBRARIES;
-    if (!switch_compat_has_appleid_root(path) || switch_compat_appleid_excluded_path(path))
+    if (!switch_compat_is_appleid_target(path))
         return NULL;
     return SWITCH_COMPAT_APPLEID_LIBRARY;
 }
