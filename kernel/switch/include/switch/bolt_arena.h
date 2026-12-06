@@ -70,6 +70,109 @@ static inline bool switch_bolt_arena_table_valid(const struct switch_bolt_arena_
     return true;
 }
 
+struct switch_bolt_wire_ranges {
+    uint64_t l2_start;
+    uint64_t l2_end;
+    uint64_t prefix_hint_start;
+    uint64_t prefix_hint_end;
+    uint64_t suffix_hint_start;
+    uint64_t suffix_hint_end;
+};
+
+static inline uint64_t switch_bolt_align_up_checked(uint64_t v, uint64_t align, bool *overflow_out)
+{
+    const uint64_t mask = align - 1ULL;
+    if (v > UINT64_MAX - mask) {
+        *overflow_out = true;
+        return 0ULL;
+    }
+    *overflow_out = false;
+    return (v + mask) & ~mask;
+}
+
+/*
+ * Plan covering 2 MiB L2 blocks and 64 KiB HINT64 fallback slices for a slid BOLT arena
+ * [slid_start, slid_end) contained within an immutable RX mapping [rx_lo, rx_hi).
+ *
+ * dyld's ASLR slide is 16 KiB-aligned, so a 2 MiB arena straddles a 2 MiB boundary on 127/128
+ * boots. Expanding to covering aligned blocks clamped strictly inside [rx_lo, rx_hi) preserves
+ * 2 MiB L2 coverage across arbitrary slides while any boundary tail falls back to 64 KiB HINT64.
+ */
+static inline struct switch_bolt_wire_ranges switch_bolt_plan_arena_ranges(uint64_t slid_start, uint64_t slid_end,
+                                                                           uint64_t rx_lo, uint64_t rx_hi, bool want_l2)
+{
+    struct switch_bolt_wire_ranges out = {0, 0, 0, 0, 0, 0};
+    if (slid_end <= slid_start || rx_hi <= rx_lo || slid_start < rx_lo || slid_end > rx_hi) {
+        return out;
+    }
+
+    bool rx_h64_ovf = false;
+    const uint64_t rx_h64_lo = switch_bolt_align_up_checked(rx_lo, SWITCH_BOLT_HINT64_BYTES, &rx_h64_ovf);
+    const uint64_t rx_h64_hi = rx_hi & ~(SWITCH_BOLT_HINT64_BYTES - 1ULL);
+
+    if (want_l2) {
+        bool rx_l2_ovf = false;
+        const uint64_t rx_l2_lo = switch_bolt_align_up_checked(rx_lo, SWITCH_BOLT_L2_BLOCK_BYTES, &rx_l2_ovf);
+        const uint64_t rx_l2_hi = rx_hi & ~(SWITCH_BOLT_L2_BLOCK_BYTES - 1ULL);
+        if (!rx_l2_ovf && rx_l2_lo < rx_l2_hi) {
+            const uint64_t cover_lo = slid_start & ~(SWITCH_BOLT_L2_BLOCK_BYTES - 1ULL);
+            bool cover_ovf = false;
+            const uint64_t cover_hi_raw =
+                switch_bolt_align_up_checked(slid_end, SWITCH_BOLT_L2_BLOCK_BYTES, &cover_ovf);
+            const uint64_t cover_hi = cover_ovf ? rx_l2_hi : cover_hi_raw;
+            const uint64_t l2_lo = cover_lo > rx_l2_lo ? cover_lo : rx_l2_lo;
+            const uint64_t l2_hi = cover_hi < rx_l2_hi ? cover_hi : rx_l2_hi;
+            if (l2_lo < l2_hi) {
+                out.l2_start = l2_lo;
+                out.l2_end = l2_hi;
+            }
+        }
+    }
+
+    if (rx_h64_ovf || rx_h64_lo >= rx_h64_hi) {
+        return out;
+    }
+
+    if (out.l2_start < out.l2_end) {
+        if (slid_start < out.l2_start) {
+            const uint64_t p_lo_raw = slid_start & ~(SWITCH_BOLT_HINT64_BYTES - 1ULL);
+            const uint64_t p_lo = p_lo_raw > rx_h64_lo ? p_lo_raw : rx_h64_lo;
+            const uint64_t p_lim = slid_end < out.l2_start ? slid_end : out.l2_start;
+            bool p_ovf = false;
+            const uint64_t p_hi_raw = switch_bolt_align_up_checked(p_lim, SWITCH_BOLT_HINT64_BYTES, &p_ovf);
+            const uint64_t p_hi = (p_ovf || p_hi_raw > out.l2_start) ? out.l2_start : p_hi_raw;
+            if (p_lo < p_hi) {
+                out.prefix_hint_start = p_lo;
+                out.prefix_hint_end = p_hi;
+            }
+        }
+        if (slid_end > out.l2_end) {
+            const uint64_t s_base = slid_start > out.l2_end ? slid_start : out.l2_end;
+            const uint64_t s_lo_raw = s_base & ~(SWITCH_BOLT_HINT64_BYTES - 1ULL);
+            const uint64_t s_lo = s_lo_raw > out.l2_end ? s_lo_raw : out.l2_end;
+            bool s_ovf = false;
+            const uint64_t s_hi_raw = switch_bolt_align_up_checked(slid_end, SWITCH_BOLT_HINT64_BYTES, &s_ovf);
+            const uint64_t s_hi = (s_ovf || s_hi_raw > rx_h64_hi) ? rx_h64_hi : s_hi_raw;
+            if (s_lo < s_hi) {
+                out.suffix_hint_start = s_lo;
+                out.suffix_hint_end = s_hi;
+            }
+        }
+        return out;
+    }
+
+    const uint64_t h_lo_raw = slid_start & ~(SWITCH_BOLT_HINT64_BYTES - 1ULL);
+    const uint64_t h_lo = h_lo_raw > rx_h64_lo ? h_lo_raw : rx_h64_lo;
+    bool h_ovf = false;
+    const uint64_t h_hi_raw = switch_bolt_align_up_checked(slid_end, SWITCH_BOLT_HINT64_BYTES, &h_ovf);
+    const uint64_t h_hi = (h_ovf || h_hi_raw > rx_h64_hi) ? rx_h64_hi : h_hi_raw;
+    if (h_lo < h_hi) {
+        out.prefix_hint_start = h_lo;
+        out.prefix_hint_end = h_hi;
+    }
+    return out;
+}
+
 #ifdef __cplusplus
 }
 #endif

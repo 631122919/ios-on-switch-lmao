@@ -524,9 +524,12 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
     EXPECT_NE(sr27.find("switch_shared_region_map_bolt_arenas("), std::string::npos);
     EXPECT_NE(sr27.find("pmap_enter_nested_l2_block("), std::string::npos);
     EXPECT_NE(sr27.find("SWITCH_BOLT_WIRED_CAP_BYTES"), std::string::npos);
+    EXPECT_NE(sr27.find("switch_bolt_find_rx_mapping("), std::string::npos);
+    EXPECT_NE(sr27.find("switch_bolt_plan_arena_ranges("), std::string::npos);
     const std::string srBolt = Between(sr27, "switch_bolt_wire_chunk(", "vm_shared_region_map_file(\n");
     EXPECT_FALSE(srBolt.empty());
     EXPECT_EQ(srBolt.find("Z_NOFAIL"), std::string::npos);
+    EXPECT_NE(srBolt.find("switch_bolt_plan_overlaps("), std::string::npos);
 
     EXPECT_NE(res27.find("switch_contig64_pop_block(blk)"), std::string::npos);
     EXPECT_NE(freshMem.find("kHint64Bytes"), std::string::npos);
@@ -718,6 +721,80 @@ TEST(SwitchBoltArena, TableValidationAcceptsValidAndRejectsCorrupt)
     bad = tbl;
     bad.count = SWITCH_BOLT_ARENA_MAX + 1u;
     EXPECT_FALSE(switch_bolt_arena_table_valid(&bad, 0x1800bb000ULL));
+}
+
+TEST(SwitchBoltArena, CoveringPlanPreservesL2AcrossSlidesAndClampsToRxMapping)
+{
+    constexpr uint64_t kL2 = SWITCH_BOLT_L2_BLOCK_BYTES;
+    constexpr uint64_t kH64 = SWITCH_BOLT_HINT64_BYTES;
+
+    {
+        const uint64_t rx_lo = 0x2c0000000ULL;
+        const uint64_t rx_hi = 0x2f0000000ULL;
+        const auto r = switch_bolt_plan_arena_ranges(0x2cf200000ULL, 0x2cf400000ULL, rx_lo, rx_hi, true);
+        EXPECT_EQ(r.l2_start, 0x2cf200000ULL);
+        EXPECT_EQ(r.l2_end, 0x2cf400000ULL);
+        EXPECT_EQ(r.prefix_hint_start, r.prefix_hint_end);
+        EXPECT_EQ(r.suffix_hint_start, r.suffix_hint_end);
+    }
+
+    for (const uint64_t slide : {0x4000ULL, 0x54000ULL, 0x100000ULL, 0x1fc000ULL}) {
+        const uint64_t rx_lo = 0x2c0000000ULL + slide;
+        const uint64_t rx_hi = 0x2f0000000ULL + slide;
+        const uint64_t start = 0x2cf200000ULL + slide;
+        const uint64_t end = start + kL2;
+        const auto r = switch_bolt_plan_arena_ranges(start, end, rx_lo, rx_hi, true);
+        EXPECT_EQ(r.l2_start, 0x2cf200000ULL);
+        EXPECT_EQ(r.l2_end, 0x2cf600000ULL);
+        EXPECT_GE(r.l2_start, rx_lo);
+        EXPECT_LE(r.l2_end, rx_hi);
+        EXPECT_LE(r.l2_start, start);
+        EXPECT_GE(r.l2_end, end);
+        EXPECT_EQ(r.prefix_hint_start, r.prefix_hint_end);
+        EXPECT_EQ(r.suffix_hint_start, r.suffix_hint_end);
+    }
+
+    {
+        const uint64_t rx_lo = 0x180010000ULL;
+        const uint64_t rx_hi = 0x180430000ULL;
+        const auto r = switch_bolt_plan_arena_ranges(0x180010000ULL, 0x180430000ULL, rx_lo, rx_hi, true);
+        EXPECT_EQ(r.l2_start, 0x180200000ULL);
+        EXPECT_EQ(r.l2_end, 0x180400000ULL);
+        EXPECT_EQ(r.prefix_hint_start, 0x180010000ULL);
+        EXPECT_EQ(r.prefix_hint_end, 0x180200000ULL);
+        EXPECT_EQ(r.suffix_hint_start, 0x180400000ULL);
+        EXPECT_EQ(r.suffix_hint_end, 0x180430000ULL);
+    }
+
+    {
+        const uint64_t rx_lo = 0x180004000ULL;
+        const uint64_t rx_hi = 0x1801fc000ULL;
+        const auto r = switch_bolt_plan_arena_ranges(0x180014000ULL, 0x180114000ULL, rx_lo, rx_hi, true);
+        EXPECT_EQ(r.l2_start, r.l2_end);
+        EXPECT_EQ(r.prefix_hint_start, 0x180010000ULL);
+        EXPECT_EQ(r.prefix_hint_end, 0x180120000ULL);
+        EXPECT_GE(r.prefix_hint_start, rx_lo);
+        EXPECT_LE(r.prefix_hint_end, rx_hi);
+        EXPECT_EQ(r.suffix_hint_start, r.suffix_hint_end);
+    }
+
+    {
+        const uint64_t rx_lo = 0x2c0004000ULL;
+        const uint64_t rx_hi = 0x2d0004000ULL;
+        const uint64_t start = 0x2c1004000ULL;
+        const auto r = switch_bolt_plan_arena_ranges(start, start + kH64, rx_lo, rx_hi, false);
+        EXPECT_EQ(r.l2_start, r.l2_end);
+        EXPECT_EQ(r.prefix_hint_start, 0x2c1000000ULL);
+        EXPECT_EQ(r.prefix_hint_end, 0x2c1020000ULL);
+    }
+
+    {
+        const auto empty =
+            switch_bolt_plan_arena_ranges(0x200000000ULL, 0x200200000ULL, 0x200010000ULL, 0x200400000ULL, true);
+        EXPECT_EQ(empty.l2_start, empty.l2_end);
+        EXPECT_EQ(empty.prefix_hint_start, empty.prefix_hint_end);
+        EXPECT_EQ(empty.suffix_hint_start, empty.suffix_hint_end);
+    }
 }
 
 }  // namespace

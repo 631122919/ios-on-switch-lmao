@@ -2112,25 +2112,48 @@ switch_bolt_plan_overlaps(
 }
 
 static bool
-switch_bolt_range_in_rx_mappings(
+switch_bolt_find_rx_mapping(
 	int                       sr_file_mappings_count,
 	struct _sr_file_mappings *sr_file_mappings,
+	uint64_t                  sr_base_address,
+	uint64_t                  sr_end,
+	uint64_t                  sfm_min_address,
+	uint64_t                  sfm_max_address,
 	uint64_t                  slid_start,
-	uint64_t                  slid_end)
+	uint64_t                  slid_end,
+	uint64_t                 *rx_lo_out,
+	uint64_t                 *rx_hi_out)
 {
 	for (int f = 0; f < sr_file_mappings_count; ++f) {
 		const struct _sr_file_mappings *sf = &sr_file_mappings[f];
 		for (unsigned int j = 0; j < sf->mappings_count; ++j) {
 			const struct shared_file_mapping_slide_np *m = &sf->mappings[j];
-			if ((m->sms_init_prot & VM_PROT_EXECUTE) == 0 ||
-			    (m->sms_max_prot & VM_PROT_WRITE) != 0) {
+			if ((m->sms_init_prot & (VM_PROT_READ | VM_PROT_EXECUTE)) != (VM_PROT_READ | VM_PROT_EXECUTE) ||
+			    (m->sms_init_prot & (VM_PROT_WRITE | VM_PROT_ZF)) != 0 ||
+			    (m->sms_max_prot & (VM_PROT_WRITE | VM_PROT_TPRO | VM_PROT_SLIDE)) != 0) {
 				continue;
 			}
 			uint64_t m_end = 0;
 			if (os_add_overflow(m->sms_address, m->sms_size, &m_end)) {
 				continue;
 			}
-			if (slid_start >= m->sms_address && slid_end <= m_end) {
+			uint64_t lo = m->sms_address;
+			uint64_t hi = m_end;
+			if (lo < sr_base_address) {
+				lo = sr_base_address;
+			}
+			if (lo < sfm_min_address) {
+				lo = sfm_min_address;
+			}
+			if (hi > sr_end) {
+				hi = sr_end;
+			}
+			if (hi > sfm_max_address) {
+				hi = sfm_max_address;
+			}
+			if (lo < hi && slid_start >= lo && slid_end <= hi) {
+				*rx_lo_out = lo;
+				*rx_hi_out = hi;
 				return true;
 			}
 		}
@@ -2225,6 +2248,28 @@ switch_bolt_wire_chunk(
 	return true;
 }
 
+static void
+switch_bolt_wire_hint64_range(
+	vm_map_t                       sr_map,
+	mach_vm_offset_t               sr_base_address,
+	uint64_t                       start,
+	uint64_t                       end,
+	struct switch_bolt_wired_plan *plan)
+{
+	for (uint64_t cur = start; cur < end; cur += SWITCH_BOLT_HINT64_BYTES) {
+		if (plan->count >= SWITCH_BOLT_MAX_WIRED_CHUNKS ||
+		    plan->wired_bytes + SWITCH_BOLT_HINT64_BYTES > SWITCH_BOLT_WIRED_CAP_BYTES) {
+			break;
+		}
+		if (switch_bolt_plan_overlaps(plan, cur, cur + SWITCH_BOLT_HINT64_BYTES)) {
+			continue;
+		}
+		if (!switch_bolt_wire_chunk(sr_map, sr_base_address, cur, SWITCH_BOLT_HINT64_BYTES, false, plan)) {
+			break;
+		}
+	}
+}
+
 __attribute__((noinline))
 static struct switch_bolt_wired_plan *
 switch_shared_region_wire_bolt_arenas(
@@ -2281,10 +2326,17 @@ switch_shared_region_wire_bolt_arenas(
 	}
 	for (uint32_t i = 1; i < tbl->count; ++i) {
 		const uint32_t key = order[i];
+		const bool key_l2 = (tbl->entries[key].flags & SWITCH_BOLT_ARENA_FLAG_L2_2M) != 0u;
 		uint32_t j = i;
-		while (j > 0 && tbl->entries[order[j - 1]].hot_bytes < tbl->entries[key].hot_bytes) {
-			order[j] = order[j - 1];
-			--j;
+		while (j > 0) {
+			const struct switch_bolt_arena_entry *prev = &tbl->entries[order[j - 1]];
+			const bool prev_l2 = (prev->flags & SWITCH_BOLT_ARENA_FLAG_L2_2M) != 0u;
+			if (prev_l2 != key_l2 ? !prev_l2 : prev->hot_bytes < tbl->entries[key].hot_bytes) {
+				order[j] = order[j - 1];
+				--j;
+			} else {
+				break;
+			}
 		}
 		order[j] = key;
 	}
@@ -2306,36 +2358,48 @@ switch_shared_region_wire_bolt_arenas(
 		    slid_start < sfm_min_address || slid_end > sfm_max_address) {
 			continue;
 		}
-		if (!switch_bolt_range_in_rx_mappings(sr_file_mappings_count, sr_file_mappings,
-		    slid_start, slid_end)) {
+		uint64_t rx_lo = 0;
+		uint64_t rx_hi = 0;
+		if (!switch_bolt_find_rx_mapping(sr_file_mappings_count, sr_file_mappings,
+		    shared_region->sr_base_address, sr_end, sfm_min_address, sfm_max_address,
+		    slid_start, slid_end, &rx_lo, &rx_hi)) {
 			continue;
 		}
 
-		const uint64_t align_start = (slid_start + SWITCH_BOLT_HINT64_BYTES - 1ULL) &
-		    ~(SWITCH_BOLT_HINT64_BYTES - 1ULL);
-		const uint64_t align_end = slid_end & ~(SWITCH_BOLT_HINT64_BYTES - 1ULL);
-		if (align_end <= align_start) {
-			continue;
-		}
+		const struct switch_bolt_wire_ranges ranges = switch_bolt_plan_arena_ranges(
+			slid_start, slid_end, rx_lo, rx_hi,
+			(e->flags & SWITCH_BOLT_ARENA_FLAG_L2_2M) != 0u);
 
-		uint64_t cur = align_start;
-		while (cur < align_end && plan->count < SWITCH_BOLT_MAX_WIRED_CHUNKS &&
-		    plan->wired_bytes + SWITCH_BOLT_HINT64_BYTES <= SWITCH_BOLT_WIRED_CAP_BYTES) {
-			if ((e->flags & SWITCH_BOLT_ARENA_FLAG_L2_2M) != 0u &&
-			    (cur & (SWITCH_BOLT_L2_BLOCK_BYTES - 1ULL)) == 0ULL &&
-			    cur + SWITCH_BOLT_L2_BLOCK_BYTES <= align_end &&
-			    plan->wired_bytes + SWITCH_BOLT_L2_BLOCK_BYTES <= SWITCH_BOLT_WIRED_CAP_BYTES) {
-				if (switch_bolt_wire_chunk(sr_map, shared_region->sr_base_address,
-				    cur, SWITCH_BOLT_L2_BLOCK_BYTES, true, plan)) {
-					cur += SWITCH_BOLT_L2_BLOCK_BYTES;
-					continue;
-				}
-			}
-			if (!switch_bolt_wire_chunk(sr_map, shared_region->sr_base_address,
-			    cur, SWITCH_BOLT_HINT64_BYTES, false, plan)) {
+		for (uint64_t cur = ranges.l2_start; cur < ranges.l2_end; cur += SWITCH_BOLT_L2_BLOCK_BYTES) {
+			if (plan->count >= SWITCH_BOLT_MAX_WIRED_CHUNKS ||
+			    plan->wired_bytes + SWITCH_BOLT_HINT64_BYTES > SWITCH_BOLT_WIRED_CAP_BYTES) {
 				break;
 			}
-			cur += SWITCH_BOLT_HINT64_BYTES;
+			const uint64_t blk_end = cur + SWITCH_BOLT_L2_BLOCK_BYTES;
+			if (!switch_bolt_plan_overlaps(plan, cur, blk_end) &&
+			    plan->wired_bytes + SWITCH_BOLT_L2_BLOCK_BYTES <= SWITCH_BOLT_WIRED_CAP_BYTES &&
+			    switch_bolt_wire_chunk(sr_map, shared_region->sr_base_address,
+			    cur, SWITCH_BOLT_L2_BLOCK_BYTES, true, plan)) {
+				continue;
+			}
+			const uint64_t sub_lo = cur > slid_start ? cur : slid_start;
+			const uint64_t sub_hi = blk_end < slid_end ? blk_end : slid_end;
+			if (sub_lo < sub_hi) {
+				const struct switch_bolt_wire_ranges fb = switch_bolt_plan_arena_ranges(
+					sub_lo, sub_hi, cur, blk_end, false);
+				if (fb.prefix_hint_start < fb.prefix_hint_end) {
+					switch_bolt_wire_hint64_range(sr_map, shared_region->sr_base_address,
+					    fb.prefix_hint_start, fb.prefix_hint_end, plan);
+				}
+			}
+		}
+		if (ranges.prefix_hint_start < ranges.prefix_hint_end) {
+			switch_bolt_wire_hint64_range(sr_map, shared_region->sr_base_address,
+			    ranges.prefix_hint_start, ranges.prefix_hint_end, plan);
+		}
+		if (ranges.suffix_hint_start < ranges.suffix_hint_end) {
+			switch_bolt_wire_hint64_range(sr_map, shared_region->sr_base_address,
+			    ranges.suffix_hint_start, ranges.suffix_hint_end, plan);
 		}
 	}
 
