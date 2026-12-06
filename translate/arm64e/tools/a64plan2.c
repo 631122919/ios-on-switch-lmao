@@ -16,6 +16,7 @@
 #include "../macho/splice.h"
 #include "../macho/stub_split.h"
 #include "../opt/a64opt.h"
+#include "../opt/a64opt_clonemap.h"
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -24,6 +25,13 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static uint16_t u16(const uint8_t *p, uint64_t o)
+{
+    uint16_t v;
+    memcpy(&v, p + o, 2);
+    return v;
+}
 
 static uint32_t u32(const uint8_t *p, uint64_t o)
 {
@@ -2734,6 +2742,173 @@ static void mark_spliced_range(uint64_t lo, uint64_t nwords)
         holes[i].used = 1;
 }
 
+static struct vrange *native_splices;
+static size_t n_native_splices, cap_native_splices;
+
+static void record_native_splice(uint64_t lo, uint64_t hi)
+{
+    if (n_native_splices == cap_native_splices) {
+        cap_native_splices = cap_native_splices ? cap_native_splices * 2 : 128;
+        native_splices = realloc(native_splices, cap_native_splices * sizeof(*native_splices));
+    }
+    native_splices[n_native_splices++] = (struct vrange){lo, hi};
+}
+
+struct clonemap_anchor {
+    uint64_t anchor_va;
+    size_t patch_idx;
+};
+
+struct clonemap_rec {
+    uint64_t clone_va;
+    uint32_t clone_nwords;
+    uint64_t orig_va;
+    uint32_t orig_nwords;
+};
+
+static struct clonemap_anchor *cm_anchors;
+static size_t n_cm_anchors, cap_cm_anchors;
+static struct clonemap_rec *cm_recs;
+static size_t n_cm_recs, cap_cm_recs;
+
+static void clonemap_record_anchor(uint64_t anchor_va, size_t patch_idx)
+{
+    if (n_cm_anchors == cap_cm_anchors) {
+        cap_cm_anchors = cap_cm_anchors ? cap_cm_anchors * 2 : 4;
+        cm_anchors = realloc(cm_anchors, cap_cm_anchors * sizeof(*cm_anchors));
+    }
+    cm_anchors[n_cm_anchors++] = (struct clonemap_anchor){anchor_va, patch_idx};
+}
+
+static void clonemap_add_record(uint64_t clone_va, uint32_t clone_nwords, uint64_t orig_va, uint32_t orig_nwords)
+{
+    if (n_cm_recs == cap_cm_recs) {
+        cap_cm_recs = cap_cm_recs ? cap_cm_recs * 2 : 4096;
+        cm_recs = realloc(cm_recs, cap_cm_recs * sizeof(*cm_recs));
+    }
+    cm_recs[n_cm_recs++] = (struct clonemap_rec){clone_va, clone_nwords, orig_va, orig_nwords};
+}
+
+static uint64_t clonemap_table_bytes(size_t count)
+{
+    return (uint64_t)sizeof(struct a64opt_clonemap_hdr) + (uint64_t)count * sizeof(struct a64opt_clonemap_entry);
+}
+
+static int cmp_clonemap_rec(const void *a, const void *b)
+{
+    const struct clonemap_rec *x = a, *y = b;
+    return x->clone_va < y->clone_va ? -1 : x->clone_va > y->clone_va;
+}
+
+static uint64_t dsc_lowest_rx_va(void)
+{
+    uint64_t lo = UINT64_MAX;
+    for (int q = 0; q < nfm; q++) {
+        if ((fm[q].prot & 4) && fm[q].addr < lo)
+            lo = fm[q].addr;
+    }
+    return lo == UINT64_MAX ? 0 : lo;
+}
+
+static void emit_blob_patches(uint64_t va, const void *buf, size_t nbytes)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    for (size_t o = 0; o < nbytes; o += 4)
+        add_patch(va + o, u32(p, o));
+}
+
+static uint64_t clonemap_emit_and_link(uint64_t dsc_base)
+{
+    if (!n_cm_recs || !n_cm_anchors)
+        return 0;
+
+    if (n_cm_recs > 1)
+        qsort(cm_recs, n_cm_recs, sizeof(*cm_recs), cmp_clonemap_rec);
+
+    for (size_t i = 0; i < n_cm_recs; i++) {
+        const struct clonemap_rec *r = &cm_recs[i];
+        if ((r->clone_va & 3u) != 0 || (r->orig_va & 3u) != 0 || r->clone_nwords == 0 || r->orig_nwords == 0 ||
+            r->clone_va < dsc_base || r->orig_va < dsc_base) {
+            fprintf(stderr, "a64plan2: invalid clonemap record %zu (clone=%llx/%u orig=%llx/%u base=%llx)\n", i,
+                    (unsigned long long)r->clone_va, r->clone_nwords, (unsigned long long)r->orig_va, r->orig_nwords,
+                    (unsigned long long)dsc_base);
+            exit(1);
+        }
+        uint64_t c_off = (r->clone_va - dsc_base) >> A64OPT_CLONEMAP_SHIFT;
+        uint64_t o_off = (r->orig_va - dsc_base) >> A64OPT_CLONEMAP_SHIFT;
+        if (c_off > UINT32_MAX || o_off > UINT32_MAX) {
+            fprintf(stderr, "a64plan2: clonemap offset exceeds 16 GiB span (clone=%llx orig=%llx base=%llx)\n",
+                    (unsigned long long)r->clone_va, (unsigned long long)r->orig_va, (unsigned long long)dsc_base);
+            exit(1);
+        }
+        if (i > 0) {
+            uint64_t prev_end = cm_recs[i - 1].clone_va + 4ull * cm_recs[i - 1].clone_nwords;
+            if (prev_end > r->clone_va) {
+                fprintf(stderr, "a64plan2: overlapping clonemap entries (%llx..%llx vs %llx)\n",
+                        (unsigned long long)cm_recs[i - 1].clone_va, (unsigned long long)prev_end,
+                        (unsigned long long)r->clone_va);
+                exit(1);
+            }
+        }
+    }
+
+    uint64_t total_bytes = clonemap_table_bytes(n_cm_recs);
+    int64_t best = -1;
+    uint64_t best_va = 0, best_avail = 0;
+    for (size_t gi = 0; gi < nsgaps; gi++) {
+        uint64_t cand = (sgaps[gi].va + sgaps[gi].used + 15ull) & ~15ull;
+        if (cand >= sgaps[gi].va + sgaps[gi].size)
+            continue;
+        uint64_t avail = (sgaps[gi].va + sgaps[gi].size) - cand;
+        if (avail >= total_bytes && avail > best_avail) {
+            best = (int64_t)gi;
+            best_va = cand;
+            best_avail = avail;
+        }
+    }
+    if (best < 0) {
+        fprintf(stderr, "a64plan2: no contiguous RX gap for clonemap (%zu entries, %" PRIu64 " bytes)\n", n_cm_recs,
+                total_bytes);
+        exit(1);
+    }
+
+    struct a64opt_clonemap_hdr hdr = {
+        .magic = A64OPT_CLONEMAP_MAGIC,
+        .count = (uint32_t)n_cm_recs,
+        .dsc_base = dsc_base,
+        .hdr_unslid_va = best_va,
+    };
+    emit_blob_patches(best_va, &hdr, sizeof(hdr));
+    uint64_t cur_va = best_va + sizeof(hdr);
+    for (size_t i = 0; i < n_cm_recs; i++) {
+        struct a64opt_clonemap_entry e = {
+            .clone_off = (uint32_t)((cm_recs[i].clone_va - dsc_base) >> A64OPT_CLONEMAP_SHIFT),
+            .clone_len = cm_recs[i].clone_nwords,
+            .orig_off = (uint32_t)((cm_recs[i].orig_va - dsc_base) >> A64OPT_CLONEMAP_SHIFT),
+            .orig_len = cm_recs[i].orig_nwords,
+        };
+        emit_blob_patches(cur_va, &e, sizeof(e));
+        cur_va += sizeof(e);
+    }
+    sgaps[best].used = (best_va + total_bytes) - sgaps[best].va;
+
+    for (size_t i = 0; i < n_cm_anchors; i++) {
+        size_t idx = cm_anchors[i].patch_idx;
+        uint64_t anchor_va = cm_anchors[i].anchor_va;
+        if (idx + 1 >= npatch || patches[idx].va != anchor_va || patches[idx + 1].va != anchor_va + 4) {
+            fprintf(stderr, "a64plan2: clonemap anchor patch slot mismatch at %llx\n", (unsigned long long)anchor_va);
+            exit(1);
+        }
+        uint64_t rel = (uint64_t)((int64_t)(best_va - anchor_va));
+        patches[idx].w = (uint32_t)(rel & 0xFFFFFFFFu);
+        patches[idx + 1].w = (uint32_t)(rel >> 32);
+    }
+
+    printf("clonemap: %zu entries (%.1f KB at 0x%llx, base 0x%llx), linked %zu anchor(s)\n", n_cm_recs,
+           total_bytes / 1024.0, (unsigned long long)best_va, (unsigned long long)dsc_base, n_cm_anchors);
+    return best_va;
+}
+
 static void apply_splices(const uint8_t *m, const char *splice_path, const struct site *sites, size_t nsites,
                           uint8_t *done, uint64_t *by_splice, uint64_t *hot_sites, uint64_t *hot_ok, uint64_t *lr_dead)
 {
@@ -2773,6 +2948,7 @@ static void apply_splices(const uint8_t *m, const char *splice_path, const struc
         for (uint32_t k = 0; k < ip->nwords; k++)
             add_patch(va + 4ull * k, u32(sb.code, ip->patch_off + 4ull * k));
         mark_spliced_range(va, ip->nwords);
+        record_native_splice(va, va + 4ull * ip->nwords);
         inplace_words += ip->nwords;
     }
 
@@ -2894,8 +3070,13 @@ static void apply_splices(const uint8_t *m, const char *splice_path, const struc
             }
             memcpy(buf + im->insn_off, &out_w, 4);
         }
+        size_t unit_patch_base = npatch;
         for (uint32_t o = 0; o < u->total_size; o += 4)
             add_patch(best_va + o, u32(buf, o));
+        for (uint32_t o = (u->text_size + 7u) & ~7u; o + 16 <= u->total_size; o += 8) {
+            if (u64(buf, o) == A64OPT_CLONEMAP_ANCHOR_MAGIC && u64(buf, o + 8) == 0)
+                clonemap_record_anchor(best_va + o + 8, unit_patch_base + (o + 8) / 4);
+        }
         free(buf);
 
         for (uint32_t j = 0; j < u->nentries; j++) {
@@ -2908,12 +3089,15 @@ static void apply_splices(const uint8_t *m, const char *splice_path, const struc
             }
             add_patch(entry_va[j], br);
             mark_spliced_range(entry_va[j], 1);
+            record_native_splice(entry_va[j], entry_va[j] + 4ull);
         }
         total_entries += u->nentries;
         total_imports += u->nimports;
         free(entry_va);
         free(imp_va);
     }
+    if (n_native_splices > 1)
+        qsort(native_splices, n_native_splices, sizeof(*native_splices), cmp_vrange);
 
     for (size_t i = 0; i < nsites; i++) {
         int q = map_of(sites[i].va);
@@ -2962,6 +3146,8 @@ static uint64_t lookup_opt_prof(const struct opt_prof *prof, size_t nprof, uint6
 
 struct opt_cand {
     uint64_t va;
+    uint64_t ref_lo;
+    uint64_t ref_hi;
     uint32_t nwords;
     uint64_t score;
 };
@@ -2977,6 +3163,8 @@ static int cmp_opt_cand(const void *a, const void *b)
 struct opt_clone {
     uint64_t orig_va;
     uint64_t clone_va;
+    uint32_t nwords;
+    size_t patch_idx;
 };
 
 static int cmp_opt_clone(const void *a, const void *b)
@@ -2998,14 +3186,217 @@ static uint64_t lookup_opt_clone(const struct opt_clone *clones, size_t nclones,
     return lo < nclones && clones[lo].orig_va == orig_va ? clones[lo].clone_va : 0;
 }
 
-static bool fast_opt_disallowed(uint32_t w)
+static bool fast_opt_disallowed(uint32_t w, bool allow_calls)
 {
-    if ((w & 0xFC000000u) == 0x94000000u)
-        return true; /* BL */
-    if ((w & 0xFFFFFC1Fu) == 0xD63F0000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u)
-        return true; /* BLR / BR */
+    if ((w & 0xFFFFFC1Fu) == 0xD61F0000u)
+        return true; /* BR */
     enum a64x_class c = a64x_classify(w);
-    return c == A64X_PAC_BLR || c == A64X_PAC_BR;
+    if (c == A64X_PAC_BR)
+        return true;
+    if (!allow_calls) {
+        if ((w & 0xFC000000u) == 0x94000000u || (w & 0xFFFFFC1Fu) == 0xD63F0000u || c == A64X_PAC_BLR)
+            return true;
+    }
+    return false;
+}
+
+struct unwind_img {
+    uint64_t base;
+    uint64_t text_lo;
+    uint64_t text_hi;
+    const uint8_t *u;
+    uint64_t uisz;
+};
+
+static struct unwind_img *unwind_imgs;
+static size_t n_unwind_imgs, cap_unwind_imgs;
+
+static int cmp_unwind_img(const void *a, const void *b)
+{
+    const struct unwind_img *x = a, *y = b;
+    return x->text_lo < y->text_lo ? -1 : x->text_lo > y->text_lo;
+}
+
+static void load_unwind_imgs(const uint8_t *m)
+{
+    n_unwind_imgs = 0;
+    uint32_t img_off = u32(m, 0x1C0), img_cnt = u32(m, 0x1C4);
+    for (uint32_t i = 0; i < img_cnt; i++) {
+        uint64_t base = u64(m + img_off + 32 * i, 0);
+        const uint8_t *mh = vmptr(base, 32);
+        if (!mh)
+            continue;
+        uint32_t ncmds = u32(mh, 16);
+        const uint8_t *lc = mh + 32;
+        uint64_t text_lo = 0, text_hi = 0, ui = 0, uisz = 0;
+        for (uint32_t c = 0; c < ncmds; c++) {
+            if (u32(lc, 0) == 0x19 && !memcmp(lc + 8, "__TEXT\0", 7)) {
+                text_lo = u64(lc, 24);
+                text_hi = text_lo + u64(lc, 32);
+                for (uint32_t k = 0; k < u32(lc, 64); k++) {
+                    const uint8_t *sp = lc + 72 + 80 * k;
+                    if (!strncmp((const char *)sp, "__unwind_info", 16)) {
+                        ui = u64(sp, 32);
+                        uisz = u64(sp, 40);
+                    }
+                }
+            }
+            lc += u32(lc, 4);
+        }
+        const uint8_t *u = (ui && uisz >= 28) ? vmptr(ui, uisz) : NULL;
+        if (!u || text_hi <= text_lo || u32(u, 0) != 1)
+            continue;
+        if (n_unwind_imgs == cap_unwind_imgs) {
+            cap_unwind_imgs = cap_unwind_imgs ? cap_unwind_imgs * 2 : 4096;
+            unwind_imgs = realloc(unwind_imgs, cap_unwind_imgs * sizeof(*unwind_imgs));
+        }
+        unwind_imgs[n_unwind_imgs++] = (struct unwind_img){base, text_lo, text_hi, u, uisz};
+    }
+    if (n_unwind_imgs > 1)
+        qsort(unwind_imgs, n_unwind_imgs, sizeof(*unwind_imgs), cmp_unwind_img);
+}
+
+static void free_unwind_imgs(void)
+{
+    free(unwind_imgs);
+    unwind_imgs = NULL;
+    n_unwind_imgs = 0;
+    cap_unwind_imgs = 0;
+}
+
+static bool unwind_allows_nonleaf_clone(uint64_t fn_va, uint32_t nwords)
+{
+    size_t lo = 0, hi = n_unwind_imgs;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (unwind_imgs[mid].text_hi <= fn_va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == n_unwind_imgs || fn_va < unwind_imgs[lo].text_lo || fn_va >= unwind_imgs[lo].text_hi)
+        return false;
+    const struct unwind_img *img = &unwind_imgs[lo];
+    if (fn_va < img->base || (fn_va - img->base) + 4ull * nwords > UINT32_MAX)
+        return false;
+
+    const uint8_t *u = img->u;
+    uint64_t uisz = img->uisz;
+    uint32_t fn_off = (uint32_t)(fn_va - img->base);
+    uint32_t fn_end = fn_off + 4u * nwords;
+
+    uint32_t common_off = u32(u, 4), common_cnt = u32(u, 8);
+    uint32_t idx_off = u32(u, 20), idx_cnt = u32(u, 24);
+    if (idx_cnt < 2 || (uint64_t)idx_off + 12ull * idx_cnt > uisz)
+        return false;
+    uint32_t first_off = u32(u, idx_off);
+    uint32_t last_off = u32(u, idx_off + 12ull * (idx_cnt - 1));
+    if (fn_off < first_off || fn_off >= last_off)
+        return false;
+
+    uint32_t pl = 0, pr = idx_cnt - 1;
+    while (pl + 1 < pr) {
+        uint32_t mid = pl + (pr - pl) / 2;
+        if (u32(u, idx_off + 12ull * mid) <= fn_off)
+            pl = mid;
+        else
+            pr = mid;
+    }
+    uint32_t page_fn_base = u32(u, idx_off + 12ull * pl);
+    uint32_t page_off = u32(u, idx_off + 12ull * pl + 4);
+    uint32_t next_page_fn = u32(u, idx_off + 12ull * (pl + 1));
+    if (!page_off || (uint64_t)page_off + 8 > uisz || fn_end > next_page_fn)
+        return false;
+
+    uint32_t kind = u32(u, page_off);
+    uint32_t enc = 0;
+    if (kind == 2u) {
+        uint64_t eoff = (uint64_t)page_off + u16(u, page_off + 4);
+        uint32_t ecnt = u16(u, page_off + 6);
+        if (!ecnt || eoff + 8ull * ecnt > uisz || u32(u, eoff) > fn_off)
+            return false;
+        uint32_t el = 0, er = ecnt;
+        while (el + 1 < er) {
+            uint32_t mid = el + (er - el) / 2;
+            if (u32(u, eoff + 8ull * mid) <= fn_off)
+                el = mid;
+            else
+                er = mid;
+        }
+        if (el + 1 < ecnt && u32(u, eoff + 8ull * (el + 1)) < fn_end)
+            return false;
+        enc = u32(u, eoff + 8ull * el + 4);
+    } else if (kind == 3u) {
+        if ((uint64_t)page_off + 12 > uisz)
+            return false;
+        uint64_t eoff = (uint64_t)page_off + u16(u, page_off + 4);
+        uint32_t ecnt = u16(u, page_off + 6);
+        uint64_t encoff = (uint64_t)page_off + u16(u, page_off + 8);
+        uint32_t enccnt = u16(u, page_off + 10);
+        if (!ecnt || eoff + 4ull * ecnt > uisz || encoff + 4ull * enccnt > uisz)
+            return false;
+        if (page_fn_base + (u32(u, eoff) & 0x00FFFFFFu) > fn_off)
+            return false;
+        uint32_t el = 0, er = ecnt;
+        while (el + 1 < er) {
+            uint32_t mid = el + (er - el) / 2;
+            if (page_fn_base + (u32(u, eoff + 4ull * mid) & 0x00FFFFFFu) <= fn_off)
+                el = mid;
+            else
+                er = mid;
+        }
+        if (el + 1 < ecnt && page_fn_base + (u32(u, eoff + 4ull * (el + 1)) & 0x00FFFFFFu) < fn_end)
+            return false;
+        uint32_t idx_enc = (u32(u, eoff + 4ull * el) >> 24) & 0xFFu;
+        if (idx_enc < common_cnt) {
+            if ((uint64_t)common_off + 4ull * idx_enc + 4 > uisz)
+                return false;
+            enc = u32(u, common_off + 4ull * idx_enc);
+        } else if (idx_enc - common_cnt < enccnt) {
+            enc = u32(u, encoff + 4ull * (idx_enc - common_cnt));
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (!enc || (enc & 0x40000000u) != 0 || (enc & 0x30000000u) != 0)
+        return false;
+    uint32_t mode = enc & 0x0F000000u;
+    return mode == 0x02000000u || mode == 0x04000000u;
+}
+
+static bool in_vranges(const struct vrange *r, size_t n, uint64_t va);
+
+static const uint32_t *a64opt_dsc_lookup_callee(void *ctx, uint64_t callee_va, uint32_t *max_words_out)
+{
+    (void)ctx;
+    if ((callee_va & 3u) != 0)
+        return NULL;
+    int q = map_of(callee_va);
+    if (q < 0 || !(fm[q].prot & 4))
+        return NULL;
+    int f = fm[q].file;
+    uint64_t x0 = (fm[q].off + callee_va - fm[q].addr) / 4;
+    if (!BITV(codebits[f], x0) || !BITV(reachbits[f], x0) || in_vranges(native_splices, n_native_splices, callee_va))
+        return NULL;
+    uint64_t fend = 0;
+    if (function_of(callee_va, &fend) != callee_va || fend <= callee_va)
+        return NULL;
+    if (fend > fm[q].addr + fm[q].size)
+        fend = fm[q].addr + fm[q].size;
+    uint64_t mw = (fend - callee_va) / 4;
+    if (mw > 16u)
+        mw = 16u;
+    uint32_t avail = 0;
+    while (avail < mw && BITV(codebits[f], x0 + avail) &&
+           !in_vranges(native_splices, n_native_splices, callee_va + 4ull * avail))
+        avail++;
+    if (!avail)
+        return NULL;
+    *max_words_out = avail;
+    return (const uint32_t *)(fb[f] + 4 * x0);
 }
 
 static const char *const opt_extra_hot_images[] = {
@@ -3062,6 +3453,40 @@ static bool has_backward_branch(uint32_t w)
     return false;
 }
 
+static int64_t pick_opt_gap(uint64_t fn_va, uint64_t ref_lo, uint64_t ref_hi, uint64_t min_bytes, size_t reserve_gap,
+                            uint64_t reserve_bytes, uint64_t *va_out, uint64_t *avail_out)
+{
+    int64_t best = -1;
+    uint64_t best_dist = UINT64_MAX;
+    uint64_t best_va = 0, best_avail = 0;
+    for (size_t gi = 0; gi < nsgaps; gi++) {
+        uint64_t cand = (sgaps[gi].va + sgaps[gi].used + 15ull) & ~15ull;
+        uint64_t lim = sgaps[gi].va + sgaps[gi].size;
+        uint64_t rsv = (gi == reserve_gap) ? reserve_bytes : 0;
+        if (cand >= lim || lim - cand <= rsv)
+            continue;
+        uint64_t avail = (lim - cand) - rsv;
+        if (avail < min_bytes)
+            continue;
+        uint64_t end_est = cand + min_bytes;
+        if (abs_diff_u64(cand, ref_lo) > (126ull << 20) || abs_diff_u64(cand, ref_hi) > (126ull << 20) ||
+            abs_diff_u64(end_est, ref_lo) > (126ull << 20) || abs_diff_u64(end_est, ref_hi) > (126ull << 20))
+            continue;
+        uint64_t d = abs_diff_u64(cand, fn_va);
+        if (d < best_dist) {
+            best_dist = d;
+            best = (int64_t)gi;
+            best_va = cand;
+            best_avail = avail;
+        }
+    }
+    if (best >= 0) {
+        *va_out = best_va;
+        *avail_out = best_avail;
+    }
+    return best;
+}
+
 static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char *profile_path,
                                 const struct site *sites, size_t nsites, uint8_t *done, uint64_t *by_splice,
                                 uint64_t *hot_sites, uint64_t *hot_ok, uint64_t *lr_dead)
@@ -3072,6 +3497,10 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         collect_splice_gaps(m);
     if (!nsgaps)
         return;
+
+    const bool allow_calls = (n_cm_anchors > 0);
+    if (allow_calls)
+        load_unwind_imgs(m);
 
     struct vrange *extra_hot = NULL;
     size_t nextra = 0, capextra = 0;
@@ -3131,6 +3560,7 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
 
     struct opt_cand *cands = NULL;
     size_t ncands = 0, capcands = 0;
+    uint64_t skipped_unwind = 0;
     for (size_t i = 0; i < nfstarts; i++) {
         uint64_t fn_va = fstarts[i];
         int q = map_of(fn_va);
@@ -3162,7 +3592,10 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
 
         bool safe = true;
         bool has_loop = false;
-        uint32_t n_fp16 = 0, n_stubs = 0, n_pac = 0, n_chk = 0;
+        bool has_calls = false;
+        uint64_t fn_end = fn_va + 4ull * nwords;
+        uint64_t ref_lo = fn_va, ref_hi = fn_end;
+        uint32_t n_fp16_vec = 0, n_fp16_scal = 0, n_stubs = 0, n_pac = 0, n_chk = 0, n_tiny_bl = 0, n_pac_blr = 0;
         const uint32_t *wptr = (const uint32_t *)(fb[f] + 4 * x0);
         for (uint32_t k = 0; k < nwords; k++) {
             if (k > 0 && (BITV(extrefbits[f], x0 + k) || BITV(splice_bits[f], x0 + k))) {
@@ -3170,53 +3603,112 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                 break;
             }
             uint32_t w = wptr[k];
-            if (fast_opt_disallowed(w)) {
+            if (fast_opt_disallowed(w, allow_calls)) {
                 safe = false;
                 break;
+            }
+            uint64_t pc = fn_va + 4ull * k;
+            if ((w & 0xFC000000u) == 0x94000000u) {
+                has_calls = true;
+                uint64_t tgt = pc + (uint64_t)((int64_t)((int32_t)(w << 6) >> 6) * 4);
+                if (tgt > fn_va && tgt < fn_end) {
+                    safe = false;
+                    break;
+                }
+                if (tgt != fn_va) {
+                    if (tgt < ref_lo)
+                        ref_lo = tgt;
+                    if (tgt > ref_hi)
+                        ref_hi = tgt;
+                    if (allow_calls && is_hot) {
+                        uint64_t cend = 0;
+                        if (function_of(tgt, &cend) == tgt && cend > tgt && cend - tgt <= 64ull &&
+                            !in_vranges(native_splices, n_native_splices, tgt))
+                            n_tiny_bl++;
+                    }
+                }
+            } else if ((w & 0xFC000000u) == 0x14000000u) {
+                uint64_t tgt = pc + (uint64_t)((int64_t)((int32_t)(w << 6) >> 6) * 4);
+                if (tgt < fn_va || tgt >= fn_end) {
+                    if (tgt < ref_lo)
+                        ref_lo = tgt;
+                    if (tgt > ref_hi)
+                        ref_hi = tgt;
+                }
+            } else if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+                has_calls = true;
             }
             if (has_backward_branch(w))
                 has_loop = true;
             if (BITV(chk_head[f], x0 + k))
                 n_chk++;
             enum a64x_class c = a64x_classify(w);
+            if (c == A64X_PAC_BLR) {
+                has_calls = true;
+                n_pac_blr++;
+            }
             if (is_stub_class(c, w)) {
                 n_stubs++;
-                if (c == A64X_FP16)
-                    n_fp16++;
+                if (c == A64X_FP16) {
+                    if ((w & 0x1E000000u) == 0x0E000000u)
+                        n_fp16_vec++;
+                    else
+                        n_fp16_scal++;
+                }
             } else if (a64x_is_pac_nop(w)) {
                 n_pac++;
             }
         }
         if (!safe)
             continue;
+        if (has_calls && !unwind_allows_nonleaf_clone(fn_va, nwords)) {
+            skipped_unwind++;
+            continue;
+        }
         if (!pwt && !is_hot && n_stubs == 0)
             continue;
-        if (!pwt && n_stubs == 0 && n_chk == 0 && n_pac < 2)
+        if (!pwt && n_stubs == 0 && n_chk == 0 && n_pac < 2 &&
+            !(allow_calls && is_hot && (n_tiny_bl > 0 || (n_pac_blr > 0 && nwords <= 256u))))
             continue;
 
-        uint64_t base_score = (uint64_t)n_fp16 * (has_loop ? 300ull : 100ull) +
-                              (uint64_t)n_stubs * (has_loop ? 120ull : 40ull) + (uint64_t)n_chk * 15ull +
-                              (uint64_t)n_pac * 3ull;
-        uint64_t score = pwt * 10000ull + (is_hot ? base_score * 4ull : base_score);
+        uint64_t base_score =
+            (uint64_t)n_fp16_vec * (has_loop ? 1200ull : 200ull) +
+            (uint64_t)n_fp16_scal * (has_loop ? 350ull : 100ull) + (uint64_t)n_stubs * (has_loop ? 120ull : 40ull) +
+            (uint64_t)n_tiny_bl * (has_loop ? 60ull : 15ull) + (uint64_t)n_pac_blr * (has_loop ? 24ull : 8ull) +
+            (uint64_t)n_chk * 20ull + (uint64_t)n_pac * 3ull;
+        uint64_t weighted = is_hot ? base_score * 4ull : base_score;
+        uint64_t score = pwt * 1000000ull + (weighted * 64ull) / ((uint64_t)nwords + 16ull);
         if (ncands == capcands) {
             capcands = capcands ? capcands * 2 : 4096;
             cands = realloc(cands, capcands * sizeof(*cands));
         }
-        cands[ncands++] = (struct opt_cand){fn_va, nwords, score};
+        cands[ncands++] = (struct opt_cand){fn_va, ref_lo, ref_hi, nwords, score};
     }
     free(extra_hot);
 
     if (ncands > 1)
         qsort(cands, ncands, sizeof(*cands), cmp_opt_cand);
 
+    size_t reserve_gap = 0;
+    for (size_t gi = 1; gi < nsgaps; gi++) {
+        if (sgaps[gi].size - sgaps[gi].used > sgaps[reserve_gap].size - sgaps[reserve_gap].used)
+            reserve_gap = gi;
+    }
+
     const uint64_t budget_bytes = budget_kb * 1024ull;
     uint64_t used_bytes = 0;
     struct opt_clone *clones = NULL;
     size_t nclones = 0, capclones = 0;
-    uint64_t tot_inlined = 0, tot_fp16_loops = 0, tot_fp16_ops = 0;
+    uint64_t tot_inlined = 0, tot_callees_inlined = 0;
+    uint64_t tot_fp16_loops = 0, tot_fp16_scalar = 0, tot_fp16_mb = 0, tot_fp16_ops = 0;
     uint64_t tot_pac_nops = 0, tot_dead_chk = 0, tot_disc = 0, tot_cold = 0;
 
     for (size_t ci = 0; ci < ncands && used_bytes < budget_bytes; ci++) {
+        if (allow_calls) {
+            uint64_t need_cm = clonemap_table_bytes(nclones + 1) + 64ull;
+            if (sgaps[reserve_gap].size - sgaps[reserve_gap].used < need_cm)
+                break;
+        }
         uint64_t fn_va = cands[ci].va;
         uint32_t nwords = cands[ci].nwords;
         int q = map_of(fn_va);
@@ -3227,26 +3719,12 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         if (BITV(splice_bits[f], x0))
             continue;
 
-        /* Pick closest RX zero gap within +-120 MiB with room for the optimized function. */
-        int64_t best = -1;
-        uint64_t best_dist = UINT64_MAX;
-        uint64_t best_va = 0;
-        for (size_t gi = 0; gi < nsgaps; gi++) {
-            uint64_t cand = (sgaps[gi].va + sgaps[gi].used + 63ull) & ~63ull;
-            if (cand >= sgaps[gi].va + sgaps[gi].size)
-                continue;
-            uint64_t avail = (sgaps[gi].va + sgaps[gi].size) - cand;
-            if (avail < (uint64_t)nwords * 4ull + 256ull)
-                continue;
-            if (abs_diff_u64(cand, fn_va) > (120ull << 20))
-                continue;
-            uint64_t d = abs_diff_u64(cand, fn_va);
-            if (d < best_dist) {
-                best_dist = d;
-                best = (int64_t)gi;
-                best_va = cand;
-            }
-        }
+        uint64_t cm_reserve =
+            allow_calls ? (clonemap_table_bytes(nclones + 1) + (budget_bytes - used_bytes) / 4ull + 4096ull) : 0;
+        uint64_t min_bytes = (uint64_t)nwords * 4ull + 256ull;
+        uint64_t best_va = 0, best_avail = 0;
+        int64_t best = pick_opt_gap(fn_va, cands[ci].ref_lo, cands[ci].ref_hi, min_bytes, reserve_gap, cm_reserve,
+                                    &best_va, &best_avail);
         if (best < 0)
             continue;
 
@@ -3255,22 +3733,37 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             .nwords = nwords,
             .orig_va = fn_va,
             .clone_va = best_va,
-            .allow_calls = false,
+            .allow_calls = allow_calls,
             .enable_fp16_loop = true,
             .enable_cold_split = true,
+            .enable_tiny_inline = allow_calls,
+            .lookup_callee = allow_calls ? a64opt_dsc_lookup_callee : NULL,
+            .lookup_ctx = NULL,
         };
         struct a64opt_fn_out out;
         if (a64opt_optimize_fn(&in, &out) != A64OPT_OK)
             continue;
 
         uint64_t out_bytes = (uint64_t)out.nwords * 4ull;
+        if (out_bytes > best_avail) {
+            a64opt_fn_out_free(&out);
+            best = pick_opt_gap(fn_va, cands[ci].ref_lo, cands[ci].ref_hi, out_bytes, reserve_gap, cm_reserve, &best_va,
+                                &best_avail);
+            if (best < 0)
+                continue;
+            in.clone_va = best_va;
+            if (a64opt_optimize_fn(&in, &out) != A64OPT_OK)
+                continue;
+            out_bytes = (uint64_t)out.nwords * 4ull;
+        }
+
         uint32_t entry_br = 0;
-        if (best_va + out_bytes > sgaps[best].va + sgaps[best].size ||
-            !a64x_splice_patch_branch26(fn_va, best_va, false, &entry_br)) {
+        if (out_bytes > best_avail || !a64x_splice_patch_branch26(fn_va, best_va, false, &entry_br)) {
             a64opt_fn_out_free(&out);
             continue;
         }
 
+        size_t clone_patch_idx = npatch;
         for (uint32_t k = 0; k < out.nwords; k++)
             add_patch(best_va + 4ull * k, out.words[k]);
         sgaps[best].used = (best_va + out_bytes) - sgaps[best].va;
@@ -3283,10 +3776,14 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             capclones = capclones ? capclones * 2 : 1024;
             clones = realloc(clones, capclones * sizeof(*clones));
         }
-        clones[nclones++] = (struct opt_clone){fn_va, best_va};
+        clones[nclones++] = (struct opt_clone){fn_va, best_va, out.nwords, clone_patch_idx};
+        clonemap_add_record(best_va, out.nwords, fn_va, nwords);
 
         tot_inlined += out.stats.inlined_sites;
+        tot_callees_inlined += out.stats.callees_inlined;
         tot_fp16_loops += out.stats.fp16_loops_lifted;
+        tot_fp16_scalar += out.stats.fp16_scalar_loops_lifted;
+        tot_fp16_mb += out.stats.fp16_multiblock_loops_lifted;
         tot_fp16_ops += out.stats.fp16_loop_ops_lifted;
         tot_pac_nops += out.stats.pac_nops_deleted;
         tot_dead_chk += out.stats.dead_checks_deleted;
@@ -3295,7 +3792,7 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         a64opt_fn_out_free(&out);
     }
 
-    /* Redirect direct BL / B callers across the DSC straight to the optimized clone (eliminating entry trampolines). */
+    /* Redirect direct BL / B callers (both original DSC code and placed clones) straight to the optimized clone. */
     uint64_t redirected = 0;
     if (nclones > 0) {
         qsort(clones, nclones, sizeof(*clones), cmp_opt_clone);
@@ -3324,6 +3821,23 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                 redirected++;
             }
         }
+        for (size_t ci = 0; ci < nclones; ci++) {
+            size_t base_idx = clones[ci].patch_idx;
+            for (uint32_t k = 0; k < clones[ci].nwords; k++) {
+                struct patch *p = &patches[base_idx + k];
+                if ((p->w & 0x7C000000u) != 0x14000000u)
+                    continue;
+                uint64_t tgt = p->va + (uint64_t)((int64_t)((int32_t)(p->w << 6) >> 6) * 4);
+                uint64_t cva = lookup_opt_clone(clones, nclones, tgt);
+                if (!cva)
+                    continue;
+                uint32_t new_br = 0;
+                if (!a64x_splice_patch_branch26(p->va, cva, (p->w >> 31) != 0, &new_br))
+                    continue;
+                p->w = new_br;
+                redirected++;
+            }
+        }
     }
 
     for (size_t i = 0; i < nsites; i++) {
@@ -3343,12 +3857,15 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         }
     }
 
-    printf("a64opt: %zu clones (%.1f KB / %" PRIu64 " KB budget), %" PRIu64 " callers redirected, %" PRIu64
-           " sites inlined, %" PRIu64 " FP16 loops (%" PRIu64 " ops), %" PRIu64 " dead checks + %" PRIu64
-           " PAC nops + %" PRIu64 " disc words deleted, %" PRIu64 " cold blocks sunk\n",
-           nclones, used_bytes / 1024.0, budget_kb, redirected, tot_inlined, tot_fp16_loops, tot_fp16_ops, tot_dead_chk,
-           tot_pac_nops, tot_disc, tot_cold);
+    printf("a64opt: %zu clones (%.1f KB / %" PRIu64 " KB budget, calls=%s, unwind_skip=%" PRIu64 "), %" PRIu64
+           " callers redirected, %" PRIu64 " sites inlined, %" PRIu64 " callees inlined, %" PRIu64
+           " FP16 loops (%" PRIu64 " scalar, %" PRIu64 " multi-blk, %" PRIu64 " ops), %" PRIu64
+           " dead checks + %" PRIu64 " PAC nops + %" PRIu64 " disc words deleted, %" PRIu64 " cold blocks sunk\n",
+           nclones, used_bytes / 1024.0, budget_kb, allow_calls ? "on" : "off", skipped_unwind, redirected, tot_inlined,
+           tot_callees_inlined, tot_fp16_loops, tot_fp16_scalar, tot_fp16_mb, tot_fp16_ops, tot_dead_chk, tot_pac_nops,
+           tot_disc, tot_cold);
 
+    free_unwind_imgs();
     free(clones);
     free(cands);
     free(prof);
@@ -3735,6 +4252,8 @@ int a64x_cmd_plan2(int argc, char **argv)
     if (opt_budget_kb)
         apply_a64opt_clones(m, opt_budget_kb, profile_path, sites, nsites, done, &by_splice, &hot_sites, &hot_ok,
                             &lr_dead);
+    if (n_cm_recs && n_cm_anchors)
+        (void)clonemap_emit_and_link(dsc_lowest_rx_va());
     struct pending_split *splits = NULL;
     size_t nsplits = 0, capsplits = 0;
 

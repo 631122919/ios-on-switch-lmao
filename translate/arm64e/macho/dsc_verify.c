@@ -376,6 +376,61 @@ static void splice_memo_put(struct cache *c, uint64_t va)
     c->splice_ok_len++;
 }
 
+struct va_set {
+    uint64_t *tab;
+    size_t cap;
+    size_t len;
+};
+
+static bool va_set_put(struct va_set *s, uint64_t va)
+{
+    if (va == 0)
+        return false;
+    if ((s->len + 1) * 2 > s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 256;
+        uint64_t *nt = calloc(nc, sizeof(*nt));
+        if (!nt)
+            return false;
+        size_t mask = nc - 1;
+        for (size_t i = 0; i < s->cap; i++) {
+            uint64_t k = s->tab[i];
+            if (!k)
+                continue;
+            size_t idx = (size_t)((k >> 2) * 0x9E3779B97F4A7C15ull) & mask;
+            while (nt[idx])
+                idx = (idx + 1) & mask;
+            nt[idx] = k;
+        }
+        free(s->tab);
+        s->tab = nt;
+        s->cap = nc;
+    }
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)((va >> 2) * 0x9E3779B97F4A7C15ull) & mask;
+    while (s->tab[idx]) {
+        if (s->tab[idx] == va)
+            return false;
+        idx = (idx + 1) & mask;
+    }
+    s->tab[idx] = va;
+    s->len++;
+    return true;
+}
+
+static bool va_push(uint64_t **arr, size_t *len, size_t *cap, uint64_t va)
+{
+    if (*len == *cap) {
+        size_t nc = *cap ? *cap * 2 : 256;
+        uint64_t *na = realloc(*arr, nc * sizeof(*na));
+        if (!na)
+            return false;
+        *arr = na;
+        *cap = nc;
+    }
+    (*arr)[(*len)++] = va;
+    return true;
+}
+
 static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t whylen)
 {
     if (why && whylen)
@@ -388,28 +443,17 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
             snprintf(why, whylen, "start 0x%llx not in splice_gap", (unsigned long long)start);
         return false;
     }
-    uint64_t work[512];
-    uint64_t *seen = malloc(16384 * sizeof(*seen));
-    if (!seen)
-        return false;
-    int nw = 0, ns = 0;
-    bool ok = true;
-    work[nw++] = start;
+    struct va_set seen = {NULL, 0, 0};
+    uint64_t *work = NULL, *gap_entries = NULL;
+    size_t nw = 0, wcap = 0, ng = 0, gcap = 0;
+    bool ok = va_push(&work, &nw, &wcap, start) && va_push(&gap_entries, &ng, &gcap, start);
     while (nw && ok) {
         uint64_t pc = work[--nw];
         for (;;) {
-            bool dup = false;
-            for (int i = 0; i < ns && !dup; i++)
-                dup = seen[i] == pc;
-            if (dup)
+            if (splice_memo_has(c, pc))
                 break;
-            if (ns == 16384) {
-                if (why && whylen)
-                    snprintf(why, whylen, "seen overflow at 0x%llx", (unsigned long long)pc);
-                ok = false;
+            if (!va_set_put(&seen, pc))
                 break;
-            }
-            seen[ns++] = pc;
             uint32_t x;
             if (!splice_gap_at(c, pc, &x) || a64x_class_is_baseline(a64x_classify(x))) {
                 if (why && whylen)
@@ -419,6 +463,11 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
             }
             if (x == RET || (x & 0xFFE0001Fu) == 0xD4200000u)
                 break;
+            if ((x & 0xFFFFFC1Fu) == 0xD63F0000u) {
+                /* BLR Xn: indirect call in a non-leaf clone returns to pc + 4. */
+                pc += 4;
+                continue;
+            }
             if ((x & 0xFE000000u) == 0xD6000000u) {
                 if (why && whylen)
                     snprintf(why, whylen, "pc 0x%llx (%08x) disallowed indirect", (unsigned long long)pc, x);
@@ -433,11 +482,11 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
             }
             if (k == 3) {
                 if (splice_gap_at(c, t, &tmp)) {
-                    if (nw == 512) {
+                    if (!splice_memo_has(c, t) &&
+                        (!va_push(&work, &nw, &wcap, t) || !va_push(&gap_entries, &ng, &gcap, t))) {
                         ok = false;
                         break;
                     }
-                    work[nw++] = t;
                 } else if (!splice_ext_target_ok(c, t)) {
                     if (why && whylen)
                         snprintf(why, whylen, "BL at 0x%llx -> bad target 0x%llx", (unsigned long long)pc,
@@ -450,6 +499,12 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
             }
             if (k == 1) {
                 if (splice_gap_at(c, t, &tmp)) {
+                    if (splice_memo_has(c, t))
+                        break;
+                    if (!va_push(&gap_entries, &ng, &gcap, t)) {
+                        ok = false;
+                        break;
+                    }
                     pc = t;
                     continue;
                 }
@@ -462,11 +517,10 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
                 break;
             }
             if (k == 2) {
-                if (nw == 512) {
+                if (!va_push(&work, &nw, &wcap, pc + 4)) {
                     ok = false;
                     break;
                 }
-                work[nw++] = pc + 4;
                 if (!splice_gap_at(c, t, &tmp)) {
                     if (why && whylen)
                         snprintf(why, whylen, "cond at 0x%llx (%08x) -> 0x%llx outside gap", (unsigned long long)pc, x,
@@ -478,10 +532,104 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
             }
         }
     }
-    free(seen);
-    if (ok)
-        splice_memo_put(c, start);
+    free(seen.tab);
+    free(work);
+    if (ok) {
+        for (size_t i = 0; i < ng; i++)
+            splice_memo_put(c, gap_entries[i]);
+    }
+    free(gap_entries);
     return ok;
+}
+
+#define CLONEMAP_MAGIC        0x504D4341u
+#define CLONEMAP_ANCHOR_MAGIC 0x504D434141363458ull
+#define CLONEMAP_SHIFT        2u
+#define CLONEMAP_HDR_BYTES    24u
+#define CLONEMAP_ENTRY_BYTES  16u
+
+static const uint8_t *splice_gap_bytes_at(const struct cache *c, uint64_t va, uint64_t len)
+{
+    if ((va & 3u) != 0 || (len & 3u) != 0 || len == 0)
+        return NULL;
+    const struct xmap *m = map_of(c, va);
+    if (!m || len > m->size || va - m->addr > m->size - len)
+        return NULL;
+    uint64_t k0 = (va - m->addr) / 4;
+    uint64_t nw = len / 4;
+    for (uint64_t k = 0; k < nw; k++) {
+        uint64_t wi = k0 + k;
+        if (!(m->splice_gap[wi >> 3] & (1u << (wi & 7))))
+            return NULL;
+    }
+    return m->out + (va - m->addr);
+}
+
+static int check_clonemaps(struct cache *c, char *err, size_t errlen)
+{
+    for (int i = 0; i < c->n; i++) {
+        const struct xmap *m = &c->maps[i];
+        for (uint64_t off = 0; off + 16 <= m->size; off += 8) {
+            uint64_t wi = off / 4;
+            if (!(m->splice_gap[wi >> 3] & (1u << (wi & 7))))
+                continue;
+            if (rd64(m->out + off) != CLONEMAP_ANCHOR_MAGIC)
+                continue;
+            int64_t rel = (int64_t)rd64(m->out + off + 8);
+            if (rel == 0)
+                continue;
+            uint64_t anchor_va = m->addr + off + 8;
+            uint64_t hdr_va = (uint64_t)((int64_t)anchor_va + rel);
+            const uint8_t *hdr = splice_gap_bytes_at(c, hdr_va, CLONEMAP_HDR_BYTES);
+            if (!hdr)
+                return fail(err, errlen, "clonemap anchor at 0x%llx points outside splice_gap (0x%llx)",
+                            (unsigned long long)anchor_va, (unsigned long long)hdr_va);
+            uint32_t magic = rd32(hdr + 0);
+            uint32_t count = rd32(hdr + 4);
+            uint64_t dsc_base = rd64(hdr + 8);
+            uint64_t hdr_unslid = rd64(hdr + 16);
+            if (magic != CLONEMAP_MAGIC || hdr_unslid != hdr_va || count == 0)
+                return fail(err, errlen, "clonemap header at 0x%llx invalid (magic %08x count %u unslid 0x%llx)",
+                            (unsigned long long)hdr_va, magic, count, (unsigned long long)hdr_unslid);
+            uint64_t tbl_bytes = CLONEMAP_HDR_BYTES + (uint64_t)count * CLONEMAP_ENTRY_BYTES;
+            const uint8_t *tbl = splice_gap_bytes_at(c, hdr_va, tbl_bytes);
+            if (!tbl)
+                return fail(err, errlen, "clonemap table at 0x%llx (%u entries) overflows splice_gap",
+                            (unsigned long long)hdr_va, count);
+            uint64_t prev_end = 0;
+            for (uint32_t ei = 0; ei < count; ei++) {
+                const uint8_t *ep = tbl + CLONEMAP_HDR_BYTES + (uint64_t)ei * CLONEMAP_ENTRY_BYTES;
+                uint32_t clone_off = rd32(ep + 0);
+                uint32_t clone_len = rd32(ep + 4);
+                uint32_t orig_off = rd32(ep + 8);
+                uint32_t orig_len = rd32(ep + 12);
+                if (clone_len == 0 || orig_len == 0)
+                    return fail(err, errlen, "clonemap[%u] has zero length", ei);
+                if (ei > 0 && prev_end > (uint64_t)clone_off)
+                    return fail(err, errlen, "clonemap[%u] unsorted or overlapping (prev_end 0x%llx > 0x%x)", ei,
+                                (unsigned long long)prev_end, clone_off);
+                prev_end = (uint64_t)clone_off + clone_len;
+                uint64_t clone_va = dsc_base + ((uint64_t)clone_off << CLONEMAP_SHIFT);
+                uint64_t orig_va = dsc_base + ((uint64_t)orig_off << CLONEMAP_SHIFT);
+                if (!splice_gap_bytes_at(c, clone_va, 4ull * clone_len))
+                    return fail(err, errlen, "clonemap[%u] clone 0x%llx (%u words) outside splice_gap", ei,
+                                (unsigned long long)clone_va, clone_len);
+                const struct xmap *om = map_of(c, orig_va);
+                uint32_t orig_now = 0;
+                if (!om || !map_is_code(c, om, orig_va) || 4ull * orig_len > om->size ||
+                    orig_va - om->addr > om->size - 4ull * orig_len || !map_out_word(om, orig_va, &orig_now) ||
+                    (orig_now & 0xFC000000u) != 0x14000000u ||
+                    orig_va + (uint64_t)((int64_t)((int32_t)(orig_now << 6) >> 6) * 4) != clone_va)
+                    return fail(err, errlen, "clonemap[%u] orig 0x%llx does not branch to clone 0x%llx (word %08x)", ei,
+                                (unsigned long long)orig_va, (unsigned long long)clone_va, orig_now);
+                char why[128] = {0};
+                if (!follow_splice(c, clone_va, why, sizeof(why)))
+                    return fail(err, errlen, "clonemap[%u] clone 0x%llx failed follow_splice (%s)", ei,
+                                (unsigned long long)clone_va, why);
+            }
+        }
+    }
+    return 0;
 }
 
 struct vseg {
@@ -1111,6 +1259,8 @@ int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_
         rc = check_inline_map(&c, &c.maps[i], v, err, errlen);
     for (int i = 0; i < c.n && !rc; i++)
         rc = check_code(&c, &c.maps[i], v, err, errlen);
+    if (!rc)
+        rc = check_clonemaps(&c, err, errlen);
     for (int f = 0; f < nfiles && !rc; f++) {
         uint8_t h[A64X_CDHASH_SIZE];
         rc = check_data(&orig[f], &out[f], err, errlen);

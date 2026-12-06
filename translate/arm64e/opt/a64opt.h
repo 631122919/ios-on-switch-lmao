@@ -18,14 +18,19 @@ enum a64opt_rc {
     A64OPT_ERR_OOM,
 };
 
+typedef const uint32_t *(*a64opt_callee_fn)(void *ctx, uint64_t callee_va, uint32_t *max_words_out);
+
 struct a64opt_fn_in {
     const uint32_t *words;
     uint32_t nwords;
     uint64_t orig_va;
     uint64_t clone_va;
-    bool allow_calls;       /* false for out-of-place RX-gap clones (preserves unwind tables) */
-    bool enable_fp16_loop;  /* promote clean FP16 inner loops to native ARMv8.0 .4s vectors */
-    bool enable_cold_split; /* sink cold BRK/trap blocks to function tail */
+    bool allow_calls;        /* permit non-leaf BL/BLR clones (requires libunwind clone-map splice) */
+    bool enable_fp16_loop;   /* promote clean FP16 inner loops to native ARMv8.0 FP32 */
+    bool enable_cold_split;  /* sink cold BRK/trap blocks to function tail */
+    bool enable_tiny_inline; /* inline tiny leaf callees (<= 8 pure ARMv8.0 insns) at direct BL sites */
+    a64opt_callee_fn lookup_callee;
+    void *lookup_ctx;
 };
 
 struct a64opt_stats {
@@ -36,8 +41,11 @@ struct a64opt_stats {
     uint32_t pac_disc_deleted;
     uint32_t rewrite1_count;
     uint32_t inlined_sites;
+    uint32_t callees_inlined;
     uint32_t fp16_loops_lifted;
     uint32_t fp16_loop_ops_lifted;
+    uint32_t fp16_scalar_loops_lifted;
+    uint32_t fp16_multiblock_loops_lifted;
     uint32_t cold_blocks_sunk;
 };
 

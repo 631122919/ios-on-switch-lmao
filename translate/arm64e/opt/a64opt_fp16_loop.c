@@ -5,80 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint32_t enc_fcvtl(bool hi, uint32_t d, uint32_t n)
-{
-    return 0x0E217800u | ((uint32_t)hi << 30) | (n << 5) | d;
-}
-
-static uint32_t enc_fcvtn(bool hi, uint32_t d, uint32_t n)
-{
-    return 0x0E216800u | ((uint32_t)hi << 30) | (n << 5) | d;
-}
-
-static uint32_t enc_mov_16b(uint32_t d, uint32_t n)
-{
-    return 0x4EA01C00u | (n << 16) | (n << 5) | d;
-}
-
-static uint32_t enc_movi_4s_zero(uint32_t d)
-{
-    return 0x4F000400u | d;
-}
-
-static uint32_t enc_dup_4s(uint32_t d, uint32_t n, uint32_t lane)
-{
-    return 0x4E040400u | ((lane & 3u) << 19) | (n << 5) | d;
-}
-
-static uint32_t patch_v3(uint32_t base, uint32_t d, uint32_t n, uint32_t m)
-{
-    return (base & ~0x001F03FFu) | (m << 16) | (n << 5) | d;
-}
-
-static uint32_t patch_v2(uint32_t base, uint32_t d, uint32_t n)
-{
-    return (base & ~0x3FFu) | (n << 5) | d;
-}
-
-static struct a64opt_ir make_synth_raw(uint32_t w)
-{
-    struct a64opt_ir ir;
-    memset(&ir, 0, sizeof(ir));
-    ir.word = w;
-    ir.orig_idx = UINT32_MAX;
-    ir.kind = IR_RAW;
-    ir.flags = IR_FLAG_FP16_LIFTED;
-    ir.target_blk = -1;
-    return ir;
-}
-
-static bool push_widen(struct a64opt_blk *b, enum fp16_mode mode, uint32_t reg, const uint32_t hi_reg[32])
-{
-    if (mode == FP16_MODE_8H) {
-        struct a64opt_ir hi_w = make_synth_raw(enc_fcvtl(true, hi_reg[reg], reg));
-        if (!a64opt_blk_push(b, &hi_w)) {
-            return false;
-        }
-    }
-    struct a64opt_ir lo_w = make_synth_raw(enc_fcvtl(false, reg, reg));
-    return a64opt_blk_push(b, &lo_w);
-}
-
-static bool push_narrow(struct a64opt_blk *b, enum fp16_mode mode, uint32_t dst, uint32_t src,
-                        const uint32_t hi_reg[32])
-{
-    struct a64opt_ir lo_n = make_synth_raw(enc_fcvtn(false, dst, src));
-    if (!a64opt_blk_push(b, &lo_n)) {
-        return false;
-    }
-    if (mode == FP16_MODE_8H) {
-        struct a64opt_ir hi_n = make_synth_raw(enc_fcvtn(true, dst, hi_reg[src]));
-        if (!a64opt_blk_push(b, &hi_n)) {
-            return false;
-        }
-    }
-    return true;
-}
+#define DOM_WORDS ((A64OPT_MAX_BLOCKS + 63u) / 64u)
 
 static bool pick_free_vreg(uint32_t *avail, uint32_t *out_reg)
 {
@@ -95,288 +22,326 @@ static bool pick_free_vreg(uint32_t *avail, uint32_t *out_reg)
     return false;
 }
 
-static bool emit_lifted_insn(struct a64opt_blk *nb, const struct a64opt_ir *ir, const struct fp16_decoded *dec,
-                             enum fp16_mode mode, uint32_t promoted, const uint32_t hi_reg[32], uint32_t vtmp,
-                             uint32_t vtmp2)
+static bool insn_vreg_touch(uint32_t w, uint32_t *vr, uint32_t *vw)
 {
-    switch (dec->kind) {
-    case OP_THREE_SAME: {
-        struct a64opt_ir lo = make_synth_raw(patch_v3(dec->s4_word, dec->d, dec->n, dec->m));
-        if (!a64opt_blk_push(nb, &lo)) {
-            return false;
-        }
-        if (mode == FP16_MODE_8H) {
-            struct a64opt_ir hi =
-                make_synth_raw(patch_v3(dec->s4_word, hi_reg[dec->d], hi_reg[dec->n], hi_reg[dec->m]));
-            if (!a64opt_blk_push(nb, &hi)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case OP_TWO_MISC: {
-        struct a64opt_ir lo = make_synth_raw(patch_v2(dec->s4_word, dec->d, dec->n));
-        if (!a64opt_blk_push(nb, &lo)) {
-            return false;
-        }
-        if (mode == FP16_MODE_8H) {
-            struct a64opt_ir hi = make_synth_raw(patch_v2(dec->s4_word, hi_reg[dec->d], hi_reg[dec->n]));
-            if (!a64opt_blk_push(nb, &hi)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case OP_BY_ELEM: {
-        uint32_t src_v = (dec->elem_idx < 4u) ? dec->m : hi_reg[dec->m];
-        struct a64opt_ir dup = make_synth_raw(enc_dup_4s(vtmp, src_v, dec->elem_idx & 3u));
-        struct a64opt_ir lo = make_synth_raw(patch_v3(dec->s4_word, dec->d, dec->n, vtmp));
-        if (!a64opt_blk_push(nb, &dup) || !a64opt_blk_push(nb, &lo)) {
-            return false;
-        }
-        if (mode == FP16_MODE_8H) {
-            struct a64opt_ir hi = make_synth_raw(patch_v3(dec->s4_word, hi_reg[dec->d], hi_reg[dec->n], vtmp));
-            if (!a64opt_blk_push(nb, &hi)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case OP_DUP_ELEM: {
-        uint32_t src_v = (dec->elem_idx < 4u) ? dec->n : hi_reg[dec->n];
-        struct a64opt_ir lo = make_synth_raw(enc_dup_4s(dec->d, src_v, dec->elem_idx & 3u));
-        if (!a64opt_blk_push(nb, &lo)) {
-            return false;
-        }
-        if (mode == FP16_MODE_8H) {
-            struct a64opt_ir hi = make_synth_raw(enc_mov_16b(hi_reg[dec->d], dec->d));
-            if (!a64opt_blk_push(nb, &hi)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case OP_LDR_VEC:
-        return a64opt_blk_push(nb, ir) && push_widen(nb, mode, dec->d, hi_reg);
-    case OP_STR_VEC: {
-        if (!push_narrow(nb, mode, vtmp, dec->d, hi_reg)) {
-            return false;
-        }
-        struct a64opt_ir st = *ir;
-        st.word = (st.word & ~31u) | vtmp;
-        return a64opt_blk_push(nb, &st);
-    }
-    case OP_LDP_VEC:
-        if (!a64opt_blk_push(nb, ir)) {
-            return false;
-        }
-        if ((promoted & (1u << dec->d)) && !push_widen(nb, mode, dec->d, hi_reg)) {
-            return false;
-        }
-        if ((promoted & (1u << dec->d2)) && !push_widen(nb, mode, dec->d2, hi_reg)) {
-            return false;
-        }
-        return true;
-    case OP_STP_VEC: {
-        bool p1 = (promoted & (1u << dec->d)) != 0;
-        bool p2 = (promoted & (1u << dec->d2)) != 0;
-        uint32_t r1 = dec->d;
-        uint32_t r2 = dec->d2;
-        if (p1) {
-            if (!push_narrow(nb, mode, vtmp, dec->d, hi_reg)) {
-                return false;
-            }
-            r1 = vtmp;
-        }
-        if (p2) {
-            if (p1 && dec->d2 == dec->d) {
-                r2 = vtmp;
-            } else {
-                uint32_t dst = p1 ? vtmp2 : vtmp;
-                if (!push_narrow(nb, mode, dst, dec->d2, hi_reg)) {
-                    return false;
-                }
-                r2 = dst;
-            }
-        }
-        struct a64opt_ir st = *ir;
-        st.word = (st.word & ~(31u | (31u << 10))) | r1 | (r2 << 10);
-        return a64opt_blk_push(nb, &st);
-    }
-    case OP_MOV_VEC: {
-        struct a64opt_ir lo = make_synth_raw(enc_mov_16b(dec->d, dec->n));
-        if (!a64opt_blk_push(nb, &lo)) {
-            return false;
-        }
-        if (mode == FP16_MODE_8H) {
-            struct a64opt_ir hi = make_synth_raw(enc_mov_16b(hi_reg[dec->d], hi_reg[dec->n]));
-            if (!a64opt_blk_push(nb, &hi)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case OP_ZERO_VEC: {
-        struct a64opt_ir lo = make_synth_raw(enc_movi_4s_zero(dec->d));
-        if (!a64opt_blk_push(nb, &lo)) {
-            return false;
-        }
-        if (mode == FP16_MODE_8H) {
-            struct a64opt_ir hi = make_synth_raw(enc_movi_4s_zero(hi_reg[dec->d]));
-            if (!a64opt_blk_push(nb, &hi)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    default:
+    if (!a64x_vregs_public(w, vr, vw)) {
         return false;
     }
+    /* Scalar FCMP/FCMPE Rn, #0.0 has Rm=0; clear the conservative v0 bit from a64x_vregs_public. */
+    if ((w & 0xFF20FC07u) == 0x1E202000u && ((w >> 3) & 1u) != 0 && ((w >> 16) & 31u) == 0) {
+        *vr = 1u << ((w >> 5) & 31u);
+        *vw = 0;
+    }
+    return true;
 }
 
-static bool try_lift_loop_block(struct a64opt_func *fn, uint32_t h_id)
-{
-    struct a64opt_blk *h = &fn->blks[h_id];
-    if (!h->reachable || h->is_cold || h->ends_term) {
-        return false;
-    }
+struct nat_loop {
+    uint32_t hdr;
+    uint32_t size;
+};
 
-    int32_t exit_id = -1;
-    int back_slot = -1;
-    if (h->succ[1] == (int32_t)h_id && h->succ[0] >= 0 && h->succ[0] != (int32_t)h_id) {
-        back_slot = 1;
-        exit_id = h->succ[0];
-    } else if (h->succ[0] == (int32_t)h_id && h->succ[1] >= 0 && h->succ[1] != (int32_t)h_id) {
-        back_slot = 0;
-        exit_id = h->succ[1];
-    } else {
-        return false;
+static int cmp_nat_loop_desc(const void *a, const void *b)
+{
+    const struct nat_loop *x = a, *y = b;
+    if (x->size != y->size) {
+        return x->size > y->size ? -1 : 1;
     }
+    return x->hdr < y->hdr ? -1 : x->hdr > y->hdr;
+}
+
+static bool dom_has(const uint64_t *dom, uint32_t b, uint32_t d)
+{
+    return (dom[(size_t)b * DOM_WORDS + (d >> 6)] & (1ull << (d & 63u))) != 0;
+}
+
+static uint64_t *compute_dominators(const struct a64opt_func *fn)
+{
+    uint32_t nb = fn->nblks;
+    uint32_t dw = (nb + 63u) / 64u;
+    uint64_t *dom = calloc((size_t)nb * DOM_WORDS, sizeof(uint64_t));
+    if (!dom) {
+        return NULL;
+    }
+    uint64_t all_reach[DOM_WORDS];
+    memset(all_reach, 0, sizeof(all_reach));
+    for (uint32_t i = 0; i < nb; i++) {
+        if (fn->blks[i].reachable) {
+            all_reach[i >> 6] |= 1ull << (i & 63u);
+        }
+    }
+    dom[0] = 1ull;
+    for (uint32_t i = 1; i < nb; i++) {
+        if (fn->blks[i].reachable) {
+            memcpy(&dom[(size_t)i * DOM_WORDS], all_reach, dw * sizeof(uint64_t));
+        }
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t b = 1; b < nb; b++) {
+            if (!fn->blks[b].reachable) {
+                continue;
+            }
+            uint64_t next[DOM_WORDS];
+            bool first = true;
+            for (uint32_t p = 0; p < nb; p++) {
+                if (!fn->blks[p].reachable) {
+                    continue;
+                }
+                if (fn->blks[p].succ[0] != (int32_t)b && fn->blks[p].succ[1] != (int32_t)b) {
+                    continue;
+                }
+                if (first) {
+                    memcpy(next, &dom[(size_t)p * DOM_WORDS], dw * sizeof(uint64_t));
+                    first = false;
+                } else {
+                    for (uint32_t w = 0; w < dw; w++) {
+                        next[w] &= dom[(size_t)p * DOM_WORDS + w];
+                    }
+                }
+            }
+            if (first) {
+                continue;
+            }
+            next[b >> 6] |= 1ull << (b & 63u);
+            if (memcmp(next, &dom[(size_t)b * DOM_WORDS], dw * sizeof(uint64_t)) != 0) {
+                memcpy(&dom[(size_t)b * DOM_WORDS], next, dw * sizeof(uint64_t));
+                changed = true;
+            }
+        }
+    }
+    return dom;
+}
+
+static uint32_t collect_loop_body(const struct a64opt_func *fn, const uint64_t *dom, uint32_t h_id,
+                                  uint8_t in_loop[A64OPT_MAX_BLOCKS])
+{
+    memset(in_loop, 0, A64OPT_MAX_BLOCKS);
+    uint32_t stack[A64OPT_MAX_BLOCKS];
+    uint32_t sp = 0;
+    uint32_t count = 0;
+
+    for (uint32_t b = 0; b < fn->nblks; b++) {
+        if (!fn->blks[b].reachable) {
+            continue;
+        }
+        if ((fn->blks[b].succ[0] == (int32_t)h_id || fn->blks[b].succ[1] == (int32_t)h_id) && dom_has(dom, b, h_id)) {
+            if (!in_loop[h_id]) {
+                in_loop[h_id] = 1;
+                count++;
+            }
+            if (!in_loop[b]) {
+                in_loop[b] = 1;
+                count++;
+                stack[sp++] = b;
+            }
+        }
+    }
+    while (sp > 0) {
+        uint32_t cur = stack[--sp];
+        for (uint32_t p = 0; p < fn->nblks; p++) {
+            if (!fn->blks[p].reachable || in_loop[p]) {
+                continue;
+            }
+            if (fn->blks[p].succ[0] == (int32_t)cur || fn->blks[p].succ[1] == (int32_t)cur) {
+                in_loop[p] = 1;
+                count++;
+                stack[sp++] = p;
+            }
+        }
+    }
+    return count;
+}
+
+static bool try_lift_natural_loop(struct a64opt_func *fn, uint32_t h_id, uint8_t in_loop[A64OPT_MAX_BLOCKS],
+                                  uint32_t loop_size)
+{
+    uint32_t orig_nblks = fn->nblks;
+    int32_t exits[A64OPT_MAX_BLOCKS];
+    uint32_t nexits = 0;
+    uint32_t loop_v_used = 0;
+    uint32_t loop_v_live = 0;
 
     enum fp16_mode mode = FP16_MODE_NONE;
     uint32_t promoted = 0;
     uint32_t fp16_op_count = 0;
-    uint32_t loop_v_used = 0;
     bool need_vtmp = false;
     bool need_vtmp2 = false;
 
-    for (uint32_t k = 0; k < h->ninsns; k++) {
-        const struct a64opt_ir *ir = &h->insns[k];
-        if (ir->kind == IR_DELETED) {
+    for (uint32_t bi = 0; bi < orig_nblks; bi++) {
+        if (!in_loop[bi]) {
             continue;
         }
-        if (a64opt_is_call(ir->word)) {
+        const struct a64opt_blk *b = &fn->blks[bi];
+        if (!b->reachable || b->is_cold || b->ends_term) {
             return false;
         }
-        uint32_t vr = 0, vw = 0;
-        if (!a64x_vregs_public(ir->word, &vr, &vw)) {
-            return false;
+        loop_v_live |= b->vreg_live_in | b->vreg_live_out;
+        for (int s = 0; s < 2; s++) {
+            int32_t nxt = b->succ[s];
+            if (nxt >= 0 && !in_loop[nxt]) {
+                bool dup = false;
+                for (uint32_t ei = 0; ei < nexits; ei++) {
+                    if (exits[ei] == nxt) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    exits[nexits++] = nxt;
+                }
+            }
         }
-        loop_v_used |= vr | vw;
+        for (uint32_t k = 0; k < b->ninsns; k++) {
+            const struct a64opt_ir *ir = &b->insns[k];
+            if (ir->kind == IR_DELETED) {
+                continue;
+            }
+            if ((ir->flags & IR_FLAG_FP16_LIFTED) != 0 || a64opt_is_call(ir->word)) {
+                return false;
+            }
+            uint32_t vr = 0, vw = 0;
+            if (!insn_vreg_touch(ir->word, &vr, &vw)) {
+                return false;
+            }
+            loop_v_used |= vr | vw;
 
-        if (ir->kind == IR_STUB_SITE && a64x_classify(ir->word) == A64X_FP16) {
-            struct fp16_decoded dec;
-            if (!a64opt_decode_fp16_loop_op(ir->word, &dec)) {
-                return false;
+            if (ir->kind == IR_STUB_SITE && a64x_classify(ir->word) == A64X_FP16) {
+                struct fp16_decoded dec;
+                if (!a64opt_decode_fp16_loop_op(ir->word, &dec)) {
+                    return false;
+                }
+                if (mode == FP16_MODE_NONE) {
+                    mode = dec.mode;
+                } else if (mode != dec.mode) {
+                    return false;
+                }
+                switch (dec.kind) {
+                case OP_THREE_SAME:
+                case OP_BY_ELEM:
+                    promoted |= (1u << dec.d) | (1u << dec.n) | (1u << dec.m);
+                    if (dec.kind == OP_BY_ELEM) {
+                        need_vtmp = true;
+                    }
+                    break;
+                case OP_TWO_MISC:
+                case OP_SCALAR_1SRC:
+                    promoted |= (1u << dec.d) | (1u << dec.n);
+                    break;
+                case OP_SCALAR_2SRC:
+                case OP_SCALAR_FCSEL:
+                    promoted |= (1u << dec.d) | (1u << dec.n) | (1u << dec.m);
+                    break;
+                case OP_SCALAR_3SRC:
+                    promoted |= (1u << dec.d) | (1u << dec.n) | (1u << dec.m) | (1u << dec.a);
+                    break;
+                case OP_SCALAR_CMP:
+                    promoted |= (1u << dec.n) | (dec.cmp_zero ? 0u : (1u << dec.m));
+                    break;
+                case OP_SCALAR_FCCMP:
+                    promoted |= (1u << dec.n) | (1u << dec.m);
+                    break;
+                case OP_SCALAR_FMOV_IMM:
+                case OP_SCALAR_INT_TO_H:
+                case OP_ZERO_SCALAR:
+                    promoted |= 1u << dec.d;
+                    break;
+                case OP_SCALAR_H_TO_INT:
+                    promoted |= 1u << dec.n;
+                    break;
+                default:
+                    return false;
+                }
+                fp16_op_count++;
             }
-            if (mode == FP16_MODE_NONE) {
-                mode = dec.mode;
-            } else if (mode != dec.mode) {
-                return false;
-            }
-            promoted |= (1u << dec.d) | (1u << dec.n);
-            if (dec.kind == OP_THREE_SAME || dec.kind == OP_BY_ELEM) {
-                promoted |= (1u << dec.m);
-            }
-            if (dec.kind == OP_BY_ELEM) {
-                need_vtmp = true;
-            }
-            fp16_op_count++;
         }
     }
 
-    if (fp16_op_count == 0 || promoted == 0) {
+    if (fp16_op_count == 0 || promoted == 0 || nexits == 0) {
         return false;
     }
 
     bool grew = true;
     while (grew) {
         grew = false;
-        for (uint32_t k = 0; k < h->ninsns; k++) {
-            const struct a64opt_ir *ir = &h->insns[k];
-            if (ir->kind == IR_DELETED) {
+        for (uint32_t bi = 0; bi < orig_nblks; bi++) {
+            if (!in_loop[bi]) {
                 continue;
             }
-            struct fp16_decoded dec;
-            if (a64opt_decode_fp16_loop_op(ir->word, &dec) && (dec.kind == OP_MOV_VEC || dec.kind == OP_DUP_ELEM)) {
-                uint32_t pair = (1u << dec.d) | (1u << dec.n);
-                if ((promoted & pair) && (promoted & pair) != pair) {
-                    if (dec.mode != mode) {
-                        return false;
+            const struct a64opt_blk *b = &fn->blks[bi];
+            for (uint32_t k = 0; k < b->ninsns; k++) {
+                const struct a64opt_ir *ir = &b->insns[k];
+                if (ir->kind == IR_DELETED) {
+                    continue;
+                }
+                struct fp16_decoded dec;
+                if (a64opt_decode_fp16_loop_op(ir->word, &dec) && (dec.kind == OP_MOV_VEC || dec.kind == OP_DUP_ELEM)) {
+                    uint32_t pair = (1u << dec.d) | (1u << dec.n);
+                    if ((promoted & pair) && (promoted & pair) != pair) {
+                        if (!a64opt_fp16_mode_compat(mode, &dec)) {
+                            return false;
+                        }
+                        promoted |= pair;
+                        grew = true;
                     }
-                    promoted |= pair;
-                    grew = true;
                 }
             }
         }
     }
 
-    uint32_t written_before_read = 0;
-    uint32_t read_before_write = 0;
-    for (uint32_t k = 0; k < h->ninsns; k++) {
-        const struct a64opt_ir *ir = &h->insns[k];
-        if (ir->kind == IR_DELETED) {
+    for (uint32_t bi = 0; bi < orig_nblks; bi++) {
+        if (!in_loop[bi]) {
             continue;
         }
-        uint32_t vr = 0, vw = 0;
-        a64x_vregs_public(ir->word, &vr, &vw);
-        if (!((vr | vw) & promoted)) {
-            continue;
-        }
-        struct fp16_decoded dec;
-        if (!a64opt_decode_fp16_loop_op(ir->word, &dec) || dec.mode != mode) {
-            return false;
-        }
-        uint32_t rmask = 0, wmask = 0;
-        switch (dec.kind) {
-        case OP_THREE_SAME:
-        case OP_BY_ELEM:
-            rmask = (1u << dec.n) | (1u << dec.m) | (dec.reads_d ? (1u << dec.d) : 0u);
-            wmask = 1u << dec.d;
-            break;
-        case OP_TWO_MISC:
-        case OP_MOV_VEC:
-        case OP_DUP_ELEM:
-            rmask = 1u << dec.n;
-            wmask = 1u << dec.d;
-            break;
-        case OP_LDR_VEC:
-        case OP_ZERO_VEC:
-            wmask = 1u << dec.d;
-            break;
-        case OP_STR_VEC:
-            rmask = 1u << dec.d;
-            need_vtmp = true;
-            break;
-        case OP_LDP_VEC:
-            wmask = ((1u << dec.d) | (1u << dec.d2)) & promoted;
-            break;
-        case OP_STP_VEC:
-            rmask = ((1u << dec.d) | (1u << dec.d2)) & promoted;
-            need_vtmp = true;
-            if ((promoted & (1u << dec.d)) && (promoted & (1u << dec.d2)) && dec.d != dec.d2) {
-                need_vtmp2 = true;
+        const struct a64opt_blk *b = &fn->blks[bi];
+        for (uint32_t k = 0; k < b->ninsns; k++) {
+            const struct a64opt_ir *ir = &b->insns[k];
+            if (ir->kind == IR_DELETED) {
+                continue;
             }
-            break;
-        default:
-            return false;
+            uint32_t vr = 0, vw = 0;
+            insn_vreg_touch(ir->word, &vr, &vw);
+            if (!((vr | vw) & promoted)) {
+                continue;
+            }
+            struct fp16_decoded dec;
+            if (!a64opt_decode_fp16_loop_op(ir->word, &dec) || !a64opt_fp16_mode_compat(mode, &dec)) {
+                return false;
+            }
+            switch (dec.kind) {
+            case OP_SCALAR_CVT_FROM_H:
+                if (!(promoted & (1u << dec.n)) || (promoted & (1u << dec.d))) {
+                    return false;
+                }
+                break;
+            case OP_SCALAR_CVT_TO_H:
+                if (!(promoted & (1u << dec.d)) || (promoted & (1u << dec.n))) {
+                    return false;
+                }
+                break;
+            case OP_STR_VEC:
+            case OP_STR_H:
+                need_vtmp = true;
+                break;
+            case OP_STP_VEC:
+                need_vtmp = true;
+                if ((promoted & (1u << dec.d)) && (promoted & (1u << dec.d2)) && dec.d != dec.d2) {
+                    need_vtmp2 = true;
+                }
+                break;
+            default:
+                break;
+            }
         }
-        read_before_write |= rmask & ~written_before_read;
-        written_before_read |= wmask;
+    }
+
+    uint32_t exits_v_live = 0;
+    for (uint32_t ei = 0; ei < nexits; ei++) {
+        exits_v_live |= fn->blks[exits[ei]].vreg_live_in;
     }
 
     /* Never allocate callee-saved v8..v15 as extra scratch registers. */
-    uint32_t avail_v = ~(loop_v_used | h->vreg_live_in | h->vreg_live_out | fn->blks[exit_id].vreg_live_in);
+    uint32_t avail_v = ~(loop_v_used | loop_v_live | exits_v_live);
     avail_v &= ~0x0000FF00u;
 
     uint32_t vtmp = 0, vtmp2 = 0;
@@ -397,19 +362,38 @@ static bool try_lift_loop_block(struct a64opt_func *fn, uint32_t h_id)
         }
     }
 
-    uint32_t need_widen = promoted & (read_before_write | (fn->blks[exit_id].vreg_live_in & ~written_before_read));
-    uint32_t need_narrow = promoted & fn->blks[exit_id].vreg_live_in;
+    uint32_t need_widen = promoted & fn->blks[h_id].vreg_live_in;
+    uint32_t exit_narrow[A64OPT_MAX_BLOCKS];
+    uint32_t n_exit_tramps = 0;
+    for (uint32_t ei = 0; ei < nexits; ei++) {
+        exit_narrow[ei] = promoted & fn->blks[exits[ei]].vreg_live_in;
+        if (exit_narrow[ei]) {
+            n_exit_tramps++;
+        }
+    }
+
+    uint32_t need_blks = (need_widen ? 1u : 0u) + n_exit_tramps;
+    if (fn->nblks + need_blks >= A64OPT_MAX_BLOCKS) {
+        return false;
+    }
 
     int32_t pre_id = need_widen ? a64opt_func_add_blk(fn) : -1;
     if (need_widen && pre_id < 0) {
         return false;
     }
-    int32_t ext_blk_id = need_narrow ? a64opt_func_add_blk(fn) : -1;
-    if (need_narrow && ext_blk_id < 0) {
-        return false;
+    int32_t ext_ids[A64OPT_MAX_BLOCKS];
+    for (uint32_t ei = 0; ei < nexits; ei++) {
+        if (exit_narrow[ei]) {
+            ext_ids[ei] = a64opt_func_add_blk(fn);
+            if (ext_ids[ei] < 0) {
+                return false;
+            }
+        } else {
+            ext_ids[ei] = -1;
+        }
     }
 
-    uint32_t body_id = h_id;
+    uint32_t hdr_id = h_id;
     if (pre_id >= 0 && h_id == 0) {
         struct a64opt_blk saved_h = fn->blks[0];
         fn->blks[pre_id] = saved_h;
@@ -417,31 +401,42 @@ static bool try_lift_loop_block(struct a64opt_func *fn, uint32_t h_id)
         fn->blks[0].succ[0] = pre_id;
         fn->blks[0].succ[1] = -1;
         fn->blks[0].reachable = true;
-        body_id = (uint32_t)pre_id;
+        hdr_id = (uint32_t)pre_id;
         pre_id = 0;
-        fn->blks[body_id].succ[back_slot] = (int32_t)body_id;
-        for (uint32_t k = 0; k < fn->blks[body_id].ninsns; k++) {
-            struct a64opt_ir *ir = &fn->blks[body_id].insns[k];
-            if (ir->kind == IR_BRANCH_INT && ir->target_blk == 0) {
-                ir->target_blk = (int32_t)body_id;
+        in_loop[0] = 0;
+        in_loop[hdr_id] = 1;
+        for (uint32_t bi = 0; bi < fn->nblks; bi++) {
+            if (!in_loop[bi]) {
+                continue;
+            }
+            struct a64opt_blk *b = &fn->blks[bi];
+            for (int s = 0; s < 2; s++) {
+                if (b->succ[s] == 0) {
+                    b->succ[s] = (int32_t)hdr_id;
+                }
+            }
+            for (uint32_t k = 0; k < b->ninsns; k++) {
+                if (b->insns[k].kind == IR_BRANCH_INT && b->insns[k].target_blk == 0) {
+                    b->insns[k].target_blk = (int32_t)hdr_id;
+                }
             }
         }
     } else if (pre_id >= 0) {
-        fn->blks[pre_id].succ[0] = (int32_t)body_id;
+        fn->blks[pre_id].succ[0] = (int32_t)hdr_id;
         fn->blks[pre_id].succ[1] = -1;
         fn->blks[pre_id].reachable = true;
-        for (uint32_t bi = 0; bi < fn->nblks; bi++) {
-            if (bi == body_id || bi == (uint32_t)pre_id) {
+        for (uint32_t bi = 0; bi < orig_nblks; bi++) {
+            if (in_loop[bi]) {
                 continue;
             }
             struct a64opt_blk *pb = &fn->blks[bi];
             for (int s = 0; s < 2; s++) {
-                if (pb->succ[s] == (int32_t)body_id) {
+                if (pb->succ[s] == (int32_t)hdr_id) {
                     pb->succ[s] = pre_id;
                 }
             }
             for (uint32_t k = 0; k < pb->ninsns; k++) {
-                if (pb->insns[k].kind == IR_BRANCH_INT && pb->insns[k].target_blk == (int32_t)body_id) {
+                if (pb->insns[k].kind == IR_BRANCH_INT && pb->insns[k].target_blk == (int32_t)hdr_id) {
                     pb->insns[k].target_blk = pre_id;
                 }
             }
@@ -450,78 +445,143 @@ static bool try_lift_loop_block(struct a64opt_func *fn, uint32_t h_id)
 
     if (pre_id >= 0) {
         for (uint32_t v = 0; v < 32; v++) {
-            if ((need_widen & (1u << v)) && !push_widen(&fn->blks[pre_id], mode, v, hi_reg)) {
+            if ((need_widen & (1u << v)) && !a64opt_fp16_push_widen(&fn->blks[pre_id], mode, v, hi_reg)) {
                 return false;
             }
         }
     }
 
-    if (ext_blk_id >= 0) {
-        fn->blks[ext_blk_id].succ[0] = exit_id;
-        fn->blks[ext_blk_id].succ[1] = -1;
-        fn->blks[ext_blk_id].reachable = true;
-        for (uint32_t v = 0; v < 32; v++) {
-            if ((need_narrow & (1u << v)) && !push_narrow(&fn->blks[ext_blk_id], mode, v, v, hi_reg)) {
-                return false;
-            }
-        }
-        fn->blks[body_id].succ[1 - back_slot] = ext_blk_id;
-        for (uint32_t k = 0; k < fn->blks[body_id].ninsns; k++) {
-            struct a64opt_ir *ir = &fn->blks[body_id].insns[k];
-            if (ir->kind == IR_BRANCH_INT && ir->target_blk == exit_id) {
-                ir->target_blk = ext_blk_id;
-            }
-        }
-    }
-
-    struct a64opt_blk *body = &fn->blks[body_id];
-    struct a64opt_blk nb;
-    memset(&nb, 0, sizeof(nb));
-    nb.succ[0] = body->succ[0];
-    nb.succ[1] = body->succ[1];
-    nb.reachable = body->reachable;
-    nb.is_cold = body->is_cold;
-    nb.ends_term = body->ends_term;
-
-    for (uint32_t k = 0; k < body->ninsns; k++) {
-        const struct a64opt_ir *ir = &body->insns[k];
-        if (ir->kind == IR_DELETED) {
+    for (uint32_t ei = 0; ei < nexits; ei++) {
+        int32_t tid = ext_ids[ei];
+        if (tid < 0) {
             continue;
         }
-        uint32_t vr = 0, vw = 0;
-        a64x_vregs_public(ir->word, &vr, &vw);
-        if (!((vr | vw) & promoted)) {
-            if (!a64opt_blk_push(&nb, ir)) {
+        int32_t dst = exits[ei];
+        fn->blks[tid].succ[0] = dst;
+        fn->blks[tid].succ[1] = -1;
+        fn->blks[tid].reachable = true;
+        for (uint32_t v = 0; v < 32; v++) {
+            if ((exit_narrow[ei] & (1u << v)) && !a64opt_fp16_push_narrow(&fn->blks[tid], mode, v, v, hi_reg)) {
+                return false;
+            }
+        }
+        for (uint32_t bi = 0; bi < fn->nblks; bi++) {
+            if (!in_loop[bi]) {
+                continue;
+            }
+            struct a64opt_blk *b = &fn->blks[bi];
+            for (int s = 0; s < 2; s++) {
+                if (b->succ[s] == dst) {
+                    b->succ[s] = tid;
+                }
+            }
+            for (uint32_t k = 0; k < b->ninsns; k++) {
+                if (b->insns[k].kind == IR_BRANCH_INT && b->insns[k].target_blk == dst) {
+                    b->insns[k].target_blk = tid;
+                }
+            }
+        }
+    }
+
+    for (uint32_t bi = 0; bi < fn->nblks; bi++) {
+        if (!in_loop[bi]) {
+            continue;
+        }
+        struct a64opt_blk *body = &fn->blks[bi];
+        struct a64opt_blk nb;
+        memset(&nb, 0, sizeof(nb));
+        nb.succ[0] = body->succ[0];
+        nb.succ[1] = body->succ[1];
+        nb.reachable = body->reachable;
+        nb.is_cold = body->is_cold;
+        nb.ends_term = body->ends_term;
+
+        for (uint32_t k = 0; k < body->ninsns; k++) {
+            const struct a64opt_ir *ir = &body->insns[k];
+            if (ir->kind == IR_DELETED) {
+                continue;
+            }
+            uint32_t vr = 0, vw = 0;
+            insn_vreg_touch(ir->word, &vr, &vw);
+            if (!((vr | vw) & promoted)) {
+                if (!a64opt_blk_push(&nb, ir)) {
+                    free(nb.insns);
+                    return false;
+                }
+                continue;
+            }
+            struct fp16_decoded dec;
+            a64opt_decode_fp16_loop_op(ir->word, &dec);
+            if (!a64opt_fp16_emit_lifted(&nb, ir, &dec, mode, promoted, hi_reg, vtmp, vtmp2)) {
                 free(nb.insns);
                 return false;
             }
-            continue;
         }
-        struct fp16_decoded dec;
-        a64opt_decode_fp16_loop_op(ir->word, &dec);
-        if (!emit_lifted_insn(&nb, ir, &dec, mode, promoted, hi_reg, vtmp, vtmp2)) {
-            free(nb.insns);
-            return false;
-        }
+        free(body->insns);
+        *body = nb;
     }
 
-    free(body->insns);
-    *body = nb;
     fn->stats.fp16_loops_lifted++;
     fn->stats.fp16_loop_ops_lifted += fp16_op_count;
+    if (mode == FP16_MODE_1H) {
+        fn->stats.fp16_scalar_loops_lifted++;
+    }
+    if (loop_size > 1u) {
+        fn->stats.fp16_multiblock_loops_lifted++;
+    }
     return true;
 }
 
 bool a64opt_lift_fp16_loops(struct a64opt_func *fn)
 {
     bool lifted_any = false;
-    uint32_t orig_nblks = fn->nblks;
-    for (uint32_t bi = 0; bi < orig_nblks; bi++) {
-        if (try_lift_loop_block(fn, bi)) {
-            lifted_any = true;
-            a64opt_compute_reach_and_cold(fn);
-            a64opt_compute_liveness(fn);
+    for (;;) {
+        uint64_t *dom = compute_dominators(fn);
+        if (!dom) {
+            break;
         }
+        struct nat_loop loops[A64OPT_MAX_BLOCKS];
+        uint32_t nloops = 0;
+        uint8_t in_loop[A64OPT_MAX_BLOCKS];
+
+        for (uint32_t h = 0; h < fn->nblks; h++) {
+            if (!fn->blks[h].reachable || fn->blks[h].is_cold) {
+                continue;
+            }
+            uint32_t sz = collect_loop_body(fn, dom, h, in_loop);
+            if (sz > 0) {
+                loops[nloops++] = (struct nat_loop){h, sz};
+            }
+        }
+        if (nloops > 1) {
+            qsort(loops, nloops, sizeof(loops[0]), cmp_nat_loop_desc);
+        }
+
+        bool lifted_one = false;
+        for (uint32_t li = 0; li < nloops; li++) {
+            uint32_t hdr = loops[li].hdr;
+            uint32_t sz = collect_loop_body(fn, dom, hdr, in_loop);
+            if (sz > 0 && try_lift_natural_loop(fn, hdr, in_loop, sz)) {
+                lifted_one = true;
+                lifted_any = true;
+                break;
+            }
+            if (sz > 1u && (fn->blks[hdr].succ[0] == (int32_t)hdr || fn->blks[hdr].succ[1] == (int32_t)hdr)) {
+                memset(in_loop, 0, A64OPT_MAX_BLOCKS);
+                in_loop[hdr] = 1;
+                if (try_lift_natural_loop(fn, hdr, in_loop, 1u)) {
+                    lifted_one = true;
+                    lifted_any = true;
+                    break;
+                }
+            }
+        }
+        free(dom);
+        if (!lifted_one) {
+            break;
+        }
+        a64opt_compute_reach_and_cold(fn);
+        a64opt_compute_liveness(fn);
     }
     return lifted_any;
 }

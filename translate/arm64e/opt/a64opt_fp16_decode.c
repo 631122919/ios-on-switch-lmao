@@ -9,6 +9,174 @@ bool a64opt_decode_fp16_loop_op(uint32_t w, struct fp16_decoded *out)
     uint32_t d = w & 31u;
     uint32_t n = (w >> 5) & 31u;
     uint32_t m = (w >> 16) & 31u;
+    uint32_t a = (w >> 10) & 31u;
+
+    /* Scalar 3-source FP16: FMADD / FMSUB / FNMADD / FNMSUB Hd, Hn, Hm, Ha */
+    if ((w & 0xFFC00000u) == 0x1FC00000u) {
+        out->kind = OP_SCALAR_3SRC;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->n = n;
+        out->m = m;
+        out->a = a;
+        out->s4_word = w & ~0x00C00000u;
+        return true;
+    }
+
+    /* Scalar 2-source FP16: FMUL/FDIV/FADD/FSUB/FMAX/FMIN/FMAXNM/FMINNM/FNMUL Hd, Hn, Hm */
+    if ((w & 0xFFE00C00u) == 0x1EE00800u) {
+        uint32_t opc = (w >> 12) & 0xFu;
+        if (opc <= 8u) {
+            out->kind = OP_SCALAR_2SRC;
+            out->mode = FP16_MODE_1H;
+            out->d = d;
+            out->n = n;
+            out->m = m;
+            out->s4_word = w & ~0x00C00000u;
+            return true;
+        }
+        return false;
+    }
+
+    /* Scalar 1-source FP16: FMOV/FABS/FNEG/FSQRT/FRINT* Hd, Hn */
+    if ((w & 0xFFE07C00u) == 0x1EE04000u) {
+        uint32_t opc = (w >> 15) & 0x3Fu;
+        if (opc <= 3u || (opc >= 8u && opc <= 15u && opc != 13u)) {
+            out->kind = OP_SCALAR_1SRC;
+            out->mode = FP16_MODE_1H;
+            out->d = d;
+            out->n = n;
+            out->s4_word = w & ~0x00C00000u;
+            return true;
+        }
+        return false;
+    }
+
+    /* Scalar FCMP / FCMPE Hn, Hm|#0.0 */
+    if ((w & 0xFFE0FC07u) == 0x1EE02000u) {
+        bool is_zero = ((w >> 3) & 1u) != 0;
+        if (is_zero && m != 0) {
+            return false;
+        }
+        out->kind = OP_SCALAR_CMP;
+        out->mode = FP16_MODE_1H;
+        out->n = n;
+        out->m = m;
+        out->cmp_zero = is_zero;
+        out->s4_word = w & ~0x00C00000u;
+        return true;
+    }
+
+    /* Scalar FCCMP / FCCMPE Hn, Hm, #nzcv, cond */
+    if ((w & 0xFFE00C00u) == 0x1EE00400u) {
+        out->kind = OP_SCALAR_FCCMP;
+        out->mode = FP16_MODE_1H;
+        out->n = n;
+        out->m = m;
+        out->s4_word = w & ~0x00C00000u;
+        return true;
+    }
+
+    /* Scalar FCSEL Hd, Hn, Hm, cond */
+    if ((w & 0xFFE00C00u) == 0x1EE00C00u) {
+        out->kind = OP_SCALAR_FCSEL;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->n = n;
+        out->m = m;
+        out->s4_word = w & ~0x00C00000u;
+        return true;
+    }
+
+    /* Scalar FMOV Hd, #imm8 */
+    if ((w & 0xFFE01FE0u) == 0x1EE01000u) {
+        out->kind = OP_SCALAR_FMOV_IMM;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->s4_word = w & ~0x00C00000u;
+        return true;
+    }
+
+    /* Scalar FMOV Hd, WZR / FMOV Sd, WZR / FMOV Dd, XZR (zero init) */
+    if ((w & 0xFFFFFFE0u) == 0x1EE703E0u || (w & 0xFFFFFFE0u) == 0x1E2703E0u || (w & 0xFFFFFFE0u) == 0x9E6703E0u) {
+        out->kind = OP_ZERO_SCALAR;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->s4_word = 0x1E2703E0u | d;
+        return true;
+    }
+
+    /* Scalar SCVTF / UCVTF Hd, Wn/Xn (integer -> half) */
+    if ((w & 0x7FFEFC00u) == 0x1EE20000u) {
+        out->kind = OP_SCALAR_INT_TO_H;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->s4_word = w & ~0x00C00000u;
+        return true;
+    }
+
+    /* Scalar FCVT{N,P,M,Z,A}{S,U} Wd/Xd, Hn (half -> integer) */
+    if ((w & 0x7FE0FC00u) == 0x1EE00000u) {
+        uint32_t opc = (w >> 16) & 7u;
+        uint32_t rmode = (w >> 19) & 3u;
+        if (opc <= 1u || ((opc == 4u || opc == 5u) && rmode == 0u)) {
+            out->kind = OP_SCALAR_H_TO_INT;
+            out->mode = FP16_MODE_1H;
+            out->n = n;
+            out->s4_word = w & ~0x00C00000u;
+            return true;
+        }
+    }
+
+    /* ARMv8.0 scalar conversions between half and single/double */
+    if ((w & 0xFFFFFC00u) == 0x1EE24000u) { /* FCVT Sd, Hn -> FMOV Sd, Sn */
+        out->kind = OP_SCALAR_CVT_FROM_H;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->n = n;
+        out->s4_word = 0x1E204000u | (n << 5) | d;
+        return true;
+    }
+    if ((w & 0xFFFFFC00u) == 0x1EE2C000u) { /* FCVT Dd, Hn -> FCVT Dd, Sn */
+        out->kind = OP_SCALAR_CVT_FROM_H;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->n = n;
+        out->s4_word = 0x1E22C000u | (n << 5) | d;
+        return true;
+    }
+    if ((w & 0xFFFFFC00u) == 0x1E23C000u) { /* FCVT Hd, Sn -> FMOV Sd, Sn */
+        out->kind = OP_SCALAR_CVT_TO_H;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->n = n;
+        out->s4_word = 0x1E204000u | (n << 5) | d;
+        return true;
+    }
+    if ((w & 0xFFFFFC00u) == 0x1E63C000u) { /* FCVT Hd, Dn -> FCVT Sd, Dn */
+        out->kind = OP_SCALAR_CVT_TO_H;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        out->n = n;
+        out->s4_word = 0x1E624000u | (n << 5) | d;
+        return true;
+    }
+
+    /* LDR Ht / STR Ht (16-bit scalar FP) */
+    if ((w & 0xFFC00000u) == 0x7D400000u || (w & 0xFFE00400u) == 0x7C400400u || (w & 0xFFE00C00u) == 0x7C400000u ||
+        (w & 0xFFE00C00u) == 0x7C600800u) {
+        out->kind = OP_LDR_H;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        return true;
+    }
+    if ((w & 0xFFC00000u) == 0x7D000000u || (w & 0xFFE00400u) == 0x7C000400u || (w & 0xFFE00C00u) == 0x7C000000u ||
+        (w & 0xFFE00C00u) == 0x7C200800u) {
+        out->kind = OP_STR_H;
+        out->mode = FP16_MODE_1H;
+        out->d = d;
+        return true;
+    }
 
     /* 3-same vector FP16: 0 Q U 01110 a 10 Rm 00 opc 1 */
     if ((w & 0x9F60C400u) == 0x0E400400u) {

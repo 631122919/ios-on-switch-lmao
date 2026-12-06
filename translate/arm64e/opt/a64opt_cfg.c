@@ -226,7 +226,12 @@ enum a64opt_rc a64opt_build_cfg(const struct a64opt_fn_in *in, struct a64opt_fun
         uint8_t bt = 0;
         bool uncond = false;
         if (decode_branch(w, pc, &bt, &tgt, &uncond)) {
-            if (bt != BR_BL) {
+            if (bt == BR_BL) {
+                if (tgt > lo && tgt < hi) {
+                    rc = A64OPT_REJECT_UNSAFE;
+                    break;
+                }
+            } else {
                 if (tgt >= lo && tgt < hi) {
                     is_leader[(tgt - lo) / 4u] = 1;
                 } else if (!uncond) {
@@ -346,6 +351,10 @@ enum a64opt_rc a64opt_build_cfg(const struct a64opt_fn_in *in, struct a64opt_fun
             }
         }
         if (!last) {
+            if (fall < 0) {
+                rc = A64OPT_REJECT_UNSAFE;
+                goto cleanup;
+            }
             b->succ[0] = fall;
             continue;
         }
@@ -353,6 +362,10 @@ enum a64opt_rc a64opt_build_cfg(const struct a64opt_fn_in *in, struct a64opt_fun
             if (last->br_type == BR_B || (last->br_type == BR_BCOND && (last->word & 0xFu) == 0xEu)) {
                 b->succ[0] = last->target_blk;
             } else {
+                if (fall < 0) {
+                    rc = A64OPT_REJECT_UNSAFE;
+                    goto cleanup;
+                }
                 b->succ[0] = fall;
                 b->succ[1] = last->target_blk;
             }

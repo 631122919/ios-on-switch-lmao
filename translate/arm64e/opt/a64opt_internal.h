@@ -129,7 +129,10 @@ void a64opt_compute_liveness(struct a64opt_func *fn);
 /* PAC deletion + backward discriminator DCE (a64opt_dce.c) */
 void a64opt_run_pac_and_dce(struct a64opt_func *fn);
 
-/* Whole-loop FP16 -> FP32 .4s vector lifter (a64opt_fp16_loop.c) */
+/* Tiny leaf callee inlining (a64opt_inline.c) */
+bool a64opt_inline_tiny_callees(struct a64opt_func *fn);
+
+/* Whole-loop FP16 -> FP32 lifter (a64opt_fp16_loop.c) */
 bool a64opt_lift_fp16_loops(struct a64opt_func *fn);
 
 /* Zero-branch inline expansion, hot/cold ordering, and relocation (a64opt_emit.c) */

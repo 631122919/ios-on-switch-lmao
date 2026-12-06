@@ -22,10 +22,15 @@ cc_library(
         "a64opt_fp16_decode.c",
         "a64opt_fp16_decode.h",
         "a64opt_fp16_loop.c",
+        "a64opt_fp16_lower.c",
+        "a64opt_inline.c",
         "a64opt_internal.h",
         "a64opt_live.c",
     ],
-    hdrs = ["a64opt.h"],
+    hdrs = [
+        "a64opt.h",
+        "a64opt_clonemap.h",
+    ],
     copts = COPTS,
     deps = ["//translate/arm64e:a64x"],
 )

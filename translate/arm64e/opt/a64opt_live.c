@@ -76,10 +76,21 @@ static void ir_reg_use_def(const struct a64opt_ir *ir, uint32_t *gr, uint32_t *g
     }
     uint32_t w = ir->word;
     if ((ir->kind == IR_BRANCH_EXT && ir->br_type == BR_BL) || a64opt_is_call(w)) {
-        *gr = 0x7FFFFFFFu;
-        *gw = 0;
-        *vr = 0x0000FFFFu;
-        *vw = 0xFFFF0000u;
+        if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+            uint32_t rn = (w >> 5) & 31u;
+            uint32_t rn_bit = rn < 31u ? (1u << rn) : 0u;
+            uint32_t clob = (1u << 16) | (1u << 17) | (1u << 30);
+            *gr = (0x7FFFFFFFu & ~clob) | rn_bit;
+            *gw = clob & ~rn_bit;
+        } else if ((w & 0xFC000000u) == 0x94000000u) {
+            *gr = 0x7FFFFFFFu & ~(1u << 30);
+            *gw = 1u << 30;
+        } else {
+            *gr = 0x7FFFFFFFu;
+            *gw = 0;
+        }
+        *vr = 0xFFFFFFFFu;
+        *vw = 0;
         return;
     }
     if (a64opt_is_ret(w)) {

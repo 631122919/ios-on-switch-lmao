@@ -158,9 +158,77 @@ static bool blk_ends_with_uncond_int_branch(const struct a64opt_blk *b, uint32_t
     return false;
 }
 
+static bool is_frame_or_sp_insn(uint32_t w)
+{
+    /* ADD/SUB (immediate, 64-bit, non-flag): writes SP (Rd==31) or sets FP from SP (Rd==29, Rn==31). */
+    if ((w & 0xBF000000u) == 0x91000000u) {
+        uint32_t rd = w & 31u;
+        uint32_t rn = (w >> 5) & 31u;
+        return rd == 31u || (rd == 29u && rn == 31u);
+    }
+    /* ADD/SUB (extended register, 64-bit, non-flag): writes SP. */
+    if ((w & 0xBFE00000u) == 0x8B200000u) {
+        return (w & 31u) == 31u;
+    }
+    /* Pre/post-indexed LDR/STR on SP. */
+    if ((w & 0x3B200400u) == 0x38000400u) {
+        return ((w >> 5) & 31u) == 31u;
+    }
+    /* STP/LDP/STNP/LDNP on SP or FP saving/restoring callee-saved GPRs (x19..x30) or FPRs (d8..d15). */
+    if ((w & 0x3A000000u) == 0x28000000u) {
+        uint32_t rn = (w >> 5) & 31u;
+        if (rn != 31u && rn != 29u) {
+            return false;
+        }
+        bool wb = (((w >> 23) & 3u) == 1u || ((w >> 23) & 3u) == 3u);
+        if (rn == 31u && wb) {
+            return true;
+        }
+        uint32_t opc = (w >> 30) & 3u;
+        bool is_fp = ((w >> 26) & 1u) != 0;
+        uint32_t rt = w & 31u;
+        uint32_t rt2 = (w >> 10) & 31u;
+        if (!is_fp && opc == 2u && ((rt >= 19u && rt <= 30u) || (rt2 >= 19u && rt2 <= 30u))) {
+            return true;
+        }
+        if (is_fp && opc == 1u && ((rt >= 8u && rt <= 15u) || (rt2 >= 8u && rt2 <= 15u))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool verify_frame_preserved(const struct a64opt_func *fn)
+{
+    for (uint32_t bi = 0; bi < fn->nblks; bi++) {
+        const struct a64opt_blk *b = &fn->blks[bi];
+        if (!b->reachable) {
+            continue;
+        }
+        for (uint32_t k = 0; k < b->ninsns; k++) {
+            const struct a64opt_ir *ir = &b->insns[k];
+            if (ir->orig_idx == UINT32_MAX || ir->orig_idx >= fn->in->nwords) {
+                continue;
+            }
+            uint32_t orig_w = fn->in->words[ir->orig_idx];
+            if (!is_frame_or_sp_insn(orig_w)) {
+                continue;
+            }
+            if (ir->kind == IR_DELETED || ir->word != orig_w) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 enum a64opt_rc a64opt_emit(struct a64opt_func *fn, struct a64opt_fn_out *out)
 {
     memset(out, 0, sizeof(*out));
+
+    if (fn->in->allow_calls && !verify_frame_preserved(fn)) {
+        return A64OPT_REJECT_UNSAFE;
+    }
 
     /* Build emission order: hot reachable blocks first, then cold reachable blocks at tail. */
     uint32_t order[A64OPT_MAX_BLOCKS];
@@ -220,8 +288,13 @@ enum a64opt_rc a64opt_emit(struct a64opt_func *fn, struct a64opt_fn_out *out)
             }
         }
         /* Insert explicit B succ[0] when fallthrough block is not placed immediately next. */
-        if (!b->ends_term && !has_uncond && b->succ[0] >= 0 && b->succ[0] != next_blk) {
-            bw++;
+        if (!b->ends_term && !has_uncond) {
+            if (b->succ[0] < 0) {
+                return A64OPT_REJECT_UNSAFE;
+            }
+            if (b->succ[0] != next_blk) {
+                bw++;
+            }
         }
         b->out_nwords = bw;
         total_words += bw;
@@ -363,13 +436,20 @@ enum a64opt_rc a64opt_optimize_fn(const struct a64opt_fn_in *in, struct a64opt_f
 
     a64opt_run_pac_and_dce(&fn);
 
+    if (in->enable_tiny_inline && in->lookup_callee) {
+        if (a64opt_inline_tiny_callees(&fn)) {
+            a64opt_compute_reach_and_cold(&fn);
+            a64opt_compute_liveness(&fn);
+        }
+    }
+
     if (in->enable_fp16_loop) {
         (void)a64opt_lift_fp16_loops(&fn);
     }
 
     /* Reject cloning if optimization made zero meaningful improvement. */
     bool benefited = fn.stats.pac_nops_deleted > 0 || fn.stats.dead_checks_deleted > 0 ||
-                     fn.stats.pac_disc_deleted > 0 || fn.stats.fp16_loops_lifted > 0;
+                     fn.stats.pac_disc_deleted > 0 || fn.stats.fp16_loops_lifted > 0 || fn.stats.callees_inlined > 0;
     if (!benefited) {
         for (uint32_t bi = 0; bi < fn.nblks && !benefited; bi++) {
             if (!fn.blks[bi].reachable) {
