@@ -28,7 +28,7 @@ bool mediaFlipIdle() const
 
 static bool sameWindowLayout(const switch_display::Overlay &a, const switch_display::Overlay &b)
 {
-    return switch_display::sameGeometry(a, b) && !(a.on && b.image.convert);
+    return switch_display::sameGeometry(a, b) && !(a.on && (b.image.convert || a.image.cde.enabled()));
 }
 
 uint32_t windowAddress(const switch_display::Overlay &overlay, unsigned plane) const
@@ -64,8 +64,8 @@ bool mediaFlipMay(const PlaneSet &p, PlaneSet &assigned)
         assigned.window[1] = p.window[0];
     }
     const PlaneSet &now = newestRequestedSet();
-    return sameWindowLayout(assigned.window[0], now.window[0]) && sameWindowLayout(assigned.window[1], now.window[1]) &&
-           planeReserveBandwidth(assigned);
+    return assigned.uiDepth == now.uiDepth && sameWindowLayout(assigned.window[0], now.window[0]) &&
+           sameWindowLayout(assigned.window[1], now.window[1]) && planeReserveBandwidth(assigned);
 }
 
 // Under the gate, before the token fence (its callback may run on another CPU before the fence call returns).

@@ -74,8 +74,8 @@ inline bool videoImage(const native_planes::Layer &picture, const switch_gpu_bac
     image.size = uint32_t(dst.h) << 16 | uint32_t(dst.w);
     image.prescaled = (uint32_t(src.w) - columns) << 16 | (uint32_t(src.h) - rows);
     image.dda = vInc << 16 | hInc;
-    image.hInitial = rowPhase & 0xfff;
-    image.vInitial = columnPhase & 0xfff;
+    image.hInitial = static_cast<uint16_t>(rowPhase & 0xfffu);
+    image.vInitial = static_cast<uint16_t>(columnPhase & 0xfffu);
     const uint32_t x0 = cropX + uint32_t(src.x), y0 = cropY + uint32_t(src.y);
     image.hOffset = turn.hDirection ? x0 + uint32_t(src.w) - 1 - columns : x0 + columns;
     const uint32_t v = turn.vDirection ? y0 + uint32_t(src.h) - 1 - rows : y0 + rows;

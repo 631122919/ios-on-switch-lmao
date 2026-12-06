@@ -109,6 +109,8 @@ TextureTransferResult Device::transferTexture(const Texture &texture, uint32_t l
     region.remapOut = zeta.remapOut;
     if (!transfers_.copy(k_, set_, lock_, region, bytes, row, image, write, std::move(owner)))
         return TextureTransferResult::Failed;
+    if (write)
+        texture.noteWrite();
     SWITCH_METAL_DIAGNOSTIC(
         (write ? stats.textureUploads : stats.textureReadbacks).fetch_add(1, std::memory_order_relaxed));
     return TextureTransferResult::Complete;

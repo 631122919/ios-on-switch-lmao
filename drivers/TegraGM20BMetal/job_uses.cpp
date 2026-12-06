@@ -243,6 +243,7 @@ void CommandBuffer::useTextureSlow(const Texture &texture, bool write)
     if (write) {
         publication_.wrote(range.hostVisible || (texture.import && !texture.import->id) || texture.callerPages);
         if (!namingResources_) {
+            texture.noteWrite();
             scratch_->zcullPlanes.wrote(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
             if (range.va || texture.va)
                 scratch_->textureWrites.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
@@ -255,6 +256,8 @@ void CommandBuffer::useTextureSlow(const Texture &texture, bool write)
     noteArenaKind(range.arena);
     SWITCH_METAL_ENCODE_SPAN(Use);
     const Texture *view = write ? writeTexture(&texture) : readTexture(&texture);
+    if (write && !namingResources_ && view != &texture)
+        view->noteWrite();
     const auto storage = view == &texture ? range : view->storageRange();
     const bool hostVisible = storage.hostVisible || (view->import && !view->import->id);
     const bool gpuVolatile = storage.gpuVolatile && !(view->import && !view->import->id);

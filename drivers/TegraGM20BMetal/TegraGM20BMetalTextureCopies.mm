@@ -5,6 +5,7 @@
 #import "TegraGM20BMetalDecoded.h"
 #import "TegraGM20BMetalFresh.h"
 #import "TegraGM20BMetalMultisample.h"
+#import "TegraGM20BMetalStandIns.h"
 #import "TegraGM20BMetalXrPlanes.h"
 #include "texture_cpu_range.h"
 #include "ycbcr.h"
@@ -227,6 +228,13 @@ void ensureCpuResident(SwitchMetalTexture *t)
 void noteTextureCpuWrite(SwitchMetalTexture *t)
 {
     t->_raw.markCpuDirty();
+    if (SwitchMetalTexture *owner = gm20bStorageOwner(t)) {
+        __atomic_add_fetch(&owner->_ownerWriteGen, uint64_t(1), __ATOMIC_RELEASE);
+        if (owner != t)
+            owner->_raw.noteWrite();
+        if (__builtin_expect(owner->_inBackdropMemo.load(std::memory_order_acquire), 0))
+            gm20bBackdropMemoInvalidateTexture(owner->_identity);
+    }
     if (t->_raw.import)
         t->_raw.import->markCpuDirty();
     if (t->_buffer) {
@@ -272,8 +280,10 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
                                bytesPerImage:image];
         return;
     }
-    if (gm20bDecodedReplace(self, r, level, slice, bytes, row, image))
+    if (gm20bDecodedReplace(self, r, level, slice, bytes, row, image)) {
+        noteTextureCpuWrite(self);
         return;
+    }
     if (_surfaceWrites)
         noteSurfaceWrite(_surfaceWrites);
     if (gm20bHasFreshPending()) {
@@ -304,8 +314,11 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
         noteTextureCpuWrite(self);
         return;
     }
-    if (transferTexture(self, r, level, slice, const_cast<void *>(bytes), row, image, true) ||
-        refuseZetaCpu(self, r, level, slice, true))
+    if (transferTexture(self, r, level, slice, const_cast<void *>(bytes), row, image, true)) {
+        noteTextureCpuWrite(self);
+        return;
+    }
+    if (refuseZetaCpu(self, r, level, slice, true))
         return;
     if (_gm20bOk && _raw.blockW * _raw.blockH > 1 && _raw.blockLinear) {
         cpuBlocks(self, r, level, slice, (uint8_t *)bytes, row, image, true);

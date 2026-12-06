@@ -1771,3 +1771,22 @@ host_test(
     ],
     defines = ["SWITCH_DISPLAY_ASYNC_EMC=1"],
 )
+
+host_test(
+    name = "switch_display_cde_test",
+    srcs = [
+        "switch_display_cde_test.cpp",
+        "//drivers/NativeMobileDisplay:NativePlanes.h",
+        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
+        "//drivers/NativeMobileDisplay:SwitchDisplayCde.cpp",
+        "//drivers/NativeMobileDisplay:SwitchDisplayCde.h",
+        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
+        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
+        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
+        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
+        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
+        "//drivers/SwitchPower:SwitchDisplayMemory.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        "//drivers/TegraVIC:SwitchSurfaceColor.h",
+    ],
+)

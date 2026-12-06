@@ -160,4 +160,64 @@ bool fusible(const Recording &r, const Encoder &first, const Encoder &next)
     return gm20b::canFusePasses(fusionPass(r, first), fusionPass(r, next));
 }
 
+bool backdropPassCandidate(const Recording &r, const Encoder &e, BackdropPassSummary &out)
+{
+    out = {};
+    if (e.kind != EncoderKind::Render || e.pass == kNone || !e.ops.count)
+        return false;
+    const PassDesc &pass = r.passes[e.pass];
+    const Attachment &c0 = pass.color[0];
+    if (c0.texture == kNone || c0.load == Load::Load || c0.store != Store::Store || c0.resolve != kNone ||
+        !nativeTarget(r.resources[c0.texture], c0.level))
+        return false;
+    for (size_t i = 1; i < 8; ++i)
+        if (pass.color[i].texture != kNone)
+            return false;
+    if (pass.depth.texture != kNone || pass.stencil.texture != kNone)
+        return false;
+
+    uint32_t sources[2] = {kNone, kNone};
+    uint8_t sourceCount = 0;
+    uint32_t drawCount = 0;
+    for (uint32_t i = 0; i < e.ops.count; ++i) {
+        const Op &op = r.ops[e.ops.first + i];
+        if (op.kind != OpKind::Draw)
+            return false;
+        ++drawCount;
+        const Draw &d = r.draws[op.payload];
+        if (d.state == kNone)
+            return false;
+        const DrawState &s = r.states[d.state];
+        for (uint32_t k = 0; k < s.bindings.count; ++k) {
+            const Binding &b = r.bindings[s.bindings.first + k];
+            if (b.resource == kNone)
+                continue;
+            if (b.write || sharesMemory(r, b.resource, c0.texture))
+                return false;
+            if (r.resources[b.resource].kind != ResourceFacts::Texture)
+                continue;
+            bool seen = false;
+            for (uint8_t j = 0; j < sourceCount; ++j)
+                if (sources[j] == b.resource) {
+                    seen = true;
+                    break;
+                }
+            if (!seen) {
+                if (sourceCount == 2)
+                    return false;
+                sources[sourceCount++] = b.resource;
+            }
+        }
+    }
+    if (!drawCount || !sourceCount)
+        return false;
+    out.target = c0.texture;
+    out.sources[0] = sources[0];
+    out.sources[1] = sources[1];
+    out.sourceCount = sourceCount;
+    out.width = pass.width;
+    out.height = pass.height;
+    return true;
+}
+
 }  // namespace gm20b::plan

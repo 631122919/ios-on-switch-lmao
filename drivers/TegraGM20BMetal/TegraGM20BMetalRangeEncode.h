@@ -167,6 +167,8 @@ private:
     void beginKernelShadows(size_t encoderAt);
     void endKernelShadows();
     bool command(size_t at, const SwitchMetalPlanOperation &op);
+    bool tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
+                                    const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, bool own);
     bool beginPass(size_t at);
     bool endEncoder(size_t at);
     bool endEncoders();
@@ -277,6 +279,17 @@ private:
     std::deque<gm20b::Texture>
         codes_;  // the XR conversions' sources: the codes' headers (read until the encoder's end)
     std::deque<gm20b::XrPart> codeParts_;  // a layered, mipmapped, 3D or multisampled one's 2D images (xr_parts.h)
+
+    struct PendingBackdropMemo {
+        gm20b::BackdropMemoKey key = {};
+        __unsafe_unretained SwitchMetalTexture *dst = nil;
+        __unsafe_unretained SwitchMetalTexture *sources[gm20b::kBackdropMemoMaxSources] = {};
+        uint8_t sourceCount = 0;
+        size_t at = 0;
+    };
+
+    std::vector<PendingBackdropMemo> pendingBackdropMemos_;
+    std::vector<__unsafe_unretained SwitchMetalTexture *> memoBypassedTargets_;
 #if SWITCH_METAL_DIAGNOSTICS
     uint64_t levelPasses_ = 0;
 #endif

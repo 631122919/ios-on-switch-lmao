@@ -44,6 +44,10 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
 static void textureDropped(void *object)
 {
     SwitchMetalTexture *__unsafe_unretained t = (__bridge SwitchMetalTexture *)object;
+    if (__builtin_expect(t->_inBackdropMemo.load(std::memory_order_acquire), 0)) {
+        t->_inBackdropMemo.store(false, std::memory_order_relaxed);
+        gm20bBackdropMemoInvalidateTexture(t->_identity);
+    }
 #if SWITCH_METAL_DIAGNOSTICS
     forgetFreshTrace(t);
 #endif

@@ -47,9 +47,8 @@ static std::vector<std::function<bool()>> copyCompileWaits(SwitchMetalCommandBuf
     return cb->_compileWaits;
 }
 
-std::vector<MTLCommandBufferHandler> gm20bTakeHandlers(SwitchMetalCommandBuffer *cb,
-                                                       std::vector<MTLCommandBufferHandler> &list,
-                                                       std::atomic<bool> &added)
+std::vector<MTLCommandBufferHandler>
+gm20bTakeHandlers(SwitchMetalCommandBuffer *cb, std::vector<MTLCommandBufferHandler> &list, std::atomic<bool> &added)
 {
     if (!added.load(std::memory_order_acquire))
         return {};
@@ -1059,6 +1058,32 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
 
 @end
 
+static gm20b::UnfairMutex gBackdropMemoQueuesLock;
+static std::vector<__unsafe_unretained SwitchMetalQueue *> gBackdropMemoQueues;
+
+static void backdropMemoQueueAdd(__unsafe_unretained SwitchMetalQueue *q)
+{
+    std::lock_guard<gm20b::UnfairMutex> lock(gBackdropMemoQueuesLock);
+    gBackdropMemoQueues.push_back(q);
+}
+
+static void backdropMemoQueueRemove(__unsafe_unretained SwitchMetalQueue *q)
+{
+    std::lock_guard<gm20b::UnfairMutex> lock(gBackdropMemoQueuesLock);
+    auto it = std::find(gBackdropMemoQueues.begin(), gBackdropMemoQueues.end(), q);
+    if (it != gBackdropMemoQueues.end())
+        gBackdropMemoQueues.erase(it);
+}
+
+void gm20bBackdropMemoInvalidateTexture(uint64_t textureId)
+{
+    if (!textureId)
+        return;
+    std::lock_guard<gm20b::UnfairMutex> lock(gBackdropMemoQueuesLock);
+    for (__unsafe_unretained SwitchMetalQueue *q : gBackdropMemoQueues)
+        q->_backdropMemo.invalidateTexture(textureId);
+}
+
 @implementation SwitchMetalQueue
 
 // nil where its handler thread cannot be made, as Metal's newCommandQueue answers nil where it makes no queue
@@ -1066,8 +1091,10 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
 {
     if ((self = [super init])) {
         queuePriorityAdd(self);
+        backdropMemoQueueAdd(self);
         int err = 0;
         if (!_handlerExec.start(err)) {
+            backdropMemoQueueRemove(self);
             os_log_error(gm20bLog(), "SwitchMetal: %{public}s: no command queue made: its handler thread: %{public}s",
                          getprogname(), strerror(err));
             return nil;
@@ -1078,6 +1105,10 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
 
 - (void)dealloc
 {
+    backdropMemoQueueRemove(self);
+    _backdropMemo.invalidateAll();
+    for (uint32_t i = 0; i < gm20b::kBackdropMemoSlots; ++i)
+        _backdropMemoCopies[i] = nil;
     _handlerExec.stop();
     queuePriorityRemove(self);
 }

@@ -123,22 +123,35 @@ void planeWriteWindowRegisters(Window w, const switch_display::Overlay &p, bool 
     buf[kHOffset] = m.hOffset;
     buf[kVOffset] = m.vOffset;
     buf[kSurfaceKind] = m.surfaceKind;
-    buf[kCdeControl] = 0;
+    if (m.cde.enabled()) {
+        buf[kCdeComptagBaseLo] = m.cde.comptagBaseLo;
+        buf[kCdeComptagBaseHi] = m.cde.comptagBaseHi;
+        buf[kCdeZbcColor] = m.cde.zbcColor;
+        buf[kCdeSurfaceOffset] = m.cde.surfaceOffset;
+        buf[kCdeCtbEntry] = m.cde.ctbEntry;
+        buf[kCdeControl] = m.cde.control;
+    } else {
+        buf[kCdeControl] = 0;
+    }
     win[kBlendLayer] = m.yuv ? kBlendBypass | p.depth : kBlendPremultiplied | p.depth;
     win[kBlendMatch] = m.yuv ? 0 : kBlendOver;
     win[kBlendNomatch] = m.yuv ? 0 : kBlendOver;
     win[kOptions] = m.options;
 }
 
-// Window A blends over window B (premultiplied, in front) while B shows something; opaque as hekate left it otherwise.
-void planeBlendA(bool over, uint32_t &update, uint32_t &request)
+// Window A blends premultiplied at its stack depth while overlays are active; opaque as hekate left it otherwise.
+void planeBlendA(bool over, uint32_t &update, uint32_t &request, uint8_t depth = 0)
 {
-    if (over == planeBlending)
+    const SwitchMMIOWords a = dc + kWinABase;
+    const uint32_t wantLayer = native_planes::kBlendPremultiplied | depth;
+    if (over == planeBlending && (!over || static_cast<uint32_t>(a[native_planes::kBlendLayer]) == wantLayer))
         return;
     withdrawCompletionFlip();
-    const SwitchMMIOWords a = dc + kWinABase;
     if (over) {
-        a[native_planes::kBlendLayer] = native_planes::kBlendPremultiplied;
+        if (!depth)
+            a[native_planes::kBlendLayer] = native_planes::kBlendPremultiplied;
+        else
+            a[native_planes::kBlendLayer] = wantLayer;
         a[native_planes::kBlendMatch] = native_planes::kBlendOver;
         a[native_planes::kBlendNomatch] = native_planes::kBlendOver;
     } else {
@@ -159,7 +172,8 @@ bool planeKeepsGeometry(const PlaneSet &p) const
     if (!planeLatch.requested())
         return true;
     const PlaneSet &now = planeSetOf(planeLatch.armed != planeLatch.kNone ? planeLatch.armed : planeLatch.active);
-    return p.landscape == now.landscape && switch_display::sameGeometry(p.window[0], now.window[0]) &&
+    return p.landscape == now.landscape && p.uiDepth == now.uiDepth &&
+           switch_display::sameGeometry(p.window[0], now.window[0]) &&
            switch_display::sameGeometry(p.window[1], now.window[1]);
 }
 
@@ -194,6 +208,17 @@ void planeDropOverlays(PlaneSet &p, unsigned windows)
             if (stats)
                 ++stPlaneDropped;
         }
+    const uint8_t prevUiDepth = p.uiDepth;
+    unsigned aboveUi = 0;
+    for (unsigned window = 0; window != 2; ++window)
+        if (p.window[window].on && p.window[window].depth < prevUiDepth)
+            ++aboveUi;
+    p.uiDepth = static_cast<uint8_t>(aboveUi);
+    if (aboveUi == 1u) {
+        for (unsigned window = 0; window != 2; ++window)
+            if (p.window[window].on && p.window[window].depth < prevUiDepth)
+                p.window[window].depth = 0u;
+    }
 }
 
 // Window B's set p into its assembly registers, with the request bits for the caller's one STATE_CONTROL write; or, while
@@ -251,7 +276,7 @@ bool planeStage(PlaneSet p, uint32_t &update, uint32_t &request)
     for (unsigned index = 0; index != 2; ++index)
         planeWriteWindowRegisters(planeWindowOf(p, index), p.window[index], live[index]);
     if (!p.landscape)
-        planeBlendA(p.on(), update, request);
+        planeBlendA(p.on(), update, request, p.uiDepth);
     update |= kGeneralUpdate | switch_landscape::overlayUpdates(p.landscape);
     request |= kGeneralActReq | switch_landscape::overlayRequests(p.landscape);
     planeRequestedAt = frameEnds;

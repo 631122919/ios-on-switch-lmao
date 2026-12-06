@@ -49,6 +49,7 @@
 #include "NativePlanes.h"
 #include "SwitchColourBlank.h"
 #include "SwitchCompletionFlip.h"
+#include "SwitchDisplayCde.h"
 #include "SwitchDisplayComposition.h"
 #include "SwitchDisplayMemoryEnvelope.h"
 #include "SwitchDisplayMemoryTiming.h"
@@ -4392,7 +4393,13 @@ public:
         // A block-linear frame in other blocks than window A's reaches the screen only through the GPU copy, which reads
         // its layout: window A cannot scan it, nor a CPU copy take its bytes as they are.
         const bool asScanned = !tiled || blockLog2 == static_cast<int>(kScanBlockLog2);
-        if (direct && asScanned && !compressed &&
+        const uint32_t scanKind = tiled ? kBlockSurfaceKind : 0u;
+        const switch_display_cde::CdeSurfaceMetadata scanCdeMeta = {compressed, 0, 0, 0, 0, 0, false, 0};
+        const switch_display_cde::CdeDecision scanCde =
+            compressed ? switch_display_cde::buildWindowCdeForScanout(native_planes::kDepthB8G8R8A8, scanKind, width,
+                                                                      height, &scanCdeMeta)
+                       : switch_display_cde::CdeDecision{true, switch_display_cde::CdeFallback::Uncompressed, {}};
+        if (direct && asScanned && scanCde.admitted &&
             offerDirect(request, surface, memory, sourceStride, allocation, width, height, tiled, kickAt))
             return;
         if (direct && ring.target() == kNoBuffer) {  // no slot either: the frame end that frees a surface kicks again

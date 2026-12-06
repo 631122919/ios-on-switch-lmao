@@ -12,6 +12,7 @@ void planesResume()
     if (!planeReserveBandwidth(now)) {
         IOLog("SwitchDisplay: overlay bandwidth not restored after SC7: the overlays resume off\n");
         now.window[0].on = now.window[1].on = false;
+        now.uiDepth = 0;
         recovering = true;
     }
     if (recovering) {
@@ -28,7 +29,7 @@ void planesResume()
         planeWriteWindowRegisters(planeWindowOf(now, window), now.window[window], false);
     const bool over = now.on();
     planeBlending = !over;  // force the write: the cold init put hekate's values back
-    planeBlendA(over, update, request);
+    planeBlendA(over, update, request, now.uiDepth);
     __asm__ volatile("dsb oshst" ::: "memory");
     dc[kDcStateControl] = update;
     dc[kDcStateControl] = request;

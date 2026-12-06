@@ -204,6 +204,7 @@ host_library(
         "alias",
         "amplification",
         "arena",
+        "backdrop_memo",
         "binds",
         "blit",
         "blit_convert",
@@ -224,6 +225,7 @@ host_library(
         "draw_times",
         "draw_shader_tests",
         "encoder_state",
+        "glass_scale",
         "gpu",
         "icb_compute",
         "job_uses",
@@ -8408,5 +8410,28 @@ device_test(
         "//drivers/TegraGM20BMetal:kernel_cache.cpp",
         "//kits/SwitchSeedPack:SwitchSeedPack.h",
         "//kits/SwitchSeedPack:SwitchSeedStore.h",
+    ],
+)
+
+host_test(
+    name = "backdrop_memo_test",
+    srcs = [
+        "backdrop_memo_test.cpp",
+        "//drivers/TegraGM20BMetal:backdrop_memo.cpp",
+    ] + METAL_HOST_HEADERS,
+    copts = METAL_HOST_COPTS,
+    cxx_std = "c++17",
+    deps = METAL_HOST_DEPS + [
+        "//drivers/TegraGM20BMetal/plan/test:plan",
+    ],
+)
+
+device_test(
+    name = "glass_scale_test",
+    srcs = [
+        "glass_scale_test.cpp",
+    ],
+    deps = [
+        "//kits/SwitchGM20BEmit/test:method_checks",
     ],
 )

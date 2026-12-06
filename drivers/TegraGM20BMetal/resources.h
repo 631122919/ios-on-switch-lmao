@@ -109,12 +109,24 @@ struct Import {
 
     mutable uint64_t cpuDirtyGen = 1;
     mutable uint64_t cpuSeenGen = 0;
+    mutable uint64_t writeGeneration = 0;
     std::atomic<bool> noKeep{false};
     mutable uint32_t lastSeed = 0;
+
+    void noteWrite() const
+    {
+        __atomic_add_fetch(&writeGeneration, uint64_t(1), __ATOMIC_RELEASE);
+    }
+
+    uint64_t readWriteGeneration() const
+    {
+        return __atomic_load_n(&writeGeneration, __ATOMIC_ACQUIRE);
+    }
 
     void markCpuDirty() const
     {
         __atomic_add_fetch(&cpuDirtyGen, uint64_t(1), __ATOMIC_RELEASE);
+        noteWrite();
     }
 };
 
@@ -352,6 +364,7 @@ struct Texture {
     // the command buffer (CommandBuffer::serial) that last blended into it through a rung-2 form (rule fetch.blend's
     // accumulates), 0: none; read and written relaxed, from any encoding thread
     mutable uint64_t ropBlendSerial = 0;
+    mutable uint64_t writeGeneration = 0;
 
     // A mipmapped texture's levels (r12, fx): `chain` is the block-linear image of every level, NIL's layout, and this texture
     // is its level 0 (va, span, pitch and block height level 0's; its header, tic, the chain's). The 2D engine fills the later
@@ -465,9 +478,22 @@ struct Texture {
             ;
     }
 
+    void noteWrite() const
+    {
+        __atomic_add_fetch(&writeGeneration, uint64_t(1), __ATOMIC_RELEASE);
+        if (import)
+            import->noteWrite();
+    }
+
+    uint64_t readWriteGeneration() const
+    {
+        return __atomic_load_n(&writeGeneration, __ATOMIC_ACQUIRE);
+    }
+
     void markCpuDirty() const
     {
         __atomic_add_fetch(&cpuDirtyGen, uint64_t(1), __ATOMIC_RELEASE);
+        noteWrite();
     }
 };
 

@@ -18,6 +18,8 @@
     gm20b::PackComputeFacts _facts;  // the pack's answers, or the shader compiler's
     std::once_flag _writtenOnce;
     uint32_t _texturesWritten, _texturesFloat;
+    gm20b::BackdropPassKind _backdropKind;
+    bool _backdropSimpleDownsample;
 }
 @end
 

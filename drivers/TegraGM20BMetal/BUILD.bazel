@@ -225,9 +225,11 @@ filegroup(
 filegroup(
     name = "compiler_cc_srcs",
     srcs = [
+        "backdrop_memo.cpp",
         "compiler/compiler_log.cpp",
         "compiler/compiler_pool.cpp",
         "compiler/compiler_store.cpp",
+        "glass_scale.cpp",
     ],
 )
 
@@ -315,8 +317,10 @@ ios_binary(
         "alias.cpp",
         "amplification.cpp",
         "arena.cpp",
+        "backdrop_memo.cpp",
         "comp.cpp",
         "completed.cpp",
+        "glass_scale.cpp",
         "gpu.cpp",
         "binds.cpp",
         "blit.cpp",

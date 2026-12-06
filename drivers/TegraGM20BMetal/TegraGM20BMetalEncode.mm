@@ -908,6 +908,8 @@ void SwitchMetalRangeEncode::reset()
     standInFresh_.clear();
     codes_.clear();
     codeParts_.clear();
+    pendingBackdropMemos_.clear();
+    memoBypassedTargets_.clear();
 #if SWITCH_METAL_DIAGNOSTICS
     levelPasses_ = 0;
 #endif
@@ -1515,7 +1517,16 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
     cached.clear();
     for (__unsafe_unretained SwitchMetalTexture *t : writtenTex) {
         __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
-        owner->_ownerWriteGen++;
+        __atomic_add_fetch(&owner->_ownerWriteGen, uint64_t(1), __ATOMIC_RELEASE);
+        owner->_raw.noteWrite();
+        if (__builtin_expect(owner->_inBackdropMemo.load(std::memory_order_acquire), 0)) {
+            gm20bBackdropMemoInvalidateTexture(owner->_identity);
+            if (cb->_queue) {
+                for (uint32_t s = 0; s < gm20b::kBackdropMemoSlots; ++s)
+                    if (cb->_queue->_backdropMemoCopies[s] == owner)
+                        cb->_queue->_backdropMemoCopies[s] = nil;
+            }
+        }
         __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
         __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
         __atomic_store_n(&t->_standInCurrent, false, __ATOMIC_RELEASE);

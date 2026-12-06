@@ -19,8 +19,11 @@ static constexpr uint32_t kUiWindowWords[] = {
     native_planes::kPrescaled,  native_planes::kHInitialDda, native_planes::kVInitialDda, native_planes::kDdaIncrement,
     native_planes::kLineStride, native_planes::kBufStride,   native_planes::kUvBufStride};
 static constexpr uint32_t kUiBufferWords[] = {
-    native_planes::kStartAddr, native_planes::kStartAddrHi, native_planes::kStartAddrU,  native_planes::kStartAddrHiU,
-    native_planes::kHOffset,   native_planes::kVOffset,     native_planes::kSurfaceKind, native_planes::kCdeControl};
+    native_planes::kStartAddr,    native_planes::kStartAddrHi,      native_planes::kStartAddrU,
+    native_planes::kStartAddrHiU, native_planes::kHOffset,          native_planes::kVOffset,
+    native_planes::kSurfaceKind,  native_planes::kCdeComptagBaseLo, native_planes::kCdeComptagBaseHi,
+    native_planes::kCdeZbcColor,  native_planes::kCdeSurfaceOffset, native_planes::kCdeCtbEntry,
+    native_planes::kCdeControl};
 
 // The overlay requests a latch waits for: during a change of mode, all three windows'.
 uint32_t landscapeRequestBits() const
@@ -251,7 +254,7 @@ void landscapeLeave(PlaneSet p)
     landscapeMoveUi(switch_landscape::kB, switch_landscape::kA);
     uint32_t update = 0, request = 0;
     planeBlending = !p.on();
-    planeBlendA(p.on(), update, request);
+    planeBlendA(p.on(), update, request, p.uiDepth);
     planeWriteWindowRegisters(switch_landscape::kB, p.window[0], false);
     planeWriteWindowRegisters(switch_landscape::kC, p.window[1], planeWindowLive(switch_landscape::kC));
     landscapeRequest();
@@ -306,6 +309,7 @@ void landscapeLeaveNow(const char *why)
             continue;
         PlaneSet &set = planeSetOf(id);
         set.landscape = false;
+        set.uiDepth = 0;
         set.window[0] = set.window[1] = {};
     }
     landscapeState.switching = false;

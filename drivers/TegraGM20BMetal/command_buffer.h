@@ -134,6 +134,7 @@ public:
     // at 2:1, nothing recorded
     bool resolveTwod(const Texture &multisampled, const Texture &into, bool exact = false, bool keepSamples = false,
                      uint32_t width = 0, uint32_t height = 0);
+    bool downsampleGlassBackdrop(const Texture &src, const Texture &dst, const GlassScaleDecision &decision);
     // `resolved`, a one-sample image of `multisampled`'s format, into each sample of it over the render area by the 2D
     // engine (BlitEncoder::spreadTwod); false: a format the 2D engine takes none of, nothing recorded
     bool spreadSamples(const Texture &resolved, const Texture &multisampled, uint32_t width, uint32_t height);
@@ -191,6 +192,7 @@ public:
     {
         return !pitchImports_.empty() && (!nativeReads_.empty() || !nativeWrites_.empty());
     }
+
     bool nativeReadsCurrent() const;
     void invalidateNativeReads();
     void releaseNativeReads();
@@ -308,6 +310,7 @@ public:
 
     bool useMember(uint64_t va, uint64_t bytes, bool write, bool hostWritten);
     void useStorage(uint64_t va, uint64_t bytes, bool write, bool hostWritten, const ArenaStorage *arena);
+
     // `noted`: a write the command buffer's later reads must see (bufferWrites_); false where the GPU may write the
     // memory but no program of the draw does
     void use(const Buffer &buffer, bool write, bool noted = true)
@@ -336,6 +339,7 @@ public:
                                         (!range.arena || !range.arena->multiKindGen),
                                     1)) {
             if (!namingResources_) {
+                texture.noteWrite();
                 if (__builtin_expect(!scratch_->zcullPlanes.regions().empty(), 0))
                     scratch_->zcullPlanes.wrote(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
                 if (range.va || texture.va)

@@ -19,6 +19,7 @@
 #include <vector>
 #include <unordered_set>
 #include "SwitchFrameTimeline.h"
+#include "backdrop_memo.h"
 #include "gpu.h"
 #include "TegraGM20BMetalDescPod.h"
 #include "TegraGM20BMetalPredicates.h"
@@ -345,6 +346,7 @@ enum class SwitchMetalShareable : uint8_t {
     os_unfair_lock _auxLock;
     std::atomic<bool> _computeMetaReady;
     SwitchMetalComputeTexMeta _computeMeta;
+    std::atomic<bool> _inBackdropMemo;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     std::atomic<bool> _freshUnwritten;  // a fresh texture no command wrote yet (TegraGM20BMetalFresh.mm traceFreshUses)
 #endif
@@ -452,8 +454,12 @@ struct SwitchMetalClampedSampler {
     NSMutableArray *_residencySets;
     std::atomic<uint32_t> _residencySetCount;
     gm20b::UnfairMutex _residencyLock;
+    gm20b::BackdropMemoCache _backdropMemo;
+    SwitchMetalTexture *_backdropMemoCopies[gm20b::kBackdropMemoSlots];
 }
 @end
+
+void gm20bBackdropMemoInvalidateTexture(uint64_t textureId);
 
 // What the raw encode reads of a render pass, taken from the descriptor's copy as its encoder is made: no Metal getter, no
 // attachment object Metal makes on a first read, per encode. Objects unretained: the command buffer's owners hold them.
@@ -808,9 +814,9 @@ private:
     SwitchMetalCommandBuffer
         *_before;  // enqueued before it on its queue, until its own completed handlers were handed on
     std::vector<SwitchMetalSubCommand>
-        *_commandLog;                                    // a sub-encoder's command buffer's log of what it records (null: none)
+        *_commandLog;  // a sub-encoder's command buffer's log of what it records (null: none)
     std::vector<MTLCommandBufferHandler> _doneHandlers;  // its completed handlers, from finish() until they ran
-    bool _doneBehindScheduled;                           // they run behind its scheduled handlers on the queue's handler queue
+    bool _doneBehindScheduled;  // they run behind its scheduled handlers on the queue's handler queue
     bool _emptyPendingCompletion;
     bool _hasImportedResource;  // retained at least one IOSurface-backed or imported texture/buffer
     std::vector<SwitchMetalDeferredPresent> _deferredPresents, _donePresents, _scheduledPresents;

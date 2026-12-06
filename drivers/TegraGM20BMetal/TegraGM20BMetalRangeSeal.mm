@@ -374,7 +374,21 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                     return;
                 __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
                 __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
-                owner->_ownerWriteGen++;
+                const bool memoBypassed = !memoBypassedTargets_.empty() &&
+                                          std::find(memoBypassedTargets_.begin(), memoBypassedTargets_.end(), owner) !=
+                                              memoBypassedTargets_.end();
+                if (!memoBypassed) {
+                    __atomic_add_fetch(&owner->_ownerWriteGen, uint64_t(1), __ATOMIC_RELEASE);
+                    owner->_raw.noteWrite();
+                    if (__builtin_expect(owner->_inBackdropMemo.load(std::memory_order_acquire), 0)) {
+                        gm20bBackdropMemoInvalidateTexture(owner->_identity);
+                        if (cb->_queue) {
+                            for (uint32_t s = 0; s < gm20b::kBackdropMemoSlots; ++s)
+                                if (cb->_queue->_backdropMemoCopies[s] == owner)
+                                    cb->_queue->_backdropMemoCopies[s] = nil;
+                        }
+                    }
+                }
                 if (__builtin_expect(__atomic_load_n(&t->_shadowCurrent, __ATOMIC_RELAXED), 0))
                     __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
                 if (__builtin_expect(__atomic_load_n(&owner->_shadowCurrent, __ATOMIC_RELAXED), 0))
@@ -452,6 +466,76 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                     holder->_standInNativeGen = nativeGen(owner, owner->_raw.xrPlanes);
                     __atomic_store_n(&holder->_standInCurrent, true, __ATOMIC_RELEASE);
                 });
+        }
+    }
+    if (__builtin_expect(!pendingBackdropMemos_.empty() && cb->_queue != nil, 0)) {
+        constexpr uint64_t kMaxMemoCopyBytes = 4ull << 20;
+        const auto writtenLater = [&](size_t afterAt, SwitchMetalTexture *target) -> bool {
+            bool later = false;
+            for (size_t k = afterAt + 1; k < to && !later; ++k) {
+                const SwitchMetalPlanOperation op = cb->_plan.ownOperation(k);
+                if (op.op == OpRender) {
+                    const size_t end = std::min(cb->_plan.ownBegin(k).end, to);
+                    cb->_plan.forEachResource(
+                        k, end, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
+                            if (!later && (use.access & gm20b::ResourceUse::Write) &&
+                                gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object) == target)
+                                later = true;
+                        });
+                    k = end > k ? end - 1 : k;
+                    continue;
+                }
+                cb->_plan.forEachOwnOpUse(k, [&](const gm20b::ResourceUse &use) {
+                    if (later || !use.object || !(use.access & gm20b::ResourceUse::Write))
+                        return;
+                    const SwitchMetalResourceFacts *facts = cb->_plan.factsOf(use.object, use.slot);
+                    if (facts && facts->kind == SwitchMetalResourceKind::Texture &&
+                        gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object) == target)
+                        later = true;
+                });
+            }
+            return later;
+        };
+        for (const PendingBackdropMemo &p : pendingBackdropMemos_) {
+            if (!p.dst || writtenLater(p.at, p.dst))
+                continue;
+            const gm20b::Texture &raw = p.dst->_raw;
+            gm20b::BackdropMemoResult res;
+            res.textureId = p.dst->_identity;
+            res.va = raw.va;
+            res.writeGen = raw.readWriteGeneration() + __atomic_load_n(&p.dst->_ownerWriteGen, __ATOMIC_ACQUIRE);
+            res.importWriteGen = raw.import ? raw.import->readWriteGeneration() : 0;
+            const gm20b::Texture *readView = rc->readTexture(&raw);
+            res.nativeGen = readView ? readView->nativeGeneration : raw.nativeGeneration;
+            res.surfaceSeed = p.dst->_surface ? IOSurfaceGetSeed(p.dst->_surface) : 0u;
+            res.width = raw.width;
+            res.height = raw.height;
+            res.format = raw.format;
+            res.blockHeight = raw.blockHeight;
+            res.blockLinear = raw.blockLinear;
+            res.comptags = raw.comptags;
+            const uint64_t bytes =
+                raw.storageRange().bytes ? raw.storageRange().bytes : uint64_t(raw.pitch) * raw.height;
+            res.retainableForCopy = p.dst->_surface == nullptr && p.dst->_heap == nullptr &&
+                                    p.dst->_buffer == nullptr && !p.dst->_aliasable &&
+                                    p.dst->_descriptor.storageMode == MTLStorageModePrivate && bytes > 0 &&
+                                    bytes <= kMaxMemoCopyBytes;
+            uint32_t slot = 0;
+            uint64_t evictedId = 0;
+            if (cb->_queue->_backdropMemo.store(p.key, res, &slot, &evictedId)) {
+                p.dst->_inBackdropMemo.store(true, std::memory_order_release);
+                for (uint8_t i = 0; i < p.sourceCount && i < gm20b::kBackdropMemoMaxSources; ++i)
+                    if (p.sources[i])
+                        p.sources[i]->_inBackdropMemo.store(true, std::memory_order_release);
+                if (slot < gm20b::kBackdropMemoSlots)
+                    cb->_queue->_backdropMemoCopies[slot] = res.retainableForCopy ? p.dst : nil;
+                if (evictedId) {
+                    for (uint32_t s = 0; s < gm20b::kBackdropMemoSlots; ++s)
+                        if (s != slot && cb->_queue->_backdropMemoCopies[s] &&
+                            cb->_queue->_backdropMemoCopies[s]->_identity == evictedId)
+                            cb->_queue->_backdropMemoCopies[s] = nil;
+                }
+            }
         }
     }
     cb->_seqno = seq;

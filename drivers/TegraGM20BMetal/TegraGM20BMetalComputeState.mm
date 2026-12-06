@@ -171,6 +171,17 @@ id gm20bComputeState(id device, MTLComputePipelineDescriptor *descriptor, MTLPip
     const std::string stageIn = gm20b::stageInText(gm20b::stageInFieldsOf(descriptor.stageInputDescriptor));
     s->_stageIn = !stageIn.empty();
     s->_constants = gm20b::computeStateConstants(f->_constants, stageIn, linked);
+    s->_backdropKind = gm20b::classifyBackdropShader(libraryName ? libraryName.UTF8String : nullptr);
+    if (s->_backdropKind == gm20b::BackdropPassKind::BackdropCapture) {
+        const bool downsample = f->_constants.find("fc_backdrop_downsample:53:01") != std::string::npos;
+        const bool singleQuad = f->_constants.find("fc_single_quad_backdrop:53:01") != std::string::npos;
+        const bool edgeClear = f->_constants.find("fc_backdrop_edge_clear:53:01") != std::string::npos;
+        const bool debugMagenta = f->_constants.find("fc_debug_backdrop_magenta:53:01") != std::string::npos;
+        const bool colorFx = f->_constants.find("fc_color_matrix:53:01") != std::string::npos ||
+                             f->_constants.find("fc_tone_map") != std::string::npos ||
+                             f->_constants.find("fc_mask") != std::string::npos;
+        s->_backdropSimpleDownsample = downsample && singleQuad && !edgeClear && !debugMagenta && !colorFx;
+    }
     s->_maxThreads = uint32_t(descriptor.maxTotalThreadsPerThreadgroup);
     s->_multipleOfWidth = descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
     s->_direct = descriptor;

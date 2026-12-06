@@ -12,6 +12,7 @@ host_library(
     srcs = ["//drivers/TegraGM20BMetal/plan:srcs"],
     hdrs = ["//drivers/TegraGM20BMetal/plan:hdrs"],
     cxx_std = "c++17",
+    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
     deps = [
         "//kits/SwitchGM20B:caps",
         "//kits/SwitchGM20BEmit:emit",
