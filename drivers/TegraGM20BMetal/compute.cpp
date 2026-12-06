@@ -14,7 +14,9 @@
 #include "dispatch_bands.h"
 #include "stamps.h"
 #include "icb_compute.h"
+#include "pack_preread.h"
 #include "residual.h"
+#include <mach/vm_page_size.h>
 #include <os/log.h>
 #include "sampler_map.h"
 #include "slm.h"
@@ -152,12 +154,18 @@ void initComputeStateMeta(ComputeState &c, const PackKernel &r)
 const ComputeState *computeState(Device &dev, uint64_t keyHash)
 {
     dev.ensurePackWindow();
-    std::lock_guard<gm20b::UnfairMutex> hold(gStatesLock);
-    if (auto it = gStates.find({&dev, keyHash}); it != gStates.end())
-        return &it->second;
+    {
+        std::lock_guard<gm20b::UnfairMutex> hold(gStatesLock);
+        if (auto it = gStates.find({&dev, keyHash}); it != gStates.end())
+            return &it->second;
+    }
     const PackKernel *k = dev.pack().findKernel(keyHash);
     if (!k)
         return nullptr;
+    prereadPackKernel(dev.pack(), *k, uint64_t(vm_page_size));
+    std::lock_guard<gm20b::UnfairMutex> hold(gStatesLock);
+    if (auto it = gStates.find({&dev, keyHash}); it != gStates.end())
+        return &it->second;
     ComputeState c;
     c.rec = k;
     {

@@ -172,6 +172,9 @@ private:
     bool command(size_t at, const SwitchMetalPlanOperation &op);
     bool tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
                                     const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, bool own);
+    void ensureOwnerWrites(size_t to);
+    bool ownerWrittenElsewhere(size_t to, size_t excludeOp, __unsafe_unretained SwitchMetalTexture *owner);
+    bool ownerWrittenLater(size_t to, size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner);
     bool beginPass(size_t at);
     bool endEncoder(size_t at);
     bool endEncoders();
@@ -293,6 +296,17 @@ private:
 
     std::vector<PendingBackdropMemo> pendingBackdropMemos_;
     std::vector<__unsafe_unretained SwitchMetalTexture *> memoBypassedTargets_;
+
+    struct OwnerWriteSpan {
+        __unsafe_unretained SwitchMetalTexture *owner = nil;
+        size_t firstOp = 0;
+        size_t lastOp = 0;
+    };
+
+    std::vector<std::pair<void *, size_t>> aheadWrites_;
+    size_t aheadWritesEnd_ = SIZE_MAX;
+    std::vector<OwnerWriteSpan> ownerWrites_;
+    size_t ownerWritesTo_ = SIZE_MAX;
 #if SWITCH_METAL_DIAGNOSTICS
     uint64_t levelPasses_ = 0;
 #endif

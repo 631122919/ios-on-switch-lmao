@@ -570,13 +570,11 @@ Pipeline *Device::placePackedRecord(const PackPipeline &pp, bool caTransform)
         if (std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(pp, idx, caTransform))
             return publishTier0(idx, std::move(built));
     } else {
-        {
-            std::lock_guard<gm20b::UnfairMutex> plLock(pipelineLock_);
-            if (const auto it = pipelines_.find(idx); it != pipelines_.end() && it->second && it->second->rec)
-                return it->second.get();
-        }
-        prereadPackRecord(pack_, pp, uint64_t(vm_page_size));
+        std::lock_guard<gm20b::UnfairMutex> plLock(pipelineLock_);
+        if (const auto it = pipelines_.find(idx); it != pipelines_.end() && it->second && it->second->rec)
+            return it->second.get();
     }
+    prereadPackRecord(pack_, pp, uint64_t(vm_page_size));
     std::lock_guard<gm20b::Mutex> l(lock_);
     return placeRecord(pp, caTransform);
 }

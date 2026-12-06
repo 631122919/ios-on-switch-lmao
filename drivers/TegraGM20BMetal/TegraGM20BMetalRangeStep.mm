@@ -229,51 +229,90 @@ static void visibilityFails(SwitchMetalCommandBuffer *cb, const Cmd &c, const ch
     failCommandBuffer(cb, @(why), MTLCommandBufferErrorOutOfMemory);
 }
 
-static uint64_t backdropNativeGen(gm20b::CommandBuffer *rc, SwitchMetalTexture *owner)
+static uint64_t backdropNativeGen(gm20b::CommandBuffer *rc, __unsafe_unretained SwitchMetalTexture *owner)
 {
     const gm20b::Texture *r = rc->readTexture(&owner->_raw);
     return r ? r->nativeGeneration : owner->_raw.nativeGeneration;
 }
 
-static gm20b::BackdropSourceStamp backdropLiveStamp(gm20b::CommandBuffer *rc, SwitchMetalTexture *owner)
+static gm20b::BackdropSourceStamp backdropLiveStamp(gm20b::CommandBuffer *rc,
+                                                    __unsafe_unretained SwitchMetalTexture *owner)
 {
     const uint64_t ownerGen = __atomic_load_n(&owner->_ownerWriteGen, __ATOMIC_ACQUIRE);
     const uint32_t seed = owner->_surface ? IOSurfaceGetSeed(owner->_surface) : 0u;
     return gm20b::makeBackdropSourceStamp(owner->_raw, owner->_identity, ownerGen, seed, backdropNativeGen(rc, owner));
 }
 
-static bool textureWrittenElsewhereInRange(const SwitchMetalCommandPlan &plan, size_t from, size_t to, size_t excludeOp,
-                                           SwitchMetalTexture *owner)
+void SwitchMetalRangeEncode::ensureOwnerWrites(size_t to)
 {
-    bool written = false;
-    for (size_t k = from; k < to && !written; ++k) {
-        if (k == excludeOp)
-            continue;
+    if (ownerWritesTo_ == to)
+        return;
+    ownerWrites_.clear();
+    ownerWritesTo_ = to;
+    const SwitchMetalCommandPlan &plan = cb_->_plan;
+    for (size_t k = from_; k < to; ++k) {
         const SwitchMetalPlanOperation op = plan.ownOperation(k);
         if (op.op == OpRender) {
             const size_t end = std::min(plan.ownBegin(k).end, to);
             plan.forEachResource(k, end, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
-                if (written || !(use.access & gm20b::ResourceUse::Write))
+                if (!(use.access & gm20b::ResourceUse::Write))
                     return;
-                __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
-                if (gm20bStorageOwner(t) == owner)
-                    written = true;
+                __unsafe_unretained SwitchMetalTexture *owner =
+                    gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
+                ownerWrites_.push_back({owner, k, k});
             });
             k = end > k ? end - 1 : k;
             continue;
         }
         plan.forEachOwnOpUse(k, [&](const gm20b::ResourceUse &use) {
-            if (written || !use.object || !(use.access & gm20b::ResourceUse::Write))
+            if (!use.object || !(use.access & gm20b::ResourceUse::Write))
                 return;
             const SwitchMetalResourceFacts *facts = plan.factsOf(use.object, use.slot);
             if (!facts || facts->kind != SwitchMetalResourceKind::Texture)
                 return;
-            __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
-            if (gm20bStorageOwner(t) == owner)
-                written = true;
+            __unsafe_unretained SwitchMetalTexture *owner =
+                gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
+            ownerWrites_.push_back({owner, k, k});
         });
     }
-    return written;
+    if (ownerWrites_.size() <= 1)
+        return;
+    std::sort(ownerWrites_.begin(), ownerWrites_.end(), [](const OwnerWriteSpan &a, const OwnerWriteSpan &b) {
+        return uintptr_t((__bridge const void *)a.owner) < uintptr_t((__bridge const void *)b.owner);
+    });
+    size_t out = 0;
+    for (size_t i = 0; i < ownerWrites_.size(); ++i) {
+        if (out && ownerWrites_[out - 1].owner == ownerWrites_[i].owner) {
+            ownerWrites_[out - 1].firstOp = std::min(ownerWrites_[out - 1].firstOp, ownerWrites_[i].firstOp);
+            ownerWrites_[out - 1].lastOp = std::max(ownerWrites_[out - 1].lastOp, ownerWrites_[i].lastOp);
+        } else {
+            ownerWrites_[out++] = ownerWrites_[i];
+        }
+    }
+    ownerWrites_.resize(out);
+}
+
+bool SwitchMetalRangeEncode::ownerWrittenElsewhere(size_t to, size_t excludeOp,
+                                                   __unsafe_unretained SwitchMetalTexture *owner)
+{
+    ensureOwnerWrites(to);
+    const auto it =
+        std::lower_bound(ownerWrites_.begin(), ownerWrites_.end(), owner,
+                         [](const OwnerWriteSpan &s, __unsafe_unretained SwitchMetalTexture *o) {
+                             return uintptr_t((__bridge const void *)s.owner) < uintptr_t((__bridge const void *)o);
+                         });
+    return it != ownerWrites_.end() && it->owner == owner && (it->firstOp != excludeOp || it->lastOp != excludeOp);
+}
+
+bool SwitchMetalRangeEncode::ownerWrittenLater(size_t to, size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner)
+{
+    ensureOwnerWrites(to);
+    const auto it =
+        std::lower_bound(ownerWrites_.begin(), ownerWrites_.end(), owner,
+                         [](const OwnerWriteSpan &s, __unsafe_unretained SwitchMetalTexture *o) {
+                             return uintptr_t((__bridge const void *)s.owner) < uintptr_t((__bridge const void *)o);
+                         });
+    return it != ownerWrites_.end() && it->owner == owner && it->lastOp > afterAt;
 }
 
 bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
@@ -374,20 +413,21 @@ bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchM
         hasher.finalize(key.uniformHashLo, key.uniformHashHi, key.uniformBytes);
 
         struct LiveCheckCtx {
+            SwitchMetalRangeEncode *encode;
             gm20b::CommandBuffer *rc;
-            SwitchMetalQueue *queue;
-            SwitchMetalTexture *dstOwner;
-            bool allowInPlace;
+            __unsafe_unretained SwitchMetalQueue *queue;
+            __unsafe_unretained SwitchMetalTexture *dstOwner;
+            size_t at;
         };
 
-        const bool dstOnlyHere = !textureWrittenElsewhereInRange(plan, from_, to_, at, dstOwner);
-        LiveCheckCtx ctx{rc_, cb_->_queue, dstOwner, dstOnlyHere};
+        LiveCheckCtx ctx{this, rc_, cb_->_queue, dstOwner, at};
         const auto validator = [](const gm20b::BackdropMemoResult &cand, void *rawCtx) -> bool {
             const auto *c = static_cast<const LiveCheckCtx *>(rawCtx);
             if (cand.textureId == c->dstOwner->_identity)
-                return c->allowInPlace && cand.matchesLive(backdropLiveStamp(c->rc, c->dstOwner));
+                return !c->encode->ownerWrittenElsewhere(c->encode->to_, c->at, c->dstOwner) &&
+                       cand.matchesLive(backdropLiveStamp(c->rc, c->dstOwner));
             for (uint32_t s = 0; s < gm20b::kBackdropMemoSlots; ++s) {
-                SwitchMetalTexture *copyTex = c->queue->_backdropMemoCopies[s];
+                __unsafe_unretained SwitchMetalTexture *copyTex = c->queue->_backdropMemoCopies[s];
                 if (copyTex && copyTex->_identity == cand.textureId)
                     return cand.matchesLive(backdropLiveStamp(c->rc, copyTex));
             }
@@ -400,7 +440,7 @@ bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchM
                 memoBypassedTargets_.push_back(dstOwner);
                 return true;
             }
-            SwitchMetalTexture *cached =
+            __unsafe_unretained SwitchMetalTexture *cached =
                 hit.slot < gm20b::kBackdropMemoSlots ? cb_->_queue->_backdropMemoCopies[hit.slot] : nil;
             if (cached && cached->_identity == hit.result.textureId && cached->_raw.format == dstOwner->_raw.format &&
                 cached->_raw.width == dstOwner->_raw.width && cached->_raw.height == dstOwner->_raw.height) {

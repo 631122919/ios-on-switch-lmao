@@ -587,10 +587,8 @@ void Service::open(uint64_t stack)
         notServing(why, failure);
     refusals_ = std::make_unique<ConfirmedRefusals>(store_.path().substr(0, store_.path().rfind('/')),
                                                     imageBuild(reinterpret_cast<const void *>(&logger)));
-    if (!log_.open(root_ + "/requests"))
-        os_log_error(logger(), "SwitchShaderCompiler: no request log in %{public}s: an update compiles on demand",
-                     root_.c_str());
-    if (!enterSandbox(root_, why))
+    log_.defer();
+    if (enterSandbox(root_, why) == SandboxResult::Failed)
         os_log_error(logger(), "SwitchShaderCompiler: running without its sandbox: %{public}s", why.c_str());
     os_log(logger(), "SwitchShaderCompiler: serving at %llu ms of uptime",
            (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000));
@@ -609,6 +607,15 @@ void Service::warm(uint64_t stack)
 {
     setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE);
     if (!warmGate_.waitStartup())
+        return;
+    if (!log_.open(root_ + "/requests")) {
+        os_log_error(logger(), "SwitchShaderCompiler: no request log in %{public}s: an update compiles on demand",
+                     root_.c_str());
+        return;
+    }
+    if (log_.dirty())
+        persister_.later();
+    if (!warmGate_.waitReady())
         return;
     uint32_t again = 0, dropped = 0, refusals = 0, sinceTrim = 0;
     bool published = false;
@@ -740,7 +747,8 @@ void Service::serve()
         complete(waiter, result & 0xff, how, Band((result >> kClassShift) & 0xff));
     };
     hooks.setBand = [](Band band) {
-        pthread_set_qos_class_self_np(qos_class_t(qosOf(band)), 0);
+        const int rel = band == Band::Utility ? QOS_MIN_RELATIVE_PRIORITY : 0;
+        pthread_set_qos_class_self_np(qos_class_t(qosOf(band)), rel);
     };
     hooks.raise = [this](pthread_t worker, Band band) -> void * {
         const qos_class_t qos = qos_class_t(qosOf(band));

@@ -403,13 +403,31 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                     writtenTargets.emplace_back(key, t);
                 }
             });
+        if (writtenTargets.size() > 1) {
+            std::sort(writtenTargets.begin(), writtenTargets.end(), [](const auto &a, const auto &b) {
+                return uintptr_t(a.first) < uintptr_t(b.first);
+            });
+            size_t out = 0;
+            for (size_t i = 0; i < writtenTargets.size(); ++i) {
+                if (out && writtenTargets[out - 1].first == writtenTargets[i].first) {
+                    if (writtenTargets[out - 1].second != writtenTargets[i].second)
+                        writtenTargets[out - 1].second = nil;
+                } else {
+                    writtenTargets[out++] = writtenTargets[i];
+                }
+            }
+            writtenTargets.resize(out);
+        }
         const auto aliasedWrite = [&](__unsafe_unretained SwitchMetalTexture *owner,
                                       __unsafe_unretained SwitchMetalTexture *self) {
+            if (writtenTargets.empty())
+                return false;
             void *key = owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
-            for (const auto &[k, writer] : writtenTargets)
-                if (k == key && writer != self)
-                    return true;
-            return false;
+            const auto it =
+                std::lower_bound(writtenTargets.begin(), writtenTargets.end(), key, [](const auto &entry, void *k) {
+                    return uintptr_t(entry.first) < uintptr_t(k);
+                });
+            return it != writtenTargets.end() && it->first == key && (!it->second || it->second != self);
         };
         const auto nativeGen = [&](__unsafe_unretained SwitchMetalTexture *owner, bool xrPlanes) -> uint64_t {
             if (xrPlanes) {
@@ -470,34 +488,8 @@ bool SwitchMetalRangeEncode::seal(size_t to)
     }
     if (__builtin_expect(!pendingBackdropMemos_.empty() && cb->_queue != nil, 0)) {
         constexpr uint64_t kMaxMemoCopyBytes = 4ull << 20;
-        const auto writtenLater = [&](size_t afterAt, SwitchMetalTexture *target) -> bool {
-            bool later = false;
-            for (size_t k = afterAt + 1; k < to && !later; ++k) {
-                const SwitchMetalPlanOperation op = cb->_plan.ownOperation(k);
-                if (op.op == OpRender) {
-                    const size_t end = std::min(cb->_plan.ownBegin(k).end, to);
-                    cb->_plan.forEachResource(
-                        k, end, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
-                            if (!later && (use.access & gm20b::ResourceUse::Write) &&
-                                gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object) == target)
-                                later = true;
-                        });
-                    k = end > k ? end - 1 : k;
-                    continue;
-                }
-                cb->_plan.forEachOwnOpUse(k, [&](const gm20b::ResourceUse &use) {
-                    if (later || !use.object || !(use.access & gm20b::ResourceUse::Write))
-                        return;
-                    const SwitchMetalResourceFacts *facts = cb->_plan.factsOf(use.object, use.slot);
-                    if (facts && facts->kind == SwitchMetalResourceKind::Texture &&
-                        gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object) == target)
-                        later = true;
-                });
-            }
-            return later;
-        };
         for (const PendingBackdropMemo &p : pendingBackdropMemos_) {
-            if (!p.dst || writtenLater(p.at, p.dst))
+            if (!p.dst || ownerWrittenLater(to, p.at, p.dst))
                 continue;
             const gm20b::Texture &raw = p.dst->_raw;
             gm20b::BackdropMemoResult res;

@@ -103,4 +103,11 @@ inline void prereadPackRecord(const Pack &pack, const PackPipeline &pp, uint64_t
         prereadPackRecordAlone(pack, pack.section<PackPipeline>(PackPipelines)[pp.strideTwin - 1], page);
 }
 
+inline void prereadPackKernel(const Pack &pack, const PackKernel &k, uint64_t page)
+{
+    prereadPackPointer(pack, &k, sizeof k, page);
+    prereadPackProgram(pack, k.program, page);
+    prereadPackPointer(pack, pack.spills(k), uint64_t(k.spillWords) * 4, page);
+}
+
 }  // namespace gm20b
