@@ -391,15 +391,30 @@ TEST_F(SmmuEngineTest, FourMiBContiguousMapPromotesToSectionFlushesUnmapsAndSurv
     EXPECT_NE(engine.domain.savedTable[pdi], 0u);
     EXPECT_EQ(engine.domain.translate(secIova + 0x123456ULL), 0x1'0052'3456ULL);
 
-    uint32_t ptcWrites = 0, tlbWrites = 0;
+    const uint32_t pdeGroupPa = static_cast<uint32_t>(engine.domain.pa) + (pdi / 16u) * 64u;
+    const uint32_t expectedTlbAsid = (1u << 31) | (static_cast<uint32_t>(TEGRA_SMMU_ASID_NVENC) << 24);
+    uint32_t ptcAll = 0;
+    uint32_t ptcAddr = 0;
+    uint32_t pdeHits = 0;
+    uint32_t tlbAsid = 0;
     for (const auto &[offset, value] : gFlushes) {
-        if (offset == 0x34)
-            ++ptcWrites;
-        else if (offset == 0x30)
-            ++tlbWrites;
+        if (offset == 0x34) {
+            if (value & 1u) {
+                ++ptcAddr;
+                if (value == (pdeGroupPa | (1u << 3) | 1u) || value == ((pdeGroupPa + 32u) | (1u << 3) | 1u)) {
+                    ++pdeHits;
+                }
+            } else {
+                ++ptcAll;
+            }
+        } else if (offset == 0x30 && value == expectedTlbAsid) {
+            ++tlbAsid;
+        }
     }
-    EXPECT_GE(ptcWrites, 1u) << "PDE transition table -> section must flush PTC";
-    EXPECT_GE(tlbWrites, 1u) << "PDE transition table -> section must flush ASID TLB";
+    EXPECT_EQ(ptcAll, 0u) << "PDE transition table -> section must never emit global PTC_FLUSH_ALL";
+    EXPECT_EQ(ptcAddr, 2u);
+    EXPECT_EQ(pdeHits, 2u);
+    EXPECT_EQ(tlbAsid, 1u) << "PDE transition table -> section must flush ASID TLB";
 
     // Simulate SC7 reset + resume: directory and 4 MiB section survive intact.
     gRegisters.erase(TEGRA_SMMU_NVENC_ASID);
@@ -410,24 +425,73 @@ TEST_F(SmmuEngineTest, FourMiBContiguousMapPromotesToSectionFlushesUnmapsAndSurv
     EXPECT_EQ(engine.domain.va[pdi] & TegraSMMUDomain::kNext, 0u);
     EXPECT_EQ(engine.domain.translate(secIova + 0x123456ULL), 0x1'0052'3456ULL);
 
-    // Full unmap restores the saved empty L2 table and flushes PTC + TLB.
     gFlushes.clear();
     engine.unmap(secIova, 1024);
     EXPECT_EQ(engine.domain.va[pdi] & TegraSMMUDomain::kNext, TegraSMMUDomain::kNext);
     EXPECT_EQ(engine.domain.savedTable[pdi], 0u);
     EXPECT_EQ(engine.domain.translate(secIova), UINT64_MAX);
-    ptcWrites = tlbWrites = 0;
+    ptcAll = 0;
+    ptcAddr = 0;
+    pdeHits = 0;
+    tlbAsid = 0;
     for (const auto &[offset, value] : gFlushes) {
-        if (offset == 0x34)
-            ++ptcWrites;
-        else if (offset == 0x30)
-            ++tlbWrites;
+        if (offset == 0x34) {
+            if (value & 1u) {
+                ++ptcAddr;
+                if (value == (pdeGroupPa | (1u << 3) | 1u) || value == ((pdeGroupPa + 32u) | (1u << 3) | 1u)) {
+                    ++pdeHits;
+                }
+            } else {
+                ++ptcAll;
+            }
+        } else if (offset == 0x30 && value == expectedTlbAsid) {
+            ++tlbAsid;
+        }
     }
-    EXPECT_GE(ptcWrites, 1u);
-    EXPECT_GE(tlbWrites, 1u);
+    EXPECT_EQ(ptcAll, 0u);
+    EXPECT_EQ(ptcAddr, 2u);
+    EXPECT_EQ(pdeHits, 2u);
+    EXPECT_EQ(tlbAsid, 1u);
 
     engine.unmap(smallIova, 16);
     engine.detach();
+    engine.release();
+}
+
+TEST_F(SmmuEngineTest, EightAndSixteenMiBUnmapsNeverTriggerGlobalPtcFlushAll)
+{
+    TegraSMMUEngine engine;
+    ASSERT_TRUE(engine.init(TEGRA_SMMU_ASID_GPU, kWindowBase, 32ULL << 20, 0));
+
+    for (const uint32_t pagesCount : {2048u, 4096u}) {
+        std::vector<uint64_t> pages(pagesCount);
+        for (uint32_t i = 0; i < pagesCount; ++i)
+            pages[i] = 0x80001000ULL + (static_cast<uint64_t>(i) << 12);
+        const uint64_t iova = engine.map(pages.data(), pagesCount, true);
+        ASSERT_NE(iova, 0u);
+
+        gFlushes.clear();
+        engine.unmap(iova, pagesCount);
+
+        uint32_t ptcAll = 0;
+        uint32_t ptcAddr = 0;
+        uint32_t tlbWrites = 0;
+        for (const auto &[offset, value] : gFlushes) {
+            if (offset == 0x34) {
+                if (value & 1u) {
+                    ++ptcAddr;
+                } else {
+                    ++ptcAll;
+                }
+            } else if (offset == 0x30) {
+                ++tlbWrites;
+            }
+        }
+        EXPECT_EQ(ptcAll, 0u) << pagesCount << " page unmap must never trigger global PTC_FLUSH_ALL";
+        EXPECT_EQ(ptcAddr, pagesCount / 8u);
+        EXPECT_EQ(tlbWrites, pagesCount / 1024u);
+    }
+
     engine.release();
 }
 

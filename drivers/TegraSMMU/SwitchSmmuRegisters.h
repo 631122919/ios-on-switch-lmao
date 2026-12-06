@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include "TegraSMMU.h"
 #include "TegraSMMUAttachments.h"
 
 namespace switch_smmu {
 constexpr uint32_t kPtbAsid = 0x1c, kPtbData = 0x20, kTlbFlush = 0x30, kPtcFlush = 0x34, kPtcFlushHi = 0x9b8;
 constexpr uint32_t kAsidEnable = 1u << 31, kTlbAsidMatch = 1u << 31, kTlbMatchSection = 2, kTlbSectionField = 0xffc00;
 constexpr uint32_t kPtcFlushAddress = 1, kPtcGroup = 32, kPtcSixteenEntries = 64;
-constexpr uint32_t kFlushCollapseLines = 128, kTlbCollapseSections = 8, kPtcChunkLines = 16;
+constexpr uint32_t kFlushCollapseLines = SWITCH_SMMU_FLUSH_COLLAPSE_LINES, kTlbCollapseSections = 8,
+                   kPtcChunkLines = 16;
 constexpr uint64_t kTlbSection = 4ULL << 20;
 // T210 TRM 18.11.1.11: neither flush type needs to wait for the hit FIFO to go idle (bit 3 kept at reset value, 1).
 constexpr uint32_t kPtcNoWaitIdle = 1u << 3;
@@ -57,36 +59,42 @@ template <class Registers, class Yield>
 void flushRange(Registers &io, uint32_t asid, uint64_t pa, uint64_t bytes, uint64_t iova, uint64_t iovaBytes,
                 Yield &&yield)
 {
-    const uint64_t ptcStart = pa & ~uint64_t{kPtcSixteenEntries - 1};
-    const uint64_t ptcEnd = pa + bytes;
-    const uint64_t tlbStart = iova & ~(kTlbSection - 1);
-    const uint64_t tlbEnd = iova + iovaBytes;
+    const uint64_t ptcStart = bytes ? (pa & ~uint64_t{kPtcSixteenEntries - 1}) : 0;
+    const uint64_t ptcEnd = bytes ? (pa + bytes) : 0;
+    const uint64_t tlbStart = iovaBytes ? (iova & ~(kTlbSection - 1)) : 0;
+    const uint64_t tlbEnd = iovaBytes ? (iova + iovaBytes) : 0;
     const uint64_t ptcSteps = ptcEnd > ptcStart ? (ptcEnd - ptcStart + kPtcGroup - 1) / kPtcGroup : 0;
     const uint64_t tlbSteps = tlbEnd > tlbStart ? (tlbEnd - tlbStart + kTlbSection - 1) / kTlbSection : 0;
     if (ptcSteps > kFlushCollapseLines) {
         flush(io, asid);
         return;
     }
-    const uint32_t ptcHi = static_cast<uint32_t>(pa >> 32) & 3;
-    io.write(kPtcFlushHi, ptcHi);
     uint32_t inChunk = 0;
-    for (uint64_t at = ptcStart; at < ptcEnd; at += kPtcGroup) {
-        if (inChunk == kPtcChunkLines) {
-            if (yield())
-                io.write(kPtcFlushHi, ptcHi);
-            inChunk = 0;
+    if (ptcSteps) {
+        const uint32_t ptcHi = static_cast<uint32_t>(pa >> 32) & 3;
+        io.write(kPtcFlushHi, ptcHi);
+        for (uint64_t at = ptcStart; at < ptcEnd; at += kPtcGroup) {
+            if (inChunk == kPtcChunkLines) {
+                if (yield())
+                    io.write(kPtcFlushHi, ptcHi);
+                inChunk = 0;
+            }
+            io.write(kPtcFlush, static_cast<uint32_t>(at) | kPtcNoWaitIdle | kPtcFlushAddress);
+            ++inChunk;
         }
-        io.write(kPtcFlush, static_cast<uint32_t>(at) | kPtcNoWaitIdle | kPtcFlushAddress);
-        ++inChunk;
     }
-    if (inChunk + (tlbSteps > kTlbCollapseSections ? 1u : tlbSteps) > kPtcChunkLines)
-        (void)yield();
-    if (tlbSteps > kTlbCollapseSections) {
-        io.write(kTlbFlush, kTlbAsidMatch | (asid << 24));
-    } else {
-        for (uint64_t at = tlbStart; at < tlbEnd; at += kTlbSection)
-            io.write(kTlbFlush, kTlbAsidMatch | (asid << 24) | (static_cast<uint32_t>(at >> 12) & kTlbSectionField) |
-                                    kTlbMatchSection);
+    const uint64_t tlbWrites = tlbSteps > kTlbCollapseSections ? 1u : tlbSteps;
+    if (tlbWrites) {
+        if (inChunk + tlbWrites > kPtcChunkLines)
+            (void)yield();
+        if (tlbSteps > kTlbCollapseSections) {
+            io.write(kTlbFlush, kTlbAsidMatch | (asid << 24));
+        } else {
+            for (uint64_t at = tlbStart; at < tlbEnd; at += kTlbSection) {
+                io.write(kTlbFlush, kTlbAsidMatch | (asid << 24) |
+                                        (static_cast<uint32_t>(at >> 12) & kTlbSectionField) | kTlbMatchSection);
+            }
+        }
     }
     (void)io.read(kPtbAsid);
 }
@@ -107,17 +115,25 @@ void flushTables(Registers &io, uint32_t asid, const Table *tables, uint32_t cou
     if (!count)
         return;
     uint32_t ptcSteps = 0;
-    for (uint32_t i = 0; i < count; ++i)
+    bool wholeTlb = count > kTlbCollapseSections;
+    for (uint32_t i = 0; i < count; ++i) {
         ptcSteps += static_cast<uint32_t>(__builtin_popcountll(tables[i].groups)) * 2u;
+        if (tables[i].iova == SWITCH_SMMU_FLUSH_ASID_TLB)
+            wholeTlb = true;
+    }
     if (ptcSteps > kFlushCollapseLines) {
         flush(io, asid);
         return;
     }
-    const uint32_t ptcHi = static_cast<uint32_t>(tables[0].pa >> 32) & 3;
+    uint32_t ptcHi = static_cast<uint32_t>(tables[0].pa >> 32) & 3;
     io.write(kPtcFlushHi, ptcHi);
-    const bool wholeTlb = count > kTlbCollapseSections;
     uint32_t inChunk = 0;
     for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t hi = static_cast<uint32_t>(tables[i].pa >> 32) & 3;
+        if (hi != ptcHi) {
+            ptcHi = hi;
+            io.write(kPtcFlushHi, ptcHi);
+        }
         for (uint64_t groups = tables[i].groups; groups; groups &= groups - 1) {
             if (inChunk + 2u > kPtcChunkLines) {
                 if (yield())
@@ -190,6 +206,7 @@ inline int formatProgramResult(const ProgramResult &r, char *line, size_t size)
     }
     return -1;
 }
+
 template <class Registers>
 ProgramResult programRaw(Registers &io, const tegra_smmu_attachment &a,
                          const tegra_smmu_attachments *attachments = nullptr)

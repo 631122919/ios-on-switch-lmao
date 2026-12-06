@@ -75,6 +75,7 @@ host_test(
     srcs = [
         "switch_smmu_restore_test.cpp",
         "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
+        "//drivers/TegraSMMU:TegraSMMU.h",
         "//drivers/TegraSMMU:TegraSMMUAttachments.h",
     ],
 )

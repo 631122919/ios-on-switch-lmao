@@ -162,13 +162,20 @@ int switch_smmu_restore(uint32_t asid, uint32_t ptb, uint32_t asidReg, char *lin
 void tegra_smmu_detach(uint32_t asid, uint32_t asidReg);
 // After a change to the ASID's directory (cleaned to memory first): every ASID's PTC entries, then the ASID's TLB.
 void tegra_smmu_flush(uint32_t asid);
-// After a change to page entries only (cleaned to memory first): the PTC entries of the table bytes [tablesPa,
-// tablesPa + tableBytes), then the ASID's TLB entries in the 4 MiB sections of [iova, iova + iovaBytes). Other ASIDs,
-// the display's isochronous fetches among them, keep their cached translations. TegraSMMUPublish.h calls it.
+// After a change to page entries or directory entries (cleaned to memory first): the PTC entries of the table bytes
+// [tablesPa, tablesPa + tableBytes), then the ASID's TLB entries in the 4 MiB sections of [iova, iova + iovaBytes)
+// (skipped when iovaBytes is 0). Other ASIDs, the display's isochronous fetches among them, keep their cached
+// translations. TegraSMMUPublish.h calls it.
 void switch_smmu_flush_range(uint32_t asid, uint64_t tablesPa, uint64_t tableBytes, uint64_t iova, uint64_t iovaBytes);
 
-// One page table's part of switch_smmu_flush_tables: the table's 64-byte groups of 16 entries in `groups` (bit g:
-// entries 16g to 16g + 15) and the 4 MiB section at `iova`, the one the table maps.
+// Targeted PTC flush budget in 32-byte lines (512 lines = 256 x 64-byte groups = 16 MiB) before collapsing to
+// tegra_smmu_flush(). Sentinel iova for switch_smmu_table_flush requesting a whole-ASID TLB flush.
+#define SWITCH_SMMU_FLUSH_COLLAPSE_LINES 512u
+#define SWITCH_SMMU_FLUSH_ASID_TLB       0xffffffffu
+
+// One page table's (or page directory's) part of switch_smmu_flush_tables: the 64-byte groups of 16 entries in
+// `groups` (bit g: entries 16g to 16g + 15) and the 4 MiB section at `iova`, or SWITCH_SMMU_FLUSH_ASID_TLB to flush
+// the whole ASID's TLB.
 struct switch_smmu_table_flush {
     uint64_t pa;
     uint64_t groups;

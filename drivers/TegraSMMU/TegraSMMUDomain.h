@@ -36,6 +36,9 @@ struct TegraSMMUDomain {
         DirtyRange ranges[kMaxDirtyRanges];
         uint32_t count;
         uintptr_t dirtyLow, dirtyHigh;
+        uintptr_t dirVa;
+        uint64_t dirPa;
+        uint64_t dirGroups;
         bool directory, overflow;
     };
 
@@ -51,6 +54,7 @@ struct TegraSMMUDomain {
     uint64_t iovaLow = UINT64_MAX, iovaHigh = 0;
     DirtyRange dirtyRanges[kMaxDirtyRanges] = {};
     uint32_t dirtyCount = 0;
+    uint64_t dirGroups = 0;
     bool directoryDirty = false, dirtyOverflow = false;
 
     // tables: count 4 KiB pages at physical address tablesPa (page 0 becomes the empty directory). False when the buffer
@@ -74,6 +78,7 @@ struct TegraSMMUDomain {
         sectionPromotions = 0;
         sectionSplits = 0;
 #endif
+        clearDirty();
         clear(va, kEntries);
         return true;
     }
@@ -142,7 +147,7 @@ struct TegraSMMUDomain {
             if (!create || used + reservedForSplit >= pages)
                 return nullptr;
             const uint32_t index = used++;
-            clear(table(index), kEntries);
+            clearTable(table(index), iova & ~(kSpan - 1));
             pde = static_cast<uint32_t>(tablePa(index) >> 12) | kRead | kWrite | kNonSecure | kNext;
             touch(&pde, sizeof(pde));
         }
@@ -200,15 +205,15 @@ struct TegraSMMUDomain {
         if (!index || index > UINT16_MAX || !validSectionPa(target))
             return false;
         uint32_t *t = table(index);
+        const uint64_t spanBase = static_cast<uint64_t>(pdi) << 22;
         if (!tableIsEmpty(t)) {
             if (!allowOverwrite)
                 return false;
-            clear(t, kEntries);
+            clearTable(t, spanBase);
         }
         savedTable[pdi] = static_cast<uint16_t>(index);
         va[pdi] = entry(target, writable);
         touch(&va[pdi], sizeof(uint32_t));
-        const uint64_t spanBase = static_cast<uint64_t>(pdi) << 22;
         noteIovaRange(spanBase, spanBase + kSpan);
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
         ++activeSections;
@@ -383,10 +388,12 @@ struct TegraSMMUDomain {
         }
         const uint64_t base = static_cast<uint64_t>(pde & kPfnMask) << 12;
         const bool writable = (pde & kWrite) != 0;
+        const uint64_t spanBase = static_cast<uint64_t>(pdi) << 22;
         uint32_t *t = table(index);
         for (uint32_t e = 0; e < kEntries; ++e)
             t[e] = entry(base + static_cast<uint64_t>(e) * kPage, writable);
         touch(t, kPage);
+        recordSpan(t, kEntries, spanBase, spanBase + kSpan);
         pde = static_cast<uint32_t>(tablePa(index) >> 12) | kRead | kWrite | kNonSecure | kNext;
         touch(&pde, sizeof(pde));
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
@@ -503,6 +510,9 @@ struct TegraSMMUDomain {
             out->ranges[i] = dirtyRanges[i];
         out->dirtyLow = dirtyLow;
         out->dirtyHigh = dirtyHigh;
+        out->dirVa = reinterpret_cast<uintptr_t>(va);
+        out->dirPa = pa;
+        out->dirGroups = dirGroups;
         out->directory = directoryDirty;
         out->overflow = dirtyOverflow;
         clearDirty();
@@ -527,18 +537,17 @@ struct TegraSMMUDomain {
         iovaLow = UINT64_MAX;
         iovaHigh = 0;
         dirtyCount = 0;
+        dirGroups = 0;
         directoryDirty = false;
         dirtyOverflow = false;
     }
 
-    void recordRange(const uint32_t *p, uint64_t iova)
+    void recordSpan(const uint32_t *p, uint32_t entries, uint64_t spanLow, uint64_t spanHigh)
     {
-        if (dirtyOverflow || directoryDirty)
+        if (dirtyOverflow || !entries)
             return;
         const uintptr_t at = reinterpret_cast<uintptr_t>(p);
-        const uintptr_t end = at + sizeof(*p);
-        const uint64_t page = iova & ~(kPage - 1);
-        const uint64_t pageEnd = page + kPage;
+        const uintptr_t end = at + static_cast<uintptr_t>(entries) * sizeof(*p);
         constexpr uintptr_t kGroupBytes = 64;
         constexpr uint64_t kGroupIova = 64ULL * 1024;
         auto merges = [&](const DirtyRange &r) {
@@ -546,7 +555,7 @@ struct TegraSMMUDomain {
             const uintptr_t rHigh = (r.high + kGroupBytes - 1) & ~(kGroupBytes - 1);
             const uint64_t iLow = r.iovaLow & ~(kGroupIova - 1);
             const uint64_t iHigh = (r.iovaHigh + kGroupIova - 1) & ~(kGroupIova - 1);
-            return at <= rHigh && end >= rLow && page <= iHigh && pageEnd >= iLow;
+            return at <= rHigh && end >= rLow && spanLow <= iHigh && spanHigh >= iLow;
         };
         auto extend = [&](DirtyRange &r) {
             if (at < r.low) {
@@ -555,10 +564,10 @@ struct TegraSMMUDomain {
             }
             if (end > r.high)
                 r.high = end;
-            if (page < r.iovaLow)
-                r.iovaLow = page;
-            if (pageEnd > r.iovaHigh)
-                r.iovaHigh = pageEnd;
+            if (spanLow < r.iovaLow)
+                r.iovaLow = spanLow;
+            if (spanHigh > r.iovaHigh)
+                r.iovaHigh = spanHigh;
         };
         if (dirtyCount && merges(dirtyRanges[dirtyCount - 1])) {
             extend(dirtyRanges[dirtyCount - 1]);
@@ -574,7 +583,7 @@ struct TegraSMMUDomain {
             dirtyOverflow = true;
             return;
         }
-        dirtyRanges[dirtyCount++] = {at, end, pa + (at - reinterpret_cast<uintptr_t>(va)), page, pageEnd};
+        dirtyRanges[dirtyCount++] = {at, end, pa + (at - reinterpret_cast<uintptr_t>(va)), spanLow, spanHigh};
     }
 
     void noteIovaRange(uint64_t low, uint64_t high)
@@ -591,14 +600,23 @@ struct TegraSMMUDomain {
         touch(p, sizeof(*p));
         const uint64_t page = iova & ~(kPage - 1);
         noteIovaRange(page, page + kPage);
-        recordRange(p, iova);
+        recordSpan(p, 1, page, page + kPage);
     }
 
     void touch(const void *p, uintptr_t bytes)
     {
+        if (!bytes)
+            return;
         const uintptr_t at = reinterpret_cast<uintptr_t>(p), directory = reinterpret_cast<uintptr_t>(va);
-        if (at < directory + kPage && at + bytes > directory)
+        if (at < directory + kPage && at + bytes > directory) {
             directoryDirty = true;
+            const uintptr_t start = at > directory ? at - directory : 0;
+            const uintptr_t end = at + bytes < directory + kPage ? at + bytes - directory : kPage;
+            const uint32_t firstGroup = static_cast<uint32_t>(start / 64u);
+            const uint32_t lastGroup = static_cast<uint32_t>((end - 1u) / 64u);
+            const uint32_t count = lastGroup - firstGroup + 1u;
+            dirGroups |= count >= 64u ? ~0ULL : (((1ULL << count) - 1ULL) << firstGroup);
+        }
         if (at < dirtyLow)
             dirtyLow = at;
         if (at + bytes > dirtyHigh)
@@ -610,5 +628,11 @@ struct TegraSMMUDomain {
         for (uint32_t i = 0; i < count; ++i)
             p[i] = 0;
         touch(p, static_cast<uintptr_t>(count) * sizeof(*p));
+    }
+
+    void clearTable(uint32_t *t, uint64_t spanBase)
+    {
+        clear(t, kEntries);
+        recordSpan(t, kEntries, spanBase, spanBase + kSpan);
     }
 };

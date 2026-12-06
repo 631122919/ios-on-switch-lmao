@@ -605,3 +605,59 @@ TEST(TegraSMMUDomain, Enforces34BitPaAnd22BitPfnBounds)
     EXPECT_FALSE(d.identity(0x1'0000'0000ULL, 4096, true));
     EXPECT_FALSE(d.identity(0xffe0'0000ULL, 4ULL << 20, true));
 }
+
+TEST(TegraSMMUDomain, TracksDirtyDirectoryGroupsAndRangesWithoutSweepingUntouchedTables)
+{
+    Buffer b(1 + 32 + 2, 0xf0000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 1 + 32 + 2));
+    ASSERT_TRUE(d.reserve(0x1000'0000ULL, 128ULL << 20));
+    TegraSMMUDomain::Changes c{};
+    ASSERT_TRUE(d.takeChanges(&c));
+
+    const uint64_t page = 0x8100'0000ULL;
+    ASSERT_TRUE(d.map(0x4000'0000ULL, &page, 1, true));
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_FALSE(c.overflow);
+    EXPECT_EQ(c.dirVa, reinterpret_cast<uintptr_t>(b.va()));
+    EXPECT_EQ(c.dirPa, b.pa);
+    EXPECT_EQ(c.dirGroups, 1ULL << (256u / 16u));
+    ASSERT_EQ(c.count, 1u);
+    EXPECT_EQ(c.ranges[0].low, reinterpret_cast<uintptr_t>(d.table(33)));
+    EXPECT_EQ(c.ranges[0].high, reinterpret_cast<uintptr_t>(d.table(33) + TegraSMMUDomain::kEntries));
+    EXPECT_EQ(c.ranges[0].pa, d.tablePa(33));
+
+    std::vector<uint64_t> sectionPages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        sectionPages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+    const uint64_t highIova = 0x17c0'0000ULL;
+    const uint32_t highPdi = static_cast<uint32_t>(highIova >> 22);
+    ASSERT_TRUE(d.map(highIova, sectionPages.data(), 1024, true));
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_FALSE(c.overflow);
+    EXPECT_EQ(c.dirGroups, 1ULL << (highPdi / 16u));
+    EXPECT_EQ(c.count, 0u);
+
+    d.unmap(highIova + 4096ULL, 1);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_FALSE(c.overflow);
+    EXPECT_EQ(c.dirGroups, 1ULL << (highPdi / 16u));
+    ASSERT_EQ(c.count, 1u);
+    EXPECT_EQ(c.ranges[0].low, reinterpret_cast<uintptr_t>(d.table(32)));
+    EXPECT_EQ(c.ranges[0].high, reinterpret_cast<uintptr_t>(d.table(32) + TegraSMMUDomain::kEntries));
+    EXPECT_EQ(c.ranges[0].pa, d.tablePa(32));
+
+    d.unmap(highIova, 1024);
+    ASSERT_TRUE(d.takeChanges(&c));
+    ASSERT_TRUE(d.map(highIova, sectionPages.data(), 1024, true));
+    ASSERT_TRUE(d.takeChanges(&c));
+    d.unmap(highIova, 1024);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_FALSE(c.overflow);
+    EXPECT_EQ(c.dirGroups, 1ULL << (highPdi / 16u));
+    EXPECT_EQ(c.count, 0u);
+}
