@@ -792,6 +792,7 @@ TESTS_VIDEO_SRCS = [
 ]
 
 APP27_TESTS_SRCS = [
+    "app27/AMXOffloadTest.swift",
     "app27/BinaryArchiveTest.swift",
     "app27/CAFetchRouteScene.swift",
     "app27/CAGlassSplitTest.swift",
@@ -811,12 +812,14 @@ APP27_TESTS_SRCS = [
     "app27/GlassTests.swift",
     "app27/Metal4Test.swift",
     "app27/NoCameraTest.swift",
+    "app27/Phase3OffloadTests.swift",
     "app27/PocketKeylineProbe.swift",
     "app27/PocketKeylineReplicaRun.swift",
     "app27/PocketKeylineTest.swift",
     "app27/PocketStripTest.swift",
     "app27/ScanoutSession.swift",
     "app27/TrueToneDefaultTest.swift",
+    "app27/VICOffloadTest.swift",
     "app27/VariableBlurRoutesTest.swift",
     "app27/X1BarrierKit.swift",
     "app27/X1CleanL2Probe.swift",

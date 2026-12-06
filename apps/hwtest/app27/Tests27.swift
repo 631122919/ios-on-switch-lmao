@@ -25,6 +25,7 @@ enum Tests27 {
             PocketStripTest(), PocketKeylineTest(),
             TrueToneDefaultTest(), GlassPacing.over,
             GlassPacing.under, NoCameraTest(), FocusReload27Test(), FocusReloadNavigation27Test(),
+            AMXOffloadTest(), VICOffloadTest(), Phase3CryptoCompressionTest(), Phase3JSCSmokeTest(),
             FrameProcessorTest(),
         ] + X1Probes.all + compilerCases
 }

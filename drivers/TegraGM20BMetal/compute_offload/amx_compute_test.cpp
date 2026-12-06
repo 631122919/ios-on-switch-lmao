@@ -197,6 +197,166 @@ TEST(AmxCompute, ZeroCopyPageAlignedBindingsWork)
     std::free(pC);
 }
 
+TEST(AmxCompute, ZeroCopyReuseForAliasedABAndNonPageMultipleTailSafety)
+{
+    switch_amx_set_gpu_disabled(false);
+    switch_amx_reset_stats();
+
+    constexpr uint32_t N = 128;
+    const size_t bytes = static_cast<size_t>(N) * N * sizeof(float);
+    const size_t page = static_cast<size_t>(getpagesize());
+    const size_t allocBytes = (bytes + page - 1u) & ~(page - 1u);
+
+    void *pA = nullptr, *pC = nullptr;
+    ASSERT_EQ(posix_memalign(&pA, page, allocBytes), 0);
+    ASSERT_EQ(posix_memalign(&pC, page, allocBytes), 0);
+    std::vector<float> initA = randomFloats(N * N, 142);
+    std::memcpy(pA, initA.data(), bytes);
+    std::memset(pC, 0, bytes);
+
+    const int handledGram = switch_amx_cblas_sgemm(SWITCH_CBLAS_ROW_MAJOR, SWITCH_CBLAS_NO_TRANS, SWITCH_CBLAS_TRANS, N,
+                                                   N, N, 1.0f, static_cast<float *>(pA), N, static_cast<float *>(pA), N,
+                                                   0.0f, static_cast<float *>(pC), N);
+    ASSERT_EQ(handledGram, 1);
+
+    std::vector<float> refGram(N * N, 0.0f);
+    refGemmDouble(false, false, true, N, N, N, 1.0, initA.data(), N, initA.data(), N, 0.0, refGram.data(), N);
+    float maxErr = 0.0f;
+    const auto *gotGram = static_cast<const float *>(pC);
+    for (size_t i = 0; i < N * N; ++i)
+        maxErr = std::max(maxErr, std::fabs(gotGram[i] - refGram[i]));
+    EXPECT_LE(maxErr, 1e-4f);
+
+    SwitchAmxStats st{};
+    switch_amx_get_stats(&st);
+    EXPECT_EQ(st.gpu_dispatches, 1u);
+    EXPECT_EQ(st.zero_copy_binds, 2u);
+
+    std::free(pA);
+    std::free(pC);
+
+    // Non-page-multiple span on a page-aligned buffer must stage instead of importing trailing page bytes.
+    switch_amx_reset_stats();
+    constexpr uint32_t M = 73, N2 = 97, K = 71;
+    const size_t cBytes = static_cast<size_t>(M) * N2 * sizeof(float);
+    const size_t cAlloc = (cBytes + page - 1u) & ~(page - 1u);
+    ASSERT_NE(cBytes % page, 0u);
+
+    void *pC2 = nullptr;
+    ASSERT_EQ(posix_memalign(&pC2, page, cAlloc), 0);
+    std::memset(pC2, 0xA5, cAlloc);
+
+    std::vector<float> a2 = randomFloats(M * K, 143);
+    std::vector<float> b2 = randomFloats(K * N2, 144);
+    const int handledTail =
+        switch_amx_cblas_sgemm(SWITCH_CBLAS_ROW_MAJOR, SWITCH_CBLAS_NO_TRANS, SWITCH_CBLAS_NO_TRANS, M, N2, K, 1.0f,
+                               a2.data(), K, b2.data(), N2, 0.0f, static_cast<float *>(pC2), N2);
+    ASSERT_EQ(handledTail, 1);
+
+    std::vector<float> ref2(M * N2, 0.0f);
+    refGemmDouble(false, false, false, M, N2, K, 1.0, a2.data(), K, b2.data(), N2, 0.0, ref2.data(), N2);
+    const auto *got2 = static_cast<const float *>(pC2);
+    float maxErr2 = 0.0f;
+    for (size_t i = 0; i < M * N2; ++i)
+        maxErr2 = std::max(maxErr2, std::fabs(got2[i] - ref2[i]));
+    EXPECT_LE(maxErr2, 1e-4f);
+
+    const auto *tailBytes = static_cast<const uint8_t *>(pC2);
+    for (size_t i = cBytes; i < cAlloc; ++i)
+        ASSERT_EQ(tailBytes[i], 0xA5u) << "tail byte clobbered at offset " << i;
+
+    switch_amx_get_stats(&st);
+    EXPECT_EQ(st.zero_copy_binds, 0u);
+    EXPECT_EQ(st.gpu_dispatches, 1u);
+    std::free(pC2);
+}
+
+TEST(AmxCompute, AlphaZeroNanSafetyAndBlurPartialOverlap)
+{
+    switch_amx_set_gpu_disabled(false);
+    switch_amx_reset_stats();
+
+    constexpr uint32_t N = 72;
+    std::vector<float> nanA(N * N, std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> nanB(N * N, std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> outC(N * N, 3.0f);
+    EXPECT_EQ(switch_amx_cblas_sgemm(SWITCH_CBLAS_ROW_MAJOR, SWITCH_CBLAS_NO_TRANS, SWITCH_CBLAS_NO_TRANS, N, N, N,
+                                     0.0f, nanA.data(), N, nanB.data(), N, 1.0f, outC.data(), N),
+              0);
+
+    std::vector<uint16_t> nanH(32 * 32, 0x7E00u);
+    std::vector<uint16_t> outH(32 * 36, 0x3C00u);
+    SwitchBnnsNDArray dA{}, dB{}, dC{};
+    dA.layout = dB.layout = dC.layout = SWITCH_BNNS_LAYOUT_ROW_MAJOR;
+    dA.size[0] = 32;
+    dA.size[1] = 32;
+    dA.data = nanH.data();
+    dA.data_type = SWITCH_BNNS_DTYPE_FLOAT16;
+    dB = dA;
+    dC.size[0] = 32;
+    dC.size[1] = 32;
+    dC.stride[0] = 1;
+    dC.stride[1] = 36;
+    dC.data = outH.data();
+    dC.data_type = SWITCH_BNNS_DTYPE_FLOAT16;
+    int ret = -1;
+    ASSERT_EQ(switch_amx_bnns_matmul(false, false, 0.0f, &dA, &dB, &dC, nullptr, nullptr, &ret), 1);
+    ASSERT_EQ(ret, 0);
+    for (uint32_t r = 0; r < 32; ++r) {
+        for (uint32_t c = 0; c < 32; ++c)
+            EXPECT_EQ(outH[r * 36 + c], 0u);
+        for (uint32_t c = 32; c < 36; ++c)
+            EXPECT_EQ(outH[r * 36 + c], 0x3C00u);
+    }
+
+    // Page-aligned partial ROI overlap where dst lies inside src with LeaveAlphaUnchanged must stage src.
+    const size_t page = static_cast<size_t>(getpagesize());
+    const size_t imgBytes = 256u * 256u * sizeof(uint32_t);
+    void *pImg = nullptr;
+    ASSERT_EQ(posix_memalign(&pImg, page, imgBytes), 0);
+    std::mt19937 rng(1777);
+    auto *imgPx = static_cast<uint32_t *>(pImg);
+    for (size_t i = 0; i < 256u * 256u; ++i)
+        imgPx[i] = rng();
+    std::vector<uint32_t> refIn(imgPx, imgPx + 256u * 256u);
+    std::vector<uint32_t> refOut(224u * 256u, 0u);
+
+    vImage_Buffer ovSrc{imgPx, 256, 256, 256 * 4u};
+    vImage_Buffer ovDst{imgPx + 16 * 256, 224, 256, 256 * 4u};
+    vImage_Buffer refSrc{refIn.data(), 256, 256, 256 * 4u};
+    vImage_Buffer refDst{refOut.data(), 224, 256, 256 * 4u};
+    const Pixel_8888 bg = {0xFF, 0x10, 0x20, 0x30};
+    ptrdiff_t err = -1;
+    switch_amx_reset_stats();
+    ASSERT_EQ(switch_amx_vimage_box_argb8888(reinterpret_cast<const SwitchVImageBuffer *>(&ovSrc),
+                                             reinterpret_cast<const SwitchVImageBuffer *>(&ovDst), nullptr, 0, 8, 15,
+                                             15, bg, kvImageEdgeExtend | kvImageLeaveAlphaUnchanged, &err),
+              1);
+    ASSERT_EQ(err, kvImageNoError);
+    ASSERT_EQ(vImageBoxConvolve_ARGB8888(&refSrc, &refDst, nullptr, 0, 8, 15, 15, bg,
+                                         kvImageEdgeExtend | kvImageLeaveAlphaUnchanged),
+              kvImageNoError);
+
+    SwitchAmxStats st{};
+    switch_amx_get_stats(&st);
+    EXPECT_EQ(st.zero_copy_binds, 1u);
+
+    int maxDiff = 0;
+    for (uint32_t y = 0; y < 224; ++y) {
+        for (uint32_t x = 0; x < 256; ++x) {
+            const uint32_t got = imgPx[(y + 16) * 256 + x];
+            const uint32_t want = refOut[y * 256 + x];
+            for (int ch = 0; ch < 4; ++ch) {
+                const int g = static_cast<int>((got >> (ch * 8)) & 0xFFu);
+                const int w = static_cast<int>((want >> (ch * 8)) & 0xFFu);
+                maxDiff = std::max(maxDiff, std::abs(g - w));
+            }
+        }
+    }
+    EXPECT_LE(maxDiff, 1);
+    std::free(pImg);
+}
+
 TEST(AmxCompute, ThresholdBypassAndVdspAndSandboxFallback)
 {
     switch_amx_set_gpu_disabled(false);

@@ -4,9 +4,11 @@
 #include <dispatch/dispatch.h>
 #include <mach/vm_page_size.h>
 #include <os/lock.h>
+#include <os/log.h>
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstring>
 
 #include "switch_amx_abi.h"
@@ -18,7 +20,67 @@
 #include "drivers/TegraGM20BMetal/compute_offload/switch_amx_kernels_ios.h"
 #endif
 
+#define SWITCH_AMX_EXPORT __attribute__((visibility("default")))
+
 namespace {
+
+os_log_t amxLog()
+{
+    static os_log_t log = os_log_create("com.brunostjohn.switch.amx", "compute");
+    return log;
+}
+
+bool computeMatrixSpanBytes(uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes, size_t &spanBytesOut,
+                            size_t &packedBytesOut)
+{
+    if (rows == 0 || cols == 0 || ld < cols || elemBytes == 0)
+        return false;
+    // Metal kernels address elements with 32-bit uint indices; reject spans that would wrap.
+    const uint64_t maxElemIndex = static_cast<uint64_t>(rows - 1u) * ld + (cols - 1u);
+    if (maxElemIndex >= UINT32_MAX)
+        return false;
+    const uint64_t elemSpan = maxElemIndex + 1u;
+    const uint64_t packedElems = static_cast<uint64_t>(rows) * cols;
+    size_t spanBytes = 0;
+    size_t packedBytes = 0;
+    if (__builtin_mul_overflow(static_cast<size_t>(elemSpan), elemBytes, &spanBytes) ||
+        __builtin_mul_overflow(static_cast<size_t>(packedElems), elemBytes, &packedBytes))
+        return false;
+    spanBytesOut = spanBytes;
+    packedBytesOut = packedBytes;
+    return true;
+}
+
+bool byteRangesOverlap(const void *a, size_t aBytes, const void *b, size_t bBytes)
+{
+    if (!a || !b || aBytes == 0 || bBytes == 0)
+        return false;
+    const uintptr_t aLo = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bLo = reinterpret_cast<uintptr_t>(b);
+    if (aLo > UINTPTR_MAX - aBytes || bLo > UINTPTR_MAX - bBytes)
+        return true;
+    return aLo < bLo + bBytes && bLo < aLo + aBytes;
+}
+
+bool pageRangesOverlap(const void *a, size_t aBytes, const void *b, size_t bBytes, size_t page)
+{
+    if (!a || !b || aBytes == 0 || bBytes == 0)
+        return false;
+    const uintptr_t mask = static_cast<uintptr_t>(page - 1u);
+    const uintptr_t aAddr = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bAddr = reinterpret_cast<uintptr_t>(b);
+    if (aAddr > UINTPTR_MAX - aBytes || bAddr > UINTPTR_MAX - bBytes)
+        return true;
+    const uintptr_t aLast = aAddr + aBytes;
+    const uintptr_t bLast = bAddr + bBytes;
+    if (aLast > UINTPTR_MAX - mask || bLast > UINTPTR_MAX - mask)
+        return true;
+    const uintptr_t aLo = aAddr & ~mask;
+    const uintptr_t bLo = bAddr & ~mask;
+    const uintptr_t aHi = (aLast + mask) & ~mask;
+    const uintptr_t bHi = (bLast + mask) & ~mask;
+    return aLo < bHi && bLo < aHi;
+}
 
 struct alignas(16) SwitchGemmParams {
     uint32_t M, N, K;
@@ -66,6 +128,19 @@ struct SwitchAmxRuntime {
     std::atomic<uint64_t> cpuFallbacks{0};
     std::atomic<uint64_t> zeroCopyBinds{0};
     std::atomic<uint64_t> stagingBinds{0};
+    std::atomic<bool> loggedDispatchError{false};
+
+    void logDispatchErrorOnce(const char *op, id<MTLCommandBuffer> cb)
+    {
+        if (loggedDispatchError.exchange(true, std::memory_order_relaxed))
+            return;
+        NSError *err = cb.error;
+        os_log_error(amxLog(),
+                     "SwitchAMX: %{public}s command buffer failed "
+                     "(status=%lu, domain=%{public}s, code=%ld, err=%{public}s)",
+                     op, static_cast<unsigned long>(cb.status), err ? err.domain.UTF8String : "none",
+                     err ? static_cast<long>(err.code) : 0L, err ? err.localizedDescription.UTF8String : "none");
+    }
 
     bool ensureReady()
     {
@@ -84,17 +159,49 @@ struct SwitchAmxRuntime {
 
         bool ok = false;
         @autoreleasepool {
+            const char *failStage = nullptr;
+            NSString *failKernel = nil;
+            NSError *failErr = nil;
+
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            if (!dev)
+                failStage = "MTLCreateSystemDefaultDevice";
+
             id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
-            dispatch_data_t data = dispatch_data_create(kSwitchAmxMetallib, sizeof(kSwitchAmxMetallib), nullptr,
-                                                        DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            if (dev && !q)
+                failStage = "newCommandQueue";
+
+            dispatch_data_t data = (dev && q) ? dispatch_data_create(kSwitchAmxMetallib, sizeof(kSwitchAmxMetallib),
+                                                                     nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT)
+                                              : nil;
+            if (dev && q && !data)
+                failStage = "dispatch_data_create";
+
             NSError *err = nil;
             id<MTLLibrary> lib = (dev && q && data) ? [dev newLibraryWithData:data error:&err] : nil;
+            if (dev && q && data && !lib) {
+                failStage = "newLibraryWithData";
+                failErr = err;
+            }
+
             if (lib) {
                 auto makePso = [&](NSString *name) -> id<MTLComputePipelineState> {
                     id<MTLFunction> fn = [lib newFunctionWithName:name];
+                    if (!fn) {
+                        if (!failStage) {
+                            failStage = "newFunctionWithName";
+                            failKernel = name;
+                        }
+                        return nil;
+                    }
                     NSError *perr = nil;
-                    return fn ? [dev newComputePipelineStateWithFunction:fn error:&perr] : nil;
+                    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&perr];
+                    if (!pso && !failStage) {
+                        failStage = "newComputePipelineState";
+                        failKernel = name;
+                        failErr = perr;
+                    }
+                    return pso;
                 };
                 id<MTLComputePipelineState> sgemm = makePso(@"switch_sgemm_tiled");
                 id<MTLComputePipelineState> hgemm = makePso(@"switch_hgemm_tiled");
@@ -102,6 +209,8 @@ struct SwitchAmxRuntime {
                 id<MTLComputePipelineState> blurH = makePso(@"switch_blur_h_argb8888");
                 id<MTLComputePipelineState> blurV = makePso(@"switch_blur_v_argb8888");
                 id<MTLBuffer> dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+                if (!dummy && !failStage)
+                    failStage = "dummyBias";
                 if (sgemm && hgemm && hgemmF32 && blurH && blurV && dummy) {
                     device = dev;
                     queue = q;
@@ -116,6 +225,20 @@ struct SwitchAmxRuntime {
                     ok = true;
                 }
             }
+
+            if (ok) {
+                os_log(amxLog(), "SwitchAMX: ready on %{public}s (maxBuffer=%zu MiB)",
+                       device.name ? device.name.UTF8String : "unknown", maxBufLen >> 20);
+            } else {
+                const char *kernelName = failKernel ? failKernel.UTF8String : "";
+                os_log_error(amxLog(),
+                             "SwitchAMX: unavailable at %{public}s%{public}s%{public}s "
+                             "(domain=%{public}s, code=%ld, err=%{public}s)",
+                             failStage ? failStage : "unknown", failKernel ? ":" : "", kernelName,
+                             failErr ? failErr.domain.UTF8String : "none",
+                             failErr ? static_cast<long>(failErr.code) : 0L,
+                             failErr ? failErr.localizedDescription.UTF8String : "none");
+            }
         }
         state.store(ok ? 1 : -1, std::memory_order_release);
         os_unfair_lock_unlock(&initLock);
@@ -127,10 +250,12 @@ struct SwitchAmxRuntime {
         slotOut = -1;
         if (bytes == 0)
             bytes = 64;
-        if (maxBufLen && bytes > maxBufLen)
+        if (bytes > SIZE_MAX - 4095u)
             return nil;
 
         const size_t rounded = (bytes + 4095u) & ~size_t(4095u);
+        if (maxBufLen && rounded > maxBufLen)
+            return nil;
         if (rounded <= kMaxPooledBytes) {
             os_unfair_lock_lock(&poolLock);
             int freeEmpty = -1;
@@ -192,13 +317,13 @@ struct SwitchAmxRuntime {
     id<MTLBuffer> tryZeroCopy(const void *ptr, size_t bytes)
     {
         const size_t page = vm_page_size;
-        if (!ptr || !bytes || (reinterpret_cast<uintptr_t>(ptr) & (page - 1)) != 0 || bytes > SIZE_MAX - (page - 1))
+        // Require both base and span to be page-aligned so BoImport never pins or cleans adjacent heap allocations.
+        if (!ptr || !bytes || (reinterpret_cast<uintptr_t>(ptr) & (page - 1u)) != 0 || (bytes & (page - 1u)) != 0)
             return nil;
-        const size_t alignedLen = (bytes + page - 1) & ~(page - 1);
-        if (maxBufLen && alignedLen > maxBufLen)
+        if (maxBufLen && bytes > maxBufLen)
             return nil;
         id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:const_cast<void *>(ptr)
-                                                      length:alignedLen
+                                                      length:bytes
                                                      options:MTLResourceStorageModeShared
                                                  deallocator:nil];
         if (buf)
@@ -237,11 +362,11 @@ void copyRows(uint8_t *dst, size_t dstStride, const uint8_t *src, size_t srcStri
 }
 
 bool bindMatrix(SwitchAmxRuntime &rt, const void *ptr, uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes,
-                bool allowZeroCopy, bool copyIn, ScopedStaging &out, uint32_t &effectiveLd)
+                size_t fullSpanBytes, size_t packedBytes, bool allowZeroCopy, bool copyIn, ScopedStaging &out,
+                uint32_t &effectiveLd)
 {
     if (!ptr || rows == 0 || cols == 0 || ld < cols)
         return false;
-    const size_t fullSpanBytes = (static_cast<size_t>(rows - 1) * ld + cols) * elemBytes;
     if (allowZeroCopy) {
         if (id<MTLBuffer> zc = rt.tryZeroCopy(ptr, fullSpanBytes)) {
             out.rt = &rt;
@@ -253,7 +378,6 @@ bool bindMatrix(SwitchAmxRuntime &rt, const void *ptr, uint32_t rows, uint32_t c
     }
 
     const size_t rowBytes = static_cast<size_t>(cols) * elemBytes;
-    const size_t packedBytes = static_cast<size_t>(rows) * rowBytes;
     out.rt = &rt;
     out.buf = rt.acquireStaging(packedBytes, out.slot);
     if (!out.buf)
@@ -292,19 +416,61 @@ bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K
     const uint32_t aCols = transA ? M : K;
     const uint32_t bRows = transB ? N : K;
     const uint32_t bCols = transB ? K : N;
+    const bool hasBias = ((flags & SWITCH_AMX_GEMM_HAS_BIAS) != 0u && bias != nullptr);
+
+    size_t aSpanBytes = 0, aPackedBytes = 0;
+    size_t bSpanBytes = 0, bPackedBytes = 0;
+    size_t cSpanBytes = 0, cPackedBytes = 0;
+    size_t biasSpanBytes = 0, biasPackedBytes = 0;
+    if (!computeMatrixSpanBytes(aRows, aCols, lda, aElemBytes, aSpanBytes, aPackedBytes) ||
+        !computeMatrixSpanBytes(bRows, bCols, ldb, bElemBytes, bSpanBytes, bPackedBytes) ||
+        !computeMatrixSpanBytes(M, N, ldc, cElemBytes, cSpanBytes, cPackedBytes))
+        return false;
+    if (hasBias && !computeMatrixSpanBytes(1u, N, N, biasElemBytes, biasSpanBytes, biasPackedBytes))
+        return false;
+
+    if (byteRangesOverlap(C, cSpanBytes, A, aSpanBytes) || byteRangesOverlap(C, cSpanBytes, B, bSpanBytes) ||
+        (hasBias && byteRangesOverlap(C, cSpanBytes, bias, biasSpanBytes)))
+        return false;
+
+    const size_t page = vm_page_size;
+    const bool sameAB = (A == B && aSpanBytes == bSpanBytes && aElemBytes == bElemBytes);
+    const bool abPageOverlap = !sameAB && pageRangesOverlap(A, aSpanBytes, B, bSpanBytes, page);
+    const bool acPageOverlap = pageRangesOverlap(A, aSpanBytes, C, cSpanBytes, page);
+    const bool bcPageOverlap = pageRangesOverlap(B, bSpanBytes, C, cSpanBytes, page);
+    const bool aBiasOverlap = hasBias && pageRangesOverlap(A, aSpanBytes, bias, biasSpanBytes, page);
+    const bool bBiasOverlap = hasBias && pageRangesOverlap(B, bSpanBytes, bias, biasSpanBytes, page);
+    const bool cBiasOverlap = hasBias && pageRangesOverlap(C, cSpanBytes, bias, biasSpanBytes, page);
+
+    // Avoid overlapping BoImport page ranges across distinct arguments in the same submission.
+    const bool allowZcA = !abPageOverlap && !acPageOverlap && !aBiasOverlap;
+    const bool allowZcB = !abPageOverlap && !bcPageOverlap && !bBiasOverlap;
+    const bool allowZcC = !acPageOverlap && !bcPageOverlap && !cBiasOverlap;
+    const bool allowZcBias = !aBiasOverlap && !bBiasOverlap && !cBiasOverlap;
 
     @autoreleasepool {
         ScopedStaging bufA, bufB, bufC, bufBias;
         uint32_t effLda = 0, effLdb = 0, effLdc = 0;
-        if (!bindMatrix(rt, A, aRows, aCols, lda, aElemBytes, true, true, bufA, effLda) ||
-            !bindMatrix(rt, B, bRows, bCols, ldb, bElemBytes, true, true, bufB, effLdb) ||
-            !bindMatrix(rt, C, M, N, ldc, cElemBytes, true, beta != 0.0f, bufC, effLdc))
+        if (!bindMatrix(rt, A, aRows, aCols, lda, aElemBytes, aSpanBytes, aPackedBytes, allowZcA, true, bufA, effLda))
+            return false;
+
+        if (sameAB && (bufA.zeroCopy || (aRows == bRows && aCols == bCols && lda == ldb))) {
+            bufB.buf = bufA.buf;
+            bufB.zeroCopy = bufA.zeroCopy;
+            effLdb = bufA.zeroCopy ? ldb : effLda;
+        } else if (!bindMatrix(rt, B, bRows, bCols, ldb, bElemBytes, bSpanBytes, bPackedBytes, allowZcB, true, bufB,
+                               effLdb)) {
+            return false;
+        }
+
+        if (!bindMatrix(rt, C, M, N, ldc, cElemBytes, cSpanBytes, cPackedBytes, allowZcC, beta != 0.0f, bufC, effLdc))
             return false;
 
         id<MTLBuffer> biasMetal = rt.dummyBias;
-        if ((flags & SWITCH_AMX_GEMM_HAS_BIAS) != 0u && bias != nullptr) {
+        if (hasBias) {
             uint32_t biasLd = 0;
-            if (!bindMatrix(rt, bias, 1, N, N, biasElemBytes, true, true, bufBias, biasLd))
+            if (!bindMatrix(rt, bias, 1u, N, N, biasElemBytes, biasSpanBytes, biasPackedBytes, allowZcBias, true,
+                            bufBias, biasLd))
                 return false;
             biasMetal = bufBias.buf;
         }
@@ -327,8 +493,10 @@ bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K
 
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil)
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            rt.logDispatchErrorOnce("gemm", cb);
             return false;
+        }
 
         finishOutputMatrix(bufC, C, M, N, ldc, cElemBytes);
         rt.gpuDispatches.fetch_add(1, std::memory_order_relaxed);
@@ -382,26 +550,43 @@ bool switch_amx_metal_blur_argb8888(const uint32_t *src, uint32_t src_w, uint32_
     if (!rt.ensureReady() || !src || !dst || !src_w || !src_h || !dst_w || !dst_h || (kw & 1u) == 0u || (kh & 1u) == 0u)
         return false;
 
-    const int ry = static_cast<int>(kh >> 1u);
-    const int y_min = std::max(0, static_cast<int>(off_y) - ry);
-    const int y_max = std::min(static_cast<int>(src_h) - 1, static_cast<int>(off_y) + static_cast<int>(dst_h) - 1 + ry);
+    const int64_t rx = static_cast<int64_t>(kw >> 1u);
+    const int64_t ry = static_cast<int64_t>(kh >> 1u);
+    if (static_cast<int64_t>(off_x) + dst_w + rx > INT_MAX || static_cast<int64_t>(off_y) + dst_h + ry > INT_MAX ||
+        src_w > static_cast<uint32_t>(INT_MAX) || src_h > static_cast<uint32_t>(INT_MAX))
+        return false;
+
+    size_t srcSpanBytes = 0, srcPackedBytes = 0;
+    size_t dstSpanBytes = 0, dstPackedBytes = 0;
+    if (!computeMatrixSpanBytes(src_h, src_w, src_stride, sizeof(uint32_t), srcSpanBytes, srcPackedBytes) ||
+        !computeMatrixSpanBytes(dst_h, dst_w, dst_stride, sizeof(uint32_t), dstSpanBytes, dstPackedBytes))
+        return false;
+
+    const int64_t y_min = std::max<int64_t>(0, static_cast<int64_t>(off_y) - ry);
+    const int64_t y_max =
+        std::min<int64_t>(static_cast<int64_t>(src_h) - 1, static_cast<int64_t>(off_y) + dst_h - 1 + ry);
     if (y_max < y_min)
         return false;
     const uint32_t inter_h = static_cast<uint32_t>(y_max - y_min + 1);
-    const size_t interBytes = static_cast<size_t>(inter_h) * dst_w * 4u * sizeof(float);
+    const uint64_t interPixels = static_cast<uint64_t>(inter_h) * dst_w;
+    size_t interBytes = 0;
+    if (interPixels > UINT32_MAX ||
+        __builtin_mul_overflow(static_cast<size_t>(interPixels), 4u * sizeof(float), &interBytes))
+        return false;
 
     @autoreleasepool {
         ScopedStaging bufSrc, bufDst, bufInter;
         uint32_t effSrcStride = 0;
         uint32_t effDstStride = 0;
 
-        // Avoid pass-2 alpha read racing with pass-2 output writes when src and dst alias with non-zero ROI offset.
-        const bool aliased = (static_cast<const void *>(src) == static_cast<const void *>(dst));
-        const bool allowSrcZc =
-            !(aliased && ((flags & SWITCH_VIMAGE_LEAVE_ALPHA) != 0u) && (off_x != 0u || off_y != 0u));
+        // Staging src whenever src and dst share any page prevents both overlapping BoImports and
+        // pass-2 LEAVE_ALPHA reads racing against pass-2 output writes on partial or in-place overlap.
+        const bool allowSrcZc = !pageRangesOverlap(src, srcSpanBytes, dst, dstSpanBytes, vm_page_size);
 
-        if (!bindMatrix(rt, src, src_h, src_w, src_stride, sizeof(uint32_t), allowSrcZc, true, bufSrc, effSrcStride) ||
-            !bindMatrix(rt, dst, dst_h, dst_w, dst_stride, sizeof(uint32_t), true, false, bufDst, effDstStride))
+        if (!bindMatrix(rt, src, src_h, src_w, src_stride, sizeof(uint32_t), srcSpanBytes, srcPackedBytes, allowSrcZc,
+                        true, bufSrc, effSrcStride) ||
+            !bindMatrix(rt, dst, dst_h, dst_w, dst_stride, sizeof(uint32_t), dstSpanBytes, dstPackedBytes, true, false,
+                        bufDst, effDstStride))
             return false;
 
         bufInter.rt = &rt;
@@ -450,8 +635,10 @@ bool switch_amx_metal_blur_argb8888(const uint32_t *src, uint32_t src_w, uint32_
 
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil)
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            rt.logDispatchErrorOnce("blur", cb);
             return false;
+        }
 
         finishOutputMatrix(bufDst, dst, dst_h, dst_w, dst_stride, sizeof(uint32_t));
         rt.gpuDispatches.fetch_add(1, std::memory_order_relaxed);
@@ -464,17 +651,17 @@ void switch_amx_metal_record_cpu_fallback(void)
     runtime().cpuFallbacks.fetch_add(1, std::memory_order_relaxed);
 }
 
-void switch_amx_set_gpu_disabled(bool disabled)
+SWITCH_AMX_EXPORT void switch_amx_set_gpu_disabled(bool disabled)
 {
     runtime().forceDisabled.store(disabled, std::memory_order_release);
 }
 
-bool switch_amx_gpu_available(void)
+SWITCH_AMX_EXPORT bool switch_amx_gpu_available(void)
 {
     return runtime().ensureReady();
 }
 
-void switch_amx_get_stats(struct SwitchAmxStats *out)
+SWITCH_AMX_EXPORT void switch_amx_get_stats(struct SwitchAmxStats *out)
 {
     if (!out)
         return;
@@ -485,7 +672,7 @@ void switch_amx_get_stats(struct SwitchAmxStats *out)
     out->staging_binds = rt.stagingBinds.load(std::memory_order_relaxed);
 }
 
-void switch_amx_reset_stats(void)
+SWITCH_AMX_EXPORT void switch_amx_reset_stats(void)
 {
     SwitchAmxRuntime &rt = runtime();
     rt.gpuDispatches.store(0, std::memory_order_relaxed);

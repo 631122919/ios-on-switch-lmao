@@ -33,6 +33,19 @@ bool gemmWorkMeetsGpu(uint64_t M, uint64_t N, uint64_t K)
     return mnk >= SWITCH_AMX_GEMM_GPU_THRESHOLD;
 }
 
+void zeroMatrixRows(void *dst, uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes)
+{
+    auto *bytes = static_cast<uint8_t *>(dst);
+    const size_t rowBytes = static_cast<size_t>(cols) * elemBytes;
+    const size_t strideBytes = static_cast<size_t>(ld) * elemBytes;
+    if (strideBytes == rowBytes) {
+        std::memset(bytes, 0, static_cast<size_t>(rows) * rowBytes);
+        return;
+    }
+    for (uint32_t r = 0; r < rows; ++r)
+        std::memset(bytes + static_cast<size_t>(r) * strideBytes, 0, rowBytes);
+}
+
 bool decodeMatrix2D(const SwitchBnnsNDArray &desc, uint32_t &rows, uint32_t &cols, uint32_t &ld, bool &colMajor)
 {
     if (!desc.data || desc.flags != 0 || desc.table_data != nullptr)
@@ -184,7 +197,7 @@ SWITCH_AMX_EXPORT int switch_amx_cblas_sgemm(int order, int transA, int transB, 
     if ((transA != SWITCH_CBLAS_NO_TRANS && transA != SWITCH_CBLAS_TRANS && transA != SWITCH_CBLAS_CONJ_TRANS) ||
         (transB != SWITCH_CBLAS_NO_TRANS && transB != SWITCH_CBLAS_TRANS && transB != SWITCH_CBLAS_CONJ_TRANS))
         return 0;
-    if (M <= 0 || N <= 0 || K <= 0 || !A || !B || !C)
+    if (M <= 0 || N <= 0 || K <= 0 || !A || !B || !C || C == A || C == B || alpha == 0.0f)
         return 0;
     if (M > UINT32_MAX || N > UINT32_MAX || K > UINT32_MAX || lda <= 0 || ldb <= 0 || ldc <= 0 || lda > UINT32_MAX ||
         ldb > UINT32_MAX || ldc > UINT32_MAX)
@@ -307,7 +320,7 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_matmul(bool transA, bool transB, float alp
     const bool useGpu = gemmWorkMeetsGpu(rM, rN, rK);
 
     if (isAllF32) {
-        if (!useGpu)
+        if (alpha == 0.0f || !useGpu)
             return 0;
         if (switch_amx_metal_sgemm(rM, rN, rK, alpha, static_cast<const float *>(rA), rLda,
                                    static_cast<const float *>(rB), rLdb, 0.0f, static_cast<float *>(output->data), rLdc,
@@ -318,6 +331,13 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_matmul(bool transA, bool transB, float alp
         }
         switch_amx_metal_record_cpu_fallback();
         return 0;
+    }
+
+    if (alpha == 0.0f) {
+        zeroMatrixRows(output->data, rM, rN, rLdc, isAllF16 ? sizeof(uint16_t) : sizeof(float));
+        if (ret_out)
+            *ret_out = 0;
+        return 1;
     }
 
     if (isAllF16) {
