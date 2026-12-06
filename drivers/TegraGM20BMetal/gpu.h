@@ -1907,6 +1907,7 @@ private:
     uint64_t programSlm(const PlacedProgram &p) const;
     std::atomic<bool> packWindowReady_{true}, packInitDone_{true};
     bool packWindowOk_ = true;
+    bool deferPackCpuWire_ = false;
     mutable gm20b::CondVar packWindowCv_;
 
     void waitPackWindow() const;
@@ -1938,6 +1939,7 @@ private:
     bool finishPackWindow(std::string &err);
     void warmRenderServer();
     bool initPackWindow(std::string &err);
+    void wirePackCpuRanges();
     bool place(uint32_t prog, uint32_t &program, uint64_t &data);
     bool heapGrow(uint64_t end);
     const HeapPart *heapPartAt(uint64_t at) const;

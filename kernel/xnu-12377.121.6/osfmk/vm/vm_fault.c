@@ -9760,6 +9760,7 @@ vmtc_revalidate_lookup(
 	vm_prot_t              prot;
 	vm_object_t            shadow;
 	vm_map_entry_t          entry;
+	unsigned int           restarts = 0;
 
 	vmlp_api_start(VMTC_REVALIDATE_LOOKUP);
 
@@ -9799,6 +9800,10 @@ restart:
 		if (page != NULL) {
 			/* restart the lookup */
 			if (page->vmp_restart) {
+				if (++restarts > 32) {
+					kr = KERN_FAILURE;
+					goto done;
+				}
 				vm_object_unlock(object);
 				goto restart;
 			}
@@ -9807,7 +9812,13 @@ restart:
 			 * If this page is busy, we need to wait for it.
 			 */
 			if (page->vmp_busy) {
-				vm_page_sleep(object, page, THREAD_INTERRUPTIBLE, LCK_SLEEP_UNLOCK);
+				/* Aborted threads (e.g. SIGKILL in proc_prepareexit) return THREAD_INTERRUPTED without sleeping. */
+				wait_result_t wait_result = vm_page_sleep(object, page, THREAD_INTERRUPTIBLE, LCK_SLEEP_UNLOCK);
+				if (wait_result != THREAD_AWAKENED || ++restarts > 32) {
+					object = VM_OBJECT_NULL;
+					kr = KERN_FAILURE;
+					goto done;
+				}
 				goto restart;
 			}
 			break;

@@ -604,8 +604,9 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 					   TegraGM20BAbiPackImageMapReply *out)
 {
 	*out = {};
+	const bool wireCpuOnly = (in->flags == TegraGM20BPackMapWireCpuOnly);
 	uint64_t expectedWireBytes = 0;
-	if (in->flags != 0 ||
+	if ((in->flags != 0 && !wireCpuOnly) || (wireCpuOnly && !in->cpu_range_count) ||
 	    !switch_gpu_pack_validate_cpu_ranges(in->cpu_ranges, in->cpu_range_count, PAGE_SIZE,
 						 &expectedWireBytes))
 		return kIOReturnBadArgument;
@@ -617,7 +618,16 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 		IOLockUnlock(lock_);
 		return kIOReturnNotOpen;
 	}
-	if (packClient_.gpuMapping) {
+	if (wireCpuOnly) {
+		if (!packClient_.gpuMapping) {
+			IOLockUnlock(lock_);
+			return kIOReturnNotReady;
+		}
+		if (packClient_.cpuWiredCount) {
+			IOLockUnlock(lock_);
+			return kIOReturnExclusiveAccess;
+		}
+	} else if (packClient_.gpuMapping) {
 		IOLockUnlock(lock_);
 		return kIOReturnExclusiveAccess;
 	}
@@ -629,6 +639,49 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 	    (!checkEntitlement ||
 	     !switch_gpu_task_entitled(task_, kSwitchGpuUiCriticalEntitlement)))
 		return kIOReturnNotPermitted;
+
+	if (wireCpuOnly) {
+		SwitchGpuPackClient staged = {};
+		uint64_t wiredBytes = 0;
+		const IOReturn wireRet = switch_gpu_pack_client_wire_cpu(
+			task_, in->cpu_ranges, in->cpu_range_count, staged.cpuWired, &wiredBytes);
+		if (wireRet != kIOReturnSuccess) {
+			switch_gpu_pack_client_release_cpu(&staged);
+			return wireRet;
+		}
+		staged.cpuWiredCount = in->cpu_range_count;
+		staged.cpuWiredBytes = wiredBytes;
+
+		uint64_t gpuBytes = 0;
+		IOLockLock(lock_);
+		IOReturn ret = kIOReturnSuccess;
+		if (submitGate_.closed()) {
+			ret = kIOReturnNotOpen;
+		} else if (!packClient_.gpuMapping) {
+			ret = kIOReturnNotReady;
+		} else if (packClient_.cpuWiredCount) {
+			ret = kIOReturnExclusiveAccess;
+		} else {
+			gpuBytes = packClient_.gpuBytes;
+			packClient_.cpuWiredCount = staged.cpuWiredCount;
+			packClient_.cpuWiredBytes = staged.cpuWiredBytes;
+			for (uint32_t i = 0; i < staged.cpuWiredCount; ++i)
+				packClient_.cpuWired[i] = staged.cpuWired[i];
+			staged = {};
+		}
+		IOLockUnlock(lock_);
+
+		if (ret != kIOReturnSuccess) {
+			switch_gpu_pack_client_release_cpu(&staged);
+			return ret;
+		}
+		out->status = TegraGM20BPackStatusReady;
+		out->gpu_va = TGM_PACK_WINDOW_VA;
+		out->cpu_address = 0;
+		out->tier0_heap_bytes = gpuBytes;
+		out->cpu_wired_bytes = wiredBytes;
+		return kIOReturnSuccess;
+	}
 
 	SwitchGpuPackImageView view = {};
 	uint64_t waitedNs = 0;
@@ -757,9 +810,9 @@ extern "C" uint32_t switch_gpu_info_flags(void)
 			 TegraGM20BInfoSubmitAddress | TegraGM20BInfoCpuPreserveDirty |
 			 TegraGM20BInfoCanonicalSurfaceLayout | TegraGM20BInfoChannelEpoch |
 			 TegraGM20BInfoPushFences;
-	flags |= TegraGM20BInfoPackImage | TegraGM20BInfoBoPark | TegraGM20BInfoVolatileWrites |
-		 TegraGM20BInfoSameUses | TegraGM20BInfoPriorityReply |
-		 TegraGM20BInfoChannelProgress;
+	flags |= static_cast<uint32_t>(TegraGM20BInfoPackImage) | TegraGM20BInfoPackCpuWire |
+		 TegraGM20BInfoBoPark | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses |
+		 TegraGM20BInfoPriorityReply | TegraGM20BInfoChannelProgress;
 	if (info.comptag_lines && switch_gpu_compression_on())
 		flags |= TegraGM20BInfoCompression;
 	if (switch_tiled_cache_on())

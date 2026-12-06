@@ -8577,6 +8577,7 @@ vmtc_revalidate_lookup(
 	vm_map_t               real_map = NULL;
 	vm_prot_t              prot;
 	vm_object_t            shadow;
+	unsigned int           restarts = 0;
 
 	/*
 	 * Find the object/offset for the given location/map.
@@ -8612,6 +8613,10 @@ restart:
 		if (page != NULL) {
 			/* restart the lookup */
 			if (page->vmp_restart) {
+				if (++restarts > 32) {
+					kr = KERN_FAILURE;
+					goto done;
+				}
 				vm_object_unlock(object);
 				goto restart;
 			}
@@ -8620,7 +8625,12 @@ restart:
 			 * If this page is busy, we need to wait for it.
 			 */
 			if (page->vmp_busy) {
-				PAGE_SLEEP(object, page, TRUE);
+				/* Aborted threads (e.g. SIGKILL in proc_prepareexit) return THREAD_INTERRUPTED without sleeping. */
+				wait_result_t wait_result = PAGE_SLEEP(object, page, TRUE);
+				if (wait_result != THREAD_AWAKENED || ++restarts > 32) {
+					kr = KERN_FAILURE;
+					goto done;
+				}
 				vm_object_unlock(object);
 				goto restart;
 			}

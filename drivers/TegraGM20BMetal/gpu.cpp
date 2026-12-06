@@ -523,6 +523,8 @@ void Device::startServerStates()
     serverStatesDone_.store(false, std::memory_order_release);
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), this, [](void *ctx) {
         Device *d = static_cast<Device *>(ctx);
+        if (d->deferPackCpuWire_ && d->packWindowBytes_ && !d->serverStatesStop_.load(std::memory_order_acquire))
+            d->wirePackCpuRanges();
 #if SWITCH_METAL_DIAGNOSTICS
         const uint64_t began = mach_absolute_time();
 #endif
@@ -746,6 +748,7 @@ bool Device::init(std::string &err, bool asyncPackWindow)
         chunk = {bo.cpu, bo.va, bo.bytes};
         return true;
     });
+    deferPackCpuWire_ = asyncPackWindow && role_ == Role::RenderServer && k_.supportsPackCpuWire();
     if (asyncPackWindow) {
         packWindowReady_.store(false, std::memory_order_relaxed);
         packInitDone_.store(false, std::memory_order_relaxed);
@@ -857,7 +860,7 @@ bool Device::initPackWindow(std::string &err)
     if (k_.supportsPackImage() && packWindowEligible(h, kProgramWindow)) {
         TegraGM20BAbiPackCpuRange cpuRanges[kPackWindowMaxCpuRanges] = {};
         uint32_t cpuRangeCount = 0;
-        if (role_ == Role::RenderServer) {
+        if (role_ == Role::RenderServer && !deferPackCpuWire_) {
             cpuRangeCount = packWindowCollectCpuRanges(pack_, uint64_t(vm_page_size), cpuRanges);
             for (uint32_t i = 0; i < cpuRangeCount; ++i)
                 madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes),
@@ -916,6 +919,40 @@ bool Device::initPackWindow(std::string &err)
         return false;
     }
     return true;
+}
+
+void Device::wirePackCpuRanges()
+{
+    TegraGM20BAbiPackCpuRange cpuRanges[kPackWindowMaxCpuRanges] = {};
+    const uint32_t cpuRangeCount = packWindowCollectCpuRanges(pack_, uint64_t(vm_page_size), cpuRanges);
+    if (!cpuRangeCount)
+        return;
+    for (uint32_t i = 0; i < cpuRangeCount; ++i)
+        madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes), MADV_SEQUENTIAL);
+#if SWITCH_METAL_DIAGNOSTICS
+    const uint64_t began = mach_absolute_time();
+#endif
+    TegraGM20BAbiPackImageMapReply reply = {};
+    const int kr = k_.packImageWireCpu(cpuRanges, cpuRangeCount, reply);
+    for (uint32_t i = 0; i < cpuRangeCount; ++i)
+        madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes), MADV_NORMAL);
+    if (kr != KERN_SUCCESS) {
+        const char *proc = getprogname();
+        os_log_error(gm20b::log(), "SwitchMetal: %{public}s: pack CPU range wire failed (0x%x)",
+                     proc ? proc : "unknown", unsigned(kr));
+        return;
+    }
+#if SWITCH_METAL_DIAGNOSTICS
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t = {};
+        mach_timebase_info(&t);
+        return t;
+    }();
+    const uint64_t wireNs = tb.denom ? (mach_absolute_time() - began) * tb.numer / tb.denom : 0;
+    if (reply.cpu_wired_bytes)
+        os_log(gm20b::log(), "SwitchMetal: pack window: %llu MiB of CPU ranges wired in %llu ms",
+               (unsigned long long)(reply.cpu_wired_bytes >> 20), (unsigned long long)(wireNs / 1000000ull));
+#endif
 }
 
 bool Device::packWindowProgram(uint32_t prog, uint32_t &program, uint64_t &data) const

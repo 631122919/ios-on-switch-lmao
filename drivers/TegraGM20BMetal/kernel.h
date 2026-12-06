@@ -186,6 +186,11 @@ public:
         return (info_.flags & TegraGM20BInfoPackImage) != 0;
     }
 
+    bool supportsPackCpuWire() const
+    {
+        return packCpuWire_;
+    }
+
     bool supportsBoPark() const
     {
         return (info_.flags & TegraGM20BInfoBoPark) != 0;
@@ -206,6 +211,8 @@ public:
 
     int packImageMap(const TegraGM20BAbiPackCpuRange *cpuRanges, uint32_t cpuRangeCount,
                      TegraGM20BAbiPackImageMapReply &reply);
+    int packImageWireCpu(const TegraGM20BAbiPackCpuRange *cpuRanges, uint32_t cpuRangeCount,
+                         TegraGM20BAbiPackImageMapReply &reply);
 
     // One VmBind: `bo` whole at `va`, a reservation's granule, and [va + bo.bytes, va + bytes) sparse (whole pages). BoFree
     // unbinds only the BO's own binding: unbind [va, va + bytes) before releasing the reservation
@@ -397,6 +404,7 @@ private:
     bool tunnel_ = false;
     bool volatileWrites_ = false;
     bool sameUses_ = false;
+    bool packCpuWire_ = false;
     FreeObserver *freeObserver_ = nullptr;
     // A SurfaceWrites failed: imports stop saying the GPU only samples them.
     std::atomic<bool> importsWritten_{false};

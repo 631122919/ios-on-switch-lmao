@@ -318,6 +318,7 @@ struct Model {
         uint32_t status = TegraGM20BPackStatusReady;
         int error = KERN_SUCCESS;
         bool allowCpuWire = true;
+        bool cpuWireSplit = true;
         uint64_t gpuVa = TGM_PACK_WINDOW_VA;
         uint64_t cpuAddress = 0;
         uint64_t tier0HeapBytes = 0;
@@ -339,6 +340,7 @@ struct Model {
     PackImageConfig packImage;
     std::vector<PackImageCall> packImageCalls;
     uint64_t packMappedVa = 0, packMappedBytes = 0;
+    bool packCpuWired = false;
     // A test's answer to a method the model does not implement, its reply written into `output`; unset, every such
     // method is refused kIOReturnUnsupported, as a kernel without the feature refuses it (ZcullInfo: no zcull RAM)
     std::function<kern_return_t(uint32_t method, void *output)> otherMethod;
@@ -954,7 +956,9 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                      TegraGM20BInfoPriorityReply | (model.channelProgress ? TegraGM20BInfoChannelProgress : 0u) |
                      (model.sameUses ? TegraGM20BInfoSameUses : 0u) |
                      (model.volatileWrites ? TegraGM20BInfoVolatileWrites : 0u) |
-                     (model.packImage.enabled ? TegraGM20BInfoPackImage : 0u) | model.infoFlags;
+                     (model.packImage.enabled ? TegraGM20BInfoPackImage : 0u) |
+                     (model.packImage.enabled && model.packImage.cpuWireSplit ? TegraGM20BInfoPackCpuWire : 0u) |
+                     model.infoFlags;
         info.fence_token = kernel_model::kFenceToken;
         info.cls_copy = 0xb0b5;
         info.cls_eng3d = 0xb197;
@@ -1416,7 +1420,9 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
             model.packImageCalls.push_back(std::move(call));
             return kr;
         };
-        if (in.flags != 0 || in.cpu_range_count > TegraGM20BMaxPackCpuRanges)
+        const bool wireCpuOnly = (in.flags == TegraGM20BPackMapWireCpuOnly);
+        if ((in.flags != 0 && (!wireCpuOnly || !model.packImage.cpuWireSplit)) ||
+            (wireCpuOnly && !in.cpu_range_count) || in.cpu_range_count > TegraGM20BMaxPackCpuRanges)
             return record(kIOReturnBadArgument);
         for (uint32_t i = in.cpu_range_count; i < TegraGM20BMaxPackCpuRanges; ++i)
             if (in.cpu_ranges[i].address || in.cpu_ranges[i].bytes)
@@ -1429,6 +1435,32 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                 bytes > (64ULL << 20) - wiredBytes)
                 return record(kIOReturnBadArgument);
             wiredBytes += bytes;
+        }
+        if (wireCpuOnly) {
+            if (!model.packMappedBytes)
+                return record(kIOReturnNotReady);
+            if (model.packCpuWired)
+                return record(kIOReturnExclusiveAccess);
+            if (!model.packImage.allowCpuWire)
+                return record(kIOReturnNotPermitted);
+            if (const auto hook = model.packImage.onMap) {
+                hold.unlock();
+                hook();
+                hold.lock();
+            }
+            if (model.packImage.error != KERN_SUCCESS)
+                return record(model.packImage.error);
+            if (!model.packMappedBytes)
+                return record(kIOReturnNotReady);
+            if (model.packCpuWired)
+                return record(kIOReturnExclusiveAccess);
+            model.packCpuWired = true;
+            out.status = TegraGM20BPackStatusReady;
+            out.gpu_va = model.packMappedVa;
+            out.cpu_address = 0;
+            out.tier0_heap_bytes = model.packMappedBytes;
+            out.cpu_wired_bytes = wiredBytes;
+            return record(KERN_SUCCESS);
         }
         if (model.packMappedBytes)
             return record(kIOReturnExclusiveAccess);
@@ -1456,6 +1488,8 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                 return record(kIOReturnBadArgument);
         model.packMappedVa = va;
         model.packMappedBytes = bytes;
+        if (in.cpu_range_count)
+            model.packCpuWired = true;
         out.status = TegraGM20BPackStatusReady;
         out.gpu_va = va;
         out.cpu_address = model.packImage.cpuAddress;

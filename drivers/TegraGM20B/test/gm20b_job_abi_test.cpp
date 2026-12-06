@@ -69,12 +69,20 @@ TEST(JobAbi, TheHashedAbiHeaderNeverIncludesIt)
 				      TegraGM20BJobAdmission | TegraGM20BJobFulfills |
 				      TegraGM20BJobEventReleases;
 	EXPECT_EQ(uint32_t(TegraGM20BInfoVolatileWrites) & kInfoBits, 0u);
+	EXPECT_EQ(uint32_t(TegraGM20BInfoSameUses) & (kInfoBits | TegraGM20BInfoVolatileWrites),
+		  0u);
+	EXPECT_EQ(uint32_t(TegraGM20BInfoPackCpuWire) &
+			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses),
+		  0u);
 	EXPECT_EQ(uint32_t(TegraGM20BInfoPriorityReply) &
-			  (kInfoBits | TegraGM20BInfoVolatileWrites),
+			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses |
+			   TegraGM20BInfoPackCpuWire),
 		  0u);
 	EXPECT_EQ(uint32_t(TegraGM20BInfoChannelProgress) &
-			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoPriorityReply),
+			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses |
+			   TegraGM20BInfoPackCpuWire | TegraGM20BInfoPriorityReply),
 		  0u);
+	EXPECT_NE(uint32_t(TegraGM20BPackMapWireCpuOnly), 0u);
 	EXPECT_EQ(uint32_t(TegraGM20BJobVolatileWrites) & kJobBits, 0u);
 	EXPECT_EQ(sizeof(TegraGM20BAbiPriorityReply), 8u);
 	EXPECT_EQ(sizeof(TegraGM20BAbiChannelProgressReply), 8u);
