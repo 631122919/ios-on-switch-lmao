@@ -54,6 +54,19 @@ host_test(
 )
 
 host_test(
+    name = "tegra_nvjpg_encode_test",
+    srcs = [
+        "tegra_nvjpg_encode_test.cpp",
+        "//drivers/TegraNVJPG:TegraNVJPGEncode.cpp",
+        "//drivers/TegraNVJPG:TegraNVJPGEncode.h",
+        "//drivers/TegraNVJPG:TegraNVJPGJpeg.h",
+        "//drivers/TegraNVJPG:TegraNVJPGRequest.h",
+        "//drivers/TegraNVJPG:nvidia/nvjpg_drv.h",
+    ],
+    deps = ["@libjpeg_turbo//:jpeg"],
+)
+
+host_test(
     name = "tegra_nvjpg_layout_source_test",
     srcs = ["tegra_nvjpg_layout_source_test.cpp"],
     data = [
@@ -217,6 +230,7 @@ host_test(
         "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
         "//drivers/TegraGM20B:TegraGM20BCopy.h",
         "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        "//drivers/TegraNVJPG:TegraNVJPGEncode.h",
         "//drivers/TegraNVJPG:TegraNVJPGJobs.h",
         "//drivers/TegraNVJPG:TegraNVJPGMapping.h",
         "//drivers/TegraNVJPG:TegraNVJPGRepack.h",
@@ -236,6 +250,7 @@ host_test(
         "//kits/SwitchRefusal:SwitchRefusal.h",
     ] + ENGINE_MODEL,
     additional_compiler_inputs = ENGINE_SOURCES + [
+        "//drivers/TegraNVJPG:TegraNVJPGEncode.cpp",
         "//drivers/TegraNVJPG:TegraNVJPGMapping.cpp",
         "//drivers/TegraNVJPG:TegraNVJPGJobs.cpp",
         "//drivers/TegraNVJPG:TegraNVJPGRepack.cpp",

@@ -44,6 +44,7 @@
 #include <string.h>
 #include "../TegraVIC/TegraVICSurface.h"
 #include "TegraNVJPG.h"
+#include "TegraNVJPGEncode.h"
 #include "TegraNVJPGMapping.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../../kits/SwitchDMA/SwitchHwPage.h"
@@ -92,6 +93,78 @@ enum RequestKind {
     kSelector5,
     kSelector7
 };
+
+enum EncodeKind {
+    kEncodeSelector3,
+    kEncodeSelector4,
+    kEncodeSelector6
+};
+
+IOReturn encodePlanReturn(uint32_t planKind)
+{
+    if (planKind == TEGRA_NVJPG_PLAN_UNSUPPORTED)
+        return kIOReturnUnsupported;
+    if (planKind == TEGRA_NVJPG_PLAN_OVERRUN)
+        return kIOReturnOverrun;
+    return kIOReturnBadArgument;
+}
+
+IOReturn lookupEncodeSurfaces(const TegraNVJPGEncodeRequest &r, TegraVICSurface *src, TegraVICSurface *dst,
+                              const char **why)
+{
+    if (r.callback != 0) {
+        *why = "async encode";
+        return kIOReturnUnsupported;
+    }
+    if (r.src_id == r.dst_id) {
+        *why = "source and destination surface match";
+        return kIOReturnBadArgument;
+    }
+    if (tegra_vic_surface_lookup(r.src_id, current_task(), src) ||
+        tegra_vic_surface_lookup(r.dst_id, current_task(), dst)) {
+        *why = "surface ID not found for this task";
+        return kIOReturnBadArgument;
+    }
+    if (tegra_gm20b_surface_engine_rows) {
+        tegra_gm20b_surface_engine_rows(src->surface);
+        tegra_gm20b_surface_engine_rows(dst->surface);
+    }
+    if (src->desc.protection) {
+        *why = "protected source";
+        return kIOReturnNotPermitted;
+    }
+    if (src->desc.length > kTegraNVJPGOutputBytes - kSinkBytes || dst->desc.length > kTegraNVJPGOutputBytes) {
+        *why = "encode surface larger than the 256 MiB window";
+        return kIOReturnUnsupported;
+    }
+    return kIOReturnSuccess;
+}
+
+void encodeCustomQuant(const void *in, EncodeKind kind, const uint8_t **luma, const uint8_t **chroma)
+{
+    if (kind == kEncodeSelector4) {
+        const auto *ext = static_cast<const TegraNVJPGEncodeRequestExt *>(in);
+        *luma = ext->quant_luma;
+        *chroma = ext->quant_chroma;
+    } else if (kind == kEncodeSelector6) {
+        const auto *v2024 = static_cast<const TegraNVJPGEncodeRequest2024 *>(in);
+        *luma = v2024->quant_luma;
+        *chroma = v2024->quant_chroma;
+    }
+}
+
+void writeEncodeOutput(const void *in, uint32_t inSize, void *out, uint32_t *outSize, EncodeKind kind, IOReturn ret,
+                       const Job *job)
+{
+    if (!out || *outSize < inSize)
+        return;
+    memcpy(out, in, inSize);
+    uint32_t *words = static_cast<uint32_t *>(out);
+    words[0x10 / 4] = ret == kIOReturnSuccess ? job->bytesUsed : 0u;
+    if (kind == kEncodeSelector6)
+        words[0xc94 / 4] = static_cast<uint32_t>(job->engineUs);
+    *outSize = inSize;
+}
 
 // The source: wired for the copy, its headers parsed directly from a queue slot's buffer, and the scan shifted into
 // place with any remaining bytes read once (EOI appended when the file has none).
@@ -253,6 +326,7 @@ class AppleJPEGDriverUserClient : public IOUserClient {
 
     void leavePending();
     IOReturn decode(const void *in, uint32_t inSize, void *out, uint32_t *outSize, RequestKind kind);
+    IOReturn encode(const void *in, uint32_t inSize, void *out, uint32_t *outSize, EncodeKind kind);
 
 public:
     bool setUp(task_t task);
@@ -504,6 +578,91 @@ IOReturn AppleJPEGDriverUserClient::decode(const void *in, uint32_t inSize, void
     return ret;
 }
 
+IOReturn AppleJPEGDriverUserClient::encode(const void *in, uint32_t inSize, void *out, uint32_t *outSize,
+                                           EncodeKind kind)
+{
+    const uint64_t began = switch_now_us();
+    const TegraNVJPGEncodeRequest r = *static_cast<const TegraNVJPGEncodeRequest *>(in);
+    const uint8_t *customLuma = nullptr;
+    const uint8_t *customChroma = nullptr;
+    encodeCustomQuant(in, kind, &customLuma, &customChroma);
+    IOLockLock(lock_);
+    const bool closed = closing_;
+    IOLockUnlock(lock_);
+    if (closed)
+        return kIOReturnNotOpen;
+    TegraVICSurface src = {}, dst = {};
+    const char *why = nullptr;
+    IOReturn ret = lookupEncodeSurfaces(r, &src, &dst, &why);
+    if (ret) {
+        tegra_vic_surface_release(&src);
+        tegra_vic_surface_release(&dst);
+        if (why)
+            encodeRefused(why);
+        return ret;
+    }
+    Job *job = allocJob(0, false, nullptr);
+    if (!job) {
+        tegra_vic_surface_release(&src);
+        tegra_vic_surface_release(&dst);
+        return kIOReturnNoMemory;
+    }
+    job->encode = true;
+    job->src = src;
+    job->dst = dst;
+    const TegraNVJPGSurface srcDesc = surfaceDesc(job->src.desc);
+    const TegraNVJPGSurface dstDesc = surfaceDesc(job->dst.desc);
+    const TegraNVJPGEncodeArgs planArgs = {&r, &srcDesc, &dstDesc, customLuma, customChroma, kSinkBytes};
+    uint32_t planKind = TEGRA_NVJPG_PLAN_BAD;
+    why = tegra_nvjpg_encode_plan(&planArgs, &job->encodePlan, &job->engine.encSetup, &planKind);
+    if (why)
+        ret = encodePlanReturn(planKind);
+    if (!ret) {
+        job->srcBacking = switch_vic_surface_backing(&job->src);
+        job->backing = switch_vic_surface_backing(&job->dst);
+        if (!job->srcBacking || !job->backing) {
+            ret = kIOReturnNoMemory;
+            why = "encode surface backing";
+        } else if (job->srcBacking == job->backing) {
+            ret = kIOReturnBadArgument;
+            why = "source and destination backing match";
+        }
+    }
+    if (ret) {
+        if (why)
+            encodeRefused(why);
+        dropJob(job);
+        return ret;
+    }
+    job->engine.encode = true;
+    job->engine.planes = job->encodePlan.planes;
+    job->engine.pixels = static_cast<uint64_t>(job->encodePlan.jpegWidth) * job->encodePlan.jpegHeight;
+    job->engine.selector = kind == kEncodeSelector3 ? 3u : (kind == kEncodeSelector4 ? 4u : 6u);
+    job->engine.target = job->encodePlan.inputType;
+    job->cpuUs = switch_now_us() - began;
+    job->pid = proc_selfpid();
+    job->client = this;
+    IOLockLock(lock_);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        dropJob(job);
+        return kIOReturnNotOpen;
+    }
+    __atomic_add_fetch(&pending_, 1, __ATOMIC_SEQ_CST);
+    IOLockUnlock(lock_);
+    if (!runSyncJob(job)) {
+        IOLockLock(lock_);
+        while (!job->done)
+            IOLockSleep(lock_, job, THREAD_UNINT);
+        IOLockUnlock(lock_);
+    }
+    leavePending();
+    ret = job->status;
+    writeEncodeOutput(in, inSize, out, outSize, kind, ret, job);
+    dropJob(job);
+    return ret;
+}
+
 IOReturn AppleJPEGDriverUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                                    IOExternalMethodDispatch *dispatch, OSObject *target,
                                                    void *reference)
@@ -556,11 +715,23 @@ IOReturn AppleJPEGDriverUserClient::externalMethod(uint32_t selector, IOExternal
         a->structureOutputSize = ret ? 0 : outSize;
         return ret;
     }
+    case 3:
+    case 4:
+    case 6: {
+        if (!tegra_nvjpg_ready())
+            return kIOReturnNotReady;
+        uint32_t outSize = a->structureOutputSize;
+        const EncodeKind kind = selector == 3 ? kEncodeSelector3 : selector == 4 ? kEncodeSelector4 : kEncodeSelector6;
+        const IOReturn ret =
+            encode(a->structureInput, a->structureInputSize, outSize ? a->structureOutput : nullptr, &outSize, kind);
+        a->structureOutputSize = ret ? 0 : outSize;
+        return ret;
+    }
     case 8:
     case 9:
         return powerEntitled_ ? kIOReturnSuccess : kIOReturnError;
     default:
-        return kIOReturnUnsupported;  // 3, 4, 6 encode
+        return kIOReturnUnsupported;
     }
 }
 
