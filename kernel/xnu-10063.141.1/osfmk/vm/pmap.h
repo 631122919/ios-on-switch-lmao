@@ -614,6 +614,11 @@ extern kern_return_t pmap_unnest_options(pmap_t,
     unsigned int);
 extern boolean_t pmap_adjust_unnest_parameters(pmap_t, vm_map_offset_t *, vm_map_offset_t *);
 extern void             pmap_advise_pagezero_range(pmap_t, uint64_t);
+#if defined(__arm64__) && !__ARM_16K_PG__
+extern kern_return_t    switch_pmap_enter_l2_block_nested(pmap_t, vm_map_address_t, pmap_paddr_t, vm_prot_t);
+extern kern_return_t    pmap_enter_nested_l2_block(pmap_t, vm_map_address_t, pmap_paddr_t);
+extern bool             switch_pmap_l2_dsc_is_enabled(void);
+#endif
 #endif  /* MACH_KERNEL_PRIVATE */
 
 extern boolean_t        pmap_is_noencrypt(ppnum_t);

@@ -2929,3 +2929,28 @@ host_test(
     ],
     includes = ["."],
 )
+
+copy_file(
+    name = "switch_pmap_l2_block",
+    src = "//kernel/switch:include/switch/pmap_l2_block.h",
+    out = "switch/pmap_l2_block.h",
+)
+
+host_test(
+    name = "switch_pmap_l2block_test",
+    srcs = [
+        "switch/pmap_hint.h",
+        "switch/pmap_l2_block.h",
+        "switch_pmap_l2block_test.cpp",
+    ],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:arm/pmap/pmap.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/pmap.h",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_shared_region.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm/pmap/pmap.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm/pmap/pmap_pt_geometry.h",
+        "//kernel/xnu-12377.121.6/osfmk:vm/pmap.h",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region.c",
+    ],
+    includes = ["."],
+)

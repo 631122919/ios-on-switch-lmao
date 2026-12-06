@@ -693,6 +693,12 @@ pmap_clear_refmod_range_options(
 
 extern void pmap_flush_context_init(pmap_flush_context *);
 extern void pmap_flush(pmap_flush_context *);
+#if defined(__arm64__) && !__ARM_16K_PG__
+extern kern_return_t switch_pmap_enter_l2_block_nested(pmap_t pmap, vm_map_address_t va,
+    pmap_paddr_t pa, vm_prot_t prot);
+extern kern_return_t pmap_enter_nested_l2_block(pmap_t pmap, vm_map_address_t va, pmap_paddr_t pa);
+extern bool switch_pmap_l2_dsc_is_enabled(void);
+#endif
 
 /*
  *	Routines that operate on ranges of virtual addresses.
