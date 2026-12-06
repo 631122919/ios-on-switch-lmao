@@ -193,8 +193,8 @@ void RenderEncoder::end()
     } else {
         for (uint32_t j = 0; j < pass_.count && j < 8; j++)
             anyDiscard |= pass_.color[j].texture && pass_.color[j].discard;
-        anyDiscard |= pass_.depthStencil.texture && !pass_.depthStencil.stored && !pass_.depthStencil.resolved &&
-                      !zcull_.store;
+        anyDiscard |=
+            pass_.depthStencil.texture && !pass_.depthStencil.stored && !pass_.depthStencil.resolved && !zcull_.store;
         anyDiscard |= zcull_.boundsOpen || zcull_.candidate;
     }
     const bool needBodyEpilogue =
@@ -229,20 +229,6 @@ void RenderEncoder::end()
             p_.m(GLOBAL_BASE_VERTEX_INDEX, 0);
             p_.m(VERTEX_ID_BASE, 0);
         }
-        if (rasterSamples_ > samples_) {
-#if SWITCH_METAL_DIAGNOSTICS
-            if (tirProbe_)
-                tirOffProbed(p_, tirProbe_);
-            else
-#endif
-                tirOff(p_);
-            if (cb_->sampleMaskHeld_ != kSampleMaskAll) {
-                p_.inc(NVB197_SET_SAMPLE_MASK_X0_Y0, {kSampleMaskAll, kSampleMaskAll, kSampleMaskAll, kSampleMaskAll});
-                cb_->sampleMaskHeld_ = kSampleMaskAll;
-            }
-        }
-        if (std::max(samples_, rasterSamples_) > 1)
-            sampleWords(p_, 1, d.root_.va);
         // the 3D engine's work outside the pass (the blit encoder's draws) meets no iterated blend and the pass's
         // targets, and the pixel stage and rasteriser on; the state's segment, run again at its next bind, turns them off
         if (const Pipeline *live = cb_->extrasLive_;
@@ -255,16 +241,66 @@ void RenderEncoder::end()
             p_.m(CT_SELECT, targetSelect(colorTargets()));
             narrowed_ = false;
         }
-        if (anyDiscard) {
+        // PROP checks DISCARD_RENDER_TARGET against SET_ANTI_ALIAS: run discards before resetting to 1X1, and in a
+        // mixed pass match SET_ANTI_ALIAS (and ZT_SELECT) to whichever target is being discarded.
+        if (rasterSamples_ > samples_) {
+            bool probeZetaOff = false;
+#if SWITCH_METAL_DIAGNOSTICS
+            if (tirProbe_) {
+                tirOffProbed(p_, tirProbe_);
+                const TirEnd end = tirProbeEnd(tirProbe_);
+                probeZetaOff = end == TirEnd::ZetaOff || end == TirEnd::Value;
+            } else
+#endif
+                tirOff(p_);
+            if (cb_->sampleMaskHeld_ != kSampleMaskAll) {
+                p_.inc(NVB197_SET_SAMPLE_MASK_X0_Y0, {kSampleMaskAll, kSampleMaskAll, kSampleMaskAll, kSampleMaskAll});
+                cb_->sampleMaskHeld_ = kSampleMaskAll;
+            }
+            if (anyDiscard) {
+                bool anyColorDiscard = false;
+                for (uint32_t j = 0; j < pass_.count && j < 8; j++)
+                    anyColorDiscard |= pass_.color[j].texture && pass_.color[j].discard;
+                bool zetaDeselected = probeZetaOff;
+#if SWITCH_METAL_DIAGNOSTICS
+                const bool probed = tirProbe_ != 0;
+#else
+                const bool probed = false;
+#endif
+                [[maybe_unused]] uint32_t nvnDiscards = 0;
+                if (anyColorDiscard) {
+                    if (!zetaDeselected && !probed) {
+                        p_.m(ZT_SELECT, 0);
+                        zetaDeselected = true;
+                    }
+                    nvnDiscards += nvnEmitColorDiscards(p_, pass_);
+                }
+                const bool discardZeta = !probeZetaOff && pass_.depthStencil.texture && !pass_.depthStencil.stored &&
+                                         !pass_.depthStencil.resolved && !zcull_.store;
+                if (discardZeta) {
+                    if (zetaDeselected)
+                        p_.m(ZT_SELECT, 1);
+                    SampleLayout raster;
+                    sampleLayout(rasterSamples_, raster);
+                    p_.m(NVB197_SET_ANTI_ALIAS, raster.antiAlias);
+                }
+                nvnDiscards += nvnEmitZetaEnd(p_, pass_, zcull_, discardZeta);
+                SWITCH_METAL_DIAGNOSTIC(d.stats.nvnStencilPasses += zcull_.stencilOn;
+                                        d.stats.nvnDiscards += nvnDiscards);
+            }
+        } else if (anyDiscard) {
             if (__builtin_expect(
                     pass_.count == 1 && !pass_.depthStencil.texture && !zcull_.candidate && !zcull_.boundsOpen, 1)) {
                 p_.m(kDiscardRenderTarget, discardColour(0));
                 SWITCH_METAL_DIAGNOSTIC(d.stats.nvnDiscards++);
             } else {
                 [[maybe_unused]] const uint32_t nvnDiscards = nvnEmitPassEnd(p_, pass_, zcull_);
-                SWITCH_METAL_DIAGNOSTIC(d.stats.nvnStencilPasses += zcull_.stencilOn; d.stats.nvnDiscards += nvnDiscards);
+                SWITCH_METAL_DIAGNOSTIC(d.stats.nvnStencilPasses += zcull_.stencilOn;
+                                        d.stats.nvnDiscards += nvnDiscards);
             }
         }
+        if (std::max(samples_, rasterSamples_) > 1)
+            sampleWords(p_, 1, d.root_.va);
         if (measured) {
             tiledCacheDrain(p_, d.k_.info());
             emitDrawStamp(p_, d.stamps_.va, candidate_.slot, true, candidate_.payload);
@@ -281,7 +317,8 @@ void RenderEncoder::end()
         checkRoom(p_, "a pass body");
         if (p_.at > bodyStart_)
             bodies_.push_back({bodyStart_, p_.at});
-        d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - d.push_.bo.cpu);  // give back the unused reservation
+        d.push_.head =
+            uint64_t(reinterpret_cast<uint8_t *>(p_.at) - d.push_.bo.cpu);  // give back the unused reservation
     }
     // pass prologue: the full barrier m2v puts between passes, the targets, then the clears
     SWITCH_METAL_ENCODE_BEGIN(prologueSpan, PassPrologue);
@@ -409,8 +446,8 @@ void RenderEncoder::end()
                 cb_->use(*pass_.color[j].texture, true);
                 const Rect a = planeArea();
                 for (uint32_t l = 0; l < std::min(std::max(o->layers, 1u), layers); l++)
-                    copySides(p, sideOf(*o, a.x0, a.y0, l), sideOf(*pass_.color[j].texture, a.x0, a.y0, l),
-                              a.x1 - a.x0, a.y1 - a.y0, o->bpp, d.stats);
+                    copySides(p, sideOf(*o, a.x0, a.y0, l), sideOf(*pass_.color[j].texture, a.x0, a.y0, l), a.x1 - a.x0,
+                              a.y1 - a.y0, o->bpp, d.stats);
                 SWITCH_METAL_DIAGNOSTIC(d.stats.compCopies += pass_.color[j].texture->comptags);
                 copied = true;
             }
@@ -707,10 +744,9 @@ void RenderEncoder::end()
     }
     SWITCH_METAL_ENCODE_END(prologueSpan);
     [[maybe_unused]] const uint64_t bodyWords =
-        bodies_.empty() ? 0ull
-                        : appendBodies(cb_->segments_, bodies_, [&d](const uint32_t *word) {
-                              return d.pushVa(word);
-                          });
+        bodies_.empty() ? 0ull : appendBodies(cb_->segments_, bodies_, [&d](const uint32_t *word) {
+            return d.pushVa(word);
+        });
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.pushBytes += (bodyWords + prologueWords) * 4);
     bodies_.clear();
     // shadow targets the pass stores: their pool images back over what it rendered (the render area; a Clear's reach past it),
