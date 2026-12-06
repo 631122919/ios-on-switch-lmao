@@ -85,14 +85,12 @@
 #include "SwitchMonotonicClock.h"
 #include "SwitchPower.h"
 #include "SwitchRtcWake.h"
+#include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
-extern "C" boolean_t preemption_enabled(void);
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
-extern "C" unsigned panic_active(void);
 extern "C" void switch_shutdown_paging_off(void);
 extern "C" bool switch_shutdown_devices(bool restart);
+extern "C" bool native_legacy_display_set_scanout(bool on);
 
 namespace {
 using namespace max77620;
@@ -130,7 +128,9 @@ constexpr uint32_t kPowerDownUS = 2000000;  // the PMIC cuts power within millis
 // PMC_CNTRL (APBDEV_PMC_CNTRL, PMC at 0x7000E400) MAIN_RST: the SoC's warm reset (hekate, L4T tegra_pmc_restart).
 constexpr vm_offset_t kPmcPA = 0x7000E000;
 constexpr uint32_t kPmcCntrl = 0x400, kPmcMainReset = 1u << 4;
+constexpr uint32_t kCarSclkBurstPolicy = 0x028, kCarSuperSclkDivider = 0x030, kCarSclkPor = 0x10000000u;
 volatile uint8_t *gPmc;  // mapped at start: nothing is mapped on the restart path
+volatile uint8_t *gCar;
 
 // The Wi-Fi/Bluetooth module's 32 kHz clock on, as L4T has it (top of file); read-modify-write, other bits kept.
 // One line to the log (not the console) when it was off, which is every boot after a PMIC power-off.
@@ -376,7 +376,7 @@ int haltRestart(unsigned int type)
     bool dark = false;
     // XNU's path is thread context; the steps below sleep (the panel's commands ride DC frame ends). Each durable mark
     // is in the RTC before its step, the last one before the soft reset takes I2C5 for good.
-    if (preemption_enabled()) {
+    if (switch_can_sleep_context()) {
         switch_power_trail_mark(SWITCH_MARK_HALT_PLATFORM);
         switch_power_trail_mark_flush();
         switch_shutdown_paging_off();
@@ -387,6 +387,9 @@ int haltRestart(unsigned int type)
         switch_power_trail("panel %s", dark ? "dark" : "not running");
         switch_power_trail_mark(SWITCH_MARK_HALT_PMIC);
         switch_power_trail_mark_flush();
+#if DEVELOPMENT || DEBUG
+        switch_pmic_mark_suspend();
+#endif
     }
     const int err = pmicSoftReset(restart);
     switch_power_trail("MAX77620 soft reset written: %d", err);
@@ -395,12 +398,20 @@ int haltRestart(unsigned int type)
     switch_power_trail_mark_now(SWITCH_MARK_HALT_NOT_OFF);
     if (restart) {
         psciSystemReset();
+        if (gCar) {
+            switch_mmio_write32(gCar, kCarSclkBurstPolicy, kCarSclkPor);
+            switch_mmio_write32(gCar, kCarSuperSclkDivider, 0);
+            (void)switch_mmio_read32(gCar, kCarSclkBurstPolicy);
+            IODelay(2);
+        }
         if (gPmc)
             switch_mmio_rmw32(gPmc, kPmcCntrl, 0, kPmcMainReset);
         IODelay(kPowerDownUS);
     }
-    if (dark)
+    if (dark) {
+        (void)native_legacy_display_set_scanout(true);
         (void)tegra_panel_power_on(-1);
+    }
     if (restart) {
         panic("SwitchPMIC: restart failed: MAX77620 soft reset %s (%d), PSCI SYSTEM_RESET and PMC main reset returned",
               err ? "write failed" : "did not take", err);
@@ -443,7 +454,7 @@ public:
     switch_rtc_wake_table wakeTable = {};
     uint32_t socWakeMs = 0;
     bool alarmArmed = false;
-    volatile bool alarmFired = false;  // RTCINT ALARM1 seen (here or by SwitchButtons' PMIC interrupt)
+    bool alarmFired = false;  // atomic: RTCINT ALARM1 seen (here or by SwitchButtons' PMIC interrupt)
 };
 
 namespace {
@@ -691,7 +702,7 @@ IOReturn SwitchRTC::wakeSetting(OSObject *target, const OSSymbol *type, OSObject
 // Horizon's RTC as it is), so the alarm is set in RTC time: RTC now + delta.
 void SwitchRTC::suspend()
 {
-    alarmFired = false;
+    __atomic_store_n(&alarmFired, false, __ATOMIC_RELEASE);
     alarmArmed = false;
     socWakeMs = 0;
     clock_sec_t now = 0;
@@ -714,14 +725,18 @@ void SwitchRTC::suspend()
     uint8_t top = 0;
     const int64_t rtcNow = rtcRead(why, sizeof(why));
     int err = rtcNow < 0 ? TEGRA_I2C_EIO : alarmWrite(rtcNow + static_cast<int64_t>(plan.pmic_delay_secs));
-    if (!err)
+    if (!err) {
+        max77620::rtcLock();
         err = readByte(kRtc, RTC_INT, &stale);
-    if (!err)
-        err = writeByte(kRtc, RTC_INT_MASK, static_cast<uint8_t>(kRtcIntMaskAll & ~static_cast<unsigned>(kRtcAlarm1)));
-    if (!err)
-        err = readByte(kPmic, IRQTOPM, &top);
-    if (!err)
-        err = writeByte(kPmic, IRQTOPM, static_cast<uint8_t>(top & ~static_cast<unsigned>(kTopRtc)));
+        if (!err)
+            err = writeByte(kRtc, RTC_INT_MASK,
+                            static_cast<uint8_t>(kRtcIntMaskAll & ~static_cast<unsigned>(kRtcAlarm1)));
+        if (!err)
+            err = readByte(kPmic, IRQTOPM, &top);
+        if (!err)
+            err = writeByte(kPmic, IRQTOPM, static_cast<uint8_t>(top & ~static_cast<unsigned>(kTopRtc)));
+        max77620::rtcUnlock();
+    }
     if (err) {
         IOLog("SwitchRTC: wake alarm not set (%s %d); the console sleeps until the power key\n", why, err);
         return;
@@ -756,22 +771,23 @@ unsigned int SwitchRTC::resume(bool socAlarmFired)
         alarmArmed = false;
         uint8_t pending = 0;
         uint8_t top = 0;
+        max77620::rtcLock();
         int err = readByte(kRtc, RTC_INT, &pending);
         if (!err && (pending & kRtcAlarm1))
-            alarmFired = true;
+            __atomic_store_n(&alarmFired, true, __ATOMIC_RELEASE);
         if (!err)
             err = writeByte(kRtc, RTC_INT_MASK, kRtcIntMaskAll);
         if (!err)
             err = readByte(kPmic, IRQTOPM, &top);
         if (!err)
             err = writeByte(kPmic, IRQTOPM, static_cast<uint8_t>(top | kTopRtc));
+        max77620::rtcUnlock();
         if (!err)
             err = alarmWrite(-1);
         if (err)
             IOLog("SwitchRTC: wake alarm not cleared (I2C5 %d)\n", err);
     }
-    const bool fired = alarmFired || (hadSoc && socAlarmFired);
-    alarmFired = false;
+    const bool fired = __atomic_exchange_n(&alarmFired, false, __ATOMIC_ACQ_REL) || (hadSoc && socAlarmFired);
     clock_sec_t wall = 0;
     clock_nsec_t nsecs = 0;
     getUTCTimeOfDay(&wall, &nsecs);
@@ -786,7 +802,6 @@ namespace {
 void reportClocks(const char *when)
 {
     using namespace switchclk;
-    static volatile uint8_t *gCar;
     volatile uint8_t *car = mapCachedMmio(&gCar, kCarPA, 0x1000);
     if (!car) {
         IOLog("SwitchClocks %s: CAR not mapped\n", when);
@@ -856,9 +871,6 @@ extern "C" void switch_pmic_suspend(void)
 {
     if (!gPmc)
         return;
-#if DEVELOPMENT || DEBUG
-    switch_pmic_mark_suspend();
-#endif
     uint8_t cnfg1 = 0;
     uint8_t cnfg2 = 0;
     int err = readByte(kPmic, ONOFFCNFG1, &cnfg1);
@@ -880,6 +892,9 @@ extern "C" void switch_pmic_suspend(void)
         IOLog("SwitchPMIC: suspend write failed (I2C5 %d)\n", err);
         return;
     }
+#if DEVELOPMENT || DEBUG
+    switch_pmic_mark_suspend();
+#endif
     gPmicSuspended = true;
 }
 
@@ -965,8 +980,11 @@ extern "C" void switch_rtc_interrupt(void)
 {
     uint8_t pending = 0;
     SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
-    if (!readByte(kRtc, RTC_INT, &pending) && (pending & kRtcAlarm1) && rtc)
-        rtc->alarmFired = true;
+    max77620::rtcLock();
+    const int err = readByte(kRtc, RTC_INT, &pending);
+    max77620::rtcUnlock();
+    if (!err && (pending & kRtcAlarm1) && rtc)
+        __atomic_store_n(&rtc->alarmFired, true, __ATOMIC_RELEASE);
 }
 
 extern "C" int switch_pmic_start(void)

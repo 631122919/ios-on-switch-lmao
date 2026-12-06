@@ -529,5 +529,11 @@ extern "C" void switch_sensors_resume(void)
         __atomic_store_n(&gSocTherm, static_cast<volatile uint8_t *>(nullptr), __ATOMIC_RELEASE);
     }
     switch_soctherm_armed(nullptr);
-    (void)socThermStart();
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (socThermStart())
+            return;
+        if (attempt + 1 < 3)
+            IOSleep(5);
+    }
+    IOLog("SwitchSensors: SOC_THERM did not come back after SC7 (3 attempts)\n");
 }

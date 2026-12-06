@@ -4,10 +4,8 @@
 // clocks, and boot-time MRQ_QUERY_ABI discovery.
 #ifndef TEGRA_BPMP_PUBLIC_H
 #define TEGRA_BPMP_PUBLIC_H
-
 #include <stdbool.h>
 #include <stdint.h>
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -59,6 +57,7 @@ int tegra_bpmp_emc_boot(unsigned int khz, char *line, unsigned long size);
 // Each fills `line` and returns 0 or a negative errno.
 int tegra_bpmp_sc7_suspend(char *line, unsigned long size);
 int tegra_bpmp_sc7_resume(char *line, unsigned long size);
+bool tegra_bpmp_sc7_ready(void);
 
 // The EMC governor (drivers/SwitchPower/SwitchEMC.cpp), once tegra_bpmp_emc_boot has brought the mailbox up; thread
 // context, each one MRQ that sleeps on the BPMP's answer. rates: the firmware's EMC table in kHz (MRQ_EMC_DVFS_TABLE),

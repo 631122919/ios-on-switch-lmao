@@ -174,7 +174,7 @@ struct Engine {
     IOSimpleLock *irqLock;
     int event;
     uint32_t seen, status, owner;
-    bool up, busy, proven;
+    bool up, busy, proven, suspended;
     uint16_t slotsUsable;  // bit per keyslot the engine lets EL1 update and use
     Slot slots[16];
     uint64_t clock;  // LRU stamp
@@ -184,9 +184,9 @@ struct Engine {
 };
 
 Engine gEngines[kEngines] = {
-    {"SE1", 0x70012000, 32 + 58, 1u << 14, nullptr, nullptr, nullptr, 0,  0,  0, 0,
+    {"SE1", 0x70012000, 32 + 58, 1u << 14, nullptr, nullptr, nullptr, 0,  0,  0, 0, false,
      false, false,      false,   0,        {},      0,       {},      {}, {}, 0, {}},
-    {"SE2", 0x70412000, 32 + 190, 1u << 13, nullptr, nullptr, nullptr, 0,  0,  0, 0,
+    {"SE2", 0x70412000, 32 + 190, 1u << 13, nullptr, nullptr, nullptr, 0,  0,  0, 0, false,
      false, false,      false,    0,        {},      0,       {},      {}, {}, 0, {}},
 };
 volatile uint8_t *gAhb, *gMc;
@@ -2512,6 +2512,10 @@ extern "C" bool tegra_se_claim(unsigned engine, uint32_t owner, uint32_t ms)
     if (!q)
         return false;
     IOLockLock(q);
+    if (isSleeping()) {
+        IOLockUnlock(q);
+        return false;
+    }
     if (claimLocked(e, owner)) {
         IOLockUnlock(q);
         return true;
@@ -2525,6 +2529,8 @@ extern "C" bool tegra_se_claim(unsigned engine, uint32_t owner, uint32_t ms)
     ++gQueueWaiters;
     bool claimed = false;
     for (;;) {
+        if (isSleeping())
+            break;
         if (claimLocked(e, owner)) {
             claimed = true;
             break;
@@ -2578,66 +2584,74 @@ extern "C" int tegra_se_start(void)
 // only logged, never a refusal, so an operation still running then would corrupt the save silently.
 namespace {
 constexpr uint32_t kOwnerSleep = 0x534c50u;
-constexpr uint32_t kSleepWaitMs = 500;
+constexpr uint32_t kSleepWaitMs = 5000;
 uint32_t gSavedSourceSe;
-}  // namespace
 
-extern "C" void tegra_se_suspend(void)
+void suspendEngines(uint32_t waitMs)
 {
     IOLock *const q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
-    if (!q)
+    if (!q) {
+        __atomic_store_n(&gSleeping, true, __ATOMIC_RELEASE);
         return;
+    }
     IOLockLock(q);
-    __atomic_store_n(&gSleeping, true, __ATOMIC_RELEASE);
+    const bool wasSleeping = __atomic_exchange_n(&gSleeping, true, __ATOMIC_ACQ_REL);
     if (gQueueWaiters)
         IOLockWakeup(q, &gQueueEvent, false);
     IOLockUnlock(q);
-    if (clockOn())
+    if (!wasSleeping && clockOn())
         gSavedSourceSe = switch_car_read(kCarSourceSe);
     for (unsigned i = 0; i < kEngines; ++i) {
         Engine &e = gEngines[i];
         IOLockLock(q);
-        const bool up = engineIsUp(e);
-        IOLockUnlock(q);
-        if (!up)
-            continue;
-        if (!tegra_se_claim(i + 1, kOwnerSleep, kSleepWaitMs)) {
-            IOLockLock(q);
-            const uint32_t owner = e.owner;
-            IOLockUnlock(q);
-            IOLog("TegraSE: %s still owned (%u) at sleep; BL31's context save may see it busy\n", e.name, owner);
-            continue;
-        }
-        IOLockLock(q);
-        if (!engineIsUp(e)) {
-            if (e.owner == kOwnerSleep)
-                e.owner = 0u;
-            if (gQueueWaiters)
-                IOLockWakeup(q, &gQueueEvent, false);
+        if (!engineIsUp(e) || e.suspended) {
             IOLockUnlock(q);
             continue;
         }
-        if (e.busy) {
+        const auto idle = [&e] {
+            return e.owner == 0u && !e.busy && gOnly != &e;
+        };
+        if (!idle()) {
             uint64_t deadline = 0;
-            clock_interval_to_deadline(kSleepWaitMs, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
             ++gQueueWaiters;
-            while (e.busy && mach_absolute_time() < deadline)
+            while (engineIsUp(e) && !e.suspended && !idle() && mach_absolute_time() < deadline)
                 IOLockSleepDeadline(q, &gQueueEvent, deadline, THREAD_UNINT);
             --gQueueWaiters;
         }
-        if (e.busy)
-            IOLog("TegraSE: %s still busy at sleep after %u ms\n", e.name, kSleepWaitMs);
+        if (!engineIsUp(e) || e.suspended) {
+            IOLockUnlock(q);
+            continue;
+        }
+        if (!idle()) {
+            const uint32_t owner = e.owner;
+            const bool busy = e.busy;
+            IOLockUnlock(q);
+            IOLog("TegraSE: %s still active at sleep after %u ms (owner %u busy %u); leaving IRQ enabled\n", e.name,
+                  waitMs, owner, static_cast<unsigned>(busy));
+            continue;
+        }
+        e.owner = kOwnerSleep;
         e.busy = true;
+        e.suspended = true;
         IOLockUnlock(q);
         e.nub->disableInterrupt(0);
     }
+}
+}  // namespace
+
+extern "C" void tegra_se_suspend(void)
+{
+    suspendEngines(kSleepWaitMs);
 }
 
 extern "C" void tegra_se_resume(void)
 {
     IOLock *const q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
-    if (!q)
+    if (!q) {
+        __atomic_store_n(&gSleeping, false, __ATOMIC_RELEASE);
         return;
+    }
     // SC7 resets CAR clocks; enable SE's clock and program its source before deasserting reset (TRM 5.1.7).
     switch_car_clock_enable(kClockSe);
     if (gSavedSourceSe)
@@ -2648,7 +2662,15 @@ extern "C" void tegra_se_resume(void)
     for (unsigned i = 0; i < kEngines; ++i) {
         Engine &e = gEngines[i];
         IOLockLock(q);
-        const bool shouldResume = engineIsUp(e) && e.owner == kOwnerSleep;
+        const bool wasSuspended = e.suspended && e.owner == kOwnerSleep;
+        const bool shouldResume = wasSuspended && engineIsUp(e);
+        if (wasSuspended && !shouldResume) {
+            e.suspended = false;
+            e.busy = false;
+            e.owner = 0u;
+            if (gQueueWaiters)
+                IOLockWakeup(q, &gQueueEvent, false);
+        }
         IOLockUnlock(q);
         if (!shouldResume)
             continue;
@@ -2660,6 +2682,7 @@ extern "C" void tegra_se_resume(void)
         }
         e.nub->enableInterrupt(0);
         IOLockLock(q);
+        e.suspended = false;
         e.busy = false;
         e.owner = 0u;
         if (gQueueWaiters)

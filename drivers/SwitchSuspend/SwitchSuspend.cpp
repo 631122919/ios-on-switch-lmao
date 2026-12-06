@@ -33,11 +33,13 @@
 #include "../SwitchPower/SwitchTegraRTC.h"
 #include "../SwitchUSB/SwitchPD.h"
 #include "../SwitchUSB/SwitchUSB.h"
+#include "../TegraAPBDMA/TegraAPBDMA.h"
 #include "../TegraBPMP/TegraBPMP.h"
 #include "../TegraGPIO/TegraGPIO.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../../kernel/switch/include/switch/idle.h"
+#include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "SwitchSc7Wake.h"
 #include "SwitchSleepDevices.h"
@@ -185,6 +187,11 @@ bool SwitchSuspend::start(IOService *provider)
 #if DEVELOPMENT || DEBUG
         tag = "display_off";
 #endif
+    } else if (!tegra_bpmp_sc7_ready()) {
+        blocker = "BPMP firmware is not ready for SC7";
+#if DEVELOPMENT || DEBUG
+        tag = "bpmp_unready";
+#endif
     } else {
         blocker = checkPmc(why, sizeof(why));
 #if DEVELOPMENT || DEBUG
@@ -201,8 +208,6 @@ bool SwitchSuspend::start(IOService *provider)
 #if DEVELOPMENT || DEBUG
     strlcpy(blockerTag, tag, sizeof(blockerTag));
 #endif
-    pagingOffCall = thread_call_allocate_with_options(&SwitchSuspend::runPagingOff, this, THREAD_CALL_PRIORITY_KERNEL,
-                                                      THREAD_CALL_OPTIONS_ONCE);
     if (getPMRootDomain())
         powerNotifier = registerPrioritySleepWakeInterest(&SwitchSuspend::powerMessage, this);
     setProperty("IOPlatformHaltRestartAction", kActionPriority, 32);
@@ -240,26 +245,7 @@ void SwitchSuspend::stop(IOService *provider)
         powerNotifier->remove();
         powerNotifier = nullptr;
     }
-    if (pagingOffCall)
-        (void)thread_call_cancel_wait(pagingOffCall);
-    if (wakeHoldLock) {
-        IOLockLock(wakeHoldLock);
-        (void)wakeHoldState.requestRelease();
-        IOLockUnlock(wakeHoldLock);
-    }
-    if (wakeHoldBegin)
-        (void)thread_call_cancel_wait(wakeHoldBegin);
-    if (wakeHoldEnd)
-        (void)thread_call_cancel_wait(wakeHoldEnd);
-    if (wakeHoldLock) {
-        IOLockLock(wakeHoldLock);
-        const IOPMDriverAssertionID id = wakeHoldState.drainForStop();
-        IOLockUnlock(wakeHoldLock);
-        if (id) {
-            if (IOPMrootDomain *root = getPMRootDomain())
-                root->releasePMAssertion(id);
-        }
-    }
+    drainWakeHold();
     if (hold) {
         if (IOPMrootDomain *root = getPMRootDomain())
             root->releasePMAssertion(hold);
@@ -275,11 +261,6 @@ void SwitchSuspend::free()
     if (powerNotifier) {
         powerNotifier->remove();
         powerNotifier = nullptr;
-    }
-    if (pagingOffCall) {
-        (void)thread_call_cancel_wait(pagingOffCall);
-        thread_call_free(pagingOffCall);
-        pagingOffCall = nullptr;
     }
     if (wakeHoldBegin) {
         (void)thread_call_cancel_wait(wakeHoldBegin);
@@ -299,16 +280,10 @@ void SwitchSuspend::free()
     IOService::free();
 }
 
-void SwitchSuspend::runPagingOff(thread_call_param_t, thread_call_param_t)
+IOReturn SwitchSuspend::powerMessage(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
 {
-    switch_shutdown_paging_off();
-}
-
-IOReturn SwitchSuspend::powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
-{
-    auto *self = static_cast<SwitchSuspend *>(target);
-    if (type == kIOMessageSystemPagingOff && self && self->pagingOffCall)
-        thread_call_enter(self->pagingOffCall);
+    if (type == kIOMessageSystemPagingOff)
+        switch_shutdown_paging_off();
     return kIOReturnSuccess;
 }
 
@@ -316,8 +291,8 @@ IOReturn SwitchSuspend::callPlatformFunction(const OSSymbol *function, bool wait
                                              void *p4)
 {
     if (function->isEqualTo("IOPlatformHaltRestartAction")) {
-        const auto peType = static_cast<unsigned int>(reinterpret_cast<uintptr_t>(p1));
-        if (peType == kPEHaltCPU || peType == kPERestartCPU)
+        const unsigned int peType = switch_platform_halt_type(p2);
+        if (peType == kPEHaltCPU || peType == kPERestartCPU || peType == kPEUPSDelayHaltCPU)
             (void)switch_shutdown_devices(peType == kPERestartCPU);
         return kIOReturnSuccess;
     }
@@ -344,6 +319,8 @@ IOReturn SwitchSuspend::callPlatformFunction(const OSSymbol *function, bool wait
 void SwitchSuspend::sleepDevices()
 {
     const uint64_t start = mach_absolute_time();
+    __atomic_store_n(&sc7Aborted, false, __ATOMIC_RELEASE);
+    drainWakeHold();
     switch_idle_set_c7_paused(true);
     switch_sleep_mark(SWITCH_STEP_SLEEP);
     switch_power_trail_watch(kActionWatchSeconds, "sleep action");
@@ -370,9 +347,6 @@ void SwitchSuspend::sleepDevices()
         switch_power_journal("SwitchSuspend: sleep pmic: %s", pmic);
     }
 #endif
-    // Wake sources (SwitchSc7Wake.h): the MAX77620's nIRQ (power key, RTC alarm), the USB-PD ALERT (USB-C
-    // plug/unplug) and the gauge's ALRT (the battery's charge zone). Statuses cleared first, as
-    // tegra210_pmc_irq_set_wake does.
     switch_sleep_mark(SWITCH_STEP_SLEEP_PMC_WAKE);
     switch_pd_wake_baseline();
     const switch_wake_arming arming = {
@@ -385,43 +359,13 @@ void SwitchSuspend::sleepDevices()
         .joycon_rail = switch_joycon_rail_wake_ready(),
     };
     wakeArmed = switch_wake_pmc_armed(&arming);
+    pendingSocWakeMs = switch_rtc_soc_wake_ms();
     socRtcArmed = false;
-    const uint32_t socWakeMs = switch_rtc_soc_wake_ms();
-    if (socWakeMs && armSocRtcMs(socWakeMs)) {
-        socRtcArmed = true;
-        wakeArmed |= UINT64_C(1) << kSocRtcEvent;
-    }
 #if DEVELOPMENT || DEBUG
     backstopArmed = false;
-    if (armBackstop()) {
-        backstopArmed = true;
-        wakeArmed |= UINT64_C(1) << kSocRtcEvent;
-    }
 #endif
-    uint32_t mask[2];
-    uint32_t high[2];
-    uint32_t low[2];
-    switch_wake_pmc_registers(wakeArmed, mask, high, low);
-    // Tegra210 TRM / L4T pmc.c: disable wake detection before changing polarities, settle >2 32 kHz ticks, clear and
-    // latch wake statuses, unmask events, then enable wake detection and pulse wake latching.
-    wr(PMC_CNTRL2, rd(PMC_CNTRL2) & ~CNTRL2_WAKE_DET_EN);
-    wr(PMC_WAKE_LVL, (rd(PMC_WAKE_LVL) | high[0]) & ~low[0]);
-    wr(PMC_WAKE2_LVL, (rd(PMC_WAKE2_LVL) | high[1]) & ~low[1]);
-    IODelay(80);
-    wr(PMC_SW_WAKE_STATUS, 0);
-    wr(PMC_SW_WAKE2_STATUS, 0);
-    wr(PMC_CNTRL, rd(PMC_CNTRL) | CNTRL_LATCH_WAKEUPS);
-    IODelay(120);
-    wr(PMC_CNTRL, rd(PMC_CNTRL) & ~CNTRL_LATCH_WAKEUPS);
-    IODelay(120);
-    wr(PMC_WAKE_STATUS, rd(PMC_WAKE_STATUS));
-    wr(PMC_WAKE2_STATUS, rd(PMC_WAKE2_STATUS));
-    wr(PMC_WAKE_MASK, mask[0]);
-    wr(PMC_WAKE2_MASK, mask[1]);
-    wr(PMC_CNTRL2, rd(PMC_CNTRL2) | CNTRL2_WAKE_DET_EN | CNTRL2_ALLOW_PULSE_WAKE);
-    (void)rd(PMC_CNTRL2);
-    switch_power_journal("SwitchSuspend: sleep pmc wake: events armed %#llx (WAKE_MASK %#x WAKE2_MASK %#x)",
-                         static_cast<unsigned long long>(wakeArmed), mask[0], mask[1]);
+    switch_power_journal("SwitchSuspend: sleep pmc wake planned: events %#llx, soc_rtc %u ms",
+                         static_cast<unsigned long long>(wakeArmed), pendingSocWakeMs);
     {
         char line[160] = "";
         switch_sleep_mark(SWITCH_STEP_SLEEP_BPMP);
@@ -430,20 +374,23 @@ void SwitchSuspend::sleepDevices()
         if (pasrErr && pasrErr != -TEGRA_BPMP_ENOSYS && pasrErr != -TEGRA_BPMP_ENODEV)
             switch_power_journal("SwitchSuspend: sleep bpmp pasr full-retain skipped (%d)", pasrErr);
         const int err = tegra_bpmp_sc7_suspend(line, sizeof(line));
+        if (err)
+            __atomic_store_n(&sc7Aborted, true, __ATOMIC_RELEASE);
         switch_power_journal("SwitchSuspend: sleep bpmp: %llu us: %s%s", switch_ns_since(at) / 1000, line,
-                             err ? " (SC7 may not be entered)" : "");
+                             err ? " (aborting SC7 entry)" : "");
 #if !(DEVELOPMENT || DEBUG)
         if (err)
-            switch_power_event("SwitchSuspend: sleep %u: BPMP SC7 entry refused: %s (SC7 may not be entered)",
-                               sleeps + 1, line);
+            switch_power_event("SwitchSuspend: sleep %u: BPMP SC7 entry refused: %s (aborting SC7 entry)", sleeps + 1,
+                               line);
 #endif
     }
     switch_sleep_storage();
+    switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);
     switch_pmic_suspend();
     const uint64_t us = switch_ns_since(start) / 1000;
     switch_power_journal("SwitchSuspend: sleep i2c (last; devices took %llu.%03llu ms)", us / 1000, us % 1000);
-    switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);
     tegra_i2c_suspend();
+    tegra_apbdma_suspend();
     suspendedAt = mach_absolute_time();
 }
 
@@ -459,6 +406,40 @@ void SwitchSuspend::quiesce()
     arm_gic_suspend();
     usecConfig = tmr ? switch_mmio_read32(tmr, TIMERUS_USEC_CFG) : 0;
     rtcBeforeMS = rtcUsable ? rtcMS() : 0;
+    if (!__atomic_load_n(&sc7Aborted, __ATOMIC_ACQUIRE)) {
+        if (pendingSocWakeMs && armSocRtcMs(pendingSocWakeMs)) {
+            socRtcArmed = true;
+            wakeArmed |= UINT64_C(1) << kSocRtcEvent;
+        }
+#if DEVELOPMENT || DEBUG
+        if (armBackstop()) {
+            backstopArmed = true;
+            wakeArmed |= UINT64_C(1) << kSocRtcEvent;
+        }
+#endif
+        uint32_t mask[2];
+        uint32_t high[2];
+        uint32_t low[2];
+        switch_wake_pmc_registers(wakeArmed, mask, high, low);
+        // Tegra210 TRM / L4T pmc.c: disable wake detection before changing polarities, settle >2 32 kHz ticks,
+        // clear and latch wake statuses, unmask events, then enable wake detection and pulse wake latching.
+        wr(PMC_CNTRL2, rd(PMC_CNTRL2) & ~CNTRL2_WAKE_DET_EN);
+        wr(PMC_WAKE_LVL, (rd(PMC_WAKE_LVL) | high[0]) & ~low[0]);
+        wr(PMC_WAKE2_LVL, (rd(PMC_WAKE2_LVL) | high[1]) & ~low[1]);
+        IODelay(80);
+        wr(PMC_SW_WAKE_STATUS, 0);
+        wr(PMC_SW_WAKE2_STATUS, 0);
+        wr(PMC_CNTRL, rd(PMC_CNTRL) | CNTRL_LATCH_WAKEUPS);
+        IODelay(120);
+        wr(PMC_CNTRL, rd(PMC_CNTRL) & ~CNTRL_LATCH_WAKEUPS);
+        IODelay(120);
+        wr(PMC_WAKE_STATUS, rd(PMC_WAKE_STATUS));
+        wr(PMC_WAKE2_STATUS, rd(PMC_WAKE2_STATUS));
+        wr(PMC_WAKE_MASK, mask[0]);
+        wr(PMC_WAKE2_MASK, mask[1]);
+        wr(PMC_CNTRL2, rd(PMC_CNTRL2) | CNTRL2_WAKE_DET_EN | CNTRL2_ALLOW_PULSE_WAKE);
+        (void)rd(PMC_CNTRL2);
+    }
     quiesceNS = switch_ns_since(start);  // journaled at wake: nothing here may take a lock
     // What ATF's SYSTEM_SUSPEND and the PMC will act on (debug kernels; the power trail keeps it through a warm reset).
     switch_power_trail("bpmp channels %#010x", tegra_bpmp_semaphore());
@@ -497,6 +478,7 @@ void SwitchSuspend::activate()
 
 void SwitchSuspend::wakeDevices()
 {
+    sc7Aborted = false;
     const uint64_t start = mach_absolute_time();
     // The time between the last sleep step and the first wake step: SC7 and the firmware's warm boot, by this clock.
     const uint64_t asleepMS = suspendedAt ? switch_ns_since(suspendedAt) / 1000000 : 0;
@@ -509,6 +491,7 @@ void SwitchSuspend::wakeDevices()
     {
         switch_sleep_trail(SWITCH_STEP_WAKE_I2C);
         const uint64_t at = mach_absolute_time();
+        tegra_apbdma_resume();
         tegra_i2c_resume();
         switch_power_journal("SwitchSuspend: wake i2c: %llu us", switch_ns_since(at) / 1000);
     }
@@ -625,6 +608,12 @@ extern "C" void switch_suspend_release_wake_hold(void)
 {
     if (SwitchSuspend *s = __atomic_load_n(&gSuspend, __ATOMIC_ACQUIRE))
         s->releaseWakeHold();
+}
+
+extern "C" bool switch_suspend_sc7_aborted(void)
+{
+    SwitchSuspend *s = __atomic_load_n(&gSuspend, __ATOMIC_ACQUIRE);
+    return s != nullptr && s->isSc7Aborted();
 }
 
 extern "C" int switch_suspend_start(void)

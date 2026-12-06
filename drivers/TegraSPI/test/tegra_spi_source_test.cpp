@@ -89,3 +89,25 @@ TEST(TegraSPISource, InitPublishesAtomicallyAndDoesNotLeakMappings)
     EXPECT_TRUE(init.has("__atomic_store_n(&b.ready, true, __ATOMIC_RELEASE);"));
     EXPECT_TRUE(init.has("__atomic_store_n(&b.initialized, true, __ATOMIC_RELEASE);"));
 }
+
+TEST(TegraSPISource, SuspendDrainsThreadCallsBeforeClockGateAndTimeoutReadsLocked)
+{
+    const std::string spi = SourceText("../TegraSPI.cpp");
+
+    const CodeText timeoutRead(switch_ios::test::Between(
+        Body(spi, "void handleTimeout("), "const uint32_t myGen = b.wireGen;", "if ((trans & TRANS_RDY)"));
+    EXPECT_TRUE(timeoutRead.before("switch_mmio_read32(b.regs, TRANS_STATUS)",
+                                   "IOSimpleLockUnlockEnableInterrupt(b.qLock, s);"));
+    EXPECT_TRUE(
+        timeoutRead.before("switch_mmio_read32(b.regs, INTR_MASK)", "IOSimpleLockUnlockEnableInterrupt(b.qLock, s);"));
+
+    const CodeText suspend = Block(spi, "extern \"C\" void tegra_spi_suspend(");
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.timeoutCall)", "thread_call_cancel_wait(b.pumpCall)"));
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.pumpCall)", "thread_call_cancel_wait(b.completeCall)"));
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.completeCall)", "b.irqNub->disableInterrupt(0);"));
+    EXPECT_TRUE(suspend.before("b.irqNub->disableInterrupt(0);", "info.enable + 4"));
+
+    const CodeText resume = Block(spi, "extern \"C\" void tegra_spi_resume(");
+    EXPECT_TRUE(resume.has("b.doneHead != nullptr"));
+    EXPECT_TRUE(resume.has("thread_call_enter(b.completeCall)"));
+}

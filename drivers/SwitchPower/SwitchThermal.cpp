@@ -823,10 +823,17 @@ void SwitchThermal::drainTmpI2c()
 {
     if (!i2cDrainLock)
         return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
     IOLockLock(i2cDrainLock);
-    while (i2cInFlight)
-        IOLockSleep(i2cDrainLock, &i2cInFlight, THREAD_UNINT);
+    while (i2cInFlight && mach_absolute_time() < deadline) {
+        if (IOLockSleepDeadline(i2cDrainLock, &i2cInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            break;
+    }
+    const bool stuck = i2cInFlight;
     IOLockUnlock(i2cDrainLock);
+    if (stuck)
+        IOLog("SwitchThermal: TMP451 I2C still in flight after 500 ms\n");
 }
 
 // The window in which the fan level cannot change: up to the next trip, down to this level's trip
@@ -1091,11 +1098,17 @@ bool SwitchThermal::preparePerf()
 bool SwitchThermal::setCurrentLimit()
 {
     using namespace switchclk;
-    const uint8_t want = static_cast<uint8_t>((m4Cfg & ~static_cast<unsigned>(kPeakCurrentMask)) | kPeakCurrent7200mA);
+    uint8_t curCfg = m4Cfg;
+    int err = tegra_i2c_read(kPmicBus, cpuRail, kMax77812M4Cfg, &curCfg, 1);
+    if (err) {
+        IOLog("SwitchPerf: CPU raise stopped at step %u: MAX77812 M4_CFG read failed (I2C5 %d)\n", kStepCurrentLimit,
+              err);
+        return false;
+    }
+    const uint8_t want = static_cast<uint8_t>((curCfg & ~static_cast<unsigned>(kPeakCurrentMask)) | kPeakCurrent7200mA);
     uint8_t check = 0;
-    int err = 0;
-    trace("step %u: MAX77812 0x%02x M4_CFG 0x%02x -> 0x%02x (7.2 A)", kStepCurrentLimit, cpuRail, m4Cfg, want);
-    if (want != m4Cfg)
+    trace("step %u: MAX77812 0x%02x M4_CFG 0x%02x -> 0x%02x (7.2 A)", kStepCurrentLimit, cpuRail, curCfg, want);
+    if (want != curCfg)
         err = tegra_i2c_write(kPmicBus, cpuRail, kMax77812M4Cfg, &want, 1);
     if (!err)
         err = tegra_i2c_read(kPmicBus, cpuRail, kMax77812M4Cfg, &check, 1);
@@ -1826,7 +1839,6 @@ void SwitchThermal::restoreCpu(const char *why, CpuDown down)
     using namespace switchclk;
     if (!__atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE))
         return;
-    __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
     if (down == CpuDown::ForGood)
         perfSettled = true;
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -1836,11 +1848,14 @@ void SwitchThermal::restoreCpu(const char *why, CpuDown down)
     if (dfllMode) {
         char because[160] = "";
         const int err = tegra_dfll_cpu_disable_to_pllx(because, sizeof(because));
+        if (!err || readCpu(car).source != kSourceDfll)
+            __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
         publish("CPUClockMHz", switchclk::readCpu(car).kHz / 1000);
         IOLog("SwitchPerf: %s: CPU off the DFLL, back on %s%s%s\n", why, err ? "PLLP 408 MHz" : "the inherited PLLX",
               err ? ": " : "", because);
         return;
     }
+    __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
     if (down == CpuDown::Hold) {
         uint64_t until = 0;
         clock_interval_to_deadline(kPerfHoldMS, kMillisecondScale, &until);

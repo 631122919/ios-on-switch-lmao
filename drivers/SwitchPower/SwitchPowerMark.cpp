@@ -16,13 +16,9 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
+#include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "SwitchMAX77620.h"
 #include "SwitchThermalRecord.h"
-
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
-extern "C" boolean_t preemption_enabled(void);
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
-extern "C" unsigned panic_active(void);
 
 namespace {
 uint64_t gQuietAt;  // mach_absolute_time() from which the RTC takes register writes and updates again (atomic)
@@ -132,7 +128,7 @@ uint8_t fieldValue(unsigned field, uint32_t code, uint8_t count)
     case YEAR:
         return kMagic;
     case DATE:
-        return static_cast<uint8_t>(1u + gFlags);
+        return static_cast<uint8_t>(1u + (__atomic_load_n(&gFlags, __ATOMIC_ACQUIRE) & 0x3u));
     default:
         return 1;  // weekday (one-hot), month
     }
@@ -255,8 +251,10 @@ extern "C" void switch_pmic_mark_flush(void)
     if (!lock || !gCall)
         return;
     IOLockLock(lock);
-    commitLocked();
-    rtcQuiet(true);
+    if (!__atomic_load_n(&gMarkSuspended, __ATOMIC_ACQUIRE)) {
+        commitLocked();
+        rtcQuiet(true);
+    }
     IOLockUnlock(lock);
 }
 
@@ -305,12 +303,15 @@ extern "C" void switch_pmic_flag_now(uint8_t flag)
 {
     if (!gCall || __atomic_load_n(&gThermalHeld, __ATOMIC_ACQUIRE))
         return;
-    if (preemption_enabled() && !panic_active()) {
+    const uint8_t mask = static_cast<uint8_t>(flag & 0x3u);
+    const uint8_t flags = static_cast<uint8_t>((__atomic_fetch_or(&gFlags, mask, __ATOMIC_ACQ_REL) | mask) & 0x3u);
+    if (switch_can_sleep_context() && !__atomic_load_n(&gMarkSuspended, __ATOMIC_ACQUIRE)) {
         IOLockLock(gLock);
-        if (!__atomic_load_n(&gThermalHeld, __ATOMIC_ACQUIRE)) {
-            gFlags = static_cast<uint8_t>((unsigned{gFlags} | flag) & 0x3u);
+        const bool suspended = __atomic_load_n(&gMarkSuspended, __ATOMIC_ACQUIRE);
+        if (!suspended && !__atomic_load_n(&gThermalHeld, __ATOMIC_ACQUIRE)) {
+            const uint8_t cur = static_cast<uint8_t>(__atomic_load_n(&gFlags, __ATOMIC_ACQUIRE) & 0x3u);
             rtcQuiet(true);
-            int err = threadWrite(alarm2(DATE), static_cast<uint8_t>(1u + gFlags));
+            int err = threadWrite(alarm2(DATE), static_cast<uint8_t>(1u + cur));
             if (!err)
                 err = threadWrite(RTC_UPDATE0, gUpdate0 | kRtcWriteUpdate);
             rtcUpdated();
@@ -318,11 +319,11 @@ extern "C" void switch_pmic_flag_now(uint8_t flag)
                 IOLog("SwitchPowerTrail: flag %u not written (I2C5 %d)\n", flag, err);
         }
         IOLockUnlock(gLock);
-        return;
+        if (!suspended)
+            return;
     }
-    gFlags = static_cast<uint8_t>((unsigned{gFlags} | flag) & 0x3u);
     rtcQuiet(false);
-    if (!rawWrite(alarm2(DATE), static_cast<uint8_t>(1u + gFlags)))
+    if (!rawWrite(alarm2(DATE), static_cast<uint8_t>(1u + flags)))
         (void)rawWrite(RTC_UPDATE0, gUpdate0 | kRtcWriteUpdate);
     rtcUpdated();
 }

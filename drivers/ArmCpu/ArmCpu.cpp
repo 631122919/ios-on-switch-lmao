@@ -21,6 +21,7 @@
 #include "../../diagnostics/switch/SwitchPanicSave.h"
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../SwitchSuspend/SwitchSleepSteps.h"
+#include "../SwitchSuspend/SwitchSuspend.h"
 #include "ArmCpuIdle.h"
 #include "ArmCpuTune.h"
 
@@ -52,6 +53,7 @@ extern "C" kern_return_t processor_exit(processor_t);
 #endif
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 extern "C" void ml_arm_sleep(void);
+extern "C" void switch_cpu_abort_sleep(void) __attribute__((noreturn));
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 extern "C" kern_return_t IOCPURunPlatformQuiesceActions(void);
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
@@ -690,6 +692,7 @@ bool ArmCpu::start(IOService *provider)
     if (cpuName == nullptr) {
         return false;
     }
+    setCPUNumber(logicalId);
     ml_processor_info_t info = {};
     info.cpu_id = this;
     info.phys_id = physical;
@@ -701,7 +704,6 @@ bool ArmCpu::start(IOService *provider)
     if (status != KERN_SUCCESS) {
         panic("ArmCpu: CPU %u registration failed: %d", logicalId, status);
     }
-    setCPUNumber(info.log_id);
     armcpu_registered = 1;
     armcpu_smp_requested = 1;
     const unsigned cpuCount = static_cast<unsigned>(ml_get_max_cpu_number()) + 1;
@@ -715,7 +717,9 @@ bool ArmCpu::start(IOService *provider)
         panic("ArmCpu: CPU IRQ action registration failed");
     }
     gController = controller;
-    initCPU(true);
+    if (getCPUState() != kIOCPUStateRunning) {
+        initCPU(true);
+    }
     registerService();
     registerPmuInterrupt();
     __atomic_store_n(&gBootRegistered, 1U, __ATOMIC_RELEASE);
@@ -753,6 +757,7 @@ bool ArmCpu::finishSecondary()
     // steps and marks it running.
     armcpu_smp_step[logicalId] = 2;
     setCPUState(kIOCPUStateUninitalized);
+    setCPUNumber(logicalId);
     ml_processor_info_t info = {};
     info.cpu_id = this;
     info.phys_id = static_cast<uint32_t>(affinity);
@@ -765,7 +770,6 @@ bool ArmCpu::finishSecondary()
         armcpu_smp_fail[logicalId] = 4;
         return false;
     }
-    setCPUNumber(info.log_id);
     registerService();
     startSecondary();
     return true;
@@ -1331,8 +1335,11 @@ void ArmCpu::quiesceCPU()
     }
     enableCPUTimeBase(false);
     write32(gV2CpuIf, 0, read32(gV2CpuIf, 0) & ~1U);
+    write32(dist, 0x280, 1U << 27);
+    write32(dist, 0xf10, 0xffU);
     __asm__ volatile("dsb sy\nisb" ::: "memory");
     if (secondary) {
+        __atomic_store_n(&armcpu_gic_targets[logicalId], 0U, __ATOMIC_RELEASE);
         setCPUState(kIOCPUStateStopped);
     }
     ml_arm_sleep();
@@ -1399,6 +1406,9 @@ void ArmCpu::resumeCPU()
     enableGic();
     enableCPUTimeBase(true);
     setCPUState(kIOCPUStateRunning);
+    if (secondary) {
+        publishGicTarget(logicalId, gicV2TargetBit);
+    }
     signalCPU(this);
 }
 
@@ -1436,8 +1446,16 @@ static void psciSleep(boolean_t)
     switch_power_trail("isr_el1 %#llx", pending);
 #endif
     switch_panic_save_watchdog(0);
-    switch_power_trail_mark_now(SWITCH_STEP_SYSTEM_SUSPEND);
+    if (switch_suspend_sc7_aborted()) {
+        switch_power_trail("sc7 aborted before PSCI SYSTEM_SUSPEND");
+        switch_cpu_abort_sleep();
+    }
+    switch_sleep_trail(SWITCH_STEP_SYSTEM_SUSPEND);
     const int64_t rc = psciCall(false, 0xc400000e, gSleepEntryPA, gSleepRecordPA, 0);
+    if (rc == 0) {
+        switch_power_trail("PSCI SYSTEM_SUSPEND returned 0; resuming");
+        switch_cpu_abort_sleep();
+    }
     panic("ArmCpu: PSCI SYSTEM_SUSPEND returned %lld", rc);
 }
 
@@ -1649,10 +1667,17 @@ kern_return_t ArmCpu::startCPU(vm_offset_t, vm_offset_t)
         cleanToMemory(ResetHandlerData, 0x1000);
         cleanToMemory(const_boot_args, 0x1000);
     }
-    __atomic_store_n(&armcpu_smp_step[logicalId], 4U, __ATOMIC_RELEASE);
     const int64_t result = psciCall(hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, context);
     armcpu_smp_psci_rc[logicalId] = static_cast<int32_t>(result);
-    return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
+    if (result != 0) {
+        return KERN_FAILURE;
+    }
+    // Advance step to 4 only if the newly started core has not already reached step 5+ (or step 8 on SC7 resume).
+    uint32_t expected = 3U;
+    __atomic_compare_exchange_n(&armcpu_smp_step[logicalId], &expected, 4U, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    expected = 2U;
+    __atomic_compare_exchange_n(&armcpu_smp_step[logicalId], &expected, 4U, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return KERN_SUCCESS;
 }
 
 const OSSymbol *ArmCpu::getCPUName()

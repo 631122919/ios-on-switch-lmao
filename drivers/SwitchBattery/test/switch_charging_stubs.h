@@ -43,7 +43,13 @@ inline uint64_t mach_absolute_time()
 }
 
 constexpr uint64_t NSEC_PER_MSEC = 1000000ull;
+constexpr uint32_t kMillisecondScale = 1000000u;
 constexpr uint32_t kIOTimeOptionsWithLeeway = 1u;
+
+inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
+{
+    *deadline = gNow + static_cast<uint64_t>(interval) * static_cast<uint64_t>(scale);
+}
 
 inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
 {
@@ -129,6 +135,8 @@ inline void (*gAsyncDrainHook)() = nullptr;
 inline bool gAsyncDraining = false;
 
 constexpr int THREAD_UNINT = 0;
+constexpr int THREAD_AWAKENED = 0;
+constexpr int THREAD_TIMED_OUT = 1;
 
 // IOLock: a plain flag that catches recursion.
 struct IOLock {
@@ -171,6 +179,15 @@ inline int IOLockSleep(IOLock *lock, void *, int)
     }
     lock->held = true;
     return 0;
+}
+
+inline int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, int inter)
+{
+    (void)IOLockSleep(lock, event, inter);
+    if (gNow >= deadline)
+        return THREAD_TIMED_OUT;
+    gNow = deadline;
+    return THREAD_TIMED_OUT;
 }
 
 inline void IOLockWakeup(IOLock *, void *, bool)

@@ -798,6 +798,8 @@ public:
 
     void signalChargerReady();
     void sleep(bool entering);
+    void flushNvram();
+    void shutdown();
     int preparePdInput(const SwitchPDState &current);
 };
 
@@ -918,10 +920,17 @@ void SwitchBattery::drainI2c()
 {
     if (!i2cDrainLock)
         return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
     IOLockLock(i2cDrainLock);
-    while (i2cInFlight)
-        IOLockSleep(i2cDrainLock, &i2cInFlight, THREAD_UNINT);
+    while (i2cInFlight && mach_absolute_time() < deadline) {
+        if (IOLockSleepDeadline(i2cDrainLock, &i2cInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            break;
+    }
+    const bool stuck = i2cInFlight;
     IOLockUnlock(i2cDrainLock);
+    if (stuck)
+        IOLog("SwitchBattery: I2C transfer still in flight after 500 ms\n");
 }
 
 bool SwitchBattery::acquireChargerForPhase()
@@ -2440,8 +2449,9 @@ void SwitchBattery::sleep(bool entering)
                     self->pdSignal->enable();
                 if (self->chargerReadySignal)
                     self->chargerReadySignal->enable();
-                if (__atomic_load_n(&self->published, __ATOMIC_ACQUIRE))
-                    self->timer->setTimeoutMS(kSettleMS);
+                self->timer->setTimeoutMS(kSettleMS);
+                if (self->needRequestApply)
+                    self->kickFsm();
                 return kIOReturnSuccess;
             },
             this);
@@ -2462,7 +2472,6 @@ void SwitchBattery::sleep(bool entering)
             self->timer->cancelTimeout();
             self->cancelRamp();
             self->needEndPd = false;
-            self->needRequestApply = false;
             self->needRefresh = false;
             self->waitingForCharger = false;
             return kIOReturnSuccess;
@@ -2499,6 +2508,55 @@ void SwitchBattery::sleep(bool entering)
                 err = gaugeWrite(Status, status & kStatusKeep);
             if (err)
                 IOLog("SwitchBattery: gauge sleep window failed (I2C %d)\n", err);
+            return kIOReturnSuccess;
+        },
+        this);
+}
+
+void SwitchBattery::flushNvram()
+{
+#if SWITCH_IPSW_KIND_24B119
+    if (storeSaveCall)
+        (void)thread_call_cancel_wait(storeSaveCall);
+    if (storeLock)
+        saveStoredWorker(this, nullptr);
+#endif
+}
+
+void SwitchBattery::shutdown()
+{
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchBattery *>(owner);
+            self->asleep = true;
+            for (auto *alert : self->alerts) {
+                if (alert)
+                    alert->disable();
+            }
+            if (self->pdSignal)
+                self->pdSignal->disable();
+            if (self->chargerReadySignal)
+                self->chargerReadySignal->disable();
+            if (self->timer)
+                self->timer->cancelTimeout();
+            self->cancelRamp();
+            self->needEndPd = false;
+            self->needRequestApply = false;
+            self->needRefresh = false;
+            self->waitingForCharger = false;
+            return kIOReturnSuccess;
+        },
+        this);
+    drainI2c();
+#if SWITCH_IPSW_KIND_24B119
+    if (storeSaveCall)
+        (void)thread_call_cancel_wait(storeSaveCall);
+#endif
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchBattery *>(owner);
+            self->releaseChargerToken();
+            self->phase = FsmPhase::Idle;
             return kIOReturnSuccess;
         },
         this);
@@ -2829,6 +2887,18 @@ extern "C" void switch_battery_resume(void)
 {
     if (SwitchBattery *b = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
         b->sleep(false);
+}
+
+extern "C" void switch_battery_flush_nvram(void)
+{
+    if (SwitchBattery *b = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
+        b->flushNvram();
+}
+
+extern "C" void switch_battery_shutdown(void)
+{
+    if (SwitchBattery *b = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
+        b->shutdown();
 }
 
 extern "C" int switch_battery_gauge_sample(struct switch_battery_gauge *sample)

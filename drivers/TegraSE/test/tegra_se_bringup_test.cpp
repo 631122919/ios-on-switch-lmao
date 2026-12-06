@@ -306,7 +306,6 @@ void forceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBeforeReset()
     EXPECT_TRUE(forceOnly(&gEngines[0]));
     forceOnly(nullptr);
 }
-
 void scatterGatherZeroCopyOffloadAndOverlapGuard()
 {
     ASSERT_TRUE(se_model::finishes([] {
@@ -369,6 +368,35 @@ void scatterGatherZeroCopyOffloadAndOverlapGuard()
     switch_dma_free(&inB);
     switch_dma_free(&inA);
 }
+
+void suspendRefusesClaimSkipsBusyEngineIrqDisableAndIsIdempotent()
+{
+    ASSERT_TRUE(se_model::finishes([] {
+        seThread(nullptr, THREAD_AWAKENED);
+    }));
+    ASSERT_TRUE(gReady);
+    ASSERT_TRUE(tegra_se_claim(1, 0x4242, 0));
+
+    suspendEngines(20);
+    EXPECT_FALSE(tegra_se_claim(2, 0x9999, 0));
+    EXPECT_FALSE(gEngines[0].suspended);
+    EXPECT_EQ(gEngines[0].owner, 0x4242u);
+    EXPECT_TRUE(gEngines[1].suspended);
+    EXPECT_EQ(gEngines[1].owner, kOwnerSleep);
+    EXPECT_NE(se_model::log().find("leaving IRQ enabled"), std::string::npos) << se_model::log();
+
+    // Repeat suspend while SE2 is already suspended must be a no-op for SE2.
+    tegra_se_release(1, 0x4242);
+    suspendEngines(20);
+    EXPECT_TRUE(gEngines[0].suspended);
+    EXPECT_TRUE(gEngines[1].suspended);
+
+    tegra_se_resume();
+    EXPECT_FALSE(gEngines[0].suspended);
+    EXPECT_FALSE(gEngines[1].suspended);
+    EXPECT_TRUE(tegra_se_claim(1, 0x4242, 0));
+    tegra_se_release(1, 0x4242);
+}
 }  // namespace
 
 TEST(TegraSEBringUp, BootPreallocatesBoundedBounceBuffersAndSkipsDigestHook)
@@ -390,8 +418,12 @@ TEST(TegraSEBringUp, ForceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBefore
 {
     switch_ios::test::ExpectPassesInFreshProcess(forceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBeforeReset);
 }
-
 TEST(TegraSEBringUp, ScatterGatherZeroCopyOffloadAndOverlapGuard)
 {
     switch_ios::test::ExpectPassesInFreshProcess(scatterGatherZeroCopyOffloadAndOverlapGuard);
+}
+
+TEST(TegraSEBringUp, SuspendRefusesClaimSkipsBusyEngineIrqDisableAndIsIdempotent)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(suspendRefusesClaimSkipsBusyEngineIrqDisableAndIsIdempotent);
 }

@@ -615,7 +615,7 @@ tegra_apbdma_channel *tegra_apbdma_open(unsigned channel, IOWorkLoop *, tegra_ap
     return &gDma[channel];
 }
 
-void tegra_apbdma_start_rx_words(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t words)
+bool tegra_apbdma_start_rx_words(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t words)
 {
     const uint32_t size = words * 4;
     check(words && size <= TEGRA_APBDMA_MAX_BYTES, "DMA length in words, within one programming");
@@ -623,6 +623,7 @@ void tegra_apbdma_start_rx_words(tegra_apbdma_channel *ch, uint32_t apb, unsigne
     check(gDmaMemory.count(pa) == 1, "DMA into its buffer");
     *ch = {ch->number, ch->handler, ch->context, true, false, apb, req, pa, size, 0, ch->interrupts, ch->starts + 1};
     dmaRxChanged(3);
+    return true;
 }
 
 uint32_t tegra_apbdma_moved(const tegra_apbdma_channel *ch, bool *endPending)

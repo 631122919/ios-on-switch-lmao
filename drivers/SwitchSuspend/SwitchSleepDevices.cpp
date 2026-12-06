@@ -32,6 +32,7 @@ void switch_block_suspend(void);
 void switch_block_resume(void);
 void switch_block_paging_off(void);
 void switch_block_shutdown(void);
+void switch_block_save_trim_cursor(void);
 void switch_touch_suspend(void);
 void switch_touch_resume(void);
 // Owned by the display agent (NativeMobileDisplay/TegraDisplayPower.h).
@@ -100,7 +101,6 @@ SwitchSleepWakeFlags switch_sleep_devices()
     const uint64_t at = mach_absolute_time();
     const bool btWake = switch_bluetooth_suspend();
     switch_power_journal("SwitchSuspend: sleep bluetooth: %llu us", switch_ns_since(at) / 1000);
-    tegra_apbdma_suspend();
     switch_sleep_mark(SWITCH_STEP_SLEEP_WIFI);
     const uint64_t wifiAt = mach_absolute_time();
     const bool wifiWake = switch_wlan_suspend();
@@ -114,6 +114,8 @@ SwitchSleepWakeFlags switch_sleep_devices()
     switch_sensors_suspend();
     switch_sleep_timed(SWITCH_STEP_SLEEP_SE, tegra_se_suspend);  // idle for BL31's context save at SYSTEM_SUSPEND
     switch_sleep_timed(SWITCH_STEP_SLEEP_NVRAM, [] {
+        switch_block_save_trim_cursor();
+        switch_battery_flush_nvram();
         (void)switch_nvram_flush();
     });  // synchronous flush to Data while SD is still up
     switch_buttons_suspend();
@@ -146,7 +148,6 @@ void switch_wake_devices(bool darkWake)
                        tegra_gm20b_resume);  // before the display: its frames go through the GPU present
     switch_sleep_timed(SWITCH_STEP_WAKE_AUDIO, switch_audio_resume);
     switch_sleep_timed(SWITCH_STEP_WAKE_WIFI, switch_wlan_resume);  // the bring-up runs on SwitchWLAN's worker
-    tegra_apbdma_resume();
     switch_sleep_timed(SWITCH_STEP_WAKE_BLUETOOTH, switch_bluetooth_resume);
     switch_sleep_timed(SWITCH_STEP_WAKE_USB, switch_usb_resume);
     switch_sleep_timed(SWITCH_STEP_WAKE_JOYCON, switch_joycon_resume);
@@ -172,23 +173,53 @@ void switch_wake_devices(bool darkWake)
 
 namespace {
 IOLock *volatile gPagingOffLock;
+IOLock *volatile gShutdownDevicesLock;
 volatile bool gPagingOffDone;
 volatile bool gShutdownDevicesDone;
 volatile bool gShutdownPanelDark;
 
-IOLock *pagingOffLock()
+IOLock *onceLock(IOLock *volatile *slot)
 {
-    IOLock *lock = __atomic_load_n(&gPagingOffLock, __ATOMIC_ACQUIRE);
+    IOLock *lock = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (lock)
         return lock;
     IOLock *fresh = IOLockAlloc();
     IOLock *none = nullptr;
     if (!fresh)
         return nullptr;
-    if (__atomic_compare_exchange_n(&gPagingOffLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    if (__atomic_compare_exchange_n(slot, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return fresh;
     IOLockFree(fresh);
     return none;
+}
+
+bool runShutdownDevices(bool restart)
+{
+    (void)restart;
+    switch_idle_set_c7_paused(true);
+    switch_shutdown_paging_off();
+    const bool alreadyDark = switch_backlight_shutdown();
+    switch_als_suspend();
+    switch_displayport_shutdown();
+    bool dark = alreadyDark;
+    if (!alreadyDark) {
+        dark = tegra_panel_shutdown_off() == 0;
+        (void)native_legacy_display_set_scanout(false);
+    }
+    __atomic_store_n(&gShutdownPanelDark, dark, __ATOMIC_RELEASE);
+    switch_touch_suspend();
+    switch_motion_suspend();
+    switch_joycon_shutdown();
+    switch_usb_shutdown();
+    tegra_nvdec_suspend();
+    switch_sensors_suspend();
+    tegra_se_suspend();
+    switch_buttons_suspend();
+    switch_battery_shutdown();
+    switch_thermal_shutdown();
+    switch_block_shutdown();
+    tegra_apbdma_suspend();
+    return dark;
 }
 }  // namespace
 
@@ -196,7 +227,7 @@ extern "C" void switch_shutdown_paging_off(void)
 {
     if (__atomic_load_n(&gPagingOffDone, __ATOMIC_ACQUIRE))
         return;
-    if (IOLock *lock = pagingOffLock()) {
+    if (IOLock *lock = onceLock(&gPagingOffLock)) {
         IOLockLock(lock);
         if (!__atomic_load_n(&gPagingOffDone, __ATOMIC_ACQUIRE)) {
             switch_block_paging_off();
@@ -214,26 +245,19 @@ extern "C" void switch_shutdown_paging_off(void)
 
 extern "C" bool switch_shutdown_devices(bool restart)
 {
-    (void)restart;
+    if (__atomic_load_n(&gShutdownDevicesDone, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&gShutdownPanelDark, __ATOMIC_ACQUIRE);
+    if (IOLock *lock = onceLock(&gShutdownDevicesLock)) {
+        IOLockLock(lock);
+        bool dark = __atomic_load_n(&gShutdownPanelDark, __ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&gShutdownDevicesDone, __ATOMIC_ACQUIRE)) {
+            dark = runShutdownDevices(restart);
+            __atomic_store_n(&gShutdownDevicesDone, true, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(lock);
+        return dark;
+    }
     if (__atomic_exchange_n(&gShutdownDevicesDone, true, __ATOMIC_ACQ_REL))
         return __atomic_load_n(&gShutdownPanelDark, __ATOMIC_ACQUIRE);
-    switch_idle_set_c7_paused(true);
-    switch_shutdown_paging_off();
-    switch_displayport_shutdown();
-    switch_als_suspend();
-    const bool alreadyDark = switch_backlight_shutdown();
-    bool dark = alreadyDark;
-    if (!alreadyDark) {
-        dark = tegra_panel_shutdown_off() == 0;
-        (void)native_legacy_display_set_scanout(false);
-    }
-    __atomic_store_n(&gShutdownPanelDark, dark, __ATOMIC_RELEASE);
-    switch_touch_suspend();
-    switch_motion_suspend();
-    switch_joycon_shutdown();
-    switch_usb_shutdown();
-    tegra_nvdec_suspend();
-    switch_thermal_shutdown();
-    switch_block_shutdown();
-    return dark;
+    return runShutdownDevices(restart);
 }

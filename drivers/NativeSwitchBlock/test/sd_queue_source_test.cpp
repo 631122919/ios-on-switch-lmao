@@ -225,6 +225,18 @@ TEST(SdQueueSource, TrimSetupThroughputSnapshotAndSuspendSync)
     EXPECT_THAT(sync, HasSubstr("result = kIOReturnNotReady;"));
     EXPECT_THAT(sync, HasSubstr("if (current_thread() == workerThread)"));
     EXPECT_THAT(sync, Not(HasSubstr("suspended")));
+
+    const std::string shutdown = body("void NativeSwitchBlock::shutdown()");
+    EXPECT_THAT(shutdown, HasSubstr("switch_can_sleep_context()"));
+    EXPECT_LT(Index(shutdown, "__atomic_store_n(&inShutdown, true"), Index(shutdown, "syncLocked(&rootWindow, false)"));
+    EXPECT_THAT(shutdown, Not(HasSubstr("saveTrimCursor(")));
+    EXPECT_THAT(body("void NativeSwitchBlock::suspend()"), Not(HasSubstr("saveTrimCursor(")));
+    EXPECT_THAT(body("void NativeSwitchBlock::pagingOff()"), HasSubstr("savePendingTrimCursor();"));
+    EXPECT_THAT(body("void NativeSwitchBlock::trimSaveFired("), HasSubstr("self->trimStopped"));
+    EXPECT_THAT(body("void NativeSwitchBlock::worker("), HasSubstr("requeueStashedLocked("));
+    EXPECT_THAT(body("void NativeSwitchBlock::powerOnController()"), HasSubstr("& ~PINMUX_SCHMITT"));
+    EXPECT_THAT(body("void NativeSwitchBlock::resume()"), HasSubstr("calibratePads()"));
+    EXPECT_THAT(body("IOReturn NativeSwitchBlock::callPlatformFunction("), HasSubstr("switch_platform_halt_type(p2)"));
 }
 
 TEST(SdQueueSource, InteractiveIsolationDemotesNonFocalDirectBlockIo)

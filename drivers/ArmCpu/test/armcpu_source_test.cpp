@@ -57,7 +57,6 @@ TEST(ArmCpuSource, UsesMmioHelpersEventWaitsAndAtomics)
     EXPECT_THAT(Body(cpu, "void ArmCpu::startThread("), HasSubstr("thread_wakeup("));
     EXPECT_THAT(Body(cpu, "static void gicV2IpiObserved("), HasSubstr("thread_wakeup("));
 }
-
 TEST(ArmCpuSource, TunesA57AndMselectAcrossBootSecondaryC7AndSc7WithoutHotPathLogs)
 {
     const std::string cpu = SourceText("../ArmCpu.cpp");
@@ -77,4 +76,32 @@ TEST(ArmCpuSource, TunesA57AndMselectAcrossBootSecondaryC7AndSc7WithoutHotPathLo
     EXPECT_THAT(Body(tune, "void restoreMselect()"), Not(HasSubstr("IOLog")));
     EXPECT_THAT(Body(tune, "bool applyCoreRegisters("), Not(HasSubstr("IOLog")));
     EXPECT_THAT(Body(tune, "void applyMselectRegisters("), Not(HasSubstr("IOLog")));
+}
+
+TEST(ArmCpuSource, Sc7EntryAbortAndXnu12377BootInvariantsHold)
+{
+    const std::string cpu = SourceText("../ArmCpu.cpp");
+
+    const std::string start = Body(cpu, "bool ArmCpu::start(");
+    EXPECT_LT(start.find("setCPUNumber(logicalId);"), start.find("ml_processor_register(&info"));
+    EXPECT_THAT(start, HasSubstr("if (getCPUState() != kIOCPUStateRunning)"));
+
+    const std::string finish = Body(cpu, "bool ArmCpu::finishSecondary()");
+    EXPECT_LT(finish.find("setCPUNumber(logicalId);"), finish.find("ml_processor_register(&info"));
+
+    const std::string quiesce = Body(cpu, "void ArmCpu::quiesceCPU()");
+    EXPECT_THAT(quiesce, HasSubstr("write32(dist, 0x280, 1U << 27);"));
+    EXPECT_THAT(quiesce, HasSubstr("write32(dist, 0xf10, 0xffU);"));
+    EXPECT_THAT(quiesce, HasSubstr("__atomic_store_n(&armcpu_gic_targets[logicalId], 0U, __ATOMIC_RELEASE);"));
+
+    const std::string resume = Body(cpu, "void ArmCpu::resumeCPU()");
+    EXPECT_THAT(resume, HasSubstr("publishGicTarget(logicalId, gicV2TargetBit);"));
+
+    const std::string psci = Body(cpu, "static void psciSleep(");
+    EXPECT_THAT(psci, Not(HasSubstr("switch_power_trail_mark_now(")));
+    EXPECT_THAT(psci, HasSubstr("switch_suspend_sc7_aborted()"));
+    EXPECT_THAT(psci, HasSubstr("switch_cpu_abort_sleep();"));
+
+    const std::string startCpu = Body(cpu, "kern_return_t ArmCpu::startCPU(");
+    EXPECT_LT(startCpu.find("if (result != 0)"), startCpu.find("&armcpu_smp_step[logicalId]"));
 }

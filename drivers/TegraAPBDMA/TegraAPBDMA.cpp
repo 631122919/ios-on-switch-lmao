@@ -475,11 +475,11 @@ void tegra_apbdma_start_once(tegra_apbdma_channel *ch, uint32_t apb, unsigned re
     (void)startOnce(ch, apb, req, pa, size);
 }
 
-void tegra_apbdma_start_rx_words(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t words)
+bool tegra_apbdma_start_rx_words(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t words)
 {
     if (words == 0 || words > TEGRA_APBDMA_MAX_BYTES / 4)
-        return;
-    (void)startRxWords(ch, apb, req, pa, words * 4, CSR_ONCE);
+        return false;
+    return startRxWords(ch, apb, req, pa, words * 4, CSR_ONCE);
 }
 
 void tegra_apbdma_start_rx_words_ring(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t size)

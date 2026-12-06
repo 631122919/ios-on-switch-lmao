@@ -124,6 +124,7 @@ static unsigned int bpmp_state_event;
 static enum bpmp_state bpmp_state = BPMP_UNINIT;
 static int mailbox_err;
 static unsigned int active_requests;
+static unsigned int idle_waiters;
 static bool clk_set_busy;
 static s64 emc_resume_hz;
 static uint32_t bpmp_abi_mask;
@@ -268,10 +269,12 @@ static int mailbox_init_hw(char *line, unsigned long size)
 
 	err = bpmp_mail_init(&t210_chcfg, &t210_mail_ops, &bpmp_node);
 	if (err) {
-		snprintf(line, size,
-			 "no BPMP firmware handshake (%d; hekate's bpmpfw_b01.bin not running?), "
-			 "EMC left as is",
-			 err);
+		if (line && size) {
+			snprintf(line, size,
+				 "no BPMP firmware handshake (%d; hekate's bpmpfw_b01.bin not "
+				 "running?), EMC left as is",
+				 err);
+		}
 		return err;
 	}
 	bpxnu_doorbells_start();
@@ -279,9 +282,12 @@ static int mailbox_init_hw(char *line, unsigned long size)
 	if (!err && pong.reply != ping.challenge << 1)
 		err = -EINVAL;
 	if (err) {
-		snprintf(line, size,
-			 "BPMP firmware did not answer MRQ_PING (%d, reply %#x), EMC left as is",
-			 err, pong.reply);
+		if (line && size) {
+			snprintf(line, size,
+				 "BPMP firmware did not answer MRQ_PING (%d, reply %#x), EMC left "
+				 "as is",
+				 err, pong.reply);
+		}
 		return err;
 	}
 	bpmp_probe_abi();
@@ -384,7 +390,8 @@ void bpmp_end_request(bool serialize_set)
 		wake = true;
 	}
 	active_requests--;
-	if (active_requests == 0 && (bpmp_state == BPMP_SUSPENDING || bpmp_state == BPMP_RESUMING))
+	if (active_requests == 0 &&
+	    (bpmp_state == BPMP_SUSPENDING || bpmp_state == BPMP_RESUMING || idle_waiters > 0))
 		wake = true;
 	switch_linux_mutex_unlock(mtx);
 	if (wake)
@@ -516,6 +523,25 @@ out:
  */
 #define EMC_SUSPEND_HZ 204000000LL
 
+bool tegra_bpmp_sc7_ready(void)
+{
+	void *mtx = bpmp_lock();
+	bool ready = false;
+
+	switch_linux_mutex_lock(mtx);
+	if (bpmp_state == BPMP_UNINIT || bpmp_state == BPMP_INITIALIZING)
+		(void)mailbox_up_locked(mtx, NULL, 0);
+	while (bpmp_state == BPMP_READY && active_requests > 0) {
+		idle_waiters++;
+		(void)switch_linux_mutex_sleep(mtx, &bpmp_state_event, ~0ULL);
+		idle_waiters--;
+	}
+	ready = (bpmp_state == BPMP_READY || bpmp_state == BPMP_SUSPENDED) &&
+		tegra_bpmp_semaphore() == TEGRA_BPMP_SIGN_OF_LIFE;
+	switch_linux_mutex_unlock(mtx);
+	return ready;
+}
+
 static int bpmp_sc7_begin_suspend(char *line, unsigned long size)
 {
 	void *mtx = bpmp_lock();
@@ -530,13 +556,17 @@ static int bpmp_sc7_begin_suspend(char *line, unsigned long size)
 		}
 	}
 	if (bpmp_state == BPMP_FAILED) {
-		snprintf(line, size, "BPMP mailbox unavailable (%d), EMC left as is", mailbox_err);
+		if (line && size) {
+			snprintf(line, size, "BPMP mailbox unavailable (%d), EMC left as is",
+				 mailbox_err);
+		}
 		err = mailbox_err;
 		switch_linux_mutex_unlock(mtx);
 		return err;
 	}
 	if (bpmp_state != BPMP_READY) {
-		snprintf(line, size, "BPMP mailbox busy (%d)", (int)bpmp_state);
+		if (line && size)
+			snprintf(line, size, "BPMP mailbox busy (%d)", (int)bpmp_state);
 		switch_linux_mutex_unlock(mtx);
 		return -EBUSY;
 	}
@@ -549,6 +579,18 @@ static int bpmp_sc7_begin_suspend(char *line, unsigned long size)
 	return 0;
 }
 
+static void bpmp_sc7_rollback_suspend(bool mailbox_suspended)
+{
+	s64 after = 0;
+
+	if (mailbox_suspended)
+		tegra_bpmp_resume();
+	if (emc_resume_hz) {
+		(void)clk_rate(CMD_CLK_SET_RATE, emc_resume_hz, &after);
+		emc_resume_hz = 0;
+	}
+}
+
 static void bpmp_sc7_end_suspend(int err)
 {
 	void *mtx = bpmp_lock();
@@ -559,23 +601,34 @@ static void bpmp_sc7_end_suspend(int err)
 	switch_linux_wakeup(&bpmp_state_event);
 }
 
-static int bpmp_sc7_begin_resume(char *line, unsigned long size, s64 *resume_hz)
+static int bpmp_sc7_begin_resume(char *line, unsigned long size, s64 *resume_hz,
+				 bool *was_suspended)
 {
 	void *mtx = bpmp_lock();
 
+	*was_suspended = false;
 	switch_linux_mutex_lock(mtx);
 	while (bpmp_state == BPMP_SUSPENDING || bpmp_state == BPMP_INITIALIZING)
 		(void)switch_linux_mutex_sleep(mtx, &bpmp_state_event, ~0ULL);
 	if (bpmp_state == BPMP_UNINIT || bpmp_state == BPMP_FAILED) {
 		switch_linux_mutex_unlock(mtx);
-		snprintf(line, size, "BPMP mailbox not up");
+		if (line && size)
+			snprintf(line, size, "BPMP mailbox not up");
+		return 0;
+	}
+	if (bpmp_state == BPMP_READY && !emc_resume_hz) {
+		switch_linux_mutex_unlock(mtx);
+		if (line && size)
+			snprintf(line, size, "BPMP mailbox already ready");
 		return 0;
 	}
 	if (bpmp_state == BPMP_RESUMING) {
 		switch_linux_mutex_unlock(mtx);
-		snprintf(line, size, "BPMP mailbox resume already in progress");
+		if (line && size)
+			snprintf(line, size, "BPMP mailbox resume already in progress");
 		return -EBUSY;
 	}
+	*was_suspended = (bpmp_state == BPMP_SUSPENDED);
 	bpmp_state = BPMP_RESUMING;
 	switch_linux_wakeup(&bpmp_state_event);
 	while (active_requests > 0)
@@ -603,6 +656,7 @@ int tegra_bpmp_sc7_suspend(char *line, unsigned long size)
 	s64 rounded = 0;
 	s64 after = 0;
 	unsigned int channels = 0;
+	bool mailbox_suspended = false;
 	int err = 0;
 
 	err = bpmp_sc7_begin_suspend(line, size);
@@ -618,23 +672,33 @@ int tegra_bpmp_sc7_suspend(char *line, unsigned long size)
 	}
 	if (err) {
 		bpmp_sc7_end_suspend(err);
-		snprintf(line, size, "EMC not lowered to 204 MHz for SC7 (MRQ_CLK %d, at %lld MHz)",
-			 err, now / 1000000);
+		if (line && size) {
+			snprintf(line, size,
+				 "EMC not lowered to 204 MHz for SC7 (MRQ_CLK %d, at %lld MHz)",
+				 err, now / 1000000);
+		}
 		return err;
 	}
 	err = tegra_bpmp_send_receive(MRQ_ENABLE_SUSPEND, enable, sizeof(enable), NULL, 0);
-	if (!err)
+	if (!err) {
 		err = tegra_bpmp_suspend();
+		mailbox_suspended = (err == 0);
+	}
 	channels = tegra_bpmp_semaphore();
-	snprintf(line, size,
-		 "EMC %lld -> %lld MHz, MRQ_ENABLE_SUSPEND SC7 %s (%d), mailbox channels %#x%s",
-		 now / 1000000, (emc_resume_hz ? after : now) / 1000000, err ? "failed" : "sent",
-		 err, channels,
-		 channels == TEGRA_BPMP_SIGN_OF_LIFE
-			 ? ""
-			 : " (not all free: ATF will not see the firmware)");
+	if (line && size) {
+		snprintf(line, size,
+			 "EMC %lld -> %lld MHz, MRQ_ENABLE_SUSPEND SC7 %s (%d), mailbox channels "
+			 "%#x%s",
+			 now / 1000000, (emc_resume_hz ? after : now) / 1000000,
+			 err ? "failed" : "sent", err, channels,
+			 channels == TEGRA_BPMP_SIGN_OF_LIFE
+				 ? ""
+				 : " (not all free: ATF will not see the firmware)");
+	}
 	if (!err && channels != TEGRA_BPMP_SIGN_OF_LIFE)
 		err = -EBUSY;
+	if (err)
+		bpmp_sc7_rollback_suspend(mailbox_suspended);
 	bpmp_sc7_end_suspend(err);
 	return err;
 }
@@ -644,21 +708,25 @@ int tegra_bpmp_sc7_resume(char *line, unsigned long size)
 	s64 target_hz = 0;
 	s64 now = 0;
 	s64 after = 0;
+	bool was_suspended = false;
 	int ready = 0;
 	int err = 0;
 
-	ready = bpmp_sc7_begin_resume(line, size, &target_hz);
+	ready = bpmp_sc7_begin_resume(line, size, &target_hz, &was_suspended);
 	if (ready <= 0)
 		return ready;
-	tegra_bpmp_resume();
+	if (was_suspended)
+		tegra_bpmp_resume();
 	err = clk_get_rate(&now);
 	if (!err && target_hz && now != target_hz)
 		err = clk_rate(CMD_CLK_SET_RATE, target_hz, &after);
 	if (!err)
 		err = clk_get_rate(&after);
 	bpmp_sc7_end_resume();
-	snprintf(line, size, "EMC %lld -> %lld MHz after SC7 (MRQ_CLK %d)", now / 1000000,
-		 after / 1000000, err);
+	if (line && size) {
+		snprintf(line, size, "EMC %lld -> %lld MHz after SC7 (MRQ_CLK %d)", now / 1000000,
+			 after / 1000000, err);
+	}
 	return err;
 }
 

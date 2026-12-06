@@ -156,6 +156,7 @@ int tegra_smmu_attach_split(const uint32_t asids[4], const uint32_t ptbs[4], uin
 // PTB_DATA of an empty directory, made by the first caller (thread context): every access through
 // TEGRA_SMMU_ASID_FAULT faults (INVALID_SMMU_PAGE). 0 when no memory.
 uint32_t tegra_smmu_fault_ptb(void);
+void switch_smmu_note_fault_ptb(uint32_t ptb);
 // Restore a retained attachment after reset, before that client resumes DMA. A different or detached identity is refused.
 int switch_smmu_restore(uint32_t asid, uint32_t ptb, uint32_t asidReg, char *line, size_t size);
 // The swgroup back to bypass (an always-translated one onto the fault ASID), its ASIDs' directories cleared, a flush.

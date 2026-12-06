@@ -180,8 +180,10 @@ TEST(SwitchSc7Source, ArmCpuSupportsIos27HaltFastResumeAndSafeSc7Exit)
     EXPECT_TRUE(start.has("(!resume && !cleanKernelSegments())"));
 
     const CodeText psci(Block(src, "static void psciSleep("));
-    EXPECT_TRUE(
-        psci.before("switch_panic_save_watchdog(0);", "switch_power_trail_mark_now(SWITCH_STEP_SYSTEM_SUSPEND);"));
+    EXPECT_TRUE(psci.before("switch_panic_save_watchdog(0);", "switch_sleep_trail(SWITCH_STEP_SYSTEM_SUSPEND);"));
+    EXPECT_FALSE(psci.has("switch_power_trail_mark_now("));
+    EXPECT_TRUE(psci.has("switch_suspend_sc7_aborted()"));
+    EXPECT_TRUE(psci.has("switch_cpu_abort_sleep()"));
 
     const CodeText exitFn(Block(src, "static void sc7Exit()"));
     EXPECT_TRUE(exitFn.has("switch_sleep_trail(SWITCH_STEP_RESUME);"));
@@ -212,9 +214,14 @@ TEST(SwitchSc7Source, PmicProgramsSlpenAndClearWakeEn0ForSc7)
 TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
 {
     const std::string suspendSrc = SourceText("../SwitchSuspend.cpp");
+    const CodeText start(Block(suspendSrc, "bool SwitchSuspend::start("));
+    EXPECT_TRUE(start.has("tegra_bpmp_sc7_ready()"));
+
     const CodeText sleep(Block(suspendSrc, "void SwitchSuspend::sleepDevices()"));
     EXPECT_TRUE(sleep.has("switch_idle_set_c7_paused(true);"));
     EXPECT_TRUE(sleep.before("switch_sleep_devices();", "tegra_bpmp_sc7_suspend(line, sizeof(line));"));
+    EXPECT_TRUE(sleep.before("tegra_bpmp_sc7_suspend(line, sizeof(line));",
+                             "__atomic_store_n(&sc7Aborted, true, __ATOMIC_RELEASE);"));
     const std::string thermal = SourceText("../../SwitchPower/SwitchThermal.cpp");
     EXPECT_TRUE(Block(thermal, "extern \"C\" void switch_thermal_suspend(void)").startsWith("switch_emc_suspend();"));
 
@@ -234,19 +241,27 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     for (const char *input : {".usb_pd = switch_pd_alert_wake_armable(),", ".usb_device = switch_usb_remote_wake(),"}) {
         EXPECT_TRUE(sleep.before(input, "switch_wake_pmc_armed(&arming)")) << input;
     }
-    EXPECT_TRUE(sleep.before("switch_wake_pmc_armed(&arming)", "PMC_WAKE_MASK"));
     EXPECT_EQ(sleepCode.count("TEGRA_GPIO_PD_ALERT"), 0u);
-    EXPECT_TRUE(sleep.before("PMC_CNTRL2", "PMC_WAKE_LVL"));
-    EXPECT_TRUE(sleep.before("PMC_WAKE_LVL", "CNTRL_LATCH_WAKEUPS"));
-    EXPECT_TRUE(sleep.before("CNTRL_LATCH_WAKEUPS", "PMC_WAKE_MASK"));
-    EXPECT_TRUE(sleep.before("PMC_WAKE_MASK", "CNTRL2_WAKE_DET_EN | CNTRL2_ALLOW_PULSE_WAKE"));
-    EXPECT_TRUE(sleep.before("switch_sleep_storage();", "switch_pmic_suspend();"));
+    EXPECT_EQ(sleepCode.count("PMC_WAKE_MASK"), 0u);
+    EXPECT_TRUE(sleep.before("switch_sleep_storage();", "switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);"));
+    EXPECT_TRUE(sleep.before("switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);", "switch_pmic_suspend();"));
     EXPECT_TRUE(sleep.before("switch_pmic_suspend();", "tegra_i2c_suspend();"));
+    EXPECT_TRUE(sleep.before("tegra_i2c_suspend();", "tegra_apbdma_suspend();"));
+
+    const CodeText quiesce(Block(suspendSrc, "void SwitchSuspend::quiesce()"));
+    EXPECT_TRUE(quiesce.before("PMC_CNTRL2", "PMC_WAKE_LVL"));
+    EXPECT_TRUE(quiesce.before("PMC_WAKE_LVL", "CNTRL_LATCH_WAKEUPS"));
+    EXPECT_TRUE(quiesce.before("CNTRL_LATCH_WAKEUPS", "PMC_WAKE_MASK"));
+    EXPECT_TRUE(quiesce.before("PMC_WAKE_MASK", "CNTRL2_WAKE_DET_EN | CNTRL2_ALLOW_PULSE_WAKE"));
+
+    const std::string timersSrc = SourceText("../SwitchSuspendTimers.cpp");
+    EXPECT_TRUE(Block(timersSrc, "bool SwitchSuspend::rtcWrite(").has("switch_can_sleep_context()"));
 
     const CodeText activate(Block(suspendSrc, "void SwitchSuspend::activate()"));
     EXPECT_TRUE(activate.has("CNTRL2_WAKE_DET_EN"));
 
     const CodeText wake(Block(suspendSrc, "void SwitchSuspend::wakeDevices()"));
+    EXPECT_TRUE(wake.before("tegra_apbdma_resume();", "tegra_i2c_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume();", "switch_pmic_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume()", "switch_pd_wake_reason()"));
     EXPECT_TRUE(wake.has("if (switch_wake_str_eq(reason, \"usb-c\")) reason = switch_pd_wake_reason();"));
@@ -284,12 +299,14 @@ TEST(SwitchSc7Source, GicI2cApbdmaAndSeQuiesceAndRestoreCleanly)
     const CodeText sleepDev(Block(devices, "SwitchSleepWakeFlags switch_sleep_devices()"));
     EXPECT_TRUE(sleepDev.before("switch_backlight_suspend();", "tegra_display_suspend"));
     EXPECT_TRUE(sleepDev.before("switch_displayport_suspend();", "tegra_display_suspend"));
-    EXPECT_TRUE(sleepDev.before("switch_bluetooth_suspend()", "tegra_apbdma_suspend();"));
+    EXPECT_EQ(sleepDev.count("tegra_apbdma_suspend"), 0u);
+    EXPECT_TRUE(sleepDev.before("switch_block_save_trim_cursor();", "switch_nvram_flush()"));
+    EXPECT_TRUE(sleepDev.before("switch_battery_flush_nvram();", "switch_nvram_flush()"));
     const CodeText wakeDev(Block(devices, "void switch_wake_devices(bool darkWake)"));
     EXPECT_TRUE(wakeDev.before("switch_block_resume", "switch_power_journal_resume();"));
     EXPECT_TRUE(wakeDev.before("switch_sensors_resume", "switch_thermal_resume"));
     EXPECT_TRUE(wakeDev.has("switch_buttons_resume();"));
-    EXPECT_TRUE(wakeDev.before("tegra_apbdma_resume();", "switch_bluetooth_resume"));
+    EXPECT_EQ(wakeDev.count("tegra_apbdma_resume"), 0u);
     EXPECT_TRUE(wakeDev.before("tegra_display_resume_mode(darkWake);", "switch_backlight_resume();"));
     EXPECT_TRUE(sleepDev.has("switch_sensors_suspend();"));
     EXPECT_TRUE(sleepDev.has("switch_buttons_suspend();"));

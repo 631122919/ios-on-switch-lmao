@@ -27,6 +27,7 @@ void switch_raw_root_wait_diagnostic(void);
 bool switch_sd_trim_stats(uint64_t *erases, uint64_t *sectors, uint64_t *busy_ns);
 /* Shrinks the host block cache toward its 16 MiB floor under VM memory pressure. Thread context. */
 void switch_sd_cache_pressure_shrink(void);
+void switch_block_save_trim_cursor(void);
 #ifdef __cplusplus
 }
 #endif

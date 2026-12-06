@@ -174,6 +174,15 @@ TEST_F(SmmuEngineTest, GpubsResetValueRefusesAPlainAttachButNotAnAlwaysTranslate
     EXPECT_EQ(gPtbByAsid[TEGRA_SMMU_ASID_FAULT], kGpubPtbs[3]) << "the fault directory stays for other swgroups";
     ASSERT_EQ(attachGpub(TEGRA_SMMU_TRANSLATION_ENABLE_2, kGpubBits2), 0) << "a parked GPUB is nobody's";
     tegra_smmu_detach(TEGRA_SMMU_ASID_GPU_LOW, TEGRA_SMMU_GPUB_ASID);
+    tegra_smmu_detach(TEGRA_SMMU_ASID_GPU_LOW, TEGRA_SMMU_GPUB_ASID);
+    EXPECT_EQ(gRegisters[TEGRA_SMMU_GPUB_ASID], (1u << 31) | 0x74747474u) << "repeat detach stays parked on fault ASID";
+
+    gRegisters.erase(TEGRA_SMMU_GPUB_ASID);
+    gPtbByAsid.clear();
+    EXPECT_EQ(tegra_smmu_resume(), 0);
+    EXPECT_EQ(gPtbByAsid[TEGRA_SMMU_ASID_FAULT], kGpubPtbs[3]) << "SC7 resume restores fault ASID PTB";
+    EXPECT_EQ(gRegisters[TEGRA_SMMU_GPUB_ASID], (1u << 31) | 0x74747474u)
+        << "SC7 resume re-parks detached always-translated GPUB on fault ASID";
 }
 
 // GPUB's client bits are read-only, "GPU translation is handled by swid" (TRM 18.11.1.68): whatever they read, the

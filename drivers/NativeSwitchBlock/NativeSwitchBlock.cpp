@@ -52,6 +52,7 @@
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchDMA/SwitchDMABuffer.h"
+#include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
@@ -111,7 +112,6 @@ extern "C" {
 // physical aperture.
 unsigned int pmap_cache_attributes(ppnum_t pn);
 extern uint64_t gPhysBase, gPhysSize;  // the RAM the kernel's physical aperture covers
-unsigned panic_active(void);
 int proc_get_effective_thread_policy(thread_t thread, int flavor);
 
 struct switch_battery_gauge {
@@ -955,6 +955,7 @@ class NativeSwitchBlock : public IOService {
     [[noreturn]] void cardRemovedPanic(const char *where, int level);
     bool waitSignal(uint32_t signals, uint64_t timeoutNs, bool *lost = nullptr);
     uint32_t awaitStatus(uint32_t awaited, uint64_t limitNs);
+    void logShutdownIrqLost(uint32_t awaited, uint32_t status);
     [[noreturn]] void interruptLost(uint32_t awaited);
     void resetLines();
     void recover(bool data);
@@ -981,6 +982,7 @@ class NativeSwitchBlock : public IOService {
     void drainRingLocked();
     void drainRingAllLocked();
     void wakeWorker(bool ringSignalled);
+    void requeueStashedLocked(PipeSlot &slot);
     Request *drainQueueLocked();
     void releaseRequestPool();
     void noteR1FxEvent(uint32_t r1);
@@ -1026,6 +1028,7 @@ class NativeSwitchBlock : public IOService {
     uint64_t trimQuietUntil() const;
     void trimStep();
     void scheduleTrimSaveLocked();
+    void stopTrim();
     static void saveTrimCursor(uint64_t cursor);
     static void trimFired(thread_call_param_t owner, thread_call_param_t);
     static void trimSaveFired(thread_call_param_t owner, thread_call_param_t);
@@ -1113,6 +1116,7 @@ public:
     void suspend();
     void resume();
     void pagingOff();
+    void savePendingTrimCursor();
     void shutdown();
     Stats stats = {};
 #if SWITCH_STATS_IO
@@ -1844,6 +1848,15 @@ bool NativeSwitchBlock::waitSignal(uint32_t signals, uint64_t timeoutNs, bool *l
     return awakened;
 }
 
+void NativeSwitchBlock::logShutdownIrqLost(uint32_t awaited, uint32_t status)
+{
+    if (!__atomic_exchange_n(&shutdownIrqLost, true, __ATOMIC_ACQ_REL)) {
+        char gic[192];
+        switch_interrupt_describe(kInterrupt, gic, sizeof(gic));
+        IOLog("SwitchSD: SDMMC1 interrupt lost during shutdown: STATUS %#x awaited %#x, %s\n", status, awaited, gic);
+    }
+}
+
 // A wait that ran out with an awaited bit latched in STATUS: the controller raised it, the CPU never took the interrupt.
 void NativeSwitchBlock::interruptLost(uint32_t awaited)
 {
@@ -1880,15 +1893,9 @@ uint32_t NativeSwitchBlock::awaitStatus(uint32_t awaited, uint64_t limitNs)
         const uint64_t left = limitNs - elapsed;
         bool lost = false;
         if (!waitSignal(signals, left < kInterruptCheckNs ? left : kInterruptCheckNs, &lost) && lost) {
-            if (inShutdown) {
+            if (__atomic_load_n(&inShutdown, __ATOMIC_ACQUIRE)) {
                 const uint32_t lostStatus = r32(STATUS);
-                if (!shutdownIrqLost) {
-                    shutdownIrqLost = true;
-                    char gic[192];
-                    switch_interrupt_describe(kInterrupt, gic, sizeof(gic));
-                    IOLog("SwitchSD: SDMMC1 interrupt lost during shutdown: STATUS %#x awaited %#x, %s\n", lostStatus,
-                          signals, gic);
-                }
+                logShutdownIrqLost(signals, lostStatus);
                 return lostStatus;
             }
             interruptLost(signals);
@@ -2074,8 +2081,13 @@ int NativeSwitchBlock::complete(uint32_t sectors, bool write, unsigned descripto
         // interrupt does not reach the CPU.
         const uint64_t left = limit - elapsed;
         bool lost = false;
-        if (!waitSignal(awaited, left < kInterruptCheckNs ? left : kInterruptCheckNs, &lost) && lost)
+        if (!waitSignal(awaited, left < kInterruptCheckNs ? left : kInterruptCheckNs, &lost) && lost) {
+            if (__atomic_load_n(&inShutdown, __ATOMIC_ACQUIRE)) {
+                logShutdownIrqLost(awaited, r32(STATUS));
+                return 7;
+            }
             interruptLost(awaited);
+        }
     }
     if (early)
         *early = !waited;
@@ -2166,6 +2178,8 @@ int NativeSwitchBlock::run(uint64_t lba, uint32_t sectors, bool write, unsigned 
 int NativeSwitchBlock::retry(int step, uint32_t status, uint64_t lba, uint32_t sectors, bool write,
                              unsigned descriptors, const SwitchSdWindow *window, uint64_t descPA)
 {
+    if (__atomic_load_n(&inShutdown, __ATOMIC_ACQUIRE))
+        return step;
     if (window == &filesWindow && !filesPresent())
         return step;
     if (failed(step, status, lba, sectors, write, descriptors, false, descPA))
@@ -2616,7 +2630,7 @@ void NativeSwitchBlock::trimSaveFired(thread_call_param_t owner, thread_call_par
     auto *self = static_cast<NativeSwitchBlock *>(owner);
     for (;;) {
         IOLockLock(self->queueLock);
-        if (!self->trimCursorDirty || self->suspended || self->shutdownDone) {
+        if (!self->trimCursorDirty || self->suspended || self->shutdownDone || self->trimStopped) {
             IOLockUnlock(self->queueLock);
             return;
         }
@@ -3486,6 +3500,15 @@ void NativeSwitchBlock::waitForPipeline(SwitchSdWaitMode wakeMode, uint32_t seen
 #endif
             w32(SIGNAL_ENABLE, 0);
             (void)r32(SIGNAL_ENABLE);
+            if (__atomic_load_n(&inShutdown, __ATOMIC_ACQUIRE)) {
+                IOSimpleLockUnlockEnableInterrupt(hwLock, istate2);
+                logShutdownIrqLost(awaited, s);
+                const IOInterruptState istate3 = IOSimpleLockLockDisableInterrupt(hwLock);
+                if (pipe.active == expected && !expected->irqDone)
+                    (void)pipe.noteTimeout(expected, s, switch_now_ns(), 0);
+                IOSimpleLockUnlockEnableInterrupt(hwLock, istate3);
+                return;
+            }
             IOSimpleLockUnlockEnableInterrupt(hwLock, istate2);
             interruptLost(awaited);
         }
@@ -4590,7 +4613,12 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                 self->pipe.stashed = nullptr;
                 IOLockLock(self->queueLock);
                 const bool dying = self->shutdownDone;
+                const bool pausing = !dying && self->suspended;
+                if (pausing)
+                    self->requeueStashedLocked(*s);
                 IOLockUnlock(self->queueLock);
+                if (pausing)
+                    continue;
                 if (dying) {
                     s->batch.result = kIOReturnNotReady;
                     if (s->batch.write) {
@@ -6199,6 +6227,12 @@ void NativeSwitchBlock::powerOnController()
     (void)switch_mmio_read32(car, CAR_RST_DEVICES_L);
     switch_pmc_rmw(PMC_NO_IOPOWER, PMC_SDMMC1_NO_POWER, 0);
     (void)switch_pmc_read(PMC_NO_IOPOWER);
+    if (apb) {
+        for (uint32_t pad = 0; pad < 6; ++pad) {
+            switch_mmio_write32(apb, PINMUX_SDMMC1 + pad * 4,
+                                switch_mmio_read32(apb, PINMUX_SDMMC1 + pad * 4) & ~PINMUX_SCHMITT);
+        }
+    }
     if (tegra_gpio_output(kCardPowerGpio, 1))
         panic("SwitchSD: cannot switch the card supply (GPIO PE4) on");
     IOSleep(10);
@@ -6261,12 +6295,6 @@ void NativeSwitchBlock::suspend()
         IOLockSleep(queueLock, &working, THREAD_UNINT);
     --suspendWaiters;
     const bool dirty = writesDirty;
-    const bool saveCursor = trimSinceSave > 0 || trimCursorDirty;
-    const uint64_t cursor = trim.cursor;
-    if (saveCursor) {
-        trimSinceSave = 0;
-        trimCursorDirty = false;
-    }
     IOLockUnlock(queueLock);
     if (cacheFlushCall)
         (void)thread_call_cancel_wait(cacheFlushCall);
@@ -6276,8 +6304,6 @@ void NativeSwitchBlock::suspend()
         (void)thread_call_cancel_wait(trimCall);
     if (trimSaveCall)
         (void)thread_call_cancel_wait(trimSaveCall);
-    if (saveCursor)
-        saveTrimCursor(cursor);
     if (writeCacheEnabled() && dirty && flushCache()) {
         IOLockLock(queueLock);
         writesDirty = false;
@@ -6347,6 +6373,31 @@ bool failSyncWaiters(SyncWaiter *list)
     return true;
 }
 }  // namespace
+
+void NativeSwitchBlock::requeueStashedLocked(PipeSlot &slot)
+{
+    Request *const list = slot.batch.first;
+    slot.batch.first = nullptr;
+    if (list) {
+        if (list->write)
+            --activeWrites;
+        Request *last = list;
+        for (Request *r = list; r; r = r->next) {
+            r->chained = false;
+            ++queued;
+            if (!r->write)
+                ++queuedReads[r->klass];
+            if (switchSdAgeable(r))
+                ++queuedReplay;
+            last = r;
+        }
+        last->next = head;
+        __atomic_store_n(&head, list, __ATOMIC_RELEASE);
+        if (!tail)
+            tail = last;
+    }
+    slot.inUse = false;
+}
 
 Request *NativeSwitchBlock::drainQueueLocked()
 {
@@ -6626,10 +6677,10 @@ void NativeSwitchBlock::free()
     IOService::free();
 }
 
-void NativeSwitchBlock::pagingOff()
+void NativeSwitchBlock::stopTrim()
 {
     if (trimCall)
-        (void)thread_call_cancel(trimCall);
+        (void)thread_call_cancel_wait(trimCall);
     uint64_t deadline = 0;
     clock_interval_to_deadline(3000, kMillisecondScale, &deadline);
     IOLockLock(queueLock);
@@ -6641,23 +6692,50 @@ void NativeSwitchBlock::pagingOff()
     IOLockUnlock(queueLock);
 }
 
+void NativeSwitchBlock::savePendingTrimCursor()
+{
+    if (!queueLock)
+        return;
+    if (trimSaveCall)
+        (void)thread_call_cancel_wait(trimSaveCall);
+    IOLockLock(queueLock);
+    const bool saveCursor = trimSinceSave > 0 || trimCursorDirty;
+    const uint64_t cursor = trim.cursor;
+    if (saveCursor) {
+        trimSinceSave = 0;
+        trimCursorDirty = false;
+    }
+    IOLockUnlock(queueLock);
+    if (saveCursor)
+        saveTrimCursor(cursor);
+}
+
+void NativeSwitchBlock::pagingOff()
+{
+    stopTrim();
+    savePendingTrimCursor();
+}
+
 void NativeSwitchBlock::shutdown()
 {
     if (panic_active())
         return;
-    if (!preemption_enabled()) {
-        IOLog("SwitchSD: power off notification skipped (preemption off)\n");
+    if (!switch_can_sleep_context()) {
+        IOLog("SwitchSD: power off notification skipped (cannot sleep)\n");
         return;
     }
-    pagingOff();
-    if (cacheHost) {
-        IOLockLock(queueLock);
-        const bool drainCache = !shutdownDone && !suspended;
+    stopTrim();
+    IOLockLock(queueLock);
+    if (shutdownDone) {
         IOLockUnlock(queueLock);
-        if (drainCache) {
-            cacheHost->setSuspended(true);
-            drainHostCacheSync();
-        }
+        return;
+    }
+    __atomic_store_n(&inShutdown, true, __ATOMIC_RELEASE);
+    const bool drainCache = cacheHost != nullptr && !suspended;
+    IOLockUnlock(queueLock);
+    if (drainCache) {
+        cacheHost->setSuspended(true);
+        drainHostCacheSync();
     }
     IOLockLock(queueLock);
     if (shutdownDone) {
@@ -6691,12 +6769,6 @@ void NativeSwitchBlock::shutdown()
     --suspendWaiters;
     while (__atomic_load_n(&submitInFlight, __ATOMIC_ACQUIRE) != 0)
         __asm__ volatile("yield");
-    const bool saveCursor = trimSinceSave > 0 || trimCursorDirty;
-    const uint64_t cursor = trim.cursor;
-    if (saveCursor) {
-        trimSinceSave = 0;
-        trimCursorDirty = false;
-    }
     Request *const abandoned = drainQueueLocked();
     IOLockUnlock(queueLock);
     if (cacheHost)
@@ -6709,8 +6781,6 @@ void NativeSwitchBlock::shutdown()
         (void)thread_call_cancel_wait(trimCall);
     if (trimSaveCall)
         (void)thread_call_cancel_wait(trimSaveCall);
-    if (saveCursor)
-        saveTrimCursor(cursor);
     stopExpressDevice();
     __atomic_store_n(&cardDetectArmed, false, __ATOMIC_RELEASE);
     if (cdNub)
@@ -6723,7 +6793,6 @@ void NativeSwitchBlock::shutdown()
     }
     if (alreadySuspended)
         return;
-    inShutdown = true;
     if (writeCacheEnabled() && writesDirty && flushCache())
         writesDirty = false;
     powerOffNotify();
@@ -6736,7 +6805,7 @@ IOReturn NativeSwitchBlock::callPlatformFunction(const OSSymbol *function, bool 
                                                  void *p4)
 {
     if (function && function->isEqualTo("IOPlatformHaltRestartAction")) {
-        const uint32_t message = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2));
+        const uint32_t message = switch_platform_halt_type(p2);
         if (message == kPEHaltCPU || message == kPEUPSDelayHaltCPU || message == kPERestartCPU)
             shutdown();
         return kIOReturnSuccess;
@@ -6758,6 +6827,8 @@ void NativeSwitchBlock::resume()
     if (lowVoltageBus && !uhs)
         panic("SwitchSD: PLLC4 does not lock after sleep (PLLC4_BASE 0x%08x)", switch_mmio_read32(car, CAR_PLLC4_BASE));
     (void)reinitialize(PLLP_KHZ * 2 / (kPllpDivider48MHz + 2), 0xc0 | kLdo3V3, uhs, true);
+    if (!lowVoltageBus && apb && !calibratePads())
+        IOLog("SwitchSD: SDMMC1 pad calibration timed out after sleep; fixed B01 drive codes used\n");
     uint8_t again[kSector] = {};
     const int step = transfer(1, 1, false, again);
     if (step || memcmp(again, gptHeader, sizeof(again))) {
@@ -7303,6 +7374,12 @@ extern "C" void switch_block_paging_off(void)
 {
     if (gOwner)
         gOwner->pagingOff();
+}
+
+extern "C" void switch_block_save_trim_cursor(void)
+{
+    if (gOwner)
+        gOwner->savePendingTrimCursor();
 }
 
 extern "C" void switch_block_shutdown(void)

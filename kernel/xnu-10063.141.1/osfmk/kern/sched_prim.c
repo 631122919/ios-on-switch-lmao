@@ -93,6 +93,9 @@
 #include <kern/monotonic.h>
 #include <kern/processor.h>
 #include <kern/queue.h>
+#if defined(SWITCH_XNU_BOARD) && SWITCH_XNU_BOARD
+#include <switch/idle.h>
+#endif
 #include <kern/recount.h>
 #include <kern/restartable.h>
 #include <kern/sched.h>
@@ -6752,6 +6755,9 @@ processor_idle(
 		/* returns with interrupts enabled */
 
 		machine_track_platform_idle(FALSE);
+#if defined(SWITCH_XNU_BOARD) && SWITCH_XNU_BOARD && !HAS_RETENTION_STATE && !defined(APPLE_ARM64_ARCH_FAMILY)
+		switch_idle_flush_report();
+#endif
 
 #if (DEVELOPMENT || DEBUG)
 		if (processor->cpu_id == sched_idle_delay_cpuid) {

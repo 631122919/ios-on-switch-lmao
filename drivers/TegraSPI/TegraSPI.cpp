@@ -568,10 +568,12 @@ void handleTimeout(Bus &b)
     }
     const bool grace = b.timeoutGrace;
     const uint32_t myGen = b.wireGen;
-    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-
     const uint32_t trans = switch_mmio_read32(b.regs, TRANS_STATUS);
     const uint32_t mask = switch_mmio_read32(b.regs, INTR_MASK);
+    const uint32_t fifo =
+        ((trans & TRANS_RDY) && !(mask & INTR_ALL) && grace) ? switch_mmio_read32(b.regs, FIFO_STATUS) : 0u;
+    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+
     if ((trans & TRANS_RDY) && !(mask & INTR_ALL)) {
         if (!grace) {
             uint64_t graceEnd = 0;
@@ -593,7 +595,7 @@ void handleTimeout(Bus &b)
         char gic[192];
         switch_interrupt_describe(intid(bus), gic, sizeof(gic));
         panic("TegraSPI: SPI%u interrupt lost (INTID %u): TRANS_STATUS %#x FIFO_STATUS %#x INTR_MASK %#x, %s", bus,
-              intid(bus), trans, switch_mmio_read32(b.regs, FIFO_STATUS), mask, gic);
+              intid(bus), trans, fifo, mask, gic);
     }
 
     const IOInterruptState s3 = IOSimpleLockLockDisableInterrupt(b.qLock);
@@ -871,6 +873,12 @@ extern "C" void tegra_spi_suspend(unsigned bus)
         __atomic_store_n(&b.ready, false, __ATOMIC_RELEASE);
         IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
         waitBusIdle(b);
+        if (b.timeoutCall)
+            (void)thread_call_cancel_wait(b.timeoutCall);
+        if (b.pumpCall)
+            (void)thread_call_cancel_wait(b.pumpCall);
+        if (b.completeCall)
+            (void)thread_call_cancel_wait(b.completeCall);
         b.irqNub->disableInterrupt(0);
         switch_mmio_write32(b.regs, INTR_MASK, switch_mmio_read32(b.regs, INTR_MASK) | INTR_ALL);
         (void)switch_mmio_read32(b.regs, TRANS_STATUS);
@@ -901,9 +909,12 @@ extern "C" void tegra_spi_resume(unsigned bus)
         b.suspended = false;
         __atomic_store_n(&b.ready, true, __ATOMIC_RELEASE);
         const bool wakePump = (b.head != nullptr && b.phase == kPhaseIdle);
+        const bool wakeComplete = (b.doneHead != nullptr);
         IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
         if (wakePump)
             (void)thread_call_enter(b.pumpCall);
+        if (wakeComplete)
+            (void)thread_call_enter(b.completeCall);
     }
     IOLockUnlock(b.powerLock);
 }

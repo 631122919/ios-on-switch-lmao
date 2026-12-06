@@ -8,6 +8,7 @@
 
 namespace {
 
+using switch_ios::test::Between;
 using switch_ios::test::Block;
 using switch_ios::test::CodeText;
 using switch_ios::test::SourceText;
@@ -115,18 +116,30 @@ TEST(SwitchShutdownSource, SuspendHooksPagingOffAndHaltRestart)
 
     const CodeText msg = Block(suspend, "IOReturn SwitchSuspend::powerMessage(");
     EXPECT_TRUE(msg.has("kIOMessageSystemPagingOff"));
-    EXPECT_TRUE(msg.has("pagingOffCall"));
-    EXPECT_TRUE(msg.has("thread_call_enter("));
-    EXPECT_FALSE(msg.has("switch_shutdown_paging_off()"));
-
-    const CodeText runOff = Block(suspend, "void SwitchSuspend::runPagingOff(");
-    EXPECT_TRUE(runOff.has("switch_shutdown_paging_off()"));
+    EXPECT_TRUE(msg.has("switch_shutdown_paging_off();"));
+    EXPECT_FALSE(msg.has("pagingOffCall"));
+    EXPECT_FALSE(msg.has("thread_call_enter("));
 
     const CodeText pf = Block(suspend, "IOReturn SwitchSuspend::callPlatformFunction(");
     EXPECT_TRUE(pf.has("IOPlatformHaltRestartAction"));
+    EXPECT_TRUE(pf.has("switch_platform_halt_type(p2)"));
     EXPECT_TRUE(pf.has("kPEHaltCPU"));
     EXPECT_TRUE(pf.has("kPERestartCPU"));
+    EXPECT_TRUE(pf.has("kPEUPSDelayHaltCPU"));
     EXPECT_TRUE(pf.has("switch_shutdown_devices("));
+    const std::string haltBlock = Between(suspend, "if (function->isEqualTo(\"IOPlatformHaltRestartAction\"))",
+                                          "if (function->isEqualTo(\"IOPlatformSleepAction\"))");
+    EXPECT_EQ(haltBlock.find("p1"), std::string::npos);
+
+    const std::string devices = SourceText("../SwitchSleepDevices.cpp");
+    const CodeText runShut = Block(devices, "bool runShutdownDevices(");
+    EXPECT_TRUE(runShut.before("switch_backlight_shutdown()", "switch_als_suspend()"));
+    EXPECT_TRUE(runShut.before("switch_backlight_shutdown()", "switch_displayport_shutdown()"));
+    EXPECT_TRUE(runShut.has("switch_sensors_suspend();"));
+    EXPECT_TRUE(runShut.has("tegra_se_suspend();"));
+    EXPECT_TRUE(runShut.has("switch_buttons_suspend();"));
+    EXPECT_TRUE(runShut.has("switch_battery_shutdown();"));
+    EXPECT_TRUE(runShut.before("switch_block_shutdown();", "tegra_apbdma_suspend();"));
 }
 
 TEST(SwitchShutdownSource, JournalAndNvramStopWritingAtPagingOff)
@@ -177,6 +190,8 @@ TEST(SwitchShutdownSource, PmicAndPanelShutdownContracts)
 
     const CodeText halt = Block(pmic, "int haltRestart(");
     EXPECT_TRUE(halt.has("switch_idle_set_c7_paused(true)"));
+    EXPECT_TRUE(halt.has("switch_can_sleep_context()"));
+    EXPECT_FALSE(halt.has("preemption_enabled()"));
     EXPECT_TRUE(halt.has("switch_shutdown_paging_off()"));
     EXPECT_TRUE(halt.has("switch_shutdown_devices(restart)"));
 
@@ -187,6 +202,8 @@ TEST(SwitchShutdownSource, PmicAndPanelShutdownContracts)
 
     const std::string i2c = SourceText("../../TegraI2C/TegraI2C.cpp");
     const CodeText finalXfer = Block(i2c, "extern \"C\" int tegra_i2c_final_transfer(");
+    EXPECT_TRUE(finalXfer.has("switch_can_sleep_context()"));
+    EXPECT_FALSE(finalXfer.has("preemption_enabled()"));
     EXPECT_TRUE(finalXfer.has("IOLockTryLock(b.lock)"));
     EXPECT_TRUE(finalXfer.has("__atomic_store_n(&b.state, kStateIdle"));
     const CodeText finalCode = Block(stripComments(i2c), "extern \"C\" int tegra_i2c_final_transfer(");

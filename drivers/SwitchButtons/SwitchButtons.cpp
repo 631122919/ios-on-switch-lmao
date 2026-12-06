@@ -140,7 +140,10 @@ class SwitchButtons : public IOService {
     unsigned pmicCount = 0;
     unsigned pmicRetryCount = 0;
     uint64_t pmicWindow = 0;
-    bool pmicDisabled = false;
+    uint64_t powerPulseDeadline = 0;
+    bool powerPulseActive = false;
+    bool powerKeyDisabled = false;
+    bool pmicIrqDisabled = false;
     bool pmicSuspended = false;
     bool tornDown = false;
     bool sourcesRemoved = false;
@@ -155,9 +158,10 @@ class SwitchButtons : public IOService {
     static void btClicks(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void btTimerFired(OSObject *owner, IOTimerEventSource *sender);
     void advanceBtClicks();
+    void startPowerPulse();
     bool setUpPmic();
     void servicePmic(bool fromIrq);
-    void powerKeyOff();
+    void powerKeyOff(bool maskInPmic);
     void teardown();
     void change(uint8_t button, bool pressed, bool pulse);
     void post();
@@ -365,16 +369,31 @@ bool SwitchButtons::setUpPmic()
     return true;
 }
 
-// Work loop: the PMIC's interrupt stays masked for the rest of the boot (nIRQ may stay low: nothing reads it again).
-void SwitchButtons::powerKeyOff()
+// Mask only ONOFF in MAX77620 when I2C5 is usable so RTC ALARM1 still shares INTID 118; disable INTID 118 if I2C fails.
+void SwitchButtons::powerKeyOff(bool maskInPmic)
 {
-    pmicDisabled = true;
+    powerKeyDisabled = true;
     pmicRetryCount = 0;
     pmicPendingEdges = 0;
     if (pmicRetryTimer)
         pmicRetryTimer->cancelTimeout();
-    if (pmic)
-        pmic->disable();
+    bool keepRtcIrq = false;
+    if (maskInPmic) {
+        uint8_t topMask = 0;
+        int err = pmicWrite(OnOffIrqMask, 0xffu);
+        if (!err)
+            err = pmicRead(IrqTopMask, &topMask);
+        if (!err)
+            err = pmicWrite(IrqTopMask, static_cast<uint8_t>(topMask | kTopOnOff));
+        keepRtcIrq = (err == 0);
+    }
+    if (!keepRtcIrq) {
+        pmicIrqDisabled = true;
+        if (pmic)
+            pmic->disable();
+    }
+    powerPulseActive = false;
+    powerPulseDeadline = 0;
     change(kSwitchButtonPower, false, false);
 }
 
@@ -411,14 +430,14 @@ void SwitchButtons::volumeChanged(OSObject *owner, IOInterruptEventSource *sende
 
 void SwitchButtons::servicePmic(bool fromIrq)
 {
-    if (tornDown || pmicSuspended || pmicDisabled)
+    if (tornDown || pmicSuspended || pmicIrqDisabled)
         return;
 
     uint8_t top = 0;
     uint8_t edges = 0;
     uint8_t state = 0;
     int err = pmicRead(IrqTop, &top);
-    if (!err && (top & kTopOnOff)) {
+    if (!err && !powerKeyDisabled && (top & kTopOnOff)) {
         err = pmicRead(OnOffIrq, &edges);
         if (!err)
             pmicPendingEdges |= edges;
@@ -426,7 +445,7 @@ void SwitchButtons::servicePmic(bool fromIrq)
     // The RTC alarm shares nIRQ; it is unmasked only around system sleep (SwitchPMIC's wake alarm).
     if (!err && (top & kTopRtc))
         switch_rtc_interrupt();
-    if (!err)
+    if (!err && !powerKeyDisabled)
         err = pmicRead(OnOffStat, &state);
     if (err) {
         const bool transient = err == TEGRA_I2C_EARB || err == TEGRA_I2C_ETIMEDOUT;
@@ -439,7 +458,7 @@ void SwitchButtons::servicePmic(bool fromIrq)
         }
         IOLog("SwitchButtons: power key off: reading the MAX77620 interrupt status failed (retries=%u): I2C error %d\n",
               pmicRetryCount, err);
-        powerKeyOff();
+        powerKeyOff(false);
         return;
     }
 
@@ -464,16 +483,28 @@ void SwitchButtons::servicePmic(bool fromIrq)
             IOLog("SwitchButtons: power key off: MAX77620 interrupt (INTID 118) fired %u times in %llu ms: IRQTOP %#x "
                   "ONOFFIRQ %#x ONOFFSTAT %#x, %s\n",
                   pmicCount, elapsedNS / 1000000, top, allEdges, state, gic);
-            powerKeyOff();
+            powerKeyOff(!powerKeyDisabled);
             return;
         }
     }
 
+    if (powerKeyDisabled)
+        return;
+
     const bool wasPressed = (buttons & kSwitchButtonPower) != 0;
+    const bool pressed = (state & kEn0Pressed) != 0;
     const bool pulse = (allEdges & (kEn0Falling | kEn0Rising)) == (kEn0Falling | kEn0Rising);
-    change(kSwitchButtonPower, (state & kEn0Pressed) != 0, pulse);
+    if (pressed) {
+        powerPulseActive = false;
+        powerPulseDeadline = 0;
+        change(kSwitchButtonPower, true, pulse);
+    } else if (!wasPressed && pulse) {
+        startPowerPulse();
+    } else if (!powerPulseActive) {
+        change(kSwitchButtonPower, false, pulse);
+    }
     // A press (down, or a whole press latched before this ran) with the panel off: a wake source.
-    if ((!wasPressed && (state & kEn0Pressed)) || pulse)
+    if ((!wasPressed && pressed) || pulse)
         switch_wake_event(SWITCH_WAKE_POWER_KEY);
 }
 
@@ -501,6 +532,30 @@ void SwitchButtons::suspend()
                 return kIOReturnSuccess;
             self->pmicSuspended = true;
             self->pmicRetryCount = 0;
+            for (auto *source : self->volume) {
+                if (source)
+                    source->disable();
+            }
+            if (self->btTimer)
+                self->btTimer->cancelTimeout();
+            bool released = false;
+            for (unsigned i = 0; i < kBtClickCount; ++i) {
+                self->btSlots[i] = {};
+                if (self->buttons & kBtClicks[i].button) {
+                    self->buttons &= static_cast<uint8_t>(~kBtClicks[i].button);
+                    released = true;
+                }
+            }
+            if (self->powerPulseActive) {
+                self->powerPulseActive = false;
+                self->powerPulseDeadline = 0;
+                if (self->buttons & kSwitchButtonPower) {
+                    self->buttons &= static_cast<uint8_t>(~kSwitchButtonPower);
+                    released = true;
+                }
+            }
+            if (released)
+                self->post();
             if (self->pmicRetryTimer)
                 self->pmicRetryTimer->cancelTimeout();
             if (self->pmic)
@@ -524,12 +579,22 @@ void SwitchButtons::resume()
             if (self->tornDown)
                 return kIOReturnSuccess;
             self->pmicSuspended = false;
+            for (unsigned i = 0; i < kVolumeCount; ++i) {
+                if (self->volume[i])
+                    self->volume[i]->enable();
+                self->change(kVolume[i].button, tegra_gpio_read(kVolume[i].gpio) == 0, false);
+            }
 #if DEVELOPMENT || DEBUG
             if (self->watchdog)
                 switch_check_after_ms(self->watchdog, kWatchdogMS);
 #endif
-            if (self->pmic && !self->pmicDisabled) {
+            if (self->pmic && !self->pmicIrqDisabled) {
                 switch_pmc_rmw(kPmcCntrl, 0, kPmcIntrPolarity);
+                if (self->powerKeyDisabled) {
+                    uint8_t topMask = 0;
+                    if (!pmicWrite(OnOffIrqMask, 0xffu) && !pmicRead(IrqTopMask, &topMask))
+                        (void)pmicWrite(IrqTopMask, static_cast<uint8_t>(topMask | kTopOnOff));
+                }
                 self->pmicWindow = mach_absolute_time();
                 self->pmicCount = 0;
                 self->servicePmic(false);
@@ -537,6 +602,17 @@ void SwitchButtons::resume()
             return kIOReturnSuccess;
         },
         this);
+}
+
+void SwitchButtons::startPowerPulse()
+{
+    uint64_t holdAbs = 0;
+    clock_interval_to_absolutetime_interval(kBtClickHoldMS, kMillisecondScale, &holdAbs);
+    powerPulseActive = true;
+    powerPulseDeadline = mach_absolute_time() + holdAbs;
+    buttons |= kSwitchButtonPower;
+    post();
+    advanceBtClicks();
 }
 
 void SwitchButtons::advanceBtClicks()
@@ -548,6 +624,16 @@ void SwitchButtons::advanceBtClicks()
     clock_interval_to_absolutetime_interval(kBtClickGapMS, kMillisecondScale, &gapAbs);
     bool changed = false;
     uint64_t nextDeadline = 0;
+    if (powerPulseActive && now >= powerPulseDeadline) {
+        powerPulseActive = false;
+        powerPulseDeadline = 0;
+        if (buttons & kSwitchButtonPower) {
+            buttons &= static_cast<uint8_t>(~kSwitchButtonPower);
+            changed = true;
+        }
+    }
+    if (powerPulseActive)
+        nextDeadline = powerPulseDeadline;
     for (unsigned i = 0; i < kBtClickCount; ++i) {
         BtClickSlot &slot = btSlots[i];
         const uint8_t bit = kBtClicks[i].button;

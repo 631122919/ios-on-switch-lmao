@@ -96,6 +96,7 @@ thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_
 
 bool thread_call_enter(thread_call_t)
 {
+    mayNotRunMasked("thread_call_enter");
     ++idle_test_thread_call_enters;
     return true;
 }
@@ -174,6 +175,7 @@ void idle(uint32_t cpu)
     idle_test_masked = 1;
     switch_idle_wfi(&gCurrent);
     idle_test_masked = 0;
+    switch_idle_flush_report();
 }
 
 // The core back from a power-down through XNU's reset path (arm_init_idle_cpu), masked.

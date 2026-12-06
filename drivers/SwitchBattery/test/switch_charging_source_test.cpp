@@ -156,6 +156,14 @@ TEST(SwitchChargingSource, NonBlockingPdAndLifecycleGuards)
 
     EXPECT_THAT(battery, HasSubstr("kIOTimeOptionsWithLeeway"));
     EXPECT_THAT(battery, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
+
+    const std::string sleepFn = Body(battery, "void SwitchBattery::sleep(");
+    EXPECT_THAT(sleepFn, Not(HasSubstr("needRequestApply = false")));
+    EXPECT_THAT(sleepFn, Not(HasSubstr("if (__atomic_load_n(&self->published, __ATOMIC_ACQUIRE))\n                    "
+                                       "self->timer->setTimeoutMS")));
+    EXPECT_THAT(Body(battery, "void SwitchBattery::drainI2c()"), HasSubstr("IOLockSleepDeadline("));
+    EXPECT_THAT(Body(battery, "void SwitchBattery::flushNvram()"), HasSubstr("saveStoredWorker("));
+    EXPECT_THAT(Body(battery, "void SwitchBattery::shutdown()"), HasSubstr("drainI2c();"));
 }
 
 TEST(SwitchChargingSource, DockWakeNotAfterExit)

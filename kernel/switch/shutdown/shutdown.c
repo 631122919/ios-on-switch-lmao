@@ -18,6 +18,8 @@
 #include <mach/vm_param.h>
 #include <string.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
 #include <switch/app_prefetch.h>
@@ -29,8 +31,8 @@ extern void switch_gpu_pack_shutdown_request(void) __attribute__((weak));
 extern void switch_gpu_pack_shutdown(void) __attribute__((weak));
 
 #if DEVELOPMENT || DEBUG
-#define DEADLINE_S 25u
-#define WATCHDOG_S 45u
+#define DEADLINE_S 45u
+#define WATCHDOG_S 65u
 
 static int shutdown_howto;
 static const char *volatile last_step = "none";
@@ -129,6 +131,12 @@ void switch_shutdown_step(const char *what, const void *pc, uint64_t elapsed)
 static int switch_watchdog_bench SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
+    if (!kauth_cred_issuser(kauth_cred_get())) {
+        char name[MAXCOMLEN + 1] = "";
+        proc_selfname(name, sizeof(name));
+        if (strcmp(name, "BlueTool") != 0)
+            return EPERM;
+    }
     int seconds = 0;
     int changed = 0;
     const int error = sysctl_io_number(req, 0, sizeof(seconds), &seconds, &changed);

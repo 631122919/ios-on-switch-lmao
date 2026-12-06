@@ -48,10 +48,12 @@ constexpr kern_return_t KERN_FAILURE = 5;
 constexpr int THREAD_UNINT = 0;
 constexpr uint32_t kMillisecondScale = 1000000u;
 
+constexpr UInt32 kIOMessageSystemWillPowerOff = 0xe0000250u;
 constexpr UInt32 kIOMessageSystemWillSleep = 0xe0000280u;
 constexpr UInt32 kIOMessageSystemWillNotSleep = 0xe0000290u;
 constexpr UInt32 kIOMessageSystemWillPowerOn = 0xe0000320u;
 constexpr UInt32 kIOMessageSystemHasPoweredOn = 0xe0000300u;
+constexpr UInt32 kIOMessageSystemWillRestart = 0xe0000310u;
 constexpr UInt32 kIOMessageSystemPagingOff = 0xe0000255u;
 
 constexpr int UIO_READ = 0;
@@ -102,6 +104,8 @@ inline unsigned gFailThreadCallAfter = 0xffffffffu;
 inline unsigned gThreadCallAllocCalls = 0;
 inline unsigned gCancelWaitCalls = 0;
 inline unsigned gPowerRemoveCalls = 0;
+inline unsigned gDelayedEnterCalls = 0;
+inline bool gCanSleepContext = true;
 inline std::vector<uint32_t> gThreadCallOptions;
 }  // namespace nvram_stub
 
@@ -255,6 +259,7 @@ inline boolean_t thread_call_enter(thread_call_t call)
 
 inline boolean_t thread_call_enter_delayed(thread_call_t call, uint64_t)
 {
+    ++nvram_stub::gDelayedEnterCalls;
     const std::lock_guard<std::mutex> guard(call->mu);
     const bool wasPending = call->pending || call->delayed;
     call->delayed = true;
@@ -470,6 +475,26 @@ public:
 };
 
 extern "C" {
+inline boolean_t ml_at_interrupt_context(void)
+{
+    return nvram_stub::gCanSleepContext ? 0 : 1;
+}
+
+inline boolean_t ml_get_interrupts_enabled(void)
+{
+    return nvram_stub::gCanSleepContext ? 1 : 0;
+}
+
+inline boolean_t preemption_enabled(void)
+{
+    return nvram_stub::gCanSleepContext ? 1 : 0;
+}
+
+inline unsigned int panic_active(void)
+{
+    return 0;
+}
+
 int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx);
 int vn_rdwr(int rw, vnode_t vp, caddr_t base, int len, off_t offset, int segflg, int ioflg, void *cred, int *aresid,
             void *p);

@@ -79,9 +79,10 @@ TEST(TegraI2CSource, FilterOnlyIsrWithoutIrqLockOrDmaDoneSource)
     EXPECT_FALSE(packet.has("disableIrq("));
     EXPECT_FALSE(packet.has("enableIrq("));
 
-    const CodeText chain = Block(source, "void launchChain(");
+    const CodeText chain = Block(source, "bool launchChain(");
     EXPECT_TRUE(
         chain.before("__atomic_store_n(&b.dmaArmedGen, dmaGen, __ATOMIC_RELEASE);", "tegra_apbdma_start_rx_words("));
+    EXPECT_TRUE(chain.has("!tegra_apbdma_start_rx_words("));
     EXPECT_TRUE(chain.before("w32(b.regs, TX_FIFO, PKT0_I2C);", "w32(b.regs, INT_MASK, mask);"));
     EXPECT_TRUE(chain.before("w32(b.regs, INT_MASK, mask);", "unlockBus(b, s);"));
     EXPECT_TRUE(chain.before("enterThreadCallDelayed(b.timeoutCall, deadline);", "unlockBus(b, s);"));
@@ -140,6 +141,9 @@ TEST(TegraI2CSource, Sc7SuspendAvoidsHoldingIOLocksAndPreservesI2C5Clock)
     EXPECT_FALSE(suspend.has("IOLockLock("));
     EXPECT_TRUE(suspend.has("b.suspended = true;"));
     EXPECT_TRUE(suspend.before("b.suspended = true;", "waitBusIdle(b);"));
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.timeoutCall)", "thread_call_cancel_wait(b.pumpCall)"));
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.pumpCall)", "thread_call_cancel_wait(b.completeCall)"));
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.completeCall)", "disableIrq(b);"));
     EXPECT_TRUE(suspend.has("b.savedClkSource = r32(gCar, info.source);"));
 
     const CodeText resume = Block(source, "extern \"C\" void tegra_i2c_resume(void)");
@@ -147,10 +151,30 @@ TEST(TegraI2CSource, Sc7SuspendAvoidsHoldingIOLocksAndPreservesI2C5Clock)
     EXPECT_TRUE(resume.has("resumeFirmwareBus(bus, b, info);"));
     EXPECT_TRUE(resume.has("b.suspended = false;"));
     EXPECT_TRUE(resume.has("enterThreadCall(b.pumpCall);"));
+    EXPECT_TRUE(resume.has("enterThreadCall(b.completeCall);"));
 
     const CodeText fwResume = Block(source, "int resumeFirmwareBus(");
-    EXPECT_TRUE(fwResume.has("if (clockRunning(info))"));
+    EXPECT_TRUE(fwResume.before("if (b.savedClockValid)", "if (clockRunning(info))"));
     EXPECT_TRUE(fwResume.has("restoreClockSource(info, b.savedClkSource);"));
+
+    const CodeText finishOk = Block(source, "void finishSuccessLocked(");
+    EXPECT_TRUE(finishOk.has("failStartActive(b, err, true);"));
+
+    const CodeText completeBit = Block(source, "void completeBitLocked(");
+    EXPECT_FALSE(completeBit.has("finishDmaCopy("));
+    EXPECT_TRUE(completeBit.has("b.pumpOwnsDmaFinish = true;"));
+
+    const CodeText timeoutRead(switch_ios::test::Between(Body(source, "void handleTimeout("),
+                                                         "const uint32_t myGen = b.wireGen;", "const LockState s2"));
+    EXPECT_TRUE(timeoutRead.before("r32(b.regs, INT_STATUS)", "unlockBus(b, s);"));
+    EXPECT_TRUE(timeoutRead.before("r32(b.regs, INT_MASK)", "unlockBus(b, s);"));
+
+    const CodeText finalXfer = Block(source, "extern \"C\" int tegra_i2c_final_transfer(");
+    EXPECT_TRUE(finalXfer.has("switch_can_sleep_context()"));
+    EXPECT_TRUE(finalXfer.has("ensureBusClockedForFinal(bus, b);"));
+
+    const CodeText takeFinal = Block(source, "void takeBusFinal(");
+    EXPECT_TRUE(takeFinal.has("cancelThreadCall(b.pumpCall);"));
 }
 
 TEST(TegraI2CSource, WaitClearUsesMmioHelperOpenDmaSkipsWorkLoopAndInitPublishesAtomically)

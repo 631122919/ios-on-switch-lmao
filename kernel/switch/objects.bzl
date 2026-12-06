@@ -101,6 +101,7 @@ SWITCH_OBJECTS = {
         ("osfmk/ipc/ipc_kmsg.c", "diag/frames.c", []),
         ("osfmk/arm64/arm_vm_init.c", "ram/ram.c", [_KERNEL_VIRT_BASE]),
         ("osfmk/arm64/cpu.c", "idle/idle.c", []),
+        ("osfmk/arm64/cpu.c", "idle/sleep_abort.c", []),
         ("osfmk/kern/timer_call.c", "sched/stats.c", []),
         ("osfmk/kern/timer_call.c", "sched/render.c", []),
         ("osfmk/kern/timer_call.c", "sched/cpu.c", []),

@@ -130,8 +130,11 @@ bool SwitchEMC::logBpmpChange(unsigned asked, unsigned set, uint32_t laBefore, u
 IOReturn SwitchEMC::governAction(OSObject *owner, void *resume, void *, void *, void *)
 {
     auto *self = static_cast<SwitchEMC *>(owner);
-    if (resume)
+    if (resume) {
         self->asleep = false;
+        if (__atomic_load_n(&self->memoryQualified, __ATOMIC_ACQUIRE))
+            switch_mc::initClientMcPtsa(self->mcRegs);
+    }
     self->drainPendingMemory();
     unsigned now = 0;
     if (self->fixed)

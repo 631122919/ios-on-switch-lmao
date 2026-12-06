@@ -64,6 +64,7 @@ static uint64_t idle_frame_at;
 static uint32_t idle_frame_cpu = SWITCH_SMP_CORE_COUNT - 1u;
 static void (*idle_frames_started)(void);
 static thread_call_t idle_report_call;
+static bool idle_report_pending;
 static uint64_t idle_logged[SWITCH_SMP_CORE_COUNT];
 
 static void idle_report(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
@@ -81,12 +82,21 @@ static void idle_report(__unused thread_call_param_t p0, __unused thread_call_pa
     }
 }
 
-/* The idle thread, interrupts masked: the line is logged from a thread call. */
+/* The idle thread runs masked on Idle_context: defer thread_call_enter until switch_idle_flush_report runs unmasked. */
 static void idle_refused(struct idle_core *core, int64_t rc)
 {
     os_atomic_store(&core->refused_rc, rc, relaxed);
     os_atomic_store(&core->refused, core->refused + 1, release);
-    thread_call_enter(idle_report_call);
+    os_atomic_store(&idle_report_pending, true, release);
+}
+
+void switch_idle_flush_report(void)
+{
+    if (__improbable(os_atomic_load(&idle_report_pending, relaxed))) {
+        if (__atomic_exchange_n(&idle_report_pending, false, __ATOMIC_ACQ_REL) && idle_report_call != NULL) {
+            thread_call_enter(idle_report_call);
+        }
+    }
 }
 
 /* 12377's CPC_CPU_IDLE leaves the PMU counting, as WFI keeps its state; power-down loses it. The counts since the
@@ -258,6 +268,7 @@ void switch_idle_start(const struct switch_idle_platform *platform)
 void switch_idle_set_c7_paused(bool paused)
 {
     os_atomic_store(&idle_c7_paused, paused, release);
+    switch_idle_flush_report();
 }
 
 void switch_idle_set_interactive(bool active)

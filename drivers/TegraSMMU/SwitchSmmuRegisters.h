@@ -42,11 +42,16 @@ inline bool firstUse(const tegra_smmu_attachment &a, uint32_t field)
     return true;
 }
 
+inline uint32_t parkedAlwaysTranslated(uint32_t faultAsid)
+{
+    return kAsidEnable | faultAsid | faultAsid << 8 | faultAsid << 16 | faultAsid << 24;
+}
+
 // What a detach leaves in the swgroup register: bypass, or for a swgroup that always translates every field on the
 // fault ASID, whose directory is empty.
 inline uint32_t parked(const tegra_smmu_attachment &a, uint32_t faultAsid)
 {
-    return a.alwaysTranslated ? kAsidEnable | faultAsid | faultAsid << 8 | faultAsid << 16 | faultAsid << 24 : 0u;
+    return a.alwaysTranslated ? parkedAlwaysTranslated(faultAsid) : 0u;
 }
 
 // After page entries changed (TRM 18.6.3.3): the PTC's copies of the table bytes [pa, pa + bytes), then the ASID's TLB
@@ -207,6 +212,28 @@ inline int formatProgramResult(const ProgramResult &r, char *line, size_t size)
     return -1;
 }
 
+template <class Registers> ProgramResult programPtbRaw(Registers &io, uint32_t asid, uint32_t ptb)
+{
+    io.write(kPtbAsid, asid);
+    io.write(kPtbData, ptb);
+    (void)io.read(kPtbAsid);
+    io.write(kPtbAsid, asid);
+    const uint32_t directory = io.read(kPtbData);
+    if (directory != ptb)
+        return {ProgramStatus::kPtbRejected, asid, kPtbData, directory, ptb};
+    return {};
+}
+
+template <class Registers> ProgramResult parkAlwaysTranslatedRaw(Registers &io, uint32_t asidReg, uint32_t faultAsid)
+{
+    const uint32_t want = parkedAlwaysTranslated(faultAsid);
+    io.write(asidReg, want);
+    const uint32_t got = io.read(asidReg);
+    if (got != want)
+        return {ProgramStatus::kSwgroupRejected, faultAsid, asidReg, got, want};
+    return {};
+}
+
 template <class Registers>
 ProgramResult programRaw(Registers &io, const tegra_smmu_attachment &a,
                          const tegra_smmu_attachments *attachments = nullptr)
@@ -222,13 +249,9 @@ ProgramResult programRaw(Registers &io, const tegra_smmu_attachment &a,
         if (!firstUse(a, field))
             continue;
         const uint32_t asid = tegra_smmu_attachment_asid(&a, field), ptb = tegra_smmu_attachment_ptb(&a, field);
-        io.write(kPtbAsid, asid);
-        io.write(kPtbData, ptb);
-        (void)io.read(kPtbAsid);
-        io.write(kPtbAsid, asid);
-        const uint32_t directory = io.read(kPtbData);
-        if (directory != ptb)
-            return {ProgramStatus::kPtbRejected, asid, kPtbData, directory, ptb};
+        const ProgramResult res = programPtbRaw(io, asid, ptb);
+        if (res.status != ProgramStatus::kOk)
+            return res;
     }
     // The per-client translation enables are secure-only (T210 TRM 18.11.1.66-69, p.886-887): reset and bl31 set them,
     // a write from here is dropped, and what reads back here is checked. An always-translated swgroup's are read-only
