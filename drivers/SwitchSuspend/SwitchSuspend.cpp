@@ -426,6 +426,9 @@ void SwitchSuspend::sleepDevices()
         char line[160] = "";
         switch_sleep_mark(SWITCH_STEP_SLEEP_BPMP);
         const uint64_t at = mach_absolute_time();
+        const int pasrErr = tegra_bpmp_set_pasr_mask(0);
+        if (pasrErr && pasrErr != -TEGRA_BPMP_ENOSYS && pasrErr != -TEGRA_BPMP_ENODEV)
+            switch_power_journal("SwitchSuspend: sleep bpmp pasr full-retain skipped (%d)", pasrErr);
         const int err = tegra_bpmp_sc7_suspend(line, sizeof(line));
         switch_power_journal("SwitchSuspend: sleep bpmp: %llu us: %s%s", switch_ns_since(at) / 1000, line,
                              err ? " (SC7 may not be entered)" : "");
