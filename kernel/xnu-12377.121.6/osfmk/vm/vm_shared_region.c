@@ -2162,6 +2162,40 @@ switch_bolt_find_rx_mapping(
 }
 
 static bool
+switch_shared_region_populate_wired_object(
+	vm_object_t obj,
+	vm_page_t   pages,
+	ppnum_t     base_ppn,
+	vm_size_t   expected_size,
+	bool        is_exec)
+{
+	bool contig_ok = true;
+	vm_object_lock(obj);
+	obj->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+	obj->object_is_shared_cache = true;
+	vm_object_offset_t off = 0;
+	while (pages != VM_PAGE_NULL) {
+		vm_page_t m = pages;
+		pages = NEXT_PAGE(m);
+		*(NEXT_PAGE_PTR(m)) = VM_PAGE_NULL;
+		if (VM_PAGE_GET_PHYS_PAGE(m) != base_ppn + (ppnum_t)atop(off)) {
+			contig_ok = false;
+		}
+		if (is_exec) {
+			/* Source bytes come from the code-signed DSC through copyin() below. */
+			m->vmp_cs_validated = VMP_CS_ALL_TRUE;
+		}
+		vm_page_insert_wired(m, obj, off, VM_KERN_MEMORY_OSFMK);
+		/* cpm_allocate() returns pages with vmp_busy set; clear it before publishing obj. */
+		assert(!m->vmp_wanted);
+		m->vmp_busy = FALSE;
+		off += PAGE_SIZE;
+	}
+	vm_object_unlock(obj);
+	return contig_ok && off == expected_size;
+}
+
+static bool
 switch_bolt_wire_chunk(
 	vm_map_t                       sr_map,
 	mach_vm_offset_t               sr_base_address,
@@ -2193,26 +2227,9 @@ switch_bolt_wire_chunk(
 
 	const ppnum_t base_ppn = VM_PAGE_GET_PHYS_PAGE(pages);
 	const pmap_paddr_t base_pa = ptoa(base_ppn);
-	bool contig_ok = ((base_pa & (chunk_size - 1ULL)) == 0ULL);
+	const bool aligned_ok = ((base_pa & (chunk_size - 1ULL)) == 0ULL);
 
-	vm_object_lock(obj);
-	obj->copy_strategy = MEMORY_OBJECT_COPY_NONE;
-	obj->object_is_shared_cache = true;
-	vm_object_offset_t off = 0;
-	while (pages != VM_PAGE_NULL) {
-		vm_page_t m = pages;
-		pages = NEXT_PAGE(m);
-		*(NEXT_PAGE_PTR(m)) = VM_PAGE_NULL;
-		if (VM_PAGE_GET_PHYS_PAGE(m) != base_ppn + (ppnum_t)atop(off)) {
-			contig_ok = false;
-		}
-		m->vmp_cs_validated = VMP_CS_ALL_TRUE;
-		vm_page_insert_wired(m, obj, off, VM_KERN_MEMORY_OSFMK);
-		off += PAGE_SIZE;
-	}
-	vm_object_unlock(obj);
-
-	if (!contig_ok || off != chunk_size) {
+	if (!switch_shared_region_populate_wired_object(obj, pages, base_ppn, chunk_size, true) || !aligned_ok) {
 		vm_object_deallocate(obj);
 		return false;
 	}
@@ -2539,29 +2556,10 @@ switch_dsc_wire_l2_chunk(
 
 	const ppnum_t base_ppn = VM_PAGE_GET_PHYS_PAGE(pages);
 	const pmap_paddr_t base_pa = ptoa(base_ppn);
-	bool contig_ok = ((base_pa & SWITCH_PMAP_L2_BLOCK_MASK) == 0ULL);
+	const bool aligned_ok = ((base_pa & SWITCH_PMAP_L2_BLOCK_MASK) == 0ULL);
 
-	vm_object_lock(obj);
-	obj->copy_strategy = MEMORY_OBJECT_COPY_NONE;
-	obj->object_is_shared_cache = true;
-	vm_object_offset_t off = 0;
-	while (pages != VM_PAGE_NULL) {
-		vm_page_t m = pages;
-		pages = NEXT_PAGE(m);
-		*(NEXT_PAGE_PTR(m)) = VM_PAGE_NULL;
-		if (VM_PAGE_GET_PHYS_PAGE(m) != base_ppn + (ppnum_t)atop(off)) {
-			contig_ok = false;
-		}
-		if (is_exec) {
-			/* Source bytes come from the code-signed DSC through copyin() below. */
-			m->vmp_cs_validated = VMP_CS_ALL_TRUE;
-		}
-		vm_page_insert_wired(m, obj, off, VM_KERN_MEMORY_OSFMK);
-		off += PAGE_SIZE;
-	}
-	vm_object_unlock(obj);
-
-	if (!contig_ok || off != SWITCH_PMAP_L2_BLOCK_SIZE) {
+	if (!switch_shared_region_populate_wired_object(obj, pages, base_ppn, SWITCH_PMAP_L2_BLOCK_SIZE, is_exec) ||
+	    !aligned_ok) {
 		vm_object_deallocate(obj);
 		return false;
 	}

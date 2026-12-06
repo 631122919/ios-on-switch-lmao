@@ -542,6 +542,18 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
         EXPECT_NE(pageProt.find("if (__improbable(flush_range != NULL && switch_hint_managed_test(phys)))"),
                   std::string::npos)
             << tree;
+
+        // cpm_allocate() returns pages with vmp_busy set; every wired shared-cache object must clear vmp_busy
+        // through switch_shared_region_populate_wired_object() or vmtc_revalidate_lookup() / vm_fault spin forever.
+        const std::string srC = SourceText(std::string(tree) + "/osfmk/vm/vm_shared_region.c");
+        const std::string populateFn = Between(srC, "switch_shared_region_populate_wired_object(", "\nstatic bool\n");
+        EXPECT_FALSE(populateFn.empty()) << tree;
+        EXPECT_NE(populateFn.find("vm_page_insert_wired("), std::string::npos) << tree;
+        EXPECT_NE(populateFn.find("assert(!m->vmp_wanted);"), std::string::npos) << tree;
+        EXPECT_NE(populateFn.find("m->vmp_busy = FALSE;"), std::string::npos) << tree;
+        const size_t firstInsert = srC.find("vm_page_insert_wired(");
+        EXPECT_NE(firstInsert, std::string::npos) << tree;
+        EXPECT_EQ(srC.find("vm_page_insert_wired(", firstInsert + 1), std::string::npos) << tree;
     }
     EXPECT_NE(pmap17.find("(pmap->type == PMAP_TYPE_USER && !pa_valid(pa) && !(prot & VM_PROT_EXECUTE))"),
               std::string::npos);
