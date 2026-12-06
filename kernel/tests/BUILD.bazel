@@ -2946,12 +2946,6 @@ host_test(
     includes = ["."],
 )
 
-copy_file(
-    name = "switch_pmap_l2_block",
-    src = "//kernel/switch:include/switch/pmap_l2_block.h",
-    out = "switch/pmap_l2_block.h",
-)
-
 host_test(
     name = "switch_pmap_l2block_test",
     srcs = [
