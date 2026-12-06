@@ -29,6 +29,7 @@ ios_binary(
     name = "switch-aotd",
     srcs = [
         "aot_index.c",
+        "aot_policy.c",
         "aotd.c",
         ":a64opt_c_srcs",
         "//translate/arm64e:a64x_c_srcs",
@@ -37,6 +38,7 @@ ios_binary(
     out = "switch-aotd",
     hdrs = [
         "aot_index.h",
+        "aot_policy.h",
         ":a64opt_hdrs",
         "//kernel/switch:include/switch/a64x_aot.h",
         "//translate/arm64e:a64x_hdrs",
@@ -84,6 +86,29 @@ host_test(
         ":aot_index",
         "//translate/arm64e:macho",
     ],
+)
+
+host_library(
+    name = "aot_policy",
+    srcs = ["aot_policy.c"],
+    hdrs = ["aot_policy.h"],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    includes = ["."],
+)
+
+host_test(
+    name = "aot_policy_test",
+    srcs = ["aot_policy_test.cpp"],
+    data = [
+        "aotd.c",
+        "com.brunostjohn.switch.aotd.plist",
+    ],
+    deps = [":aot_policy"],
 )
 
 cc_binary(

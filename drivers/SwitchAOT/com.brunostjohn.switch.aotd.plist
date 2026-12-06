@@ -14,6 +14,10 @@
 	<string>Background</string>
 	<key>LowPriorityIO</key>
 	<true/>
+	<key>LowPriorityBackgroundIO</key>
+	<true/>
+	<key>Nice</key>
+	<integer>20</integer>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>

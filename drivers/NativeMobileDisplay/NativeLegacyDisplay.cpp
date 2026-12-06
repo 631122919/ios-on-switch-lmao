@@ -2846,6 +2846,7 @@ private:
         dc[kDcWindowHeader] = kWindowASelect;
         if (!self->tapeStrideSet) {
             dc[kWinLineStride] = (self->pitchStride & ~0xffffu) | kTapeStride;
+            dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;
             self->tapeStrideSet = true;
         }
         dc[kWinbufStartAddr] = self->tapeAddress + line * kTapeLineBytes;

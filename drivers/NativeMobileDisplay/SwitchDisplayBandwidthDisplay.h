@@ -248,6 +248,18 @@ int reserveDisplayMemory(const switch_display_memory_head *head)
         release();
     return result;
 }
+
+bool displayMemoryAsyncNeedsRetry() const
+{
+    if (!displayMemoryAsync.lock)
+        return false;
+    IOSimpleLockLock(displayMemoryAsync.lock);
+    const bool retry = !displayMemoryAsync.committedValid && displayMemoryAsync.refusedValid &&
+                       !displayMemoryAsync.desiredValid && !displayMemoryAsync.scheduled &&
+                       !displayMemoryAsync.stopping && !displayMemoryAsync.suspending;
+    IOSimpleLockUnlock(displayMemoryAsync.lock);
+    return retry;
+}
 #else
 int reserveDisplayMemory(const switch_display_memory_head *head)
 {
@@ -314,12 +326,21 @@ uint64_t planeAdmissionDemand(const native_planes::Image &image)
     return image.yuv ? switch_display::add(bytes, bytes) : bytes;
 }
 
-// Window A's first latch, and its first again after SC7: the MC plan for window A alone, so the boot chain's latency
-// allowance and PTSA do not stay until the first overlay. An overlay's own admission, arming or retirement owns the plan.
+// Window A's memory plan at scanout setup, first latch and SC7 resume, so the boot chain's latency allowance and PTSA
+// do not stay until the first overlay. An overlay's own admission, arming or retirement owns the plan.
 void applyUiMemoryPlan()
 {
-    if (!displayMemory.ready() || displayMemory.holding() || !planeWindowIdle())
+    if (!memoryAdmissionReady() || !planeWindowIdle())
         return;
+    if (displayMemory.holding()) {
+#if defined(KERNEL) || defined(SWITCH_DISPLAY_ASYNC_EMC)
+        if (displayMemoryAsyncNeedsRetry()) {
+            const switch_display_memory_head head = displayMemory.reservation();
+            (void)reserveDisplayMemory(&head);
+        }
+#endif
+        return;
+    }
     int error = 0;
     if (displayMemory.applyUiAlone([this, &error](const switch_display_memory_head *head) {
             error = reserveDisplayMemory(head);

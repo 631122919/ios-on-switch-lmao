@@ -412,11 +412,13 @@ TEST(ScanoutStart, CopyAfterDirectUsesNormalFlipWithoutRecheckingBootWindow)
     d.frameEnd(true);
     const int copied = d.ring.target();
     ASSERT_NE(copied, Display::kNoBuffer);
+    d.dc.values[Display::kWinbufMemfetchControl] = 0u;
     d.flipRequest = 42;
     d.presentEntry(copied);
     EXPECT_EQ(d.pitchChecks, 1u);
     EXPECT_EQ(d.hooks, 1u);
     EXPECT_EQ(d.dc.values[Display::kWinbufStartAddr], d.surfaceAddress(copied));
+    EXPECT_EQ(d.dc.values[Display::kWinbufMemfetchControl], Display::kWinbufMemfetchReset);
     EXPECT_EQ(d.dc.values[Display::kWinbufSurfaceKind], Display::kBlockSurfaceKind);
     EXPECT_EQ(d.dc.values[Display::kWinLineStride], Display::kBlockLineStride);
     d.frameEnd(true);
@@ -515,6 +517,7 @@ TEST(ScanoutStart, LandscapeFlipsWriteWindowBAndLeaveWindowAToTheVideo)
     ASSERT_TRUE(d.rotationLatched);
     d.uiOnB = true;
     d.windowB.values = d.dc.values;
+    d.windowB.values[Display::kWinbufMemfetchControl] = 0u;
     d.activeB = d.active;
     const auto windowA = d.dc.values;
     const int copied = d.ring.target();
@@ -523,6 +526,7 @@ TEST(ScanoutStart, LandscapeFlipsWriteWindowBAndLeaveWindowAToTheVideo)
     d.flipRequest = 43;
     d.presentEntry(copied);
     EXPECT_EQ(d.windowB.values[Display::kWinbufStartAddr], d.surfaceAddress(copied));
+    EXPECT_EQ(d.windowB.values[Display::kWinbufMemfetchControl], Display::kWinbufMemfetchReset);
     EXPECT_EQ(d.windowB.values[Display::kWinbufSurfaceKind], Display::kBlockSurfaceKind);
     EXPECT_EQ(d.windowB.values[Display::kWinLineStride], Display::kBlockLineStride);
     EXPECT_EQ(d.dc.values[Display::kWinbufStartAddr], windowA[Display::kWinbufStartAddr]);

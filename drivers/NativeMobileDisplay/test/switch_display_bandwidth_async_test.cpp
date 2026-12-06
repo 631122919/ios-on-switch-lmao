@@ -288,6 +288,31 @@ TEST_F(AsyncDisplayBandwidth, UiPlanQueuesAsynchronouslyWithoutBlocking)
     EXPECT_EQ(gRetains, 0u);
 }
 
+TEST_F(AsyncDisplayBandwidth, RefusedAsyncUiPlanRetriesOnNextApply)
+{
+    Display display;
+    gEmcError = -16;
+    display.applyUiMemoryPlan();
+    EXPECT_TRUE(display.displayMemory.holding());
+    ASSERT_TRUE(Display::displayMemoryAsync.call->pending);
+
+    runWorker();
+    ASSERT_EQ(gEmcCalls.size(), 1u);
+    EXPECT_EQ(gRetains, 0u);
+
+    gEmcError = 0;
+    display.applyUiMemoryPlan();
+    ASSERT_TRUE(Display::displayMemoryAsync.call->pending);
+
+    runWorker();
+    ASSERT_EQ(gEmcCalls.size(), 2u);
+    EXPECT_EQ(gEmcCalls[1].bandwidth_envelope, 0u);
+    EXPECT_EQ(gRetains, 0u);
+
+    display.applyUiMemoryPlan();
+    EXPECT_FALSE(Display::displayMemoryAsync.call->pending);
+}
+
 TEST_F(AsyncDisplayBandwidth, SuspendAndStopCancelPendingWorkerCleanly)
 {
     Display display;

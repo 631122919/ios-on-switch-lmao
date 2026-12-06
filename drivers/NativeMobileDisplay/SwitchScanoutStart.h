@@ -206,6 +206,7 @@ void writeFlip(int i)
         uiWord(kWinbufHOffset) = hOffset;
     }
     uiWord(kWinbufStartAddr) = surfaceAddress(i);
+    uiWord(kWinbufMemfetchControl) = kWinbufMemfetchReset;
     // The overlays' change for this frame, if any, into their assembly registers: one UPDATE write arms every window and
     // one ACT_REQ write latches them at the same boundary (the ARM copy makes a replaced pair whole either way).
     uint32_t update = kGeneralUpdate | uiUpdate();

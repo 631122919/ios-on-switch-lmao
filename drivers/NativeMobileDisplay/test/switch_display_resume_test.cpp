@@ -126,7 +126,7 @@ struct Display {
     bool scanoutStopped = true, rotated = true, rotationLatched = true, resumeLit = true;
     bool presentDeferred = true, gpuPresentDeferred = true, kickDeferred = true;
     bool timingValid = true, planesRestored = false;
-    unsigned started = 0, callbacks = 0, underflowClears = 0;
+    unsigned started = 0, callbacks = 0, underflowClears = 0, memoryPlans = 0;
     std::vector<int> order;
 
     Display()
@@ -200,6 +200,14 @@ struct Display {
         planesRestored = true;
     }
 
+    void applyUiMemoryPlan()
+    {
+        EXPECT_TRUE(planesRestored);
+        EXPECT_TRUE(scanoutStopped);
+        EXPECT_EQ(asyncResumes, 1u);
+        ++memoryPlans;
+    }
+
     void setScanout(bool on)
     {
         EXPECT_TRUE(planesRestored);
@@ -260,6 +268,7 @@ TEST(DisplayResume, RestoresCompleteImageBeforeAnyDeferredPresentationOrStart)
     EXPECT_EQ(d.intMaskResumes, 1u);
     EXPECT_EQ(d.resumedIntMask, d.savedIntMask);
     EXPECT_EQ(d.asyncResumes, 1u);
+    EXPECT_EQ(d.memoryPlans, 1u);
     EXPECT_EQ(d.directSlotsDropped, 0u);
 }
 

@@ -4,8 +4,11 @@ bool scanoutQualification = false;
 
 void initializeScanout()
 {
-    if (primary && !captureDisplayMemory())
+    if (primary && !captureDisplayMemory()) {
         IOLog("SwitchDisplay: the display timing cannot be read: no memory admission, overlays off\n");
+    } else if (primary) {
+        applyUiMemoryPlan();
+    }
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     int qualification = 0;
     PE_parse_boot_argn("switch-display-qualification", &qualification, sizeof(qualification));
@@ -14,8 +17,15 @@ void initializeScanout()
         return;
 #endif
     probeRan = planeProbeRan = true;
-    if (primary && dc)
+    if (primary && dc) {
         SwitchDisplayPriority::initialize(dc);
+        // Hekate leaves MEMFETCH_RESET clear (TRM 24.11.27); enable it before window A leaves pitch scan.
+        landscapeMemfetchReset();
+        if (!__atomic_load_n(&tapeAttached, __ATOMIC_ACQUIRE)) {
+            dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate;
+            dc[kDcStateControl] = kGeneralActReq | kWinAActReq;
+        }
+    }
     if (!primary || !doubleBuffer || !probeTables.memory || !SWITCH_PORTRAIT_NATIVE)
         return;
     if (otherWindowEnabled()) {

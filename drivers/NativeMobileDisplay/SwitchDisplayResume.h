@@ -57,6 +57,7 @@ bool finishResume()
     dropFrameEndStatus(kVblankInt | kFrameEndInt);
     resumeAsyncAfterResume();
     planesResume();
+    applyUiMemoryPlan();
     resumeIntMask(savedIntMask);
     vblankSource->enable();
     if (rotated) {

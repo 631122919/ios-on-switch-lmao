@@ -48,6 +48,10 @@ TEST(DirectScanoutSource, ProductionInitializesBeforeEnablingScanout)
 {
     const CodeText setup(SourceText("../SwitchScanoutSetup.h"));
     EXPECT_TRUE(code().before("startGpuCopy();", "->initializeScanout();"));
+    EXPECT_TRUE(setup.before("captureDisplayMemory()", "applyUiMemoryPlan();"));
+    EXPECT_TRUE(setup.before("SwitchDisplayPriority::initialize(dc);", "landscapeMemfetchReset();"));
+    EXPECT_TRUE(method("static void tapeShow(void *owner, uint32_t line)")
+                    .has("dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;"));
     EXPECT_TRUE(setup.before("otherWindowEnabled()", "tegra_smmu_attach("));
     EXPECT_TRUE(setup.before("probeDomain.identity(", "tegra_smmu_attach("));
     EXPECT_TRUE(setup.before("probeDomain.reserve(kPlaneSlot0", "tegra_smmu_attach("));
@@ -439,6 +443,8 @@ TEST(DisplayResumeSource, RestoreRunsOnTheFamilyGateBeforeCompletionCallbacks)
     EXPECT_TRUE(source.has("display->getWorkLoop()->runAction("));
     EXPECT_TRUE(source.has("return d->finishResume();"));
     EXPECT_TRUE(resume.before("getWorkLoop()->inGate()", "reattachDirect();"));
+    EXPECT_TRUE(resume.before("planesResume();", "applyUiMemoryPlan();"));
+    EXPECT_TRUE(resume.before("applyUiMemoryPlan();", "setScanout(true)"));
     EXPECT_TRUE(resume.before("planesResume();", "resumeIntMask(savedIntMask);"));
     EXPECT_TRUE(resume.before("resumeIntMask(savedIntMask);", "vblankSource->enable();"));
     EXPECT_TRUE(resume.before("planesResume();", "setScanout(true)"));

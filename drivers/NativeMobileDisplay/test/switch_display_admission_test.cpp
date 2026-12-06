@@ -287,4 +287,18 @@ TEST_F(DisplayAdmission, NoModeNoPlan)
     EXPECT_TRUE(logs.empty()) << "a timing that cannot be read is logged where it is captured";
 }
 
+TEST_F(DisplayAdmission, UnavailableEmcDefersUiPlanUntilReady)
+{
+    memoryReady = 0;
+    display.applyUiMemoryPlan();
+    EXPECT_TRUE(heads.empty());
+    EXPECT_TRUE(logs.empty());
+    EXPECT_FALSE(display.displayMemory.holding());
+
+    memoryReady = 1;
+    display.applyUiMemoryPlan();
+    ASSERT_EQ(heads.size(), 1u);
+    EXPECT_TRUE(display.displayMemory.holding());
+}
+
 }  // namespace
