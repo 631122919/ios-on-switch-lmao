@@ -91,3 +91,8 @@ IOMemoryDescriptor *switch_iokit_fresh_memory(uint64_t bytes, uint64_t run, swit
     *cpu = reinterpret_cast<void *>(va);
     return memory;
 }
+
+bool switch_iokit_is_fresh_memory(const IOMemoryDescriptor *desc)
+{
+    return desc != nullptr && desc->getMetaClass() == SwitchFreshMemory::metaClass;
+}

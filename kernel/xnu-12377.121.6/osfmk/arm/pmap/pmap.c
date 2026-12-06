@@ -88,6 +88,7 @@
 #include <switch/pmap.h>
 #include <switch/pmap_hint.h>
 #include <switch/pmap_l2_block.h>
+#include <switch/pmap_tlb_batch.h>
 
 static_assert(SWITCH_PMAP_HINT_BIT == ARM_PTE_HINT, "ARM_PTE_HINT mismatch");
 static_assert(SWITCH_PMAP_PTE_TYPE_VALID == ARM_PTE_TYPE_VALID, "ARM_PTE_TYPE_VALID mismatch");
@@ -905,7 +906,8 @@ static boolean_t
 pmap_is_64bit(pmap_t);
 
 
-static void pmap_flush_tlb_for_paddr_locked_async(pmap_paddr_t);
+static void pmap_flush_tlb_for_paddr_locked_async(pmap_paddr_t) __unused;
+static void pmap_flush_tlb_for_paddr_locked_batched_async(pmap_paddr_t, struct switch_pmap_tlb_batch *);
 
 static void pmap_update_pp_attr_wimg_bits_locked(unsigned int, unsigned int);
 
@@ -7453,14 +7455,17 @@ pmap_protect_options_internal(
 		for (pte_p = bpte_p;
 		    pte_p < epte_p;
 		    pte_p += PAGE_RATIO, va += pmap_page_size) {
-			++npages;
-			if (__improbable(!(npages % PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL) &&
+			if (__improbable(npages >= PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL
 #if !__ARM_16K_PG__
-			    switch_pmap_hint_preempt_safe(va) &&
+			    && switch_pmap_hint_preempt_safe(va)
 #endif
-			    pmap_pending_preemption())) {
-				break;
+			    )) {
+				if (pmap_pending_preemption()) {
+					break;
+				}
+				npages = 0;
 			}
+			++npages;
 			pt_entry_t spte;
 #if DEVELOPMENT || DEBUG
 			boolean_t  force_write = FALSE;
@@ -12918,12 +12923,15 @@ pmap_unnest_options_internal(
 					addr += (pt_attr_page_size(pt_attr) * PAGE_RATIO);
 					vrestart = addr;
 					++entry_count;
-					if (__improbable(!(entry_count % PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL) &&
+					if (__improbable(entry_count >= PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL
 #if !__ARM_16K_PG__
-					    switch_pmap_hint_preempt_safe(addr) &&
+					    && switch_pmap_hint_preempt_safe(addr)
 #endif
-					    pmap_pending_preemption())) {
-						goto unnest_subord_done;
+					    )) {
+						if (pmap_pending_preemption()) {
+							goto unnest_subord_done;
+						}
+						entry_count = 0;
 					}
 				}
 				clrbit(UNNEST_IN_PROGRESS_BIT(current_index), (int *)grand->nested_pmap->nested_region_unnested_table_bitmap);
@@ -13181,7 +13189,7 @@ flush_mmu_tlb_region(
 	sync_tlb_flush();
 }
 
-#define SWITCH_DISCONNECT_BATCH_CHUNK 256u
+#define SWITCH_DISCONNECT_BATCH_CHUNK 32u
 #define SWITCH_DISCONNECT_TLBI_SLOTS  8u
 #define SWITCH_DISCONNECT_VA_CAP      16u
 
@@ -13671,6 +13679,8 @@ pmap_batch_set_cache_attributes(
 		}
 
 		if (tlb_flush_pass_needed) {
+			struct switch_pmap_tlb_batch tlb_batch;
+			switch_pmap_tlb_batch_init(&tlb_batch);
 			for (unified_page_list_iterator_init(page_list, &iter);
 			    !unified_page_list_iterator_end(&iter);
 			    unified_page_list_iterator_next(&iter)) {
@@ -13685,8 +13695,11 @@ pmap_batch_set_cache_attributes(
 				}
 				const unsigned int pai = pa_index(paddr);
 				pvh_lock(pai);
-				pmap_flush_tlb_for_paddr_locked_async(paddr);
+				pmap_flush_tlb_for_paddr_locked_batched_async(paddr, &tlb_batch);
 				pvh_unlock(pai);
+				if (tlb_batch.flushed_all) {
+					break;
+				}
 			}
 #if HAS_FEAT_XS
 			arm64_sync_tlb(false);
@@ -13718,6 +13731,9 @@ pmap_batch_set_cache_attributes(
 
 		if (rt_cache_flush_pass_needed) {
 #if defined(__ARM_COHERENT_IO__) || defined(APPLE_ARM64_ARCH_FAMILY)
+#if !defined(APPLE_ARM64_ARCH_FAMILY)
+			unsigned int rt_page_index = 0;
+#endif
 			disable_preemption();
 #if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
 			enable_dc_mva_ops();
@@ -13734,6 +13750,13 @@ pmap_batch_set_cache_attributes(
 				if (__improbable(!pa_valid(paddr))) {
 					continue;
 				}
+#if !defined(APPLE_ARM64_ARCH_FAMILY)
+				if (rt_page_index > 0 && (rt_page_index & 15) == 0) {
+					enable_preemption();
+					disable_preemption();
+				}
+				rt_page_index++;
+#endif
 				CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
 			}
 #if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
@@ -13742,6 +13765,7 @@ pmap_batch_set_cache_attributes(
 			enable_preemption();
 #else
 			if (!dcache_flush_pass_needed) {
+				unsigned int rt_page_index = 0;
 				disable_preemption();
 				for (unified_page_list_iterator_init(page_list, &iter);
 				    !unified_page_list_iterator_end(&iter);
@@ -13755,7 +13779,12 @@ pmap_batch_set_cache_attributes(
 					if (__improbable(!pa_valid(paddr))) {
 						continue;
 					}
+					if (rt_page_index > 0 && (rt_page_index & 15) == 0) {
+						enable_preemption();
+						disable_preemption();
+					}
 					CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
+					rt_page_index++;
 				}
 				enable_preemption();
 			}
@@ -13799,12 +13828,36 @@ pmap_batch_set_cache_attributes(
  * @param paddr The physical address to be flushed from TLB. Must be a managed address.
  */
 MARK_AS_PMAP_TEXT static void
-pmap_flush_tlb_for_paddr_locked_async(pmap_paddr_t paddr)
+pmap_flush_tlb_for_paddr_locked_batched_async(
+	pmap_paddr_t paddr,
+	struct switch_pmap_tlb_batch *tlb_batch)
 {
+	if (tlb_batch != NULL && tlb_batch->flushed_all) {
+		return;
+	}
+
 #if __ARM_PTE_PHYSMAP__
 	/* Flush the physical aperture mappings. */
 	const vm_offset_t kva = phystokv(paddr);
-	flush_mmu_tlb_region_asid_async(kva, PAGE_SIZE, kernel_pmap, true, false);
+	if (tlb_batch != NULL) {
+		switch (switch_pmap_tlb_batch_record(tlb_batch, kernel_pmap->hw_asid, true,
+		    (uint32_t)(PAGE_SIZE >> pt_attr_leaf_shift(pmap_get_pt_attr(kernel_pmap))),
+		    ARM64_USER_FULL_TLB_FLUSH_THRESHOLD, ARM64_GLOBAL_FULL_TLB_FLUSH_THRESHOLD)) {
+		case SWITCH_TLB_SKIP:
+			return;
+		case SWITCH_TLB_ALL:
+			flush_mmu_tlb_async();
+			return;
+		case SWITCH_TLB_VA:
+		case SWITCH_TLB_ASID:
+			flush_mmu_tlb_region_asid_async(kva, PAGE_SIZE, kernel_pmap, true, false);
+			break;
+		default:
+			break;
+		}
+	} else {
+		flush_mmu_tlb_region_asid_async(kva, PAGE_SIZE, kernel_pmap, true, false);
+	}
 #endif /* __ARM_PTE_PHYSMAP__ */
 
 	/* Flush the mappings tracked in the ptes. */
@@ -13840,8 +13893,33 @@ pmap_flush_tlb_for_paddr_locked_async(pmap_paddr_t paddr)
 		pmap_t pmap = ptep_get_pmap(pte_p);
 		vm_map_address_t va = ptep_get_va(pte_p);
 
-		pmap_get_pt_ops(pmap)->flush_tlb_region_async(va, pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO,
-		    pmap, true, false);
+		if (tlb_batch != NULL) {
+			const uint16_t asid = pmap->hw_asid;
+			const bool is_global = (asid == 0) || (pmap->type == PMAP_TYPE_NESTED);
+
+			switch (switch_pmap_tlb_batch_record(tlb_batch, asid, is_global, (uint32_t)PAGE_RATIO,
+			    ARM64_USER_FULL_TLB_FLUSH_THRESHOLD, ARM64_GLOBAL_FULL_TLB_FLUSH_THRESHOLD)) {
+			case SWITCH_TLB_SKIP:
+				break;
+			case SWITCH_TLB_VA:
+				pmap_get_pt_ops(pmap)->flush_tlb_region_async(va,
+				    pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO,
+				    pmap, true, false);
+				break;
+			case SWITCH_TLB_ASID:
+				flush_mmu_tlb_asid_async((uint64_t)asid << TLBI_ASID_SHIFT, false);
+				break;
+			case SWITCH_TLB_ALL:
+				flush_mmu_tlb_async();
+				return;
+			default:
+				break;
+			}
+		} else {
+			pmap_get_pt_ops(pmap)->flush_tlb_region_async(va,
+			    pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO,
+			    pmap, true, false);
+		}
 
 flush_tlb_skip_pte:
 		pte_p = PT_ENTRY_NULL;
@@ -13850,6 +13928,12 @@ flush_tlb_skip_pte:
 			pve_p = pve_next(pve_p);
 		}
 	}
+}
+
+MARK_AS_PMAP_TEXT static void __unused
+pmap_flush_tlb_for_paddr_locked_async(pmap_paddr_t paddr)
+{
+	pmap_flush_tlb_for_paddr_locked_batched_async(paddr, NULL);
 }
 
 /**
@@ -14003,6 +14087,8 @@ pmap_batch_set_cache_attributes_internal(
 		 * the TLB for it.
 		 */
 		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING), page_cnt, cacheattr, 0xCECC0DE2, page_index);
+		struct switch_pmap_tlb_batch tlb_batch;
+		switch_pmap_tlb_batch_init(&tlb_batch);
 		while (page_index < page_cnt) {
 			const ppnum_t pn = user_page_list[page_index].phys_addr;
 
@@ -14014,8 +14100,13 @@ pmap_batch_set_cache_attributes_internal(
 			const unsigned int pai = pa_index(paddr);
 
 			pvh_lock(pai);
-			pmap_flush_tlb_for_paddr_locked_async(paddr);
+			pmap_flush_tlb_for_paddr_locked_batched_async(paddr, &tlb_batch);
 			pvh_unlock(pai);
+
+			if (tlb_batch.flushed_all) {
+				page_index = page_cnt;
+				break;
+			}
 
 			page_index++;
 
@@ -14080,6 +14171,12 @@ pmap_batch_set_cache_attributes_internal(
 #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
 
 		while (page_index < page_cnt) {
+#if !XNU_MONITOR && !defined(APPLE_ARM64_ARCH_FAMILY)
+			if (page_index > 0 && (page_index & 15) == 0) {
+				enable_preemption();
+				disable_preemption();
+			}
+#endif /* !XNU_MONITOR && !defined(APPLE_ARM64_ARCH_FAMILY) */
 			const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
 
 			if (!pa_valid(paddr)) {

@@ -215,9 +215,9 @@ TEST(SwitchCacheHardeningSource, XnuCacheAndCoherencyBothTrees)
     // xnu-12377 batches non-UPL page lists in pmap_batch_set_cache_attributes.
     const std::string pmap12377 = SourceText("../xnu-12377.121.6/osfmk/arm/pmap/pmap.c");
     const std::string batchFn =
-        Between(pmap12377, "\npmap_batch_set_cache_attributes(\n", "\npmap_flush_tlb_for_paddr_locked_async(");
+        Between(pmap12377, "\npmap_batch_set_cache_attributes(\n", "\npmap_flush_tlb_for_paddr_locked_batched_async(");
     EXPECT_NE(batchFn.find("pmap_update_cache_attributes_locked(pn, attr, false)"), std::string::npos);
-    EXPECT_NE(batchFn.find("pmap_flush_tlb_for_paddr_locked_async(paddr)"), std::string::npos);
+    EXPECT_NE(batchFn.find("pmap_flush_tlb_for_paddr_locked_batched_async(paddr, &tlb_batch)"), std::string::npos);
     EXPECT_NE(batchFn.find("FlushPoC_DcacheRegion_nobarrier(phystokv(paddr), PAGE_SIZE)"), std::string::npos);
 }
 
