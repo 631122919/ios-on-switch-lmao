@@ -42,6 +42,7 @@ void tgm_wake(void);
 int tgm_rail_down(void);
 void tgm_rail_up(void);
 int tgm_railed(void);
+int tgm_gpu_awake_idle_for_bg(void);
 int tgm_rail_sc7_hold(void);
 void tgm_rail_sc7_release(void);
 void tgm_rail_idle(void);
@@ -518,6 +519,7 @@ enum tgm_fence_kernel_channel {
 	TGM_FENCE_KERNEL_PACK,
 	/* no channel: the word the GPU bridge's jobs acquire (SwitchGpuBridgeGate.cpp) */
 	TGM_FENCE_KERNEL_BRIDGE_GATE,
+	TGM_FENCE_KERNEL_VM_COMPRESS,
 	TGM_FENCE_KERNEL_CHANNELS,
 };
 

@@ -240,6 +240,11 @@ extern "C" void switch_gpu_mapping_mark_l2_flushed(switch_gpu_mapping *)
 {
 }
 
+extern "C" void tgm_cpu_inval_pages(const uint64_t *, uint32_t)
+{
+	++cacheOps;
+}
+
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **mapping)
 {
 	if (*mapping == &pushWindow) {

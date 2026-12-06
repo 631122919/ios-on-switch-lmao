@@ -3930,3 +3930,56 @@ host_test(
     ],
     data = ["//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c"],
 )
+
+host_library(
+    name = "vm_compress_emit",
+    srcs = [
+        "//drivers/TegraGM20B:SwitchGpuVmCompressEmit.c",
+        "//drivers/TegraGM20B:SwitchGpuVmCompressShader.h",
+    ],
+    hdrs = ["//drivers/TegraGM20B:SwitchGpuVmCompressEmit.h"],
+    copts = [
+        "-Ikits/SwitchGM20BEmit",
+        "-Ithird_party/mesa/src/nouveau/headers",
+    ],
+    deps = [
+        "//kits/SwitchGM20B:classes",
+        "//kits/SwitchGM20BEmit:emit",
+    ],
+)
+
+host_test(
+    name = "switch_gpu_page_scrubber_test",
+    srcs = [
+        "gm20b_ce_model.h",
+        "gm20b_gpu_memory.h",
+        "switch_gpu_page_scrubber_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuPageScrubber.cpp",
+        "//drivers/TegraGM20B:SwitchGpuPageScrubber.h",
+    ],
+    data = ["//drivers/TegraGM20B:gpu_power.c"],
+    deps = [
+        ":cached_zero",
+        ":cached_zero_kernel",
+    ],
+)
+
+host_test(
+    name = "switch_gpu_vm_compress_test",
+    srcs = [
+        "switch_gpu_cached_zero_stubs.h",
+        "switch_gpu_vm_compress_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuVmCompress.cpp",
+        "//drivers/TegraGM20B:SwitchGpuVmCompress.h",
+        "//drivers/TegraGM20B:SwitchGpuVmCompressShader.h",
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
+    ],
+    copts = [
+        "-Idrivers/TegraGM20B/test",
+        "-Ithird_party/mesa/src/nouveau/headers",
+    ],
+    deps = [
+        ":vm_compress_emit",
+        "//kits/SwitchGM20B:classes",
+    ],
+)

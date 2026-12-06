@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // System sleep and wake, and rail gating.
 #include "gpu_internal.h"
+#include "TegraGM20BSched.h"
+
+extern int tegra_gm20b_bringup_busy(void);
+extern int tgm_display_is_on(void);
 
 /* system sleep (TegraGM20BSleep.h):
  * SC7 powers the SoC off with DRAM in self-refresh: the GPU's registers, falcons, L2 and PTIMER are lost; its memory is
@@ -595,4 +599,28 @@ int tgm_rail_sc7_hold(void)
 void tgm_rail_sc7_release(void)
 {
 	mutex_unlock(&tgm_gpu.lock);
+}
+
+/* Lock-free O(1) gate for background VM offload (page scrubber, batch compressor):
+ * checks stage, rail/SC7 state, driver re-entrancy (gate_inside == 0 avoids deadlock if a
+ * GPU path triggers VM allocation), recovery, present, and any active 3D/compositor channel. */
+int tgm_gpu_awake_idle_for_bg(void)
+{
+	if (READ_ONCE(tgm_gpu.stage) < 3)
+		return 0;
+	if (__atomic_load_n(&tgm_gpu.railed, __ATOMIC_ACQUIRE))
+		return 0;
+	if (tgm_gate_is_shut(&tgm_sc7_gate) || tgm_gate_inside(&tgm_sc7_gate) != 0)
+		return 0;
+	if (tegra_gm20b_bringup_busy())
+		return 0;
+	if (!tgm_display_is_on())
+		return 0;
+	if (tgm_recover_busy())
+		return 0;
+	if (__atomic_load_n(&tgm_present.pending, __ATOMIC_ACQUIRE) != 0)
+		return 0;
+	if (switch_gpu_busy_among(&tgm_busy, tgm_busy.live))
+		return 0;
+	return 1;
 }

@@ -478,3 +478,77 @@ int switch_gpu_cached_copy(const uint64_t *srcPages, const uint64_t *dstPages, u
 	IOLockUnlock(queue.sync->lock);
 	return result;
 }
+
+int switch_gpu_cached_zero_phys(const uint64_t *pages, uint32_t count)
+{
+	const uint64_t bytes = uint64_t(count) * kPage;
+	if (!pages || !count || count > 0xffffu || bytes > kMappedLimit)
+		return -22;
+	if (!initialize())
+		return -12;
+	if (!IOLockTryLock(queue.sync->lock))
+		return -16;
+	if (hasActiveJob()) {
+		IOLockUnlock(queue.sync->lock);
+		return -16;
+	}
+	int result = channel();
+	if (result) {
+		IOLockUnlock(queue.sync->lock);
+		return result;
+	}
+	switch_gpu_cached_mapping dstMap = {};
+	dstMap.pages = const_cast<uint64_t *>(pages);
+	dstMap.bytes = bytes;
+	dstMap.count = count;
+	dstMap.used = ++queue.uses;
+	result = mapWindow(&dstMap, 0, 1);
+	if (result) {
+		IOLockUnlock(queue.sync->lock);
+		return result == -28 ? -16 : result;
+	}
+	// Discard dirty CPU cache lines before CE writes zeros so a late writeback cannot clobber DRAM.
+	tgm_cpu_inval_pages(pages, count);
+	uint32_t *words = queue.space.words;
+	const tgm_push push = {kPushVa, tgm_relayout_clear(words, dstMap.address, bytes), 0, 0, 0,
+			       0};
+	uint32_t sequence = 0;
+	result = tgm_chan_exec(queue.space.channel, &push, 1, &sequence, nullptr);
+	if (!result) {
+		struct ZeroWait {
+			bool done;
+			int error;
+		};
+
+		ZeroWait wait = {false, 0};
+		const auto completed = [](void *ctx, int err) {
+			auto *w = static_cast<ZeroWait *>(ctx);
+			IOLockLock(queue.sync->lock);
+			w->error = err;
+			w->done = true;
+			IOLockWakeup(queue.sync->lock, w, false);
+			IOLockUnlock(queue.sync->lock);
+		};
+		uint64_t deadline = 0;
+		clock_interval_to_deadline(1, 1000000000, &deadline);
+		dstMap.pending = true;
+		queue.jobs[0] = {};
+		queue.jobs[0].mapping = &dstMap;
+		queue.jobs[0].completed = completed;
+		queue.jobs[0].context = &wait;
+		queue.jobs[0].bytes = bytes;
+		queue.jobs[0].deadline = deadline;
+		queue.jobs[0].sequence = sequence;
+		arm();
+		while (!wait.done)
+			IOLockSleep(queue.sync->lock, &wait, THREAD_UNINT);
+		result = wait.error;
+	}
+	dstMap.pending = false;
+	unmapWindow(&dstMap);
+	IOLockWakeup(queue.sync->lock, &queue.jobs, false);
+	IOLockUnlock(queue.sync->lock);
+	if (!result)
+		tgm_cpu_inval_pages(pages, count);
+	return result;
+}

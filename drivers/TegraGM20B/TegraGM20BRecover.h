@@ -22,6 +22,7 @@ void tgm_recover_init(struct nvkm_device *device);
 void tgm_recover_arm(struct nvkm_device *device);
 /* Power-down, once the GPU's interrupts are off: no tick's work runs until the next one. */
 void tgm_recover_suspend(void);
+int tgm_recover_busy(void);
 
 /* What an engine's switch that timed out (or that a scheduler error found pending) on hardware channel chid gets. */
 enum tgm_ctxsw {

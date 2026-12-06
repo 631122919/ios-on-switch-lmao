@@ -30,6 +30,11 @@ inline void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
 	lock->mutex.lock();
 }
 
+inline bool IOLockTryLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
+{
+	return lock->mutex.try_lock();
+}
+
 inline void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
 {
 	lock->mutex.unlock();

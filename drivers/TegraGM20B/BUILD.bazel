@@ -57,6 +57,7 @@ kernel_driver(
 kernel_driver(
     name = "TegraGM20B_emit",
     srcs = [
+        "SwitchGpuVmCompressEmit.c",
         "TegraGM20BCopyEmit.c",
         "//kits/SwitchGM20BEmit:SwitchGM20BEmitBarrier.c",
         "//kits/SwitchGM20BEmit:mesa/nouveau_copy_rect.c",
@@ -174,6 +175,8 @@ kernel_driver(
         "TegraGM20BRelayout.cpp",
         "SwitchGpuRelayoutCache.cpp",
         "SwitchGpuCachedZero.cpp",
+        "SwitchGpuPageScrubber.cpp",
+        "SwitchGpuVmCompress.cpp",
         "SwitchGpuCachedBuffer.cpp",
         "SwitchGpuPackImage.cpp",
         "SwitchGpuPackTransfer.cpp",

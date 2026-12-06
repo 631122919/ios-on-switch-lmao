@@ -511,3 +511,9 @@ int tgm_recover_suspects(struct nvkm_device *device, int *chids, int max)
 	}
 	return n;
 }
+
+int tgm_recover_busy(void)
+{
+	return __atomic_load_n(&ctxsw.engm, __ATOMIC_ACQUIRE) != 0 ||
+	       __atomic_load_n(&ctxsw.resume, __ATOMIC_ACQUIRE) != 0;
+}
