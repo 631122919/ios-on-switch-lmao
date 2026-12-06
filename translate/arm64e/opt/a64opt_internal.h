@@ -70,6 +70,7 @@ struct a64opt_func {
     uint32_t nblks;
     uint32_t cap_blks;
     uint32_t pac_dropped_regs; /* GPR bitmask of operands dropped by PAC/AUT simplification */
+    bool has_pac_lr;
     struct a64opt_stats stats;
 };
 

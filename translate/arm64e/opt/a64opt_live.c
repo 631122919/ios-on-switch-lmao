@@ -137,7 +137,7 @@ static void ir_reg_use_def(const struct a64opt_ir *ir, uint32_t *gr, uint32_t *g
     }
 }
 
-static void block_exit_live(const struct a64opt_blk *b, uint32_t *g_out, uint32_t *v_out)
+static void block_exit_live(const struct a64opt_func *fn, const struct a64opt_blk *b, uint32_t *g_out, uint32_t *v_out)
 {
     const struct a64opt_ir *last = NULL;
     for (int32_t k = (int32_t)b->ninsns - 1; k >= 0; k--) {
@@ -147,14 +147,18 @@ static void block_exit_live(const struct a64opt_blk *b, uint32_t *g_out, uint32_
         }
     }
     if (last && a64opt_is_ret(last->word)) {
-        /* Darwin AAPCS64 RET: x0..x8 and x18..x29 live; x9..x17 and x30 dead. */
-        *g_out = 0x3FFC01FFu;
+        /*
+         * Plain RET without a PAC-LR frame may be an LLVM MachineOutliner function returning
+         * live values in x9..x17; preserve_most/preserve_all may use PAC-LR and still preserve
+         * x9..x15. Only x16/x17 (IP0/IP1) are guaranteed dead on an authenticated-LR return.
+         */
+        *g_out = fn->has_pac_lr ? 0x3FFCFFFFu : 0x3FFFFFFFu;
         *v_out = 0x0000FFFFu;
         return;
     }
     if (last && last->kind == IR_BRANCH_EXT && last->br_type == BR_B) {
         *g_out = 0x7FFFFFFFu;
-        *v_out = 0x0000FFFFu;
+        *v_out = 0xFFFFFFFFu;
         return;
     }
     *g_out = 0x7FFFFFFFu;
@@ -180,7 +184,7 @@ void a64opt_compute_liveness(struct a64opt_func *fn)
             }
             uint32_t gl = 0, vl = 0;
             if (b->ends_term) {
-                block_exit_live(b, &gl, &vl);
+                block_exit_live(fn, b, &gl, &vl);
             } else {
                 for (int s = 0; s < 2; s++) {
                     if (b->succ[s] >= 0) {

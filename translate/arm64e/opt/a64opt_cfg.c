@@ -122,6 +122,21 @@ enum a64opt_rc a64opt_build_cfg(const struct a64opt_fn_in *in, struct a64opt_fun
         return A64OPT_REJECT_UNSAFE;
     }
     fn->stats.orig_words = in->nwords;
+    {
+        uint32_t e = 0;
+        if (e < in->nwords && (in->words[e] & 0xFFFFFF3Fu) == 0xD503241Fu) {
+            e++;
+        }
+        if (e < in->nwords && (in->words[e] == 0xD503237Fu || in->words[e] == 0xD503233Fu)) {
+            fn->has_pac_lr = true;
+        }
+        for (uint32_t i = 0; !fn->has_pac_lr && i < in->nwords; i++) {
+            uint32_t w = in->words[i];
+            if (w == 0xD50323FFu || w == 0xD50323BFu || w == 0xD65F0BFFu || w == 0xD65F0FFFu) {
+                fn->has_pac_lr = true;
+            }
+        }
+    }
 
     const uint32_t n = in->nwords;
     const uint64_t lo = in->orig_va;

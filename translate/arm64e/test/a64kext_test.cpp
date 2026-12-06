@@ -187,7 +187,7 @@ TEST(A64Kext, OptInPlaceClonesCallerRedirectBbCompactAndGuards)
 
     code[6] = kLdaddal;
     code[7] = kAdd;
-    code[8] = kRet;
+    code[8] = kRetab;
 
     code[10] = kStpFp;
     code[11] = 0x94000000u | (static_cast<uint32_t>(6 - 11) & 0x3FFFFFFu);  // bl f1

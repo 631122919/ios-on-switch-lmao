@@ -1114,6 +1114,161 @@ TEST(A64Opt, AllowLayoutOnlyClonesPureArm64Function)
     EXPECT_EQ(out.nwords, 2u);
     a64opt_fn_out_free(&out);
 }
+
+TEST(A64Opt, PreservesOutlinedReturnRegistersAcrossPacAndDce)
+{
+    // Exact LLVM MachineOutliner sequence (AppleMediaServices async function pointer resolver):
+    //   mov   x16, x8
+    //   mov   x17, #0x720f             ; overwritten by ldrsw x17 -> dead discriminator, deleted
+    //   autda x16, x17                 ; 6-word dead PAC check -> deleted
+    //   mov   x17, x16
+    //   xpacd x17
+    //   cmp   x16, x17
+    //   b.eq  +8
+    //   brk   #0xc472
+    //   ldrsw x17, [x16, #0]!
+    //   add   x16, x16, x17            ; live outlined return value in x16 -> MUST survive
+    //   mov   x17, #0x720f             ; live across plain RET -> MUST survive
+    //   pacia x16, x17                 ; PAC NOP -> deleted
+    //   ret
+    const uint32_t fn[] = {
+        0xAA0803F0u,  // mov x16, x8
+        0xD28E41F1u,  // mov x17, #0x720f
+        0xDAC11A30u,  // autda x16, x17
+        0xAA1003F1u,  // mov x17, x16
+        0xDAC147F1u,  // xpacd x17
+        0xEB11021Fu,  // cmp x16, x17
+        0x54000040u,  // b.eq +8
+        0xD4388E40u,  // brk #0xc472
+        0xB8800E11u,  // ldrsw x17, [x16, #0]!
+        0x8B110210u,  // add x16, x16, x17
+        0xD28E41F1u,  // mov x17, #0x720f
+        0xDAC10230u,  // pacia x16, x17
+        0xD65F03C0u,  // ret
+    };
+
+    struct a64opt_fn_in in = {};
+    in.words = fn;
+    in.nwords = sizeof(fn) / sizeof(fn[0]);
+    in.orig_va = 0x18c829d70ull;
+    in.clone_va = 0x18ffe5000ull;
+    in.enable_fp16_loop = true;
+    in.enable_cold_split = true;
+
+    struct a64opt_fn_out out = {};
+    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
+    AssertStrictlyArmv80(out);
+    EXPECT_EQ(out.stats.dead_checks_deleted, 1u);
+    EXPECT_EQ(out.stats.pac_nops_deleted, 1u);
+    EXPECT_EQ(out.stats.pac_disc_deleted, 1u);
+
+    bool has_add_x16 = false;
+    for (uint32_t i = 0; i < out.nwords; i++) {
+        if (out.words[i] == 0x8B110210u) {
+            has_add_x16 = true;
+        }
+    }
+    EXPECT_TRUE(has_add_x16);
+
+    JitCode jit(16384);
+    ASSERT_NE(jit.base, nullptr);
+    jit.Write(0x1000u, out.words, out.nwords);
+
+    const uint64_t wrap_va = reinterpret_cast<uint64_t>(jit.base);
+    const uint64_t opt_va = wrap_va + 0x1000u;
+    const int64_t bl_off = static_cast<int64_t>(opt_va - (wrap_va + 8u)) >> 2;
+    const uint32_t wrapper[] = {
+        0xA9BF7BFDu,                                                 // stp x29, x30, [sp, #-16]!
+        0xAA0003E8u,                                                 // mov x8, x0
+        0x94000000u | (static_cast<uint32_t>(bl_off) & 0x3FFFFFFu),  // bl opt_va
+        0xAA1003E0u,                                                 // mov x0, x16
+        0xA8C17BFDu,                                                 // ldp x29, x30, [sp], #16
+        0xD65F03C0u,                                                 // ret
+    };
+    jit.Write(0, wrapper, sizeof(wrapper) / sizeof(wrapper[0]));
+
+    int32_t rel_slot = -0x1c5edc;
+    using WrapFn = uint64_t (*)(const int32_t *);
+    const uint64_t expected = static_cast<uint64_t>(reinterpret_cast<intptr_t>(&rel_slot) + rel_slot);
+    EXPECT_EQ(jit.As<WrapFn>(0)(&rel_slot), expected);
+    a64opt_fn_out_free(&out);
+}
+
+TEST(A64Opt, PreservesNonAapcsRegistersAcrossInlineLse)
+{
+    auto verify_preserved = [](const uint32_t *fn_words, uint32_t nwords, bool check_x16_x17) {
+        struct a64opt_fn_in in = {};
+        in.words = fn_words;
+        in.nwords = nwords;
+        in.orig_va = 0x190010000ull;
+        in.clone_va = 0x190020000ull;
+        in.enable_fp16_loop = true;
+        in.enable_cold_split = true;
+
+        struct a64opt_fn_out out = {};
+        ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
+        AssertStrictlyArmv80(out);
+        EXPECT_EQ(out.stats.inlined_sites, 1u);
+
+        JitCode jit(16384);
+        ASSERT_NE(jit.base, nullptr);
+        jit.Write(0x1000u, out.words, out.nwords);
+
+        // Wrapper(uint64_t *ptr, uint64_t delta, uint64_t out_regs[9]):
+        // loads distinct sentinels into x9..x17, calls optimized fn(x0=ptr, x1=delta),
+        // and stores x9..x17 into out_regs[0..8].
+        const uint64_t wrap_va = reinterpret_cast<uint64_t>(jit.base);
+        const uint64_t opt_va = wrap_va + 0x1000u;
+        std::vector<uint32_t> wrap = {
+            0xA9BE4FF4u,  // stp x20, x19, [sp, #-32]!
+            0xA9017BFDu,  // stp x29, x30, [sp, #16]
+            0xAA0203F3u,  // mov x19, x2 (out_regs)
+        };
+        for (uint32_t r = 9; r <= 17; r++) {
+            wrap.push_back(0xD2800000u | (((0x100u + r) & 0xFFFFu) << 5) | r);  // movz xR, #(0x100 + r)
+        }
+        const uint64_t bl_pc = wrap_va + 4ull * wrap.size();
+        const int64_t bl_off = static_cast<int64_t>(opt_va - bl_pc) >> 2;
+        wrap.push_back(0x94000000u | (static_cast<uint32_t>(bl_off) & 0x3FFFFFFu));
+        for (uint32_t r = 9; r <= 17; r++) {
+            uint32_t imm = (r - 9u);
+            wrap.push_back(0xF9000260u | (imm << 10) | r);  // str xR, [x19, #8*(r-9)]
+        }
+        wrap.push_back(0xA9417BFDu);  // ldp x29, x30, [sp, #16]
+        wrap.push_back(0xA8C24FF4u);  // ldp x20, x19, [sp], #32
+        wrap.push_back(0xD65F03C0u);  // ret
+        jit.Write(0, wrap.data(), wrap.size());
+
+        uint64_t val = 41;
+        uint64_t saved[9] = {};
+        using WrapFn = uint64_t (*)(uint64_t *, uint64_t, uint64_t *);
+        EXPECT_EQ(jit.As<WrapFn>(0)(&val, 1, saved), 41u);
+        EXPECT_EQ(val, 42u);
+        for (uint32_t r = 9; r <= 15; r++) {
+            EXPECT_EQ(saved[r - 9], 0x100u + r) << "clobbered x" << r;
+        }
+        if (check_x16_x17) {
+            EXPECT_EQ(saved[16 - 9], 0x110u) << "clobbered x16";
+            EXPECT_EQ(saved[17 - 9], 0x111u) << "clobbered x17";
+        }
+        a64opt_fn_out_free(&out);
+    };
+
+    // preserve_most with PAC-LR: x9..x15 must be preserved across inline LSE.
+    const uint32_t preserve_most_fn[] = {
+        0xD503237Fu,  // pacibsp
+        0xF8E10000u,  // ldaddal x1, x0, [x0]
+        0xD65F0FFFu,  // retab
+    };
+    verify_preserved(preserve_most_fn, 3, false);
+
+    // Outlined plain-RET function: x9..x17 must all be preserved across inline LSE.
+    const uint32_t outlined_fn[] = {
+        0xF8E10000u,  // ldaddal x1, x0, [x0]
+        0xD65F03C0u,  // ret
+    };
+    verify_preserved(outlined_fn, 2, true);
+}
 #endif
 
 }  // namespace

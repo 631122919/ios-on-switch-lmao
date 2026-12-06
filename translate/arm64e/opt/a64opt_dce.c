@@ -73,14 +73,10 @@ static uint32_t pac_dropped_operands(uint32_t w, enum a64x_class c)
 {
     uint32_t mask = 0;
     if (c == A64X_PAC_DP) {
-        /* PACIA/AUTIA Xd, Xn (bit 13 == 0 uses Xn as discriminator; bit 13 == 1 is Z form). */
+        /* PACIA/AUTIA Xd, Xn: Xd is the pointer itself; only Xn (when bit 13 == 0) is a dropped discriminator. */
         uint32_t rn = (w >> 5) & 31u;
-        uint32_t rd = w & 31u;
         if (!(w & (1u << 13)) && rn < 31u) {
             mask |= 1u << rn;
-        }
-        if (rd < 31u) {
-            mask |= 1u << rd;
         }
     } else if (c == A64X_PAC_BLR || c == A64X_PAC_BR) {
         /* BLRAA/BLRAB/BRAA/BRAB Xn, Xm (bit 24 == 1 has modifier Xm in bits [4:0]). */
@@ -100,10 +96,10 @@ static uint32_t pac_dropped_operands(uint32_t w, enum a64x_class c)
             mask |= 1u << rm;
         }
     } else if (a64x_is_pac_hint(w)) {
-        /* PACIA1716 / AUTIA1716 / PACIB1716 / AUTIB1716 use x17 as modifier. */
+        /* PACIA1716 / AUTIA1716 / PACIB1716 / AUTIB1716 sign X17 using X16 as modifier. */
         uint32_t op = w & 0xFE0u;
         if (op == 0x100u || op == 0x140u || op == 0x180u || op == 0x1C0u) {
-            mask |= (1u << 16) | (1u << 17);
+            mask |= 1u << 16;
         }
     }
     return mask;
