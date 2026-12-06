@@ -345,6 +345,8 @@ SwitchMetalLibrary *readLibrary(id device, NSString *path, NSData *bytes);
 // gm20b::FunctionSource for the facade's functions (TegraGM20BMetalRenderKey.h): the AIR slice its library read
 bool gm20bFunctionSource(id<MTLFunction> function, const void **bytes, size_t *length, NSString **name);
 std::string libraryName(SwitchMetalFunction *f);
+std::string gm20bArchiveConstants(SwitchMetalFunction *f);
+std::string gm20bArchivePipelineKey(MTLRenderPipelineDescriptor *d);
 
 // The device SPI the device answers (TegraGM20BMetalDevice.mm, TegraGM20BMetalDeviceAnswers.mm)
 @protocol SwitchMetalDeviceSPI

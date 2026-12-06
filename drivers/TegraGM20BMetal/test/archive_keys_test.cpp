@@ -206,6 +206,7 @@ TEST(FunctionConstantsKey, PreservesIndexedWhenNamingOffAndDeduplicatesNamedOver
         {"beta", 49, 2, false},
     };
     EXPECT_EQ(gm20b::canonicalizeConstantsText("#0:53:01 #2:49:07 #99:53:01", declared, false), "#0:53:01 #2:49:07");
+    EXPECT_EQ(gm20b::canonicalizeConstantsText("#0:53:01 #1:53:00 #2:53:00", {}, false), "");
     EXPECT_EQ(gm20b::canonicalizeConstantsText("#0:53:00 alpha:53:01", declared, true), "alpha:53:01");
     EXPECT_EQ(gm20b::canonicalizeConstantsText("", declared, true), "");
     EXPECT_EQ(gm20b::canonicalizeConstantsText("malformed", declared, true), "malformed");

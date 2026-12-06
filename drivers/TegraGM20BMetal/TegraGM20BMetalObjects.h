@@ -154,6 +154,7 @@ inline uint32_t gm20bPlanSlotOf(void *object)
     std::unordered_map<std::string, std::optional<std::vector<gm20b::FunctionConstantTag>>> _constantTags;
 }
 - (std::string)canonicalConstants:(const std::string &)raw forFunction:(const std::string &)name;
+- (std::string)archiveConstants:(const std::string &)raw forFunction:(const std::string &)name;
 @end
 @interface SwitchMetalFunction : SwitchMetalObject {
 @public

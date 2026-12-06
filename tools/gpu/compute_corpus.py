@@ -9,6 +9,7 @@ KERNEL_STAGE = 2
 KERNEL_SPEC = re.compile(r' \| k (\S+) lib=(\S+)(.*?)(?: \| |$)')
 CONST_INDEX = re.compile(r'#(\d+):')
 CONST_NAME = re.compile(r'(?:^| )([A-Za-z_]\w*):\d+:')
+EMPTY_CONST = re.compile(r':\d+:(?: |$)')
 QUARTZCORE_LIB = '/System/Library/Frameworks/QuartzCore.framework/default.metallib'
 
 # Archive compute kernels that require Apple4+ imageblocks, runtime storage formats, or unrecorded constants.
@@ -28,6 +29,7 @@ ARCHIVE_COMPUTE_EXCLUDED = frozenset(
         ('/System/Library/PrivateFrameworks/CMImaging.framework/default.metallib', 'rwppHomographySolver'),
         ('/System/Library/PrivateFrameworks/CMImaging.framework/default.metallib', 'rwppRigidSolver'),
         ('/System/Library/VideoProcessors/NRFV1.bundle/default.metallib', 'adjustEvmPyramidColor'),
+        ('/System/Library/VideoProcessors/NRFV1.bundle/default.metallib', 'kernelFuseEv0s'),
         ('/System/Library/VideoProcessors/NRFV1.bundle/default.metallib', 'mstmsApply'),
     }
 )
@@ -146,6 +148,8 @@ def archive_compute_facts_lines(inventory: str, root: Path) -> list[str]:
             continue
         name, rel, constants = match.group(1), match.group(2), match.group(3).strip()
         if rel.endswith('/ci_ubershader.metallib') or (rel, name) in ARCHIVE_COMPUTE_EXCLUDED:
+            continue
+        if constants and EMPTY_CONST.search(constants + ' '):
             continue
         table = _library_functions(root, rel, cache)
         if table is None:

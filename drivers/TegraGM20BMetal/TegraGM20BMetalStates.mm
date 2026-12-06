@@ -154,10 +154,13 @@ static void makeRecord(SwitchMetalPipeline *p, MTLRenderPipelineDescriptor *d)
 
 // What the archives a render creation lists answer for the state of key hash `keyHash` (TegraGM20BMetalBinaryArchive.mm), Metal's
 // error where they miss it
-static gm20b::ArchiveAnswer renderArchiveAnswer(MTLRenderPipelineDescriptor *d, MTLPipelineOption o, uint64_t keyHash,
-                                                NSError **error)
+static gm20b::ArchiveAnswer renderArchiveAnswer(MTLRenderPipelineDescriptor *d, MTLPipelineOption o, NSError **error)
 {
-    const gm20b::ArchiveAnswer answer = gm20bArchiveAnswer(d.binaryArchives, o, keyHash);
+    if (!(o & MTLPipelineOptionFailOnBinaryArchiveMiss) || !d.binaryArchives.count)
+        return gm20b::ArchiveAnswer::NotAsked;
+    const std::string key = gm20bArchivePipelineKey(d);
+    const gm20b::ArchiveAnswer answer =
+        gm20bArchiveAnswer(d.binaryArchives, o, gm20b::Pack::fnv(key.data(), key.size()));
     if (answer == gm20b::ArchiveAnswer::Missed && error)
         *error = gm20bArchiveMissError((d.fragmentFunction ?: d.vertexFunction).name, "render");
     return answer;
@@ -174,8 +177,7 @@ bool gm20bRenderArchiveMissed(MTLRenderPipelineDescriptor *d, MTLPipelineOption 
 {
     if (!ownFunctions(d))
         return false;
-    const std::string key = metal_pipeline_key(d).UTF8String;
-    return renderArchiveAnswer(d, o, gm20b::Pack::fnv(key.data(), key.size()), error) == gm20b::ArchiveAnswer::Missed;
+    return renderArchiveAnswer(d, o, error) == gm20b::ArchiveAnswer::Missed;
 }
 
 std::atomic<bool> gGm20bAnyCaTransform{false};
@@ -283,7 +285,7 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
     // GPUs; any other state is answered by the archives the creation lists alone, as Metal answers it
     const bool deviceArchive = p->_packable && p->_raw;
     const gm20b::ArchiveAnswer answer =
-        p->_completable && !deviceArchive ? renderArchiveAnswer(d, o, keyHash, error) : gm20b::ArchiveAnswer::NotAsked;
+        p->_completable && !deviceArchive ? renderArchiveAnswer(d, o, error) : gm20b::ArchiveAnswer::NotAsked;
     if (answer == gm20b::ArchiveAnswer::Missed)
         return nil;
     return p;

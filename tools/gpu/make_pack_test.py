@@ -353,6 +353,7 @@ class ComputeCorpusExpansion(unittest.TestCase):
             [
                 f'{head} | k ok_no_const lib={qc}  | ',
                 f'{head} | k ok_req lib={qc} fc_mode:53:01 | ',
+                f'{head} | k ok_req lib={qc} #0:43: | ',
                 f'{head} | k missing_req lib={qc}  | ',
                 f'{ci_head} | k u lib={ci_lib}  | ',
             ]

@@ -84,9 +84,11 @@ static id functionNotFound(NSString *name, NSError **error)
 
 @implementation SwitchMetalLibrary
 
-- (std::string)canonicalConstants:(const std::string &)raw forFunction:(const std::string &)name
+- (std::string)canonicalConstants:(const std::string &)raw
+                      forFunction:(const std::string &)name
+                      nameIndexed:(bool)nameIndexed
 {
-    if (raw.empty() || !gm20b::usesNamedConstantKeys(_framework) || !_source || !_source->bytes)
+    if (raw.empty() || !_source || !_source->bytes)
         return raw;
     std::lock_guard<gm20b::UnfairMutex> l(_constantTagsLock);
     auto it = _constantTags.find(name);
@@ -99,7 +101,19 @@ static id functionNotFound(NSString *name, NSError **error)
     }
     if (!it->second)
         return raw;
-    return gm20b::canonicalizeConstantsText(raw, *it->second, true);
+    return gm20b::canonicalizeConstantsText(raw, *it->second, nameIndexed);
+}
+
+- (std::string)canonicalConstants:(const std::string &)raw forFunction:(const std::string &)name
+{
+    if (!gm20b::usesNamedConstantKeys(_framework))
+        return raw;
+    return [self canonicalConstants:raw forFunction:name nameIndexed:true];
+}
+
+- (std::string)archiveConstants:(const std::string &)raw forFunction:(const std::string &)name
+{
+    return [self canonicalConstants:raw forFunction:name nameIndexed:gm20b::usesNamedConstantKeys(_framework)];
 }
 
 // A function of a library the facade read: `libraryName` is listed with a type the facade answers
@@ -283,9 +297,15 @@ std::string libraryName(SwitchMetalFunction *f)
     return f.name.UTF8String ?: "?";
 }
 
-// The descriptor's linked functions as the journal's R line names them without their libraries (NativeBridgeMetalFrontend.mm
-// linkedText): " | <vl|vp|fl|fp> <library function>[ as=<specialized name>] <constants>", "-" for one not this facade's
-std::string gm20bLinkedText(NSArray *vertex, NSArray *vertexPrivate, NSArray *fragment, NSArray *fragmentPrivate)
+std::string gm20bArchiveConstants(SwitchMetalFunction *f)
+{
+    if (!f || f->_constants.empty() || !f->_library)
+        return f ? f->_constants : std::string();
+    return [f->_library archiveConstants:f->_constants forFunction:libraryName(f)];
+}
+
+static std::string linkedText(NSArray *vertex, NSArray *vertexPrivate, NSArray *fragment, NSArray *fragmentPrivate,
+                              bool forArchive)
 {
     std::string key;
     static const char *const tags[4] = {"vl", "vp", "fl", "fp"};
@@ -298,9 +318,17 @@ std::string gm20bLinkedText(NSArray *vertex, NSArray *vertexPrivate, NSArray *fr
                 continue;
             }
             SwitchMetalFunction *rf = f;
-            key += gm20b::linkedSegment(tag, {libraryName(rf), rf->_constants}, rf.name.UTF8String ?: "");
+            key += gm20b::linkedSegment(tag, {libraryName(rf), forArchive ? gm20bArchiveConstants(rf) : rf->_constants},
+                                        rf.name.UTF8String ?: "");
         }
     return key;
+}
+
+// The descriptor's linked functions as the journal's R line names them without their libraries (NativeBridgeMetalFrontend.mm
+// linkedText): " | <vl|vp|fl|fp> <library function>[ as=<specialized name>] <constants>", "-" for one not this facade's
+std::string gm20bLinkedText(NSArray *vertex, NSArray *vertexPrivate, NSArray *fragment, NSArray *fragmentPrivate)
+{
+    return linkedText(vertex, vertexPrivate, fragment, fragmentPrivate, false);
 }
 
 bool metal_linked_packable(MTLRenderPipelineDescriptor *d)
@@ -337,4 +365,20 @@ NSString *metal_pipeline_key(MTLRenderPipelineDescriptor *d)
     const std::string key =
         gm20b::pipelineKey(d, vf ? &vertex : nullptr, ff ? &fragment : nullptr, linked, vf ? vf->_framework : "");
     return [NSString stringWithUTF8String:key.c_str()];
+}
+
+std::string gm20bArchivePipelineKey(MTLRenderPipelineDescriptor *d)
+{
+    SwitchMetalFunction *vf = [(id)d.vertexFunction isKindOfClass:[SwitchMetalFunction class]]
+                                  ? (SwitchMetalFunction *)d.vertexFunction
+                                  : nil;
+    SwitchMetalFunction *ff = [(id)d.fragmentFunction isKindOfClass:[SwitchMetalFunction class]]
+                                  ? (SwitchMetalFunction *)d.fragmentFunction
+                                  : nil;
+    const gm20b::StageKey vertex{vf ? libraryName(vf) : "", vf ? gm20bArchiveConstants(vf) : ""};
+    const gm20b::StageKey fragment{ff ? libraryName(ff) : "", ff ? gm20bArchiveConstants(ff) : ""};
+    const std::string linked =
+        linkedText(d.vertexLinkedFunctions.functions, d.vertexLinkedFunctions.privateFunctions,
+                   d.fragmentLinkedFunctions.functions, d.fragmentLinkedFunctions.privateFunctions, true);
+    return gm20b::pipelineKey(d, vf ? &vertex : nullptr, ff ? &fragment : nullptr, linked, vf ? vf->_framework : "");
 }
