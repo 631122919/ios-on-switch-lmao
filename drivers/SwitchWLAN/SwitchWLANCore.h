@@ -287,6 +287,7 @@ public:
 
     bool systemSleep();
     void systemWake();
+    void systemShutdown();
     void setWow(bool enabled, uint32_t wakeFlags);
     void setWowPatterns(const swlan_wow_pattern *patterns, unsigned count);
 
@@ -521,11 +522,13 @@ public:
     void startStatsTick();
     void startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned kaFrameCount, const swlan_tcp_keepalive *tcpKa,
                        unsigned tcpKaCount, const uint8_t srcMac[6]);
+    void cancelStationOpsForSleep();
     void wowPatternsClearAsync();
     void armWowStepTcpka();
     void armWowFinalize();
     void onWowD3Acked();
     void parkFinish(bool wow);
+    void fallbackWowResume(const char *why);
     void startResumeFromWow();
     void stepResumeFromWowPcie();
     void resumeWowFinishIovars();
@@ -550,6 +553,7 @@ public:
     IOTimerEventSource *awdlTimer_ = nullptr;
     thread_call_t bootPublishCall_ = nullptr;
     uint32_t stopping_ = 0;
+    uint32_t shutdownDone_ = 0;
     bool bootPublishPending_ = false;
     bool bootPublishAwdlReady_ = false;
     uint8_t bootPublishMac_[6] = {};

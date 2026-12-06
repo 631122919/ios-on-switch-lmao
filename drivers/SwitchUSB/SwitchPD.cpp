@@ -710,10 +710,6 @@ void SwitchPD::stopEvents()
 void SwitchPD::stop(IOService *provider)
 {
     clearGlobalPD(this);
-    if (exitNotifier) {
-        exitNotifier->remove();
-        exitNotifier = nullptr;
-    }
     if (loop) {
         loop->runAction(
             [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -770,10 +766,6 @@ void SwitchPD::stop(IOService *provider)
 void SwitchPD::free()
 {
     clearGlobalPD(this);
-    if (exitNotifier) {
-        exitNotifier->remove();
-        exitNotifier = nullptr;
-    }
     if (loop) {
         if (!altStopped) {
             switch_pd_alt_stop();
@@ -962,7 +954,6 @@ SwitchPD *startPD()
         if (pd->begin(type, revision, config, turnedOff)) {
             pd->setName("SwitchPD");
             pd->registerService();
-            pd->watchForExit();
             ok = true;
             IOLog("SwitchPD: started (BM92T36 firmware type %#x revision %#x, CONFIG1 %#x%s)\n", type, revision, config,
                   turnedOff ? ": source switches were on, now off" : "");

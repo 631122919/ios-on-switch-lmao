@@ -139,6 +139,7 @@ thread_call_t gSeqCall = nullptr;
 thread_call_t gWatchdogCall = nullptr;
 uint8_t gSeqIdleEvent = 0;
 bool gInitDone = false;
+bool gShuttingDown = false;
 
 Sequence gSeq = {};
 volatile uint8_t *gCar = nullptr;
@@ -310,6 +311,14 @@ Step cancelPacketLocked()
     }
     IOSimpleLockUnlockEnableInterrupt(cmdLock, irqState);
     return was;
+}
+
+void drainSeqCalls(thread_call_t watchdog, thread_call_t seq)
+{
+    if (watchdog)
+        (void)thread_call_cancel_wait(watchdog);
+    if (seq)
+        (void)thread_call_cancel_wait(seq);
 }
 
 // Under gSeqLock. Returns 0 once queued, -1 on non-panicking failure; panics on lost interrupt/hold when panicOnLoss.
@@ -612,9 +621,9 @@ template <typename Prepare> int runSync(Prepare prepare)
         return -1;
     SyncWait wait = {false, -1};
     IOLockLock(seqLock);
-    while (gSeq.active)
+    while (gSeq.active && !gShuttingDown)
         IOLockSleep(seqLock, &gSeqIdleEvent, THREAD_UNINT);
-    if (!prepare()) {
+    if (gShuttingDown || !prepare()) {
         IOLockUnlock(seqLock);
         return -1;
     }
@@ -654,6 +663,10 @@ extern "C" int tegra_panel_set_brightness_async(unsigned level, tegra_panel_call
     if (!seqLock || !ensureCmdLock())
         return -1;
     IOLockLock(seqLock);
+    if (gShuttingDown) {
+        IOLockUnlock(seqLock);
+        return -1;
+    }
     if (gSeq.active) {
         IOLockUnlock(seqLock);
         return -16;
@@ -709,28 +722,32 @@ extern "C" int tegra_panel_shutdown_off(void)
     if (!seqLock || !ensureCmdLock())
         return -1;
 
-    tegra_panel_callback preemptedCb = nullptr;
-    void *preemptedCtx = nullptr;
-    bool preemptedHold = false;
     IOLockLock(seqLock);
-    if (gSeq.active) {
-        (void)cancelPacketLocked();
-        if (gWatchdogCall)
-            (void)thread_call_cancel(gWatchdogCall);
-        if (gSeqCall)
-            (void)thread_call_cancel(gSeqCall);
-        completeSequenceLocked(-1, preemptedCb, preemptedCtx, preemptedHold);
+    gShuttingDown = true;
+    bool drained = false;
+    while (gSeq.active || !drained) {
+        tegra_panel_callback preemptedCb = nullptr;
+        void *preemptedCtx = nullptr;
+        bool preemptedHold = false;
+        if (gSeq.active) {
+            (void)cancelPacketLocked();
+            completeSequenceLocked(-1, preemptedCb, preemptedCtx, preemptedHold);
+        }
+        thread_call_t watchdog = gWatchdogCall;
+        thread_call_t seq = gSeqCall;
+        IOLockUnlock(seqLock);
+        drainSeqCalls(watchdog, seq);
+        if (preemptedHold)
+            native_legacy_frame_end_release();
+        if (preemptedCb)
+            preemptedCb(preemptedCtx, -1);
+        drained = true;
+        IOLockLock(seqLock);
     }
-    IOLockUnlock(seqLock);
-    if (preemptedHold)
-        native_legacy_frame_end_release();
-    if (preemptedCb)
-        preemptedCb(preemptedCtx, -1);
 
     SyncWait wait = {false, -1};
     uint64_t deadline = 0;
     clock_interval_to_deadline(kShutdownTimeoutMs, kMillisecondScale, &deadline);
-    IOLockLock(seqLock);
     if (!displayRunning()) {
         IOLockUnlock(seqLock);
         return -1;
@@ -746,7 +763,10 @@ extern "C" int tegra_panel_shutdown_off(void)
     gSeq.ctx = nullptr;
     const uint32_t myGen = gSeq.gen + 1u;
     if (beginPreparedLocked(seqLock) != 0) {
+        thread_call_t watchdog = gWatchdogCall;
+        thread_call_t seq = gSeqCall;
         IOLockUnlock(seqLock);
+        drainSeqCalls(watchdog, seq);
         return -1;
     }
     bool releaseHold = false;
@@ -754,10 +774,6 @@ extern "C" int tegra_panel_shutdown_off(void)
         if (IOLockSleepDeadline(seqLock, &wait, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && !wait.done) {
             if (gSeq.active && gSeq.gen == myGen) {
                 (void)cancelPacketLocked();
-                if (gWatchdogCall)
-                    (void)thread_call_cancel(gWatchdogCall);
-                if (gSeqCall)
-                    (void)thread_call_cancel(gSeqCall);
                 tegra_panel_callback ignoredCb = nullptr;
                 void *ignoredCtx = nullptr;
                 completeSequenceLocked(-1, ignoredCb, ignoredCtx, releaseHold);
@@ -768,7 +784,10 @@ extern "C" int tegra_panel_shutdown_off(void)
         }
     }
     const int result = wait.result;
+    thread_call_t watchdog = gWatchdogCall;
+    thread_call_t seq = gSeqCall;
     IOLockUnlock(seqLock);
+    drainSeqCalls(watchdog, seq);
     if (releaseHold)
         native_legacy_frame_end_release();
     return result;

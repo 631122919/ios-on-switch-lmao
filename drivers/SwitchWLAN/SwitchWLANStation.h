@@ -235,6 +235,7 @@ void switch_wlan_wow_set(int enabled, uint32_t wake_flags);
 void switch_wlan_wow_patterns_set(const struct swlan_wow_pattern *patterns, unsigned count);
 bool switch_wlan_suspend(void);
 void switch_wlan_resume(void);
+void switch_wlan_shutdown(void);
 
 #ifdef __cplusplus
 }

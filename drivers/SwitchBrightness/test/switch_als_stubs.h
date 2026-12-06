@@ -16,9 +16,12 @@ using IOOptionBits = uint32_t;
 using IOInterruptState = int;
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr uint32_t kMicrosecondScale = 1000;
+constexpr uint32_t kMillisecondScale = 1000000;
 constexpr uint32_t kIOTimerEventSourceOptionsPriorityKernel = 0;
 constexpr uint32_t kIOTimeOptionsWithLeeway = 1;
 constexpr int THREAD_UNINT = 0;
+constexpr int THREAD_AWAKENED = 1;
+constexpr int THREAD_TIMED_OUT = 2;
 
 struct IOLock {
     bool held = false;
@@ -47,6 +50,19 @@ inline void IOLockUnlock(IOLock *lock)
 inline int IOLockSleep(IOLock *, void *, int)
 {
     return 0;
+}
+
+inline int (*gOnLockSleepDeadline)(IOLock *, void *, uint64_t) = nullptr;
+
+inline int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, int)
+{
+    if (gOnLockSleepDeadline) {
+        lock->held = false;
+        const int result = gOnLockSleepDeadline(lock, event, deadline);
+        lock->held = true;
+        return result;
+    }
+    return THREAD_TIMED_OUT;
 }
 
 inline void IOLockWakeup(IOLock *, void *, bool)
@@ -91,6 +107,7 @@ struct ThreadCallStub {
 using thread_call_t = ThreadCallStub *;
 inline bool gDeferThreadCalls = false;
 inline std::vector<ThreadCallStub *> gPendingThreadCalls;
+inline unsigned gThreadCallCancelWaitCalls = 0;
 
 inline thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param0, int, int)
 {
@@ -117,6 +134,7 @@ inline bool thread_call_enter(thread_call_t call)
 
 inline bool thread_call_cancel_wait(thread_call_t call)
 {
+    ++gThreadCallCancelWaitCalls;
     if (!call || !call->queued)
         return false;
     call->queued = false;
@@ -149,6 +167,11 @@ inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
 inline void clock_interval_to_absolutetime_interval(uint32_t interval, uint32_t scale, uint64_t *abs)
 {
     *abs = static_cast<uint64_t>(interval) * scale;
+}
+
+inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
+{
+    *deadline = gNowNS + static_cast<uint64_t>(interval) * scale;
 }
 
 inline std::vector<std::string> gLogs;

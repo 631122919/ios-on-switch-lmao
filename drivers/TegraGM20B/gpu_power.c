@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT
 // System sleep and wake, and rail gating.
 #include "gpu_internal.h"
+#include "SwitchGpuClock.h"
+#include "TegraGM20BNapllMath.h"
 #include "TegraGM20BSched.h"
+#include "TegraGM20BSleep.h"
 
 extern int tegra_gm20b_bringup_busy(void);
 extern int tgm_display_is_on(void);
+
+int tgm_shutting_down(void)
+{
+	return __atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_SEQ_CST);
+}
 
 /* system sleep (TegraGM20BSleep.h):
  * SC7 powers the SoC off with DRAM in self-refresh: the GPU's registers, falcons, L2 and PTIMER are lost; its memory is
@@ -39,6 +47,7 @@ static u64 us_since(u64 start)
 
 static void sleep_gate(void)
 {
+	const int shutting_down = READ_ONCE(tgm_gpu.shutting_down);
 	u64 start = nvxnu_nanotime();
 	u64 end = start + TGM_HANG_NS;
 	u64 inside = 0;
@@ -49,6 +58,13 @@ static void sleep_gate(void)
 	while (!tgm_gate_drained(&tgm_sc7_gate)) {
 		if (!nvxnu_mutex_sleep(tgm_gate_lock.lck, TGM_GATE_DRAINED, end) &&
 		    !tgm_gate_drained(&tgm_sc7_gate)) {
+			if (shutting_down) {
+				nvxnu_log("tegra-gm20b: shutdown: %llu callers still in the GPU "
+					  "%llu ms after its gate shut\n",
+					  (unsigned long long)tgm_gate_inside(&tgm_sc7_gate),
+					  (unsigned long long)(TGM_HANG_NS / 1000000));
+				break;
+			}
 			nvxnu_panic(
 				"tegra-gm20b: sleep: %llu callers still in the GPU %llu ms after "
 				"its gate shut",
@@ -65,6 +81,7 @@ static void sleep_gate(void)
 
 static void sleep_fences(void)
 {
+	const int shutting_down = READ_ONCE(tgm_gpu.shutting_down);
 	struct tgm_chan *chan = NULL;
 	u64 start = nvxnu_nanotime();
 	u64 end = start + TGM_HANG_NS;
@@ -81,6 +98,25 @@ static void sleep_fences(void)
 		busy = 0;
 		chans = 0;
 		mutex_lock(&tgm_live_lock);
+		if (shutting_down && nvxnu_nanotime() >= end) {
+			u32 aborted = 0;
+
+			list_for_each_entry(chan, &tgm_live_chans, live)
+			{
+				chans++;
+				if (READ_ONCE(chan->error) ||
+				    (s32)(tgm_chan_completed(chan) - chan->submitted) >= 0)
+					continue;
+				tgm_chan_abort_offline(chan);
+				aborted++;
+			}
+			mutex_unlock(&tgm_live_lock);
+			if (aborted)
+				nvxnu_log("tegra-gm20b: shutdown: aborted %u active channels after "
+					  "%llu ms\n",
+					  aborted, (nvxnu_nanotime() - start) / 1000000);
+			break;
+		}
 		list_for_each_entry(chan, &tgm_live_chans, live)
 		{
 			chans++;
@@ -109,11 +145,36 @@ static void sleep_fences(void)
 		if (!busy)
 			break;
 		waits++;
-		if (!nvxnu_idle(seq, end) && tgm_chan_announced_id(id, seqno))
+		if (!nvxnu_idle(seq, end) && !shutting_down && tgm_chan_announced_id(id, seqno))
 			nvxnu_wake_due(seq, "fence", seqno);
 	}
+	nvxnu_irq_drain();
 	tgm_journal("tegra-gm20b: sleep: %u channels idle (%u fence waits): %llu us", chans, waits,
 		    us_since(start));
+}
+
+static void sleep_timers_cancel(int full_quiesce)
+{
+	tgm_iso_suspend();
+	tgm_scrub_suspend();
+	tgm_present_suspend();
+	switch_gpu_bridge_suspend();
+	switch_gpu_cached_zero_suspend();
+	switch_gpu_vm_compress_suspend();
+	switch_gpu_backing_suspend();
+	if (full_quiesce)
+		tgm_promise_quiesce();
+}
+
+static void sleep_idle_workers_cancel(void)
+{
+	if (!tgm_idle.clk)
+		return;
+	nvxnu_work_cancel_wait(tgm_idle.settle_w);
+	nvxnu_work_cancel_wait(tgm_idle.drop_w);
+	nvxnu_work_cancel_wait(tgm_idle.raise_w);
+	__atomic_store_n(&tgm_idle.settling, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&tgm_idle.dropping, 0, __ATOMIC_SEQ_CST);
 }
 
 static void sleep_idle_off(void)
@@ -132,16 +193,22 @@ static void sleep_idle_off(void)
 		sc7.khz = (int)tgm_idle.run_khz;
 	}
 	nvxnu_mutex_unlock(tgm_idle.clk);
+	sleep_idle_workers_cancel();
 }
 
 static void sleep_nvkm(void)
 {
+	const int shutting_down = READ_ONCE(tgm_gpu.shutting_down);
 	struct nvkm_device *device = tgm_gpu.device;
 	u64 start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
 	int ret = nvif_client_suspend(&tgm_gpu.client, false);
 
-	if (ret)
-		nvxnu_panic("tegra-gm20b: sleep: nvkm object suspend failed: %d", ret);
+	if (ret) {
+		if (shutting_down)
+			nvxnu_log("tegra-gm20b: shutdown: nvkm object suspend failed: %d\n", ret);
+		else
+			nvxnu_panic("tegra-gm20b: sleep: nvkm object suspend failed: %d", ret);
+	}
 	tgm_journal("tegra-gm20b: sleep: nvkm objects suspended (GR contexts saved, channels off "
 		    "the runlist): %llu us",
 		    us_since(start));
@@ -157,8 +224,15 @@ static void sleep_nvkm(void)
 		/* NOLINTBEGIN(bugprone-assignment-in-if-condition) */
 		/* NOLINTBEGIN(bugprone-implicit-widening-of-multiplication-result) */
 		if (nvkm_wait_msec(device, 2000, 0x07000c, 0x00000003, 0x00000000) < 0) {
-			nvxnu_panic("tegra-gm20b: sleep: comptag clean still busy after 2 s (%08x)",
-				    nvkm_rd32(device, 0x07000c));
+			if (shutting_down)
+				nvxnu_log("tegra-gm20b: shutdown: comptag clean still busy after "
+					  "2 s (%08x)\n",
+					  nvkm_rd32(device, 0x07000c));
+			else
+				nvxnu_panic(
+					"tegra-gm20b: sleep: comptag clean still busy after 2 s "
+					"(%08x)",
+					nvkm_rd32(device, 0x07000c));
 		}
 		/* NOLINTEND(bugprone-implicit-widening-of-multiplication-result) */
 		/* NOLINTEND(bugprone-assignment-in-if-condition) */
@@ -167,13 +241,23 @@ static void sleep_nvkm(void)
 	nvkm_ltc_flush(device->ltc);
 	if (nvkm_rd32(device, 0x070010) &
 	    0x3) { /* FLUSH_L2_FLUSH_DIRTY: 0 pending, 1 outstanding */
-		nvxnu_panic("tegra-gm20b: sleep: L2 flush still busy after 2 s (%08x)",
-			    nvkm_rd32(device, 0x070010));
+		if (shutting_down)
+			nvxnu_log("tegra-gm20b: shutdown: L2 flush still busy after 2 s (%08x)\n",
+				  nvkm_rd32(device, 0x070010));
+		else
+			nvxnu_panic("tegra-gm20b: sleep: L2 flush still busy after 2 s (%08x)",
+				    nvkm_rd32(device, 0x070010));
 	}
 	tgm_clk_suspend(device);
+	nvxnu_irq_suspend();
+	tgm_recover_suspend();
 	ret = nvkm_device_fini(device, NVKM_SUSPEND);
-	if (ret)
-		nvxnu_panic("tegra-gm20b: sleep: nvkm device suspend failed: %d", ret);
+	if (ret) {
+		if (shutting_down)
+			nvxnu_log("tegra-gm20b: shutdown: nvkm device suspend failed: %d\n", ret);
+		else
+			nvxnu_panic("tegra-gm20b: sleep: nvkm device suspend failed: %d", ret);
+	}
 	tgm_journal("tegra-gm20b: sleep: L2 written back, nvkm device suspended at %d kHz: %llu us",
 		    sc7.khz, us_since(start));
 }
@@ -272,22 +356,38 @@ static void wake_clock(void)
 	u64 start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
 	char line[200] = "";
 	int ret = tgm_clk_raise(line, sizeof(line));
+	int ceiling_ret = 0;
 	int khz = 0;
+	int expected_floor = 0;
+	u32 cfg = 0;
+	u32 dvfs1 = 0;
+	u32 vco = 0;
 
 #if TGM_DEBUG_PROBES
 	tgm_rail_wake_seen(nvkm_rd32(device, GPCPLL_COEFF_R));
 #endif
-	if (!ret && sc7.idle_on)
-		ret = tgm_clock_ceiling_restore();
+	if (!ret && sc7.idle_on) {
+		ceiling_ret = tgm_clock_ceiling_restore();
+		if (ceiling_ret)
+			nvxnu_log("tegra-gm20b: wake: clock ceiling restore skipped (%d)\n",
+				  ceiling_ret);
+	}
 	khz = nvkm_clk_read(device->clk, nv_clk_src_gpc);
-	if (ret || khz < sc7.khz) {
-		nvxnu_panic("tegra-gm20b: wake: GPU clock %d kHz, %d kHz before sleep (GPCPLL_CFG "
-			    "%08x COEFF %08x)%s%s",
-			    khz, sc7.khz, nvkm_rd32(device, 0x137000), nvkm_rd32(device, 0x137004),
-			    line[0] ? ": " : "", line);
+	cfg = nvkm_rd32(device, TGM_GPCPLL_CFG_R);
+	dvfs1 = nvkm_rd32(device, TGM_GPCPLL_DVFS1_R);
+	vco = nvkm_rd32(device, TGM_SEL_VCO_R);
+	expected_floor =
+		tgm_wake_clock_floor_khz(sc7.khz, tgm_clk_raised_khz(),
+					 sc7.idle_on ? tgm_clock_policy_ceiling_khz() : 0, 76800);
+	if (ret || khz <= 0 || !tgm_napll_cfg_running(cfg, dvfs1) || !(vco & 1) ||
+	    khz < expected_floor) {
+		nvxnu_panic("tegra-gm20b: wake: GPU clock %d kHz, expected >= %d kHz (%d kHz "
+			    "before sleep; GPCPLL_CFG %08x COEFF %08x DVFS1 %08x SEL_VCO %x)%s%s",
+			    khz, expected_floor, sc7.khz, cfg, nvkm_rd32(device, GPCPLL_COEFF_R),
+			    dvfs1, vco, line[0] ? ": " : "", line);
 	}
 	tgm_journal("tegra-gm20b: wake: GPU clock %d kHz (GPCPLL COEFF %08x): %llu us", khz,
-		    nvkm_rd32(device, 0x137004), us_since(start));
+		    nvkm_rd32(device, GPCPLL_COEFF_R), us_since(start));
 }
 
 static void wake_device(void)
@@ -431,6 +531,7 @@ void tgm_sleep(void)
 	case TGM_SLEEP_FULL:
 		break;
 	}
+	switch_gpu_pack_sleep_begin();
 	switch_sleep_mark(SWITCH_STEP_GPU_GATE);
 	sleep_gate();
 	tgm_chan_ramfc_suspend();
@@ -440,6 +541,7 @@ void tgm_sleep(void)
 #endif
 	switch_sleep_mark(SWITCH_STEP_GPU_FENCES);
 	sleep_fences();
+	sleep_timers_cancel(1);
 	mutex_lock(&tgm_gpu.lock);
 	switch_sleep_mark(SWITCH_STEP_GPU_IDLE_OFF);
 	sleep_idle_off();
@@ -477,6 +579,8 @@ void tgm_wake(void)
 	wake_fence();
 	tgm_clkgate_enable(tgm_gpu.device);
 	wake_open();
+	switch_gpu_pack_sleep_end();
+	switch_gpu_backing_resume();
 	tgm_sched_resume();
 	tgm_deadline_resume();
 #if TGM_STATS
@@ -491,10 +595,13 @@ int tgm_rail_down(void)
 {
 	u64 start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
 
+	if (__atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_SEQ_CST))
+		return -EBUSY;
 	if (__atomic_load_n(&tgm_gpu.railed, __ATOMIC_SEQ_CST))
 		return 0;
 	if (tgm_sleep_plan(tgm_gpu.stage, tgm_gpu.device != NULL) != TGM_SLEEP_FULL)
 		return -EBUSY;
+	switch_gpu_pack_sleep_begin();
 	sleep_gate();
 	tgm_chan_ramfc_suspend();
 	tgm_deadline_suspend();
@@ -502,6 +609,7 @@ int tgm_rail_down(void)
 	tgm_stats_suspend();
 #endif
 	sleep_fences();
+	sleep_timers_cancel(0);
 	mutex_lock(&tgm_gpu.lock);
 	sleep_idle_off();
 	sleep_nvkm();
@@ -524,6 +632,8 @@ void tgm_rail_up_locked(const void *site)
 	u64 start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
 	const char *clock = NULL;
 
+	if (__atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_SEQ_CST))
+		return;
 	tgm_rail_moving();
 	wake_power_up();
 	wake_m1();
@@ -541,6 +651,8 @@ void tgm_rail_up_locked(const void *site)
 	/* The gate opens before railed clears: a closer acts only once it has seen the GPU up (tgm_rail_down, the worker's
 	 * tgm_railed(), SwitchSuspend's tgm_rail_sc7_hold), so its close can never land before this open and be undone. */
 	gate_open();
+	switch_gpu_pack_sleep_end();
+	switch_gpu_backing_resume();
 	__atomic_store_n(&tgm_gpu.railed, 0, __ATOMIC_SEQ_CST);
 	tgm_deadline_resume();
 #if TGM_STATS
@@ -574,7 +686,7 @@ void tgm_rail_up_locked(const void *site)
 void tgm_rail_up(void)
 {
 	mutex_lock(&tgm_gpu.lock);
-	if (tgm_gpu.railed)
+	if (tgm_gpu.railed && !tgm_gpu.shutting_down)
 		tgm_rail_up_locked(NULL);
 	mutex_unlock(&tgm_gpu.lock);
 }
@@ -590,15 +702,74 @@ int tgm_railed(void)
 int tgm_rail_sc7_hold(void)
 {
 	mutex_lock(&tgm_gpu.lock);
-	if (tgm_gpu.railed)
+	if (tgm_gpu.railed) {
+		tgm_promise_quiesce();
+		switch_gpu_backing_suspend();
 		return 1;
+	}
 	mutex_unlock(&tgm_gpu.lock);
 	return 0;
 }
 
 void tgm_rail_sc7_release(void)
 {
+	tgm_promise_unquiesce();
+	switch_gpu_backing_resume();
 	mutex_unlock(&tgm_gpu.lock);
+}
+
+void tegra_gm20b_shutdown(void)
+{
+	enum tgm_sleep_plan plan;
+	int was_railed = 0;
+	u32 i;
+
+	if (__atomic_exchange_n(&tgm_gpu.shutting_down, 1, __ATOMIC_SEQ_CST))
+		return;
+	tgm_rail_shutdown_begin();
+	switch_gpu_compiler_shutdown();
+	switch_gpu_pack_shutdown();
+	plan = tgm_sleep_plan(tgm_gpu.stage, tgm_gpu.device != NULL);
+	if (plan == TGM_SLEEP_NOTHING)
+		return;
+	for (;;) {
+		if (plan == TGM_SLEEP_FULL && !READ_ONCE(tgm_gpu.railed)) {
+			sleep_gate();
+			tgm_chan_ramfc_suspend();
+			tgm_deadline_suspend();
+#if TGM_STATS
+			tgm_stats_suspend();
+#endif
+			sleep_fences();
+		}
+		sleep_timers_cancel(1);
+		mutex_lock(&tgm_gpu.lock);
+		was_railed = READ_ONCE(tgm_gpu.railed);
+		if (plan == TGM_SLEEP_FULL && !was_railed && !tgm_gate_is_shut(&tgm_sc7_gate)) {
+			mutex_unlock(&tgm_gpu.lock);
+			continue;
+		}
+		break;
+	}
+	if (plan == TGM_SLEEP_POWER) {
+		if (!was_railed) {
+			sleep_power_down();
+			__atomic_store_n(&tgm_gpu.railed, 1, __ATOMIC_SEQ_CST);
+		}
+	} else if (!was_railed) {
+		sleep_idle_off();
+		sleep_nvkm();
+		sleep_power_down();
+		__atomic_store_n(&tgm_gpu.railed, 1, __ATOMIC_SEQ_CST);
+	} else {
+		nvxnu_irq_suspend();
+		tgm_recover_suspend();
+		sleep_idle_workers_cancel();
+	}
+	/* Keep tgm_gpu.lock held through power-off so no tgm_gpu_lock() caller wakes or touches BAR0. */
+	for (i = 0; i < TGM_WAITERS; i++)
+		nvxnu_wword_wake(&tgm_waiter_words[i], 0);
+	nvxnu_wake();
 }
 
 /* Lock-free O(1) gate for background VM offload (page scrubber, batch compressor):
@@ -607,6 +778,8 @@ void tgm_rail_sc7_release(void)
 int tgm_gpu_awake_idle_for_bg(void)
 {
 	if (READ_ONCE(tgm_gpu.stage) < 3)
+		return 0;
+	if (__atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_ACQUIRE))
 		return 0;
 	if (__atomic_load_n(&tgm_gpu.railed, __ATOMIC_ACQUIRE))
 		return 0;

@@ -546,3 +546,23 @@ TEST_F(NVJPGGate, AnEncodeJobSubmitsEncoderApplicationIdAndCancelsCleanlyOnStall
     EXPECT_TRUE(logged("engine reset: running again"));
     EXPECT_EQ(runDecode(&job, &status), 0);
 }
+
+TEST_F(NVJPGGate, SharedPartition26StaysOnWhileNvdecOwnsItAndPowersOffWhenLastOwnerLeaves)
+{
+    TegraNVJPGJob job = decodeJob();
+    nvjpg_dec_status status = {};
+    ASSERT_EQ(runDecode(&job, &status), 0);
+    EXPECT_TRUE((gNvjpgPartitionOwners & TEGRA_NVJPG_OWNER_NVJPG) != 0);
+
+    tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVDEC);
+    idle();
+    EXPECT_TRUE(gEngine.partitionOn) << "partition 26 stays on while NVDEC still holds its owner bit";
+    EXPECT_FALSE((gNvjpgPartitionOwners & TEGRA_NVJPG_OWNER_NVJPG) != 0);
+    EXPECT_TRUE(tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC))
+        << "NVDEC releasing after NVJPG leaves no owners";
+
+    ASSERT_EQ(runDecode(&job, &status), 0);
+    idle();
+    EXPECT_FALSE(gEngine.partitionOn) << "partition 26 powers off when NVJPG is the last owner";
+    EXPECT_EQ(gNvjpgPartitionOwners, 0u);
+}

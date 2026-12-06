@@ -155,7 +155,6 @@ class SwitchPD : public IOService {
         uint8_t alertEnable[4];
     } found = {};
 
-    IONotifier *exitNotifier = nullptr;
     bool leaving = false;  // Shut Down or Restart put the settings back: nothing touches the controller again
     bool alertAdded = false, windowAdded = false, negoAdded = false, railAdded = false, altStopped = false,
          inNotifyAlt = false;
@@ -184,7 +183,6 @@ class SwitchPD : public IOService {
     void setVconnSwap(bool accept);
     void recordAsFound();
     void leave();
-    static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
     bool handleFault(uint16_t alertBits, uint16_t status1);
     void negotiate(uint16_t alertBits);
     void choose();
@@ -208,7 +206,6 @@ public:
     bool begin(uint16_t &type, uint16_t &revision, uint16_t &config, bool &turnedOff);
     void stop(IOService *provider) override;
     void free() override;
-    void watchForExit();
     IOReturn addListener(switchpd::Listener listener);
     void removeListener(switchpd::Listener listener);
     void setAllowSource(bool allow);

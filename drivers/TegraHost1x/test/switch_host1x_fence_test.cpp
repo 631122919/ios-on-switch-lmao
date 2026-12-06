@@ -891,3 +891,31 @@ TEST_F(Host1xFence, SuspendedSyncptWaitExitsEnodevAndUnlinksStackFence)
     EXPECT_FALSE(switch_host1x_fence_names(188)) << "stack waiter unlinked cleanly while suspended";
     tegra_host1x_resume();
 }
+
+TEST_F(Host1xFence, SuspendDisablesKickAndDrainsHandOffAndErrorsBeforeReturning)
+{
+    value(186) = 10;
+    switch_host1x_fence fence;
+    switch_host1x_fence_init(&fence, 186, 11, signaled);
+    ASSERT_EQ(switch_host1x_fence_add(&fence, 2000), TEGRA_HOST1X_OK);
+    ASSERT_TRUE(gKick->enabled);
+
+    // Move the fence into gHandOff via the primary filter without running the work loop action yet.
+    value(186) = 11;
+    reg(0xe80 + 4 * (186 / 32)) = 1u << (186 % 32);
+    ASSERT_TRUE(switch_host1x_intr_filter());
+    reg(0xe80 + 4 * (186 / 32)) = 0;
+    EXPECT_EQ(gSignals[11 % gSignals.size()].calls, 0);
+
+    // Also queue a pending general-interrupt channel error before suspend.
+    __atomic_store_n(&gErrorsPending, 1u << TEGRA_HOST1X_CHANNEL_VIC, __ATOMIC_RELEASE);
+
+    tegra_host1x_suspend();
+    EXPECT_FALSE(gKick->enabled) << "gKick disabled across suspend";
+    EXPECT_EQ(gSignals[11 % gSignals.size()].calls, 1) << "handed-off fence callback drained synchronously on suspend";
+    EXPECT_EQ(gSignals[11 % gSignals.size()].status, 0);
+    EXPECT_EQ(__atomic_load_n(&gErrorsPending, __ATOMIC_ACQUIRE), 0u) << "pending general errors drained on suspend";
+
+    tegra_host1x_resume();
+    EXPECT_TRUE(gKick->enabled) << "gKick re-enabled on resume";
+}

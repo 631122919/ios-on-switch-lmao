@@ -1037,9 +1037,9 @@ TEST(GM20BTlbSource, MapsAndClaimedUnmapsOrderedOnTheGpuWithPtQuarantine)
 // GPU up never has its close undone (gm20b_rail_test's model).
 TEST(GM20BRailSource, GpuLockWakesARailGatedGpu)
 {
-	EXPECT_EQ(gpuCode().count("mutex_lock(&tgm_gpu.lock);"), 7u)
+	EXPECT_EQ(gpuCode().count("mutex_lock(&tgm_gpu.lock);"), 8u)
 		<< "gpu_lock, tgm_timestamp_ns, tgm_zbc_release_owner, tgm_sleep, tgm_rail_down, "
-		   "tgm_rail_up, tgm_rail_sc7_hold";
+		   "tgm_rail_up, tgm_rail_sc7_hold, tegra_gm20b_shutdown";
 	EXPECT_TRUE(Block(gpu(), "noinline void tgm_gpu_lock(void)")
 			    .has("if (unlikely(tgm_gpu.railed)) "
 				 "tgm_rail_up_locked(__builtin_return_address(0));"));
@@ -2359,4 +2359,92 @@ TEST(GM20BBindsAndViewsHotPathSource, OverlapScansBinarySearchAndScratchScanGuar
 				   "tgm_coh_find_tiled_scratch_pa(pa);"));
 	EXPECT_EQ(CodeText(viewsSrc).count("t.scratchMarked"), 4u);
 	EXPECT_EQ(CodeText(viewsSrc).count("t->scratchMarked"), 0u);
+}
+
+TEST(GM20BShutdownAndPowerSource, ShutdownDrainsAndGatesIdempotentlyWithoutBar0Races)
+{
+	const CodeText shutdown = Block(gpu(), "void tegra_gm20b_shutdown(void)");
+	EXPECT_TRUE(
+		shutdown.before("__atomic_exchange_n(&tgm_gpu.shutting_down, 1, __ATOMIC_SEQ_CST)",
+				"tgm_rail_shutdown_begin();"));
+	EXPECT_TRUE(shutdown.before("tgm_rail_shutdown_begin();", "switch_gpu_pack_shutdown();"));
+	EXPECT_TRUE(shutdown.before("switch_gpu_compiler_shutdown();", "sleep_gate();"));
+	EXPECT_TRUE(shutdown.before("sleep_gate();", "sleep_fences();"));
+	EXPECT_TRUE(shutdown.before("sleep_fences();", "sleep_timers_cancel(1);"));
+	EXPECT_TRUE(shutdown.before("sleep_timers_cancel(1);", "mutex_lock(&tgm_gpu.lock);"));
+	const CodeText shutdownFull = shutdown.after("else if (!was_railed)");
+	EXPECT_TRUE(shutdownFull.before("sleep_nvkm();", "sleep_power_down();"));
+	EXPECT_TRUE(shutdownFull.before("sleep_power_down();",
+					"__atomic_store_n(&tgm_gpu.railed, 1, __ATOMIC_SEQ_CST);"));
+
+	const CodeText recover = Block(gpu(), "void tgm_acquire_recover_failed(const char *why)");
+	EXPECT_TRUE(recover.before("__atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_ACQUIRE)",
+				   "gate_try()"));
+	EXPECT_TRUE(recover.before("if (!gate_try())", "gate_leave();"));
+
+	const CodeText gateEnter = Block(gpu(), "void tgm_gate_enter(void)");
+	EXPECT_TRUE(
+		gateEnter.has("READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down)"));
+}
+
+TEST(GM20BShutdownAndPowerSource, Sc7AndRailGateHardeningInvariants)
+{
+	const CodeText wakeClk = Block(gpu(), "static void wake_clock(void)");
+	EXPECT_TRUE(wakeClk.has("tgm_wake_clock_floor_khz("));
+	EXPECT_TRUE(wakeClk.has("tgm_napll_cfg_running(cfg, dvfs1)"));
+	EXPECT_TRUE(wakeClk.has("!(vco & 1)"));
+	EXPECT_TRUE(wakeClk.before("ceiling_ret = tgm_clock_ceiling_restore();",
+				   "tgm_wake_clock_floor_khz("));
+
+	EXPECT_FALSE(Block(gpu(), "static void present_deliver(").has("gate_leave();"));
+	EXPECT_TRUE(Block(gpu(), "static void present_watch_flush(")
+			    .before("if (!gate_try())", "gate_leave();"));
+	EXPECT_TRUE(Block(gpu(), "void tgm_present_redo_work(")
+			    .before("if (!gate_try())", "gate_leave();"));
+
+	const CodeText sleep = Block(gpu(), "void tgm_sleep(void)").after("case TGM_SLEEP_FULL:");
+	EXPECT_TRUE(sleep.before("switch_gpu_pack_sleep_begin();", "sleep_gate();"));
+	EXPECT_TRUE(sleep.before("sleep_fences();", "sleep_timers_cancel(1);"));
+	const CodeText wake = Block(gpu(), "void tgm_wake(void)").after("case TGM_SLEEP_FULL:");
+	EXPECT_TRUE(wake.before("wake_open();", "switch_gpu_pack_sleep_end();"));
+	EXPECT_TRUE(wake.before("wake_open();", "switch_gpu_backing_resume();"));
+
+	const CodeText railDown = Block(gpu(), "int tgm_rail_down(void)");
+	EXPECT_TRUE(railDown.before("switch_gpu_pack_sleep_begin();", "sleep_gate();"));
+	EXPECT_TRUE(railDown.before("sleep_fences();", "sleep_timers_cancel(0);"));
+	const CodeText railUp = Block(gpu(), "void tgm_rail_up_locked(const void *site)");
+	EXPECT_TRUE(railUp.before("gate_open();", "switch_gpu_pack_sleep_end();"));
+	EXPECT_TRUE(railUp.before("gate_open();", "switch_gpu_backing_resume();"));
+
+	EXPECT_TRUE(Block(gpu(), "static void sleep_fences(void)").has("nvxnu_irq_drain();"));
+	const CodeText nvkm = Block(gpu(), "static void sleep_nvkm(void)");
+	EXPECT_TRUE(nvkm.before("nvxnu_irq_suspend();", "tgm_recover_suspend();"));
+	EXPECT_TRUE(
+		nvkm.before("tgm_recover_suspend();", "nvkm_device_fini(device, NVKM_SUSPEND)"));
+
+	const CodeText timers = Block(gpu(), "static void sleep_timers_cancel(int full_quiesce)");
+	for (const char *call :
+	     {"tgm_iso_suspend();", "tgm_scrub_suspend();", "tgm_present_suspend();",
+	      "switch_gpu_bridge_suspend();", "switch_gpu_cached_zero_suspend();",
+	      "switch_gpu_vm_compress_suspend();", "switch_gpu_backing_suspend();",
+	      "tgm_promise_quiesce();"})
+		EXPECT_TRUE(timers.has(call)) << call;
+
+	const CodeText idleCancel = Block(gpu(), "static void sleep_idle_workers_cancel(void)");
+	EXPECT_TRUE(idleCancel.has("nvxnu_work_cancel_wait(tgm_idle.settle_w);"));
+	EXPECT_TRUE(idleCancel.has("nvxnu_work_cancel_wait(tgm_idle.drop_w);"));
+	EXPECT_TRUE(idleCancel.has("nvxnu_work_cancel_wait(tgm_idle.raise_w);"));
+
+	const std::string pub = SourceText("../TegraGM20B.cpp");
+	EXPECT_TRUE(Block(pub, "extern \"C\" void tegra_gm20b_suspend(void)")
+			    .has("thread_call_cancel_wait(gRailCall);"));
+	EXPECT_TRUE(Block(pub, "extern \"C\" int tgm_rail_shutdown_begin(void)")
+			    .has("thread_call_cancel_wait(gRailCall);"));
+
+	const CodeText sc7Hold = Block(gpu(), "int tgm_rail_sc7_hold(void)");
+	EXPECT_TRUE(sc7Hold.has("tgm_promise_quiesce();"));
+	EXPECT_TRUE(sc7Hold.has("switch_gpu_backing_suspend();"));
+	const CodeText sc7Rel = Block(gpu(), "void tgm_rail_sc7_release(void)");
+	EXPECT_TRUE(sc7Rel.has("tgm_promise_unquiesce();"));
+	EXPECT_TRUE(sc7Rel.has("switch_gpu_backing_resume();"));
 }

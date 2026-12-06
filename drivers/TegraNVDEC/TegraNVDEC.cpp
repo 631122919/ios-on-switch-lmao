@@ -196,10 +196,14 @@ bool powerUp(bool *wasOn)
             return failed(kNvjpgPartition);
         switch_car_clock_disable(kNvjpgClock);
     }
+    tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVDEC);
     switch_car_write(CLK_SOURCE_NVDEC, switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz));
     IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn))
+    if (!switch_engine_power_up(kPower, wasOn)) {
+        if (tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC) && switch_pmc_partition_is_on(kNvjpgPartition))
+            (void)switch_engine_power_down(kNvjpgPower);
         return failed(kPartition);
+    }
     switch_engine_prod(gNvdec, kProd, sizeof(kProd) / sizeof(kProd[0]));
     return true;
 }
@@ -458,7 +462,7 @@ void bringUpStages()
         return;
     }
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_NVDEC, engineSuspend, engineResume);
     tegra_host1x_set_strict();
     gPublished = !tegra_nvdec_publish();
     if (!gPublished)
@@ -597,6 +601,8 @@ int gateOff(void *, bool drain)
     IOLockLock(power);
     gErrors.off();
     const bool off = switch_engine_power_down(kPower);
+    if (off && tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC) && switch_pmc_partition_is_on(kNvjpgPartition))
+        (void)switch_engine_power_down(kNvjpgPower);
     IOLockUnlock(power);
     return off ? SWITCH_ENGINE_GATE_OFF : -5;
 }
@@ -607,6 +613,12 @@ void engineSuspend()
     switch_nvdec_jobs_settle();
     switch_nvdec_completions_drain();
     gGate.drainAndSuspend();
+    IOLock *power = tegra_nvdec_power_lock();
+    IOLockLock(power);
+    if (tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC) && !switch_pmc_partition_is_on(kPartition) &&
+        switch_pmc_partition_is_on(kNvjpgPartition))
+        (void)switch_engine_power_down(kNvjpgPower);
+    IOLockUnlock(power);
     tegra_nvdec_memory_detach();
     gAttached = false;
 }

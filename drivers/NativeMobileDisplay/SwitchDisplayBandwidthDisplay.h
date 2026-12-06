@@ -248,7 +248,6 @@ int reserveDisplayMemory(const switch_display_memory_head *head)
         release();
     return result;
 }
-
 bool displayMemoryAsyncNeedsRetry() const
 {
     if (!displayMemoryAsync.lock)
@@ -260,8 +259,41 @@ bool displayMemoryAsyncNeedsRetry() const
     IOSimpleLockUnlock(displayMemoryAsync.lock);
     return retry;
 }
+
+int reserveDisplayMemorySync(const switch_display_memory_head *head)
+{
+    if (!head)
+        return -22;
+    if (!startDisplayMemoryWorker())
+        return -12;
+    IOSimpleLockLock(displayMemoryAsync.lock);
+    const bool blocked = displayMemoryAsync.stopping || displayMemoryAsync.suspending;
+    IOSimpleLockUnlock(displayMemoryAsync.lock);
+    if (blocked)
+        return -16;
+    const int error = (switch_emc_display_memory_reserve)(head);
+    IOSimpleLockLock(displayMemoryAsync.lock);
+    if (!error) {
+        displayMemoryAsync.committed = *head;
+        displayMemoryAsync.committedValid = true;
+        displayMemoryAsync.refusedValid = false;
+        displayMemoryAsync.desiredValid = false;
+        displayMemoryAsync.lastError = 0;
+    } else {
+        displayMemoryAsync.refused = *head;
+        displayMemoryAsync.refusedValid = true;
+        displayMemoryAsync.lastError = error;
+    }
+    IOSimpleLockUnlock(displayMemoryAsync.lock);
+    return error;
+}
 #else
 int reserveDisplayMemory(const switch_display_memory_head *head)
+{
+    return (switch_emc_display_memory_reserve)(head);
+}
+
+int reserveDisplayMemorySync(const switch_display_memory_head *head)
 {
     return (switch_emc_display_memory_reserve)(head);
 }
@@ -425,7 +457,7 @@ bool planeWindowsMemory(const PlaneSet &set, switch_display_memory_window memory
     return true;
 }
 
-bool planeReserveBandwidth(const PlaneSet &p)
+bool planeReserveBandwidth(const PlaneSet &p, bool sync = false)
 {
     if (!p.on() && p.landscape == landscapeOn())
         return true;
@@ -451,8 +483,8 @@ bool planeReserveBandwidth(const PlaneSet &p)
         ++count;
     }
     const uint64_t bytes = switch_display::transitionPeak(ui, windows[0], count, windows[1], count);
-    return displayMemory.armWindows(memory, bytes, [this](const switch_display_memory_head *head) {
-        return reserveDisplayMemory(head);
+    return displayMemory.armWindows(memory, bytes, [this, sync](const switch_display_memory_head *head) {
+        return sync ? reserveDisplayMemorySync(head) : reserveDisplayMemory(head);
     }) && displayBandwidth.raise(bytes, bandwidthRecorded);
 }
 

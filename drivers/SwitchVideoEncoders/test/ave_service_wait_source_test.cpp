@@ -45,5 +45,12 @@ TEST(AVEServiceWait, ClientHardeningAndAsyncFramePipelineWiring)
     const std::string encoder = SourceText("../AVE/AVEEncoder.c");
     EXPECT_THAT(Body(encoder, "static OSStatus encodeFrame("), HasSubstr("encodePictureAsync("));
     EXPECT_THAT(Body(encoder, "static OSStatus completeFrames("), HasSubstr("ave_flush_frames(e);"));
+
+    const std::string emitter = SourceText("../AVE/AVEEmitter.c");
+    EXPECT_THAT(Body(emitter, "static int waitCondTimedLocked("), HasSubstr("pthread_cond_timedwait_relative_np("));
+    EXPECT_THAT(Body(emitter, "static void settleFenceUnlocked("), HasSubstr("nvenc_wait("));
+    EXPECT_THAT(Body(emitter, "bool ave_emitter_await("), HasSubstr("waitCondTimedLocked(e) == ETIMEDOUT"));
+    EXPECT_THAT(Body(emitter, "void ave_emitter_flush_tiles("), HasSubstr("settleFirstPendingLocked(e)"));
+    EXPECT_THAT(Body(emitter, "bool ave_emitter_flush_frames("), HasSubstr("settleFirstPendingLocked(e)"));
 }
 }  // namespace

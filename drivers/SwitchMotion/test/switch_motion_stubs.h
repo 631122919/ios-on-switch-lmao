@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -70,11 +71,28 @@ inline void IOLockUnlock(IOLock *lock)
     lock->held = false;
 }
 
-inline void IOLockWakeup(IOLock *, void *, bool)
-{}
+inline std::function<void()> gOnLockSleep;
+inline unsigned gLockWakeups = 0;
+inline unsigned gLockSleepTimeouts = 0;
 
-inline int IOLockSleepDeadline(IOLock *, void *, uint64_t, uint32_t)
+inline void IOLockWakeup(IOLock *, void *, bool)
 {
+    ++gLockWakeups;
+}
+
+inline int IOLockSleepDeadline(IOLock *lock, void *, uint64_t, uint32_t)
+{
+    if (gOnLockSleep) {
+        const unsigned before = gLockWakeups;
+        auto cb = gOnLockSleep;
+        gOnLockSleep = nullptr;
+        IOLockUnlock(lock);
+        cb();
+        IOLockLock(lock);
+        if (gLockWakeups != before)
+            return THREAD_AWAKENED;
+    }
+    ++gLockSleepTimeouts;
     return THREAD_TIMED_OUT;
 }
 

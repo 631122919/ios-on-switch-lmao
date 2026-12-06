@@ -28,16 +28,24 @@ namespace {
 IOService *gDevicePort;
 bool gHostPackaged;
 
-// Data role manager: SwitchPD decides the power role (and owns VBUS); the PD listener records it, a thread call (it may
-// sleep: kext loads, firmware) follows it with the data role. Everything below gLock is touched only with it held,
-// the apply step only from the thread call.
+// Data role manager: SwitchPD decides the power role (and owns VBUS); the PD listener records it, gRoleCall applies
+// non-IOPM hardware transitions, and gIopmCall runs IOPM-calling work (switchxhci_start, switch_usb_port_follow) so
+// holdRoleThread never deadlocks against IOPMrootDomain.
+constexpr uint32_t kRoleHoldTimeoutMS = 1500;
 IOLock *gLock;
 thread_call_t gRoleCall;
+thread_call_t gIopmCall;
+bool gUsbThreadRunning;
 bool gWantHost, gAttached;             // from the last PD state; attached: plugged, the partner's role settled
 bool gDeviceVbus;                      // from the last PD state: a host's VBUS (switch_pd_usb_device_vbus)
 bool gPadLost;                         // SC7 took PADCTL's host role with it: the role thread puts it back
 bool gHostUp, gHostBroken, gHostRole;  // what has been done
-bool gHostTeardown;  // role thread: waiting for host devices and SwitchXHCI power state 0 before releasing pad 0
+bool gHostTeardown;    // role thread: waiting for host devices and SwitchXHCI power state 0 before releasing pad 0
+bool gHostPadClaimed;  // role thread: pad handed to xHCI while gIopmCall runs switchxhci_start
+bool gHostStartPending, gHostStarting;
+bool gPortFollowPending, gPortWantSsUp, gPortWantSsReset, gPortNotifyRole, gPortSsResetPrep, gPortNotifyWhenUnheld;
+enum xusb_port_role gPortWantRole = XUSB_PORT_EMPTY;
+bool gPortSsOutForReset;
 
 enum : uint8_t {
     kRoleRunning = 0,
@@ -199,14 +207,6 @@ void followLane(bool attached)
     armReport();
 }
 
-bool deviceLaneReady()
-{
-    IOLockLock(gLock);
-    const bool ready = gLanes == SWITCH_USB3_LANES_TAKEN || (gLanes == SWITCH_USB3_LANES_FREE && gSsUp);
-    IOLockUnlock(gLock);
-    return ready;
-}
-
 enum xusb_port_role portRole(bool attached)
 {
     if (gHostRole)
@@ -214,9 +214,98 @@ enum xusb_port_role portRole(bool attached)
     return attached ? XUSB_PORT_DEVICE : XUSB_PORT_EMPTY;
 }
 
-// Role thread, at the end of every pass: the lane and the port's transports. In the host
-// role an owed SuperSpeed interface reset first takes the USB 3 transport out, then is done once the controller runs
-// (the run wakes this thread), and only then does the USB 3 transport go back.
+void enqueuePortFollow(enum xusb_port_role role, bool ssUp, bool ssReset, bool notifyRole, bool ssResetPrep,
+                       bool notifyWhenUnheld)
+{
+    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    thread_call_t iopmCall = __atomic_load_n(&gIopmCall, __ATOMIC_ACQUIRE);
+    if (!lock || !iopmCall || roleStopping())
+        return;
+    IOLockLock(lock);
+    if (gRoleState != kRoleRunning || gSleeping || gShuttingDown) {
+        IOLockUnlock(lock);
+        return;
+    }
+    gPortWantRole = role;
+    gPortWantSsUp = ssUp;
+    gPortWantSsReset = ssReset;
+    gPortNotifyRole = gPortNotifyRole || notifyRole;
+    gPortSsResetPrep = ssResetPrep;
+    gPortNotifyWhenUnheld = notifyWhenUnheld;
+    gPortFollowPending = true;
+    IOLockUnlock(lock);
+    thread_call_enter(iopmCall);
+}
+
+// Runs IOPM-calling operations off gRoleCall so holdRoleThread never waits on IOPMrootDomain.
+void applyIopmWork(thread_call_param_t, thread_call_param_t)
+{
+    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!lock)
+        return;
+    for (;;) {
+        bool startHost = false;
+        bool followPort = false;
+        enum xusb_port_role role = XUSB_PORT_EMPTY;
+        bool ssUp = false;
+        bool ssReset = true;
+        bool notifyRole = false;
+        bool ssResetPrep = false;
+        bool notifyWhenUnheld = false;
+
+        IOLockLock(lock);
+        if (gRoleState != kRoleRunning || gSleeping || gShuttingDown) {
+            IOLockUnlock(lock);
+            return;
+        }
+        if (gHostStartPending && !gHostStarting) {
+            gHostStartPending = false;
+            gHostStarting = true;
+            startHost = true;
+        } else if (gPortFollowPending) {
+            gPortFollowPending = false;
+            followPort = true;
+            role = gPortWantRole;
+            ssUp = gPortWantSsUp;
+            ssReset = gPortWantSsReset;
+            notifyRole = gPortNotifyRole;
+            gPortNotifyRole = false;
+            ssResetPrep = gPortSsResetPrep;
+            gPortSsResetPrep = false;
+            notifyWhenUnheld = gPortNotifyWhenUnheld;
+            gPortNotifyWhenUnheld = false;
+        }
+        IOLockUnlock(lock);
+
+        if (startHost) {
+            char why[160] = "";
+            if (!__atomic_load_n(&gHostUp, __ATOMIC_ACQUIRE) && !switchxhci_start(why, sizeof(why))) {
+                IOLog("SwitchUSB: host mode off: %s\n", why);
+                __atomic_store_n(&gHostBroken, true, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&gHostUp, true, __ATOMIC_RELEASE);
+            }
+            IOLockLock(lock);
+            gHostStarting = false;
+            IOLockUnlock(lock);
+            scheduleRole();
+            continue;
+        }
+        if (followPort) {
+            switch_usb_port_follow(role, ssUp, ssReset);
+            if (ssResetPrep) {
+                IOLockLock(lock);
+                gPortSsOutForReset = true;
+                IOLockUnlock(lock);
+            }
+            if (notifyRole || (notifyWhenUnheld && !switch_usb_port_holding_retired()))
+                scheduleRole();
+            continue;
+        }
+        return;
+    }
+}
+
 void applyLanes(bool attached)
 {
     followLane(attached);
@@ -225,15 +314,31 @@ void applyLanes(bool attached)
     const enum xusb_port_role role = portRole(attached);
     bool superSpeedReset = true;
     if (role == XUSB_PORT_HOST) {
-        if (switchxhci_superspeed_reset_owed())
-            switch_usb_port_follow(role, gSsUp, false);
+        if (switchxhci_superspeed_reset_owed()) {
+            IOLockLock(gLock);
+            const bool ssOut = gPortSsOutForReset;
+            IOLockUnlock(gLock);
+            if (!ssOut) {
+                enqueuePortFollow(role, gSsUp, false, true, true, false);
+                return;
+            }
+        }
         if (roleStopping())
             return;
         superSpeedReset = switchxhci_reset_superspeed();
+        if (superSpeedReset) {
+            IOLockLock(gLock);
+            gPortSsOutForReset = false;
+            IOLockUnlock(gLock);
+        }
+    } else {
+        IOLockLock(gLock);
+        gPortSsOutForReset = false;
+        IOLockUnlock(gLock);
     }
     if (roleStopping())
         return;
-    switch_usb_port_follow(role, gSsUp, superSpeedReset);
+    enqueuePortFollow(role, gSsUp, superSpeedReset, false, false, false);
 }
 
 // PCIe's thread (kits/SwitchCAR/SwitchUPHY.h): the lane is clamped before PCIe resets the UPHY; either way the role
@@ -259,11 +364,8 @@ void finishHostTeardown()
     armReport();
 }
 
-// Thread call (THREAD_CALL_OPTIONS_ONCE: never two at once; entered again while it runs, it runs again after; the
-// IOPort's arrival enters it too). Host: the XUDC off the bus first (as a cable pull), the pad to the host (ID
-// grounded), then the controller the first time, then SS port 0's lane, then the port's host-role transports
-// (applyLanes), for which Apple's root ports power themselves and the controller. Device: the reverse, keeping the pad
-// on xHCI until retired transports drop and SwitchXHCI reaches power state 0.
+// Thread call (THREAD_CALL_OPTIONS_ONCE: never two at once). Keeps IOPM calls on gIopmCall so holdRoleThread can
+// quiesce gRoleCall without blocking on IOPMrootDomain.
 void applyRole(thread_call_param_t, thread_call_param_t)
 {
     IOLockLock(gLock);
@@ -300,22 +402,30 @@ void applyRole(thread_call_param_t, thread_call_param_t)
         } else {
             if (roleStopping())
                 return;
-            char why[160] = "";
-            switch_usb_dma_session_start();
-            switch_usb_ss_clamp();
-            gSsUp = false;
-            switchxudc_set_host_owns_port(true);
-            switchxhci_set_host_role(true);
-            if (!gHostUp && !switchxhci_start(why, sizeof(why))) {
-                IOLog("SwitchUSB: host mode off: %s\n", why);
-                __atomic_store_n(&gHostBroken, true, __ATOMIC_RELEASE);
-                switchxhci_set_host_role(false);
-                switchxudc_set_vbus(false, false);
-                switchxudc_set_host_owns_port(false);
-                (void)switch_pd_allow_source(false);  // SwitchPD takes VBUS off and keeps the port sink-only
+            if (!gHostPadClaimed) {
+                switch_usb_dma_session_start();
+                switch_usb_ss_clamp();
+                gSsUp = false;
+                switchxudc_set_vbus(false);
+                switchxudc_set_host_owns_port(true);
+                switchxhci_set_host_role(true);
+                gHostPadClaimed = true;
+            }
+            if (!__atomic_load_n(&gHostUp, __ATOMIC_ACQUIRE)) {
+                thread_call_t iopmCall = __atomic_load_n(&gIopmCall, __ATOMIC_ACQUIRE);
+                bool enterIopm = false;
+                IOLockLock(gLock);
+                if (!gHostStarting && !gHostStartPending && gRoleState == kRoleRunning && !gSleeping &&
+                    !gShuttingDown) {
+                    gHostStartPending = true;
+                    enterIopm = iopmCall != nullptr;
+                }
+                IOLockUnlock(gLock);
+                if (enterIopm)
+                    thread_call_enter(iopmCall);
                 return;
             }
-            __atomic_store_n(&gHostUp, true, __ATOMIC_RELEASE);
+            gHostPadClaimed = false;
         }
         __atomic_store_n(&gHostRole, true, __ATOMIC_RELEASE);  // the role report reads it
         switchxhci_superspeed_reset_due();
@@ -326,11 +436,33 @@ void applyRole(thread_call_param_t, thread_call_param_t)
     } else if (!wantHost && gHostRole) {
         __atomic_store_n(&gHostRole, false, __ATOMIC_RELEASE);
         gHostTeardown = true;
+        IOLockLock(gLock);
+        gPortSsOutForReset = false;
+        IOLockUnlock(gLock);
+    }
+    if (gHostPadClaimed) {
+        IOLockLock(gLock);
+        const bool startInFlight = gHostStarting || gHostStartPending;
+        IOLockUnlock(gLock);
+        if (startInFlight)
+            return;
+        gHostPadClaimed = false;
+        if (__atomic_load_n(&gHostUp, __ATOMIC_ACQUIRE)) {
+            gHostTeardown = true;
+        } else {
+            switchxhci_set_host_role(false);
+            switchxudc_set_vbus(false);
+            switchxudc_set_host_owns_port(false);
+            if (__atomic_load_n(&gHostBroken, __ATOMIC_ACQUIRE)) {
+                (void)switch_pd_allow_source(false);  // SwitchPD takes VBUS off and keeps the port sink-only
+                return;
+            }
+        }
     }
     if (roleStopping())
         return;
     if (gHostTeardown) {
-        switch_usb_port_follow(portRole(attached), false, true);
+        enqueuePortFollow(portRole(attached), false, true, false, false, true);
         finishHostTeardown();
         if (gHostTeardown)
             return;
@@ -340,20 +472,39 @@ void applyRole(thread_call_param_t, thread_call_param_t)
     applyLanes(attached);
     if (roleStopping())
         return;
-    switchxudc_set_vbus(deviceVbus && !gHostRole, deviceLaneReady());
+    switchxudc_set_vbus(deviceVbus && !gHostRole);
 }
 
 void usbThread(void *, wait_result_t)
 {
+    struct UsbThreadGuard {
+        ~UsbThreadGuard()
+        {
+            if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+                IOLockLock(lock);
+                gUsbThreadRunning = false;
+                IOLockWakeup(lock, &gUsbThreadRunning, false);
+                IOLockUnlock(lock);
+            }
+        }
+    };
+
+    const UsbThreadGuard usbThreadGuard{};
+    if (roleStopping())
+        return;
     thread_call_t roleCall = __atomic_load_n(&gRoleCall, __ATOMIC_ACQUIRE);
     if (roleCall && gHostPackaged && !switch_usb_port_watch(roleCall))
         IOLog("SwitchUSB: host mode off: the USB-C port's IOPort cannot be watched\n");
+    if (roleStopping())
+        return;
     gSsInit = (roleCall != nullptr) && switch_usb_ss_init();
     if (gSsInit) {
         switch_uphy_listen(&uphyChanged, nullptr);
     } else if (roleCall && gHostPackaged) {
         IOLog("SwitchUSB: SuperSpeed off: no pad controller mapping or lock\n");
     }
+    if (roleStopping())
+        return;
     char why[160] = "";
     if (gDevicePort) {
         if (railOn(why, sizeof(why)) && switchxudc_start(gDevicePort, why, sizeof(why))) {
@@ -364,6 +515,8 @@ void usbThread(void *, wait_result_t)
             IOLog("SwitchUSB: device mode off: %s\n", why);
         }
     }
+    if (roleStopping())
+        return;
     if (gHostPackaged && !gDevicePort && !railOn(why, sizeof(why))) {
         IOLog("SwitchUSB: host mode off: %s\n", why);
         __atomic_store_n(&gHostBroken, true, __ATOMIC_RELEASE);
@@ -372,11 +525,13 @@ void usbThread(void *, wait_result_t)
         IOLog("SwitchUSB: host mode off: no 8 MiB DMA bounce pool below 4 GiB\n");
         __atomic_store_n(&gHostBroken, true, __ATOMIC_RELEASE);
     }
+    if (roleStopping())
+        return;
     // The current state comes at once; the role thread call does the rest. Then a sink may attach.
     if (switch_pd_add_listener(&pdChanged, nullptr)) {
         if (gHostPackaged && !__atomic_load_n(&gHostBroken, __ATOMIC_ACQUIRE))
             IOLog("SwitchUSB: host mode off: no PD controller\n");
-    } else if (gHostPackaged && !__atomic_load_n(&gHostBroken, __ATOMIC_ACQUIRE)) {
+    } else if (!roleStopping() && gHostPackaged && !__atomic_load_n(&gHostBroken, __ATOMIC_ACQUIRE)) {
         (void)switch_pd_allow_source(true);
     }
 }  // returning ends the thread (Call_continuation -> thread_terminate)
@@ -418,19 +573,38 @@ extern "C" int switch_usb_start(void)
                                                                       THREAD_CALL_OPTIONS_ONCE)
                                   : nullptr;
     __atomic_store_n(&gRoleCall, roleCall, __ATOMIC_RELEASE);
+    thread_call_t iopmCall =
+        roleCall ? thread_call_allocate_with_options(&applyIopmWork, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                     THREAD_CALL_OPTIONS_ONCE)
+                 : nullptr;
+    __atomic_store_n(&gIopmCall, iopmCall, __ATOMIC_RELEASE);
 #if DEVELOPMENT || DEBUG
     // Not THREAD_CALL_PRIORITY_LOW: its threads run at MAXPRI_THROTTLE, and a busy system (a device's dexts launching)
     // held a report back for seconds while the port moved on.
-    thread_call_t reportCall = roleCall ? thread_call_allocate_with_options(
+    thread_call_t reportCall = iopmCall ? thread_call_allocate_with_options(
                                               &reportRole, nullptr, THREAD_CALL_PRIORITY_USER, THREAD_CALL_OPTIONS_ONCE)
                                         : nullptr;
     __atomic_store_n(&gReportCall, reportCall, __ATOMIC_RELEASE);
 #endif
+    if (lock && iopmCall) {
+        IOLockLock(lock);
+        gUsbThreadRunning = true;
+        IOLockUnlock(lock);
+    }
     thread_t thread = THREAD_NULL;
-    if (!roleCall || kernel_thread_start(&usbThread, nullptr, &thread) != KERN_SUCCESS) {
+    if (!roleCall || !iopmCall || kernel_thread_start(&usbThread, nullptr, &thread) != KERN_SUCCESS) {
+        if (lock) {
+            IOLockLock(lock);
+            gUsbThreadRunning = false;
+            IOLockUnlock(lock);
+        }
         switch_pd_remove_listener(&pdChanged, nullptr);
         switch_uphy_listen(nullptr, nullptr);
         if (thread_call_t call = __atomic_exchange_n(&gRoleCall, nullptr, __ATOMIC_ACQ_REL)) {
+            (void)thread_call_cancel_wait(call);
+            thread_call_free(call);
+        }
+        if (thread_call_t call = __atomic_exchange_n(&gIopmCall, nullptr, __ATOMIC_ACQ_REL)) {
             (void)thread_call_cancel_wait(call);
             thread_call_free(call);
         }
@@ -459,21 +633,32 @@ void holdRoleThread(bool &stop)
     thread_call_t roleCall = __atomic_load_n(&gRoleCall, __ATOMIC_ACQUIRE);
     if (!lock || !roleCall)
         return;
+    thread_call_t iopmCall = __atomic_load_n(&gIopmCall, __ATOMIC_ACQUIRE);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kRoleHoldTimeoutMS, kMillisecondScale, &deadline);
     IOLockLock(lock);
     __atomic_store_n(&stop, true, __ATOMIC_RELEASE);
     if (__atomic_load_n(&gRoleState, __ATOMIC_ACQUIRE) == kRoleRunning)
         __atomic_store_n(&gRoleState, kRoleHolding, __ATOMIC_RELEASE);
-    while (gApplyingRole)
-        IOLockSleep(lock, &gApplyingRole, THREAD_UNINT);
+    gHostStartPending = false;
+    gPortFollowPending = false;
     IOLockUnlock(lock);
-    (void)thread_call_cancel_wait(roleCall);
+    (void)thread_call_cancel(roleCall);
+    if (iopmCall)
+        (void)thread_call_cancel(iopmCall);
 #if DEVELOPMENT || DEBUG
     if (thread_call_t reportCall = __atomic_load_n(&gReportCall, __ATOMIC_ACQUIRE))
         (void)thread_call_cancel_wait(reportCall);
 #endif
     IOLockLock(lock);
-    while (gApplyingRole)
-        IOLockSleep(lock, &gApplyingRole, THREAD_UNINT);
+    while (gApplyingRole) {
+        if (IOLockSleepDeadline(lock, &gApplyingRole, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            break;
+    }
+    while (gUsbThreadRunning) {
+        if (IOLockSleepDeadline(lock, &gUsbThreadRunning, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            break;
+    }
     __atomic_store_n(&gRoleState, kRoleHeld, __ATOMIC_RELEASE);
     IOLockUnlock(lock);
 }
@@ -496,14 +681,14 @@ extern "C" void switch_usb_suspend(void)
 extern "C" void switch_usb_shutdown(void)
 {
     holdRoleThread(gShuttingDown);
-    switch_pd_shutdown();
-    (void)switch_battery_set_otg_boost(false, false);
     if (gDevicePort)
         switchxudc_sleep(true);
     if (__atomic_load_n(&gHostUp, __ATOMIC_ACQUIRE))
         switchxhci_halt();
     switch_uphy_lost();
     switch_usb_ss_lost();
+    switch_pd_shutdown();
+    (void)switch_battery_set_otg_boost(false, false);
 }
 
 extern "C" bool switch_usb_remote_wake()
@@ -530,6 +715,7 @@ extern "C" void switch_usb_resume(void)
     }
     if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(lock);
+        gPortSsOutForReset = false;
         __atomic_store_n(&gSleeping, false, __ATOMIC_RELEASE);
         if (!__atomic_load_n(&gShuttingDown, __ATOMIC_ACQUIRE))
             __atomic_store_n(&gRoleState, kRoleRunning, __ATOMIC_RELEASE);

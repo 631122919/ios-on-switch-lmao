@@ -140,6 +140,8 @@ public:
     StepStatus startRestart(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
     StepStatus startResumeFromWow(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
     StepStatus step(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
+    void disableBusMaster();
+    void moduleResetLow();
     void suspendForWow();
     // The endpoint still decodes memory: a chip that reset itself comes back with its command register cleared.
     bool endpointDecodes();
@@ -181,8 +183,9 @@ private:
         kPhaseGen2Retrain,
     };
 
-    Mmio car_, pmc_, gpio_, pinmux_, padctl_, pcie_, cs_, mselect_;
+    Mmio pmc_, gpio_, pinmux_, padctl_, pcie_, cs_, mselect_;
     bool mapped_ = false;
+    bool controllerUp_ = false;
     uint32_t cfgPage_ = ~0u;
     PcieMode mode_ = kModeNone;
     PciePhase phase_ = kPhaseIdle;
@@ -197,7 +200,6 @@ private:
     bool uphyManagementClock(char *why, size_t whyLength);
     bool uphy(char *why, size_t whyLength);
     void pads();
-    void moduleResetLow();
     void moduleResetHigh();
     void controller();
     void portEnableBegin();

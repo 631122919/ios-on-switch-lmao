@@ -381,9 +381,12 @@ class SwitchJoyConRail : public IOService {
         kUartCfgDoneAfterBaud
     };
 
-    struct Side {
-        static constexpr size_t kRetireCapacity = 8;
+    struct RetireNode {
+        IOService *device;
+        RetireNode *next;
+    };
 
+    struct Side {
         SwitchJoyConRail *owner;
         const SideConfig *cfg;
         volatile uint8_t *uart;
@@ -480,8 +483,8 @@ class SwitchJoyConRail : public IOService {
         uint32_t hidCreateGen;
         IOService *hidReady;
         uint32_t hidReadyGen;
-        IOService *hidRetire[kRetireCapacity];
-        size_t hidRetireCount;
+        RetireNode *hidRetireHead;
+        RetireNode *hidRetireTail;
         bool hidQuiescing;
         bool pairingPublishPending;
         uint8_t pairingMac[6];
@@ -673,9 +676,11 @@ class SwitchJoyConRail : public IOService {
     void calibrationReply(Side &s, const uint8_t *report, size_t length);
     void run(Side &s);
     void hidWorker(Side &s);
+    void quiesceHidWork(Side &s);
     void drainHidWork(Side &s, bool destroyPairing);
     void publishPairingRecord(Side &s, const uint8_t mac[6], const uint8_t key[16], const uint8_t hostAddr[6],
                               const char *source);
+    static void pushRetireNodeLocked(Side &s, RetireNode *node);
     static void retireHidDevice(Side &s, IOService *device);
     static void adoptReadyHid(Side &s);
     static void requestCreateHid(Side &s);
@@ -2004,17 +2009,17 @@ void SwitchJoyConRail::hidWorker(Side &s)
 {
     IOLockLock(s.hidLock);
     for (;;) {
-        if (s.hidRetireCount > 0) {
-            IOService *retire[Side::kRetireCapacity];
-            const size_t count = s.hidRetireCount;
-            for (size_t i = 0; i < count; ++i) {
-                retire[i] = s.hidRetire[i];
-                s.hidRetire[i] = nullptr;
-            }
-            s.hidRetireCount = 0;
+        if (s.hidRetireHead) {
+            RetireNode *list = s.hidRetireHead;
+            s.hidRetireHead = nullptr;
+            s.hidRetireTail = nullptr;
             IOLockUnlock(s.hidLock);
-            for (size_t i = 0; i < count; ++i)
-                switch_joycon_hid_destroy(retire[i]);
+            while (list) {
+                RetireNode *next = list->next;
+                switch_joycon_hid_destroy(list->device);
+                IODelete(list, RetireNode, 1);
+                list = next;
+            }
             IOLockLock(s.hidLock);
             continue;
         }
@@ -2075,6 +2080,42 @@ void SwitchJoyConRail::hidWorker(Side &s)
     IOLockUnlock(s.hidLock);
 }
 
+void SwitchJoyConRail::pushRetireNodeLocked(Side &s, RetireNode *node)
+{
+    node->next = nullptr;
+    if (s.hidRetireTail)
+        s.hidRetireTail->next = node;
+    else
+        s.hidRetireHead = node;
+    s.hidRetireTail = node;
+}
+
+// Non-blocking HID quiesce for suspend(): detaches callbacks and stops new creates without waiting on hidCall or
+// calling IOHIDDevice::terminate() synchronously on IOPMrootDomain's thread.
+void SwitchJoyConRail::quiesceHidWork(Side &s)
+{
+    if (!s.hidLock)
+        return;
+    IOService *staleReady = nullptr;
+    bool kick = false;
+    IOLockLock(s.hidLock);
+    s.hidQuiescing = true;
+    s.hidCreatePending = false;
+    if (s.hidReady) {
+        staleReady = s.hidReady;
+        s.hidReady = nullptr;
+        __atomic_store_n(&s.hidReadyFlag, 0u, __ATOMIC_RELEASE);
+    }
+    kick = s.hidRetireHead != nullptr;
+    IOLockUnlock(s.hidLock);
+    if (staleReady) {
+        retireHidDevice(s, staleReady);
+        kick = true;
+    }
+    if (kick && s.hidCall)
+        thread_call_enter(s.hidCall);
+}
+
 void SwitchJoyConRail::drainHidWork(Side &s, bool destroyPairing)
 {
     if (!s.hidLock)
@@ -2087,17 +2128,13 @@ void SwitchJoyConRail::drainHidWork(Side &s, bool destroyPairing)
     IOLockUnlock(s.hidLock);
     if (s.hidCall)
         (void)thread_call_cancel_wait(s.hidCall);
-    IOService *retire[Side::kRetireCapacity];
-    size_t retireCount = 0;
+    RetireNode *retireList = nullptr;
     IOService *ready = nullptr;
     SwitchJoyConPairing *record = nullptr;
     IOLockLock(s.hidLock);
-    retireCount = s.hidRetireCount;
-    for (size_t i = 0; i < retireCount; ++i) {
-        retire[i] = s.hidRetire[i];
-        s.hidRetire[i] = nullptr;
-    }
-    s.hidRetireCount = 0;
+    retireList = s.hidRetireHead;
+    s.hidRetireHead = nullptr;
+    s.hidRetireTail = nullptr;
     ready = s.hidReady;
     s.hidReady = nullptr;
     __atomic_store_n(&s.hidReadyFlag, 0u, __ATOMIC_RELEASE);
@@ -2106,8 +2143,12 @@ void SwitchJoyConRail::drainHidWork(Side &s, bool destroyPairing)
         s.record = nullptr;
     }
     IOLockUnlock(s.hidLock);
-    for (size_t i = 0; i < retireCount; ++i)
-        switch_joycon_hid_destroy(retire[i]);
+    while (retireList) {
+        RetireNode *next = retireList->next;
+        switch_joycon_hid_destroy(retireList->device);
+        IODelete(retireList, RetireNode, 1);
+        retireList = next;
+    }
     if (ready)
         switch_joycon_hid_destroy(ready);
     if (record) {
@@ -2121,13 +2162,18 @@ void SwitchJoyConRail::retireHidDevice(Side &s, IOService *device)
     if (!device)
         return;
     switch_joycon_hid_detach(device);
+    RetireNode *node = IONew(RetireNode, 1);
+    if (!node) {
+        IOLog("SwitchJoyCon: no memory to queue HID device retirement\n");
+        return;
+    }
+    node->device = device;
     bool kick = false;
     IOLockLock(s.hidLock);
-    if (s.hidRetireCount < Side::kRetireCapacity)
-        s.hidRetire[s.hidRetireCount++] = device;
+    pushRetireNodeLocked(s, node);
     kick = !s.hidQuiescing;
     IOLockUnlock(s.hidLock);
-    if (kick)
+    if (kick && s.hidCall)
         thread_call_enter(s.hidCall);
 }
 
@@ -2191,16 +2237,14 @@ void SwitchJoyConRail::requestCreateHid(Side &s)
     switch_joycon_forward_reset(&s.forward);
     s.replayPending = true;
     updateBusyHold(s);
+    IOService *stale = nullptr;
     bool kick = false;
     IOLockLock(s.hidLock);
     if (!s.hidQuiescing) {
         if (s.hidReady) {
-            IOService *stale = s.hidReady;
+            stale = s.hidReady;
             s.hidReady = nullptr;
             __atomic_store_n(&s.hidReadyFlag, 0u, __ATOMIC_RELEASE);
-            switch_joycon_hid_detach(stale);
-            if (s.hidRetireCount < Side::kRetireCapacity)
-                s.hidRetire[s.hidRetireCount++] = stale;
         }
         memcpy(s.hidCreateMac, s.mac, sizeof(s.hidCreateMac));
         s.hidCreateGen = gen;
@@ -2208,7 +2252,9 @@ void SwitchJoyConRail::requestCreateHid(Side &s)
         kick = true;
     }
     IOLockUnlock(s.hidLock);
-    if (kick)
+    if (stale)
+        retireHidDevice(s, stale);
+    if (kick && s.hidCall)
         thread_call_enter(s.hidCall);
 }
 
@@ -2221,23 +2267,19 @@ void SwitchJoyConRail::dropGamepad(Side &s)
     // Advancing generation invalidates any racing in-flight output/sessionEnded callback from the old device.
     __atomic_store_n(&s.hidGeneration, s.hidGeneration + 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&s.republishPending, 0u, __ATOMIC_RELEASE);
-    bool kick = false;
+    IOService *stale = nullptr;
     IOLockLock(s.hidLock);
     s.hidCreatePending = false;
     if (s.hidReady) {
-        IOService *stale = s.hidReady;
+        stale = s.hidReady;
         s.hidReady = nullptr;
         __atomic_store_n(&s.hidReadyFlag, 0u, __ATOMIC_RELEASE);
-        switch_joycon_hid_detach(stale);
-        if (s.hidRetireCount < Side::kRetireCapacity)
-            s.hidRetire[s.hidRetireCount++] = stale;
     }
-    if (old && s.hidRetireCount < Side::kRetireCapacity)
-        s.hidRetire[s.hidRetireCount++] = old;
-    kick = s.hidRetireCount > 0 && !s.hidQuiescing;
     IOLockUnlock(s.hidLock);
-    if (kick)
-        thread_call_enter(s.hidCall);
+    if (stale)
+        retireHidDevice(s, stale);
+    if (old)
+        retireHidDevice(s, old);
     switch_joycon_cmd_ring_drop(&s.cmdRing);
     switch_joycon_rumble_slot_drop(&s.rumbleSlot);
     s.imuOff |= s.forward.imu;
@@ -3164,18 +3206,39 @@ void SwitchJoyConRail::suspend()
     for (Side &s : sides) {
         if (!s.loop)
             continue;
+        bool needSleepCmd = false;
         bool sentSleep = false;
         s.loop->runAction(
-            [](OSObject *, void *sideArg, void *sentArg, void *, void *) -> IOReturn {
+            [](OSObject *, void *sideArg, void *needArg, void *sentArg, void *) -> IOReturn {
                 auto *side = static_cast<Side *>(sideArg);
                 if (side->suspended || loadPhase(*side) != kRunning)
                     return kIOReturnSuccess;
-                const uint8_t sleep = 0;
-                sendSubcommand(*side, kSubHciState, &sleep, 1);
-                *static_cast<bool *>(sentArg) = true;
+                side->poll->cancelTimeout();
+                if (txIdle(*side)) {
+                    const uint8_t sleep = 0;
+                    sendSubcommand(*side, kSubHciState, &sleep, 1);
+                    *static_cast<bool *>(sentArg) = true;
+                } else {
+                    *static_cast<bool *>(needArg) = true;
+                }
                 return kIOReturnSuccess;
             },
-            this, &s, &sentSleep);
+            this, &s, &needSleepCmd, &sentSleep);
+        if (needSleepCmd) {
+            for (unsigned waited = 0; waited < 20 && !txIdle(s); ++waited)
+                delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
+            s.loop->runAction(
+                [](OSObject *, void *sideArg, void *sentArg, void *, void *) -> IOReturn {
+                    auto *side = static_cast<Side *>(sideArg);
+                    if (side->suspended || loadPhase(*side) != kRunning || !txIdle(*side))
+                        return kIOReturnSuccess;
+                    const uint8_t sleep = 0;
+                    sendSubcommand(*side, kSubHciState, &sleep, 1);
+                    *static_cast<bool *>(sentArg) = true;
+                    return kIOReturnSuccess;
+                },
+                this, &s, &sentSleep);
+        }
         if (sentSleep) {
             for (unsigned waited = 0; waited < 10 && (!txIdle(s) || !uartTemt(s)); ++waited)
                 delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
@@ -3203,7 +3266,7 @@ void SwitchJoyConRail::suspend()
             delay_for_interval_with_leeway(kDmaSettleUs, 4, NSEC_PER_USEC);
             tegra_apbdma_stop(s.dma);
         }
-        drainHidWork(s, false);
+        quiesceHidWork(s);
     }
 }
 
@@ -3215,9 +3278,13 @@ void SwitchJoyConRail::resume()
         if (!s.loop)
             continue;
         if (s.hidLock) {
+            bool kick = false;
             IOLockLock(s.hidLock);
             s.hidQuiescing = false;
+            kick = s.hidRetireHead != nullptr || s.pairingPublishPending;
             IOLockUnlock(s.hidLock);
+            if (kick && s.hidCall)
+                thread_call_enter(s.hidCall);
         }
         s.loop->runAction(
             [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {

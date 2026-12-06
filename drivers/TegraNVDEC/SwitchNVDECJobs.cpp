@@ -239,8 +239,11 @@ struct Retirement {
             switch_gpu_event_waits_release(&semantics);
         }
 
-        // Retire the queue slot before notifying userland so an immediate next submit does not race into room_waits,
-        // while keeping Results::complete after completion.done and waking blocked submitters only once both finish.
+        // Enqueue completion before decrementing gQueue.count to 0 so switch_nvdec_jobs_park(true)
+        // followed by switch_nvdec_completions_drain() cannot complete ahead of completion.done.
+        if (completion.done)
+            completion.done(completion.context, fence, result < 0 ? result : 0);
+
         IOLockLock(gLock);
         auto *outcome = job.outcome;
         job.outcome = nullptr;
@@ -261,8 +264,6 @@ struct Retirement {
         const bool wakeWaiters = retiredAny && gQueueWaiters != 0;
         IOLockUnlock(gLock);
 
-        if (completion.done)
-            completion.done(completion.context, fence, result < 0 ? result : 0);
         Results::complete(&outcome, result);
         if (nowEmpty)
             switch_nvdec_power_idle();

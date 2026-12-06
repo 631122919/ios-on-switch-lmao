@@ -306,6 +306,7 @@ bool powerUp(bool *wasOn)
                  switch_car_read(RST_DEVICES_Y));
         return false;
     }
+    tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVJPG);
     switch_engine_prod(gJpg, kProd, sizeof(kProd) / sizeof(kProd[0]));
     return true;
 }
@@ -359,6 +360,9 @@ void engineOff()
     switch_car_reset_assert(kClock);
     IODelay(2);
     switch_car_clock_disable(kClock);
+    if (tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVJPG) && !switch_pmc_partition_is_on(kNvdecPartition) &&
+        switch_pmc_partition_is_on(kPartition))
+        (void)switch_pmc_partition_off(kPartition);
 }
 
 void engineSuspend();
@@ -524,7 +528,7 @@ void bringUp(void *, wait_result_t)
     }
     haveGate = true;
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_NVJPG, engineSuspend, engineResume);
     tegra_host1x_set_strict();
     tegra_nvjpg_publish();  // a FAIL line is its own; the engine stays up, unused
 }
@@ -650,8 +654,12 @@ int gateOff(void *, bool)
     IOLock *power = tegra_nvdec_power_lock();
     IOLockLock(power);
     gErrors.off();
-    const bool off =
-        switch_pmc_partition_is_on(kNvdecPartition) ? switch_engine_quiesce(kPower) : switch_engine_power_down(kPower);
+    bool off = switch_engine_quiesce(kPower);
+    if (off) {
+        const bool lastOwner = tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVJPG);
+        if (lastOwner && !switch_pmc_partition_is_on(kNvdecPartition))
+            off = switch_pmc_partition_off(kPartition);
+    }
     IOLockUnlock(power);
     if (off) {
         if (auto reclaim = __atomic_load_n(&gIdleReclaim, __ATOMIC_ACQUIRE))

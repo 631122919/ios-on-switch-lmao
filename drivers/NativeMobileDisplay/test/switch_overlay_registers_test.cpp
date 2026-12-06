@@ -810,10 +810,12 @@ TEST(OverlayRegisters, ResumeReservationFailureResumesTheOverlaysOffAndTheUiAlon
     display.latch();
     display.registers.fill(0);
     display.displayMemory.invalidate();
+    const unsigned deadlinesBefore = display.deadlines;
     EXPECT_NO_THROW(display.planesResume());
     EXPECT_EQ(display.dc[Display::kWinBBase + native_planes::kOptions], 0u);
     EXPECT_EQ(display.dc[Display::kWinCBase + native_planes::kOptions], 0u);
     ASSERT_TRUE(display.planeLatch.requested());
+    EXPECT_GT(display.deadlines, deadlinesBefore) << "dark wake must arm flip deadline so planeLatch settles";
     EXPECT_FALSE(display.planeSetOf(display.planeLatch.armed).on());
     EXPECT_EQ(display.planeSetOf(display.planeLatch.armed).seq, 5u);
     EXPECT_FALSE(display.planeRecovering);
@@ -831,9 +833,11 @@ TEST(OverlayRegisters, SuspendDuringRecoveryRestoresTargetWithoutAnOffOnlyFirstF
     display.planeRecoveryTarget.seq = 9;
     display.registers.fill(0);
     display.planeCsc[0][0] = display.planeCsc[0][1] = -1;
+    const unsigned deadlinesBefore = display.deadlines;
     display.planesResume();
     EXPECT_FALSE(display.planeRecovering);
     EXPECT_TRUE(display.planeLatch.requested());
+    EXPECT_GT(display.deadlines, deadlinesBefore);
     EXPECT_EQ(display.planeSetOf(display.planeLatch.armed).pendingSeq, 7u);
     EXPECT_EQ(display.planeSetOf(display.planeLatch.armed).seq, 9u);
     EXPECT_TRUE(display.planeLatch.uses(1));

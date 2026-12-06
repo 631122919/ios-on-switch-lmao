@@ -536,7 +536,7 @@ void bringUp(void *, wait_result_t)
         return;
     }
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_VIC, engineSuspend, engineResume);
     tegra_host1x_set_strict();
     tegra_vic_publish();  // a FAIL line is its own; the engine stays up, unused
 }

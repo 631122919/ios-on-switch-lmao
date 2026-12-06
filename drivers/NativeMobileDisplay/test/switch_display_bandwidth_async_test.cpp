@@ -335,4 +335,25 @@ TEST_F(AsyncDisplayBandwidth, SuspendAndStopCancelPendingWorkerCleanly)
     EXPECT_EQ(Display::displayMemoryAsync.lock, nullptr);
 }
 
+TEST_F(AsyncDisplayBandwidth, SyncReserveAfterResumeCommitsImmediatelyWithoutEagain)
+{
+    Display display;
+    const Display::PlaneSet set = overlaySet();
+
+    EXPECT_FALSE(display.planeReserveBandwidth(set));
+    runWorker();
+    ASSERT_EQ(gEmcCalls.size(), 1u);
+    display.quiesceDisplayMemoryWorkerForSuspend();
+    display.resumeDisplayMemoryWorkerAfterResume();
+
+    EXPECT_TRUE(display.planeReserveBandwidth(set, true));
+    EXPECT_EQ(gEmcCalls.size(), 2u);
+    EXPECT_EQ(gEmcCalls[1].bandwidth_envelope, 1u);
+    EXPECT_FALSE(Display::displayMemoryAsync.call->pending);
+    EXPECT_EQ(gRetains, 0u);
+
+    EXPECT_TRUE(display.planeReserveBandwidth(set));
+    EXPECT_EQ(gEmcCalls.size(), 2u);
+}
+
 }  // namespace

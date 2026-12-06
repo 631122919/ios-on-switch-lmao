@@ -10,10 +10,9 @@
 //     /System/Library/AppleUSBDevice/USBDeviceConfiguration.plist, with the UDID as serial number;
 //   * the functions' drivers register: AppleUSBDeviceMux (prelinked) for AppleUSBMux (usbmuxd, lockdownd, Xcode,
 //     Finder, atc sync), ptpd (launched by launchd on the PTP interface) for photos;
-//   * once every function has registered, the family's startUSBStack asks getConnectionSpeed(): anything but -1 means
-//     a cable, so it calls handleUSBCableConnect(), which calls goOnBus(true). Without a cable detector (the BM92T36
-//     is not ours yet, see SwitchUSB.h) the port always reports a cable: the pull-up goes on once the functions are
-//     ready, and a host plugged in later simply resets the bus.
+//   * once every function has registered, the family's startUSBStack asks getConnectionSpeed(): -1 when no USB host
+//     cable is attached (kPowerStateOff on 24B119 so SwitchXUDC does not hold IOPMrootDomain's idle sleep preventer),
+//     or the connection speed when VBUS is present in device mode (kPowerStateOn -> handleUSBCableConnect -> goOnBus).
 // SwitchXUDC*.cpp implement the 18 pure-virtual hardware methods the in-cache reference backend (AppleUSBXDCI, a DWC3
 // driver) implements, on top of XudcHardware. Full, high and SuperSpeed; bulk, interrupt and isochronous endpoints. Data
 // moves between the controller and the functions' own buffers, scatter-gather, many requests in flight
@@ -207,12 +206,14 @@ class SwitchXUDC : public IOUSBDeviceController {
     Ep0PendingHalt ep0PendingHalt;
     int speed;
     bool onBus, suspended, hostPresent, reportedOnBus, hostOwnsPort, wantBus;
-    bool returning;                           // off the bus for forceReEnumeration, on again when busReturn fires
-    bool asleep, busAfterSleep, lostToSleep;  // systemSleep: between suspend and resume; resume could not power on
+    bool returning;            // off the bus for forceReEnumeration, on again when busReturn fires
+    bool asleep, lostToSleep;  // systemSleep: between suspend and resume; resume could not power on
     volatile bool stopping;
     IOPMDriverAssertionID idleHold;  // while a host is attached (setHostPresent; idleHoldCall only)
     thread_call_t idleHoldCall;
     volatile bool idleWanted;  // what setHostPresent last asked idleHoldCall for
+    bool cableAttached() const;
+    void syncCableState();
     void setHostPresent(bool present);
     static void applyIdleHold(thread_call_param_t owner, thread_call_param_t);
 
@@ -357,8 +358,11 @@ public:
 
     int getConnectionSpeed() override
     {
-        return speed == kSpeedNone ? kSpeedHigh : speed;
-    }  // always a cable
+        if (!cableAttached())
+            return kSpeedNone;
+        const int current = __atomic_load_n(&speed, __ATOMIC_ACQUIRE);
+        return current == kSpeedNone ? kSpeedHigh : current;
+    }
 
     IOReturn provideEndpointIDsForConfiguration(OSArray *interfaces, uint8_t *ids) override;
 

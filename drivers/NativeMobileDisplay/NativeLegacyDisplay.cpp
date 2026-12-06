@@ -3763,6 +3763,8 @@ public:
     bool beginQuiesceForSuspend(uint64_t &asked, uint64_t &deadline, uint64_t &retireSeq)
     {
         suspendCompletionFlip();
+        if (mediaHostStream.syncpt)
+            (void)switch_host1x_display_cancel(&mediaHostStream);
         drainPresentWorker();
         columnScanAbort("the display suspended (SC7)");
         windowProbeAbort("the display suspended (SC7)");
@@ -3779,7 +3781,53 @@ public:
         return !beginWaitScanoutHalted(asked, deadline);
     }
 
+    void quiesceStreamsForShutdown()
+    {
+        suspendCompletionFlip();
+        if (mediaHostStream.syncpt)
+            (void)switch_host1x_display_cancel(&mediaHostStream);
+        drainPresentWorker();
+    }
+
+    bool beginQuiesceForShutdown(uint64_t &asked, uint64_t &deadline, uint64_t &retireSeq, bool &alreadySuspended)
+    {
+        alreadySuspended = hwSuspended;
+        if (hwSuspended) {
+            quiesceStreamsForShutdown();
+            return false;
+        }
+        quiesceStreamsForShutdown();
+        columnScanAbort("the display shut down");
+        windowProbeAbort("the display shut down");
+        host1xFlipAbort("the display shut down");
+        landscapeRunAbort();
+        abortProbe("the display shut down");
+        const uint64_t shown = suspendShownSeq();
+        const uint64_t blank = colourBlankSwap.ended();
+        retireSeq = shown > blank ? shown : blank;
+        planesQuiesce();
+        resumeLit = false;
+        setScanout(false);
+        idleFlipDeadline();
+        return dc && vblankSource && !beginWaitScanoutHalted(asked, deadline);
+    }
+
+    void finishQuiesceForShutdown(uint64_t asked, bool halted, bool waited, uint64_t retireSeq)
+    {
+        if (waited)
+            endWaitScanoutHalted(asked, halted);
+        ring.settle();
+        flushSourceMappingCache();
+        publishDirectSlotPins();
+        gPanicRestore.armed = false;
+        suspendIntMask();
+        if (vblankSource)
+            vblankSource->disable();
+        retireSuspendShown(retireSeq);
+    }
+
     friend void tegra_display_suspend(void);
+    friend void tegra_display_shutdown(void);
 
     // SC7, step 2b (under the gate, after off-gate waitScanoutHaltedOffGate): save DC A state and mark DC A unclocked
     // under intMaskLock BEFORE disabling vblankSource and gating clocks.
@@ -6833,6 +6881,26 @@ extern "C" bool tegra_display_resume_mode(bool darkWake)
 extern "C" void tegra_display_resume(void)
 {
     (void)tegra_display_resume_mode(false);
+}
+
+extern "C" void tegra_display_shutdown(void)
+{
+    NativeLegacyDisplay *display = __atomic_load_n(&NativeLegacyDisplay::primaryDisplay, __ATOMIC_ACQUIRE);
+    if (!display || !display->getWorkLoop())
+        return;
+    display->quiesceAsyncForSuspend();
+    uint64_t asked = 0, deadline = 0, retireSeq = 0;
+    bool alreadySuspended = false;
+    const bool needWait = onDisplayLoop(display, [&](NativeLegacyDisplay *d) {
+        return d->beginQuiesceForShutdown(asked, deadline, retireSeq, alreadySuspended);
+    });
+    if (alreadySuspended)
+        return;
+    const bool halted = needWait ? display->waitScanoutHaltedOffGate(deadline) : true;
+    onDisplayLoop(display, [&](NativeLegacyDisplay *d) {
+        d->finishQuiesceForShutdown(asked, halted, needWait, retireSeq);
+        return true;
+    });
 }
 
 IOService *native_legacy_display_allocate(void)

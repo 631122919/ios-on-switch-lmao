@@ -3,6 +3,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
+#include "../NativeMobileDisplay/TegraDisplayPower.h"
+#include "../SwitchAudio/SwitchAudio.h"
 #include "../SwitchBattery/SwitchBattery.h"
 #include "../SwitchBluetooth/SwitchBluetooth.h"
 #include "../SwitchBrightness/SwitchBrightness.h"
@@ -35,13 +37,6 @@ void switch_block_shutdown(void);
 void switch_block_save_trim_cursor(void);
 void switch_touch_suspend(void);
 void switch_touch_resume(void);
-// Owned by the display agent (NativeMobileDisplay/TegraDisplayPower.h).
-void tegra_display_suspend(void);
-void tegra_display_resume(void);
-bool tegra_display_resume_mode(bool darkWake);
-bool native_legacy_display_set_scanout(bool on);
-void switch_audio_suspend(void);  // SwitchAudio
-void switch_audio_resume(void);
 void switch_buttons_suspend(void);
 void switch_buttons_resume(void);
 }
@@ -90,25 +85,26 @@ SwitchSleepWakeFlags switch_sleep_devices()
     switch_backlight_suspend();
     // before the display and touch: it shares LDO6 with the touch panel, and its clock is the display's frame end
     switch_sleep_timed(SWITCH_STEP_SLEEP_ALS, switch_als_suspend);
+    switch_display_audio_suspend();
     switch_displayport_suspend();
     switch_sleep_timed(SWITCH_STEP_SLEEP_DISPLAY, tegra_display_suspend);
+    tegra_media_suspend();
     switch_sleep_timed(SWITCH_STEP_SLEEP_GPU, tegra_gm20b_suspend);
+    switch_sleep_timed(SWITCH_STEP_SLEEP_HOST1X, tegra_host1x_suspend);
     switch_sleep_timed(SWITCH_STEP_SLEEP_TOUCH, switch_touch_suspend);
     switch_sleep_timed(SWITCH_STEP_SLEEP_MOTION, switch_motion_suspend);  // IMU off, SPI4 clock off
     switch_sleep_timed(SWITCH_STEP_SLEEP_JOYCON, switch_joycon_suspend);
-    switch_sleep_timed(SWITCH_STEP_SLEEP_USB, switch_usb_suspend);
-    switch_sleep_mark(SWITCH_STEP_SLEEP_BLUETOOTH);
-    const uint64_t at = mach_absolute_time();
-    const bool btWake = switch_bluetooth_suspend();
-    switch_power_journal("SwitchSuspend: sleep bluetooth: %llu us", switch_ns_since(at) / 1000);
     switch_sleep_mark(SWITCH_STEP_SLEEP_WIFI);
     const uint64_t wifiAt = mach_absolute_time();
     const bool wifiWake = switch_wlan_suspend();
     const uint64_t wifiUs = switch_ns_since(wifiAt) / 1000;
     switch_power_journal("SwitchSuspend: sleep wifi: %llu.%03llu ms%s", wifiUs / 1000, wifiUs % 1000,
                          wifiWake ? " (WoWLAN armed)" : "");
-    switch_sleep_timed(SWITCH_STEP_SLEEP_HOST1X,
-                       tegra_nvdec_suspend);  // NVDEC, NVENC, VIC, NVJPG quiesced, then host1x
+    switch_sleep_mark(SWITCH_STEP_SLEEP_BLUETOOTH);
+    const uint64_t at = mach_absolute_time();
+    const bool btWake = switch_bluetooth_suspend();
+    switch_power_journal("SwitchSuspend: sleep bluetooth: %llu us", switch_ns_since(at) / 1000);
+    switch_sleep_timed(SWITCH_STEP_SLEEP_USB, switch_usb_suspend);
     switch_sleep_timed(SWITCH_STEP_SLEEP_AUDIO, switch_audio_suspend);
     switch_sleep_timed(SWITCH_STEP_SLEEP_THERMAL, switch_thermal_suspend);
     switch_sensors_suspend();
@@ -143,10 +139,18 @@ void switch_wake_devices(bool darkWake)
     switch_buttons_resume();
     switch_sleep_timed(SWITCH_STEP_WAKE_SENSORS, switch_sensors_resume);
     switch_sleep_timed(SWITCH_STEP_WAKE_THERMAL, switch_thermal_resume);
-    switch_sleep_timed(SWITCH_STEP_WAKE_HOST1X, tegra_nvdec_resume);  // before the display, which sits behind host1x
+    switch_sleep_timed(SWITCH_STEP_WAKE_HOST1X, tegra_host1x_resume);  // before GPU, media and display
     switch_sleep_timed(SWITCH_STEP_WAKE_GPU,
-                       tegra_gm20b_resume);  // before the display: its frames go through the GPU present
-    switch_sleep_timed(SWITCH_STEP_WAKE_AUDIO, switch_audio_resume);
+                       tegra_gm20b_resume);  // before media and display: its frames go through the GPU present
+    tegra_media_resume();
+    switch_sleep_mark(SWITCH_STEP_WAKE_AUDIO);
+    {
+        const uint64_t at = mach_absolute_time();
+        switch_audio_resume_mode(darkWake);
+        const uint64_t us = switch_ns_since(at) / 1000;
+        switch_power_journal("SwitchSuspend: %s: %llu.%03llu ms%s", switch_sleep_step_name(SWITCH_STEP_WAKE_AUDIO),
+                             us / 1000, us % 1000, darkWake ? " (dark)" : "");
+    }
     switch_sleep_timed(SWITCH_STEP_WAKE_WIFI, switch_wlan_resume);  // the bring-up runs on SwitchWLAN's worker
     switch_sleep_timed(SWITCH_STEP_WAKE_BLUETOOTH, switch_bluetooth_resume);
     switch_sleep_timed(SWITCH_STEP_WAKE_USB, switch_usb_resume);
@@ -200,18 +204,23 @@ bool runShutdownDevices(bool restart)
     switch_shutdown_paging_off();
     const bool alreadyDark = switch_backlight_shutdown();
     switch_als_suspend();
+    switch_display_audio_shutdown();
     switch_displayport_shutdown();
     bool dark = alreadyDark;
-    if (!alreadyDark) {
+    if (!alreadyDark)
         dark = tegra_panel_shutdown_off() == 0;
-        (void)native_legacy_display_set_scanout(false);
-    }
+    tegra_display_shutdown();
     __atomic_store_n(&gShutdownPanelDark, dark, __ATOMIC_RELEASE);
+    tegra_media_suspend();
+    tegra_gm20b_shutdown();
+    tegra_host1x_suspend();
     switch_touch_suspend();
     switch_motion_suspend();
     switch_joycon_shutdown();
+    switch_wlan_shutdown();
+    switch_bluetooth_shutdown();
     switch_usb_shutdown();
-    tegra_nvdec_suspend();
+    switch_audio_shutdown();
     switch_sensors_suspend();
     tegra_se_suspend();
     switch_buttons_suspend();

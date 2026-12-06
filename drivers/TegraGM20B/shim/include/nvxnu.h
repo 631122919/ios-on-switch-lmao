@@ -223,6 +223,8 @@ void nvxnu_irq_start(void);
 /* System sleep: nvxnu_irq_suspend() before the GPU's power goes (both lines masked, no pass reads the GPU from then on,
  * nvxnu_idle() no longer looks at PMC); nvxnu_irq_resume() once it is back, before nvkm arms its interrupts. */
 void nvxnu_irq_suspend(void);
+int nvxnu_irq_is_off(void);
+void nvxnu_irq_drain(void);
 /* Returns once no interrupt pass that began before the call is still running. Thread context, no lock the pass takes. */
 void nvxnu_pass_barrier(void);
 /* fn(arg) inside the interrupt work loop's gate, so never beside a pass or another such call; on the work loop itself at

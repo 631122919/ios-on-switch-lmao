@@ -29,6 +29,9 @@ void tegra_display_resume(void);
 // tegra_display_resume_mode: tegra_display_resume, except that a dark wake with the panel off at suspend leaves the
 // controller down until the first display power-on; false when it did.
 bool tegra_display_resume_mode(bool darkWake);
+// Orderly shutdown: unconditionally quiesces NativeLegacyDisplay async workers and host1x display stream, and halts
+// DC A scanout cleanly before Media/GPU/Host1x teardown. Thread context; no-op if the display never started.
+void tegra_display_shutdown(void);
 
 // For the hooks only. hekate's decoded panel ID (bdk/display/di.h PANEL_*), which its L4T launcher leaves in PMC
 // SECURE_SCRATCH113 bits 15:0 (bootloader/l4t/l4t.c); the PMC keeps it across SC7.

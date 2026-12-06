@@ -362,6 +362,8 @@ IOReturn AGXDeviceUserClient::waitFence(const TegraGM20BAbiWaitFence *in)
 		const uint32_t sleptOn = waiter;
 		IOReturn ret = kIOReturnNotReady;
 		uint64_t eventGeneration = 0;
+		if (tgm_shutting_down())
+			return kIOReturnAborted;
 		if (woken && waitedOn && switch_gpu_fence_passed(record, in->seqno, waitedOn)) {
 			eventGeneration = eventChannels_[in->channel - 1].generation();
 			if (switch_gpu_fence_identity(record) == waitedOn)
@@ -379,6 +381,8 @@ IOReturn AGXDeviceUserClient::waitFence(const TegraGM20BAbiWaitFence *in)
 			const uint64_t now = nowNs();
 			if (!chan) {
 				ret = slept ? kIOReturnNotResponding : kIOReturnBadArgument;
+			} else if (tgm_shutting_down()) {
+				ret = kIOReturnAborted;
 			} else if (tgm_chan_error(chan)) {
 				ret = kIOReturnNotResponding;
 			} else if (static_cast<int32_t>(tgm_chan_completed(chan) - in->seqno) >=
@@ -388,16 +392,20 @@ IOReturn AGXDeviceUserClient::waitFence(const TegraGM20BAbiWaitFence *in)
 			} else if (in->timeout_ns == UINT64_MAX && now - start >= limit_ns) {
 				// CONTRACT: UINT64_MAX means 10 s; then what the GPU is stuck on is killed (this channel's error
 				// ends the wait) and the wait goes on
-				hangHolder_ = current_thread();
-				tgm_chan_stalled(chan, "fence wait", in->seqno, now - start);
-				hangHolder_ = nullptr;
+				if (!tgm_railed() && !tgm_shutting_down()) {
+					hangHolder_ = current_thread();
+					tgm_chan_stalled(chan, "fence wait", in->seqno,
+							 now - start);
+					hangHolder_ = nullptr;
+				}
 				start = now;
 				deadline = now + limit_ns;
 			} else if (!limit_ns || now - start >= limit_ns) {
-				hangHolder_ = current_thread();
-				if (limit_ns)
+				if (limit_ns && !tgm_railed() && !tgm_shutting_down()) {
+					hangHolder_ = current_thread();
 					tgm_chan_check_progress(chan, "fence wait", in->seqno);
-				hangHolder_ = nullptr;
+					hangHolder_ = nullptr;
+				}
 				ret = kIOReturnTimeout;
 			}
 			IOLockUnlock(lock_);
@@ -423,7 +431,7 @@ IOReturn AGXDeviceUserClient::waitFence(const TegraGM20BAbiWaitFence *in)
 			const bool unwoken = (chan != nullptr) && tgm_chan_waiter(chan) == waiter &&
 					     tgm_chan_announced(chan, in->seqno);
 			IOLockUnlock(lock_);
-			if (unwoken)
+			if (unwoken && !tgm_railed() && !tgm_shutting_down())
 				tgm_waiter_unwoken(waiter, seq, in->seqno);
 		}
 	}

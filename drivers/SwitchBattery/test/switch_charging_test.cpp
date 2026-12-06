@@ -2676,10 +2676,13 @@ static void exitAsFound()
     stubSystemPowerMessage(kIOMessageSystemWillSleep);
     check((gPd.config2 & 0x1f) == 0xe && gPd.dpAlertEnable == 0, "sleep puts nothing back");
     stubSystemPowerMessage(kIOMessageSystemWillRestart);
-    check(gPd.config1 == 0x00e0 && gPd.config2 == 0x0010 && gPd.dpAlertEnable == 0x0003 && gPd.alertEnable[1] == 0xfb &&
+    check((gPd.config2 & 0x1f) == 0xe && gPd.dpAlertEnable == 0,
+          "phase-1 power notification waits for coordinated shutdown");
+    switch_pd_shutdown();
+    check(gPd.config1 == 0xc0e0 && gPd.config2 == 0x0010 && gPd.dpAlertEnable == 0x0003 && gPd.alertEnable[1] == 0xfb &&
               gPd.vendor == 0x4,
-          "every setting as found: CONFIG1 " + hex(gPd.config1) + " CONFIG2 " + hex(gPd.config2) + " DP_ALERT_EN " +
-              hex(gPd.dpAlertEnable) + " VENDOR_CONFIG " + hex(gPd.vendor));
+          "every setting as found (source switches kept off): CONFIG1 " + hex(gPd.config1) + " CONFIG2 " +
+              hex(gPd.config2) + " DP_ALERT_EN " + hex(gPd.dpAlertEnable) + " VENDOR_CONFIG " + hex(gPd.vendor));
     check(logHas("SwitchPD: BM92T36 settings back as found"), "one line");
     const size_t commands = gPd.commands.size();
     gPd.alert |= 0x1000 | 0x4000;  // a late contract: nothing answers it any more
@@ -2700,6 +2703,8 @@ static void exitAfterFaultReset()
     advance(150);
     check((gPd.config2 & 0xf) == 0xe, "role swaps set again after the reset");
     stubSystemPowerMessage(kIOMessageSystemWillPowerOff);
+    check((gPd.config2 & 0xf) == 0xe, "phase-1 notification defers to switch_pd_shutdown");
+    switch_pd_shutdown();
     check(gPd.config2 == 0 && (gPd.vendor & 0x4) == 0 && ((gPd.config1 >> 14) & 3u) == 3u, "as found at start");
 }
 

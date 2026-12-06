@@ -228,4 +228,28 @@ TEST_F(Power, TheResumeWaitsOutACallInFlight)
 	EXPECT_FALSE(fake::call.pending) << "nothing is waited on after the give-up";
 	tgm_promise_leave(kOffset, kValue, 0);
 }
+
+// System sleep and shutdown quiesce the give-up call completely so no timer stays armed across SC7;
+// unquiescing after an SC7 cycle while still rail-gated restores CPU-only bounds without reading registers.
+TEST_F(Power, QuiesceDisarmsCallAcrossSc7AndUnquiesceRestoresWhileStillDown)
+{
+	tgm_promise_hold(kOffset, kValue, 200 * kMs, 0);
+	ASSERT_EQ(cpuPark(kOffset, "SpringBoard", "a CPU lock"), 1);
+	ASSERT_TRUE(fake::call.pending);
+
+	fake::poweredDown = true;
+	tgm_promise_quiesce();
+	EXPECT_FALSE(fake::call.pending);
+
+	tgm_promise_hold(kOffset, kValue, 100 * kMs, 0);
+	EXPECT_FALSE(fake::call.pending) << "quiesced state suppresses re-arming";
+
+	tgm_promise_unquiesce();
+	EXPECT_TRUE(fake::call.pending);
+	until(fake::now + 100 * kMs);
+	ASSERT_EQ(lines.size(), 1u);
+	EXPECT_EQ(fake::pool[kOffset / 4], kValue);
+	tgm_promise_leave(kOffset, kValue, 0);
+	powerUp();
+}
 }  // namespace

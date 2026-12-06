@@ -151,6 +151,7 @@ host_test(
     name = "dp_scanout_source_test",
     srcs = ["dp_scanout_source_test.cpp"],
     data = [
+        "//drivers/SwitchDisplayPort:SwitchDPCEC.cpp",
         "//drivers/SwitchDisplayPort:SwitchDPSession.cpp",
         "//drivers/SwitchDisplayPort:SwitchDisplayPort.cpp",
         "//drivers/SwitchDisplayPort:SwitchDisplayPortService.h",
@@ -161,6 +162,7 @@ host_test(
         "//drivers/SwitchDisplayPort:SwitchExternalScreen.h",
         "//drivers/SwitchDisplayPort:SwitchPDAltMode.cpp",
         "//drivers/SwitchDisplayPort:TegraDisplayB.cpp",
+        "//drivers/SwitchDisplayPort:TegraDpaux1.cpp",
         "//drivers/SwitchDisplayPort:TegraSor1.cpp",
     ],
 )

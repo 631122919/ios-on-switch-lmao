@@ -116,6 +116,9 @@ host_test(
         "//drivers/SwitchUSB:XudcRequestMemory.h",
         "//drivers/SwitchUSB:XudcSettle.h",
         "//drivers/SwitchUSB:XudcTransfer.h",
+        "//kits/SwitchABI:interface/IOUSBDeviceController.json",
+        "//kits/SwitchABI:kinds/21H461/IOUSBDeviceController.json",
+        "//kits/SwitchABI:kinds/24B119/IOUSBDeviceController.json",
     ],
 )
 

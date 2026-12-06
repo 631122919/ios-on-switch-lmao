@@ -67,13 +67,29 @@ static void chan_free_tail(struct tgm_chan *chan)
 	kfree(chan);
 }
 
+static void chan_free_shutdown(struct tgm_chan *chan)
+{
+	tgm_fault_unpublish(chan);
+	switch_gpu_timeline_close(chan->timeline);
+	chan->timeline = NULL;
+}
+
 static void chan_free(struct tgm_chan *chan)
 {
 	u64 held = 0;
 	struct nvkm_instobj_batch ltc_batch = {0, NULL};
 	int i = 0;
 
+	if (READ_ONCE(tgm_gpu.shutting_down)) {
+		chan_free_shutdown(chan);
+		return;
+	}
 	tgm_gate_enter();
+	if (READ_ONCE(tgm_gpu.shutting_down)) {
+		gate_leave();
+		chan_free_shutdown(chan);
+		return;
+	}
 	held = stats_on() ? nvxnu_nanotime() : 0;
 	tgm_fault_unpublish(chan);
 	mutex_lock(&tgm_gpu.chan_lock);
@@ -369,6 +385,8 @@ int tgm_chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *fen
 {
 	int ret = 0;
 
+	if (READ_ONCE(tgm_gpu.shutting_down))
+		return -ENODEV;
 	tgm_gate_enter();
 	switch_gpu_channel_create_begins();
 	ret = chan_new(vm, vm_owner, fence_cpu, fence_gpu_va, owner, critical, 0, pchan);
@@ -381,6 +399,8 @@ int tgm_chan_new_copy(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t
 		      uint64_t fence_gpu_va, const char *owner, int critical,
 		      struct tgm_chan **pchan)
 {
+	if (READ_ONCE(tgm_gpu.shutting_down))
+		return -ENODEV;
 	tgm_gate_enter();
 	switch_gpu_channel_create_begins();
 	const int ret = chan_new(vm, vm_owner, fence_cpu, fence_gpu_va, owner, critical, 1, pchan);
@@ -478,24 +498,35 @@ void tgm_chan_del(struct tgm_chan **pchan)
 	/* bounded wait for idle (CONTRACT.md: <= 1 s), then nvkm tears the channel down (preempt + runlist). The caller owns
 	 * the channel's submissions: a quiet last job gets its wake entry here. */
 	end = nvxnu_nanotime() + NSEC_PER_SEC;
-	if ((s32)(tgm_chan_completed(chan) - chan->submitted) < 0 &&
-	    switch_gpu_quiet_need(&chan->quiet, chan->submitted))
-		tgm_chan_quiet_wake(chan);
-	for (;;) {
-		u32 seq = tgm_waiter_seq(waiter);
-		switch_gpu_waiter_want(&chan->wanted, chan->submitted);
-		if (__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE) ||
-		    (s32)(tgm_chan_completed(chan) - chan->submitted) >= 0 ||
-		    nvxnu_nanotime() >= end)
-			break;
-		if (!tgm_waiter_idle(waiter, seq, end) && tgm_chan_announced(chan, chan->submitted))
-			tgm_waiter_unwoken(waiter, seq, chan->submitted);
+	if (!READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down) &&
+	    !nvxnu_irq_is_off()) {
+		if ((s32)(tgm_chan_completed(chan) - chan->submitted) < 0 &&
+		    switch_gpu_quiet_need(&chan->quiet, chan->submitted))
+			tgm_chan_quiet_wake(chan);
+		for (;;) {
+			u32 seq = tgm_waiter_seq(waiter);
+			switch_gpu_waiter_want(&chan->wanted, chan->submitted);
+			if (__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE) ||
+			    (s32)(tgm_chan_completed(chan) - chan->submitted) >= 0 ||
+			    READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) ||
+			    nvxnu_irq_is_off() || nvxnu_nanotime() >= end)
+				break;
+			if (!tgm_waiter_idle(waiter, seq, end) && !READ_ONCE(tgm_gpu.railed) &&
+			    !READ_ONCE(tgm_gpu.shutting_down) &&
+			    tgm_chan_announced(chan, chan->submitted))
+				tgm_waiter_unwoken(waiter, seq, chan->submitted);
+		}
 	}
 	/* tearing down a channel that still runs would free pages the GPU is using: its owner is gone, so it is killed
 	 * as a hung client's is, and the teardown waits for that */
 	if (tgm_gpu.stage >= 3 && !__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE) &&
-	    (s32)(tgm_chan_completed(chan) - chan->submitted) < 0)
-		chan_abandon(chan);
+	    (s32)(tgm_chan_completed(chan) - chan->submitted) < 0) {
+		if (!READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down) &&
+		    !nvxnu_irq_is_off())
+			chan_abandon(chan);
+		else
+			tgm_chan_abort_offline(chan);
+	}
 	/* A watched producer whose fence passed with its pass still to come (an asked wake entry not taken yet) gets no
 	 * pass of this channel after the teardown: the teardown hands the watch to its work item, as a kill does. */
 	if (!chan->kernel)
@@ -514,9 +545,11 @@ void tgm_chan_del(struct tgm_chan **pchan)
 	/* A closing user channel leaves binding retirement unable to check its visibility word
 	 * later, so flush L2 once here if its last work did not end externally visible. */
 	if (tgm_gpu.stage >= 3 && !chan->kernel && tgm_gpu.device && tgm_gpu.device->ltc &&
-	    !tgm_chan_visible_at(chan, chan->submitted)) {
-		tgm_gate_enter();
-		nvkm_ltc_flush(tgm_gpu.device->ltc);
+	    !tgm_chan_visible_at(chan, chan->submitted) && !READ_ONCE(tgm_gpu.shutting_down) &&
+	    !READ_ONCE(tgm_gpu.railed) && !nvxnu_irq_is_off() && gate_try()) {
+		if (!READ_ONCE(tgm_gpu.shutting_down) && !READ_ONCE(tgm_gpu.railed) &&
+		    !nvxnu_irq_is_off())
+			nvkm_ltc_flush(tgm_gpu.device->ltc);
 		gate_leave();
 	}
 	chan_free(chan);

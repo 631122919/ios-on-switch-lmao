@@ -131,6 +131,7 @@
 #include <sys/kern_control.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/fcntl.h>
+#include <sys/reboot.h>
 #include <sys/termios.h>
 #include <sys/ttycom.h>
 #include <sys/vnode.h>
@@ -806,8 +807,8 @@ class SwitchBluetooth : public IOService {
     static void coexTimerFired(OSObject *owner, IOTimerEventSource *sender);
 
     // System sleep (SwitchBluetooth.h), event-driven on the work loop; SwitchSuspend waits once on gate->commandSleep.
-    bool asleep = false, slept = false;
-    bool sleepDone = true, sleepHostWake = false, sleepBoundary = false, sleepDrained = true;
+    bool asleep = false, slept = false, shuttingDown = false;
+    bool sleepDone = true, sleepHostWake = false, sleepBoundary = false, sleepDrained = true, sleepClearTx = false;
     bool resumeBringUp = false, resumeBringUpInitial = false;
     bool disconnectPendingAfterSleep = false;
     uint8_t sleepPhase = 0;
@@ -819,6 +820,7 @@ class SwitchBluetooth : public IOService {
     bool btwakeOpenState = false;  // atomic: true while /dev/btwake is open (XNU d_close fires only on last close)
     uint64_t lpmLastActivityAbs = 0;
     bool lpmEnabled = false, btWakeAsserted = true, lpmTimerArmed = false;
+    bool isInternalInjectReply(uint32_t avail) const;
     void startSleepOnLoop();
     void advanceSleepOnLoop();
     void finishSleepOnLoop();
@@ -834,6 +836,7 @@ class SwitchBluetooth : public IOService {
 public:
     bool sleep();
     void wake();
+    void shutdown();
     void setBtwakeOpen(bool open);
 #if SWITCH_BT_STATS
     bool coexSnapshot(switch_coex_bt *out, char *linksText, size_t size);
@@ -2586,6 +2589,8 @@ void SwitchBluetooth::completeRxDmaStop()
 void SwitchBluetooth::workHandler(void *context, uint32_t bits)
 {
     auto *self = static_cast<SwitchBluetooth *>(context);
+    if (__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE))
+        return;
 #if SWITCH_BT_STATS
     ++self->st.actions;
 #endif
@@ -2641,18 +2646,40 @@ void SwitchBluetooth::workHandler(void *context, uint32_t bits)
         self->deliver();
 }
 
+bool SwitchBluetooth::isInternalInjectReply(uint32_t avail) const
+{
+    if (!injectOp || avail < 3)
+        return false;
+    const uint32_t tail = rx.tail;
+    const auto at = [this, tail](uint32_t i) -> uint8_t {
+        return rx.data[(tail + i) & (kRingBytes - 1)];
+    };
+    if (at(0) != H4_EVENT)
+        return false;
+    const uint8_t code = at(1);
+    const uint8_t len = at(2);
+    const bool isStatus = code == EV_COMMAND_STATUS;
+    const bool completion = isStatus ? len >= 4 : code == EV_COMMAND_COMPLETE && len >= 3;
+    if (!completion || avail < 3u + len)
+        return false;
+    const uint32_t op = isStatus ? 5u : 4u;
+    const uint16_t opcode = static_cast<uint16_t>(at(op) | static_cast<unsigned>(at(op + 1)) << 8);
+    return opcode == injectOp;
+}
+
 // Work loop. Received bytes go to the kernel's HCI parser during a bring-up, to the client once connected
 // (as much as its socket takes; the rest when it reads, ctlRcvd), and are dropped otherwise.
 void SwitchBluetooth::deliver()
 {
-    if (!asleep && pendingBaud && txDrainedOrWait(false)) {
+    const bool inactive = asleep || __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE);
+    if (!inactive && pendingBaud && txDrainedOrWait(false)) {
         const uint32_t rate = pendingBaud;
         pendingBaud = 0;
         pendingBaudSettle = true;
         beginHostBaud(rate);
         baudTimer->setTimeoutMS(2);
     }
-    if (sleepPhase == 5 && txDrainedOrWait(false))
+    if (!__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) && sleepPhase == 5 && txDrainedOrWait(false))
         advanceSleepOnLoop();
     uint32_t budget = kDeliverMaxBytes;
     unsigned round = 0;
@@ -2673,8 +2700,12 @@ void SwitchBluetooth::deliver()
             if (mode == kKernel) {
                 parse(rx.data + at, chunk);
             } else if (mode == kClient) {
-                if (!framingLost && !rxPacketLeft && (!passAnswers() || !frameRx(avail)))
-                    break;
+                if (!framingLost && !rxPacketLeft) {
+                    if (!isInternalInjectReply(avail) && !passAnswers())
+                        break;
+                    if (!frameRx(avail))
+                        break;
+                }
                 if (!framingLost && chunk > rxPacketLeft)
                     chunk = rxPacketLeft;
                 if (!framingLost && rxDrop) {
@@ -2708,7 +2739,8 @@ void SwitchBluetooth::deliver()
             budget -= chunk;
             __atomic_store_n(&rx.tail, tail + chunk, __ATOMIC_RELEASE);
         }
-        if (__atomic_load_n(&rxStalled, __ATOMIC_ACQUIRE) && rx.space() >= kRingBytes / 2) {
+        if (!asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&rxStalled, __ATOMIC_ACQUIRE) && rx.space() >= kRingBytes / 2) {
             if (budget == 0 || ++round >= kDeliverMaxRounds) {
                 capped = true;
                 break;
@@ -2718,9 +2750,9 @@ void SwitchBluetooth::deliver()
         }
         break;
     }
-    if (capped)
+    if (capped && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) && (!asleep || sleepPhase != 0))
         signalDeliver();
-    if (mode == kClient) {
+    if (mode == kClient && !asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE)) {
         pumpTx();
         if (!framingLost && !rxPacketLeft)
             (void)passAnswers();
@@ -2733,7 +2765,8 @@ void SwitchBluetooth::deliver()
         logStats(false);
 #endif
     }
-    scheduleBtWakeRelease();
+    if (!asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+        scheduleBtWakeRelease();
 }
 
 bool SwitchBluetooth::clientRoom(size_t need)
@@ -3203,7 +3236,7 @@ void SwitchBluetooth::finishInjectResult(const switch_bt_hci_done &done)
         os_log(OS_LOG_DEFAULT, "SwitchBluetooth: coex: AFH maps with Wi-Fi at %u MHz (Bluetooth channels %u-%u)%s: %s",
                done.afh_mhz, done.afh_first, done.afh_last, alreadySet ? ", our classification set" : "", text);
 #endif
-        if (startSet)
+        if (startSet && !asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
             pumpTx();
     }
     if (done.afh_set_done) {
@@ -3217,7 +3250,8 @@ void SwitchBluetooth::finishInjectResult(const switch_bt_hci_done &done)
             nanoseconds_to_absolutetime(5000000000ULL, &settle);
             const uint64_t nextCheck = mach_absolute_time() + settle;
             afhCheckAt = nextCheck;
-            scheduleCoex(nextCheck);
+            if (!asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+                scheduleCoex(nextCheck);
             os_log(OS_LOG_DEFAULT,
                    "SwitchBluetooth: coex: AFH host channel classification set: channels %u-%u bad (Wi-Fi %u "
                    "MHz), %u usable",
@@ -3233,7 +3267,8 @@ void SwitchBluetooth::onInjectComplete(uint8_t status, const uint8_t *ret, uint8
     switch_bt_hci_done done = {};
     switch_bt_hci_seq_complete(&hciSeq, &leFilter, status, ret, retLength, &done);
     finishInjectResult(done);
-    pumpTx();
+    if (!asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+        pumpTx();
 }
 
 void SwitchBluetooth::injectTimerFired(OSObject *owner, IOTimerEventSource *)
@@ -3680,7 +3715,7 @@ bool SwitchBluetooth::coexSnapshot(switch_coex_bt *out, char *linksText, size_t 
 
 void SwitchBluetooth::scheduleCoex(uint64_t deadline)
 {
-    if (!coexTimer)
+    if (asleep || __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) || !coexTimer)
         return;
     if (deadline) {
         const uint64_t now = mach_absolute_time();
@@ -3701,7 +3736,8 @@ void SwitchBluetooth::coexTimerFired(OSObject *owner, IOTimerEventSource *)
 
 void SwitchBluetooth::coexSync()
 {
-    if (asleep || mode != kClient || client == 0 || state != kReady || !chipOn || framingLost)
+    if (asleep || __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) || mode != kClient || client == 0 ||
+        state != kReady || !chipOn || framingLost)
         return;
     const uint16_t infra = swlan_awdl_infra_freq();
     const uint16_t want = infra >= 2412 && infra <= 2484 ? infra : 0;
@@ -3910,7 +3946,8 @@ void SwitchBluetooth::linkEvent(uint8_t code, uint32_t length)
     }
     if (linksMayChange) {
         switch_wlan_bt_links(linkCount);  // the Wi-Fi coexistence mode follows ("Coexistence")
-        if (code == SWITCH_BT_EV_CONNECTION_COMPLETE || code == SWITCH_BT_EV_DISCONNECTION_COMPLETE)
+        if (!asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) &&
+            (code == SWITCH_BT_EV_CONNECTION_COMPLETE || code == SWITCH_BT_EV_DISCONNECTION_COMPLETE))
             scheduleCoex();
     }
 #if SWITCH_BT_TRACE_ON
@@ -4091,6 +4128,8 @@ void SwitchBluetooth::logStats(bool force)
 
 bool SwitchBluetooth::resumeRx()
 {
+    if (asleep || __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+        return false;
     bool took = false;
     bool needDmaStop = false;
     {
@@ -4923,7 +4962,8 @@ void SwitchBluetooth::flushRomDump()
 
 void SwitchBluetooth::startBringUp(bool onlyReaddress, bool initialBoot)
 {
-    if (state == kBusy || client != 0 || asleep)
+    if (state == kBusy || client != 0 || asleep || __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) ||
+        get_system_inshutdown() != 0)
         return;
     state = kBusy;
     buInitialBoot = initialBoot;
@@ -5369,6 +5409,8 @@ void SwitchBluetooth::onBringUpCmdDone(int error, const uint8_t *data, uint8_t l
 
 void SwitchBluetooth::onBringUpTimer()
 {
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+        return;
     if (asleep && sleepPhase != 0) {
         if (sleepPhase == 1 || sleepPhase == 3 || sleepPhase == 6 || sleepPhase == 7) {
             advanceSleepOnLoop();
@@ -5559,7 +5601,8 @@ bool SwitchBluetooth::adoptStagedAddress()
 void SwitchBluetooth::kickReaddress()
 {
     onLoop([this] {
-        if (state == kReady && !client && !chipDirty && !__atomic_load_n(&rxFault, __ATOMIC_ACQUIRE)) {
+        if (!asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) && get_system_inshutdown() == 0 &&
+            state == kReady && !client && !chipDirty && !__atomic_load_n(&rxFault, __ATOMIC_ACQUIRE)) {
             stagedChecked = false;
             startBringUp(true, false);
         }
@@ -5569,7 +5612,7 @@ void SwitchBluetooth::kickReaddress()
 errno_t SwitchBluetooth::ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void **unitinfo)
 {
     SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
-    if (!self)
+    if (!self || __atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0)
         return ENXIO;
     bool loadedStaged = false;
     const int stagedState = ensureStagedAddressLoaded(&loadedStaged);
@@ -5585,7 +5628,9 @@ errno_t SwitchBluetooth::ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void
     uint8_t addr[6] = {};
     bool copyAddr = false;
     self->onLoop([&] {
-        if (self->asleep || self->state <= kBusy || self->uartStep != kUartIdle) {
+        if (__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0) {
+            error = ENXIO;
+        } else if (self->asleep || self->state <= kBusy || self->uartStep != kUartIdle) {
             error = EAGAIN;
         } else if (self->client) {
             error = EBUSY;
@@ -5634,8 +5679,13 @@ void SwitchBluetooth::finishClientDisconnect()
 {
     setMode(kIdle);
     switch_wake_bt_reset();
-    if (chipDirty)
+    const bool inShutdown = __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0;
+    if (chipDirty || inShutdown)
         power(false);
+    if (inShutdown) {
+        setBtWake(false);
+        return;
+    }
     if (chipDirty && !asleep)
         startBringUp(false, false);
 }
@@ -5661,6 +5711,12 @@ errno_t SwitchBluetooth::ctlDisconnect(kern_ctl_ref, u_int32_t unit, void *)
             self->finishHostBaud();
         }
         wasStalled = __atomic_load_n(&self->rxStalled, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0) {
+            self->disconnectPendingAfterSleep = false;
+            self->finishClientDisconnect();
+            self->describe(line, sizeof(line));
+            return;
+        }
         if (self->asleep) {
             self->disconnectPendingAfterSleep = true;
             self->describe(line, sizeof(line));
@@ -5690,6 +5746,14 @@ errno_t SwitchBluetooth::clientSend(u_int32_t unit, mbuf_t m)
     onLoop([&] {
         if (client != unit) {
             error = ENOTCONN;
+            return;
+        }
+        if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE)) {
+            error = ENXIO;
+            return;
+        }
+        if (asleep) {
+            error = EAGAIN;
             return;
         }
         size_t total = 0;
@@ -5837,7 +5901,8 @@ errno_t SwitchBluetooth::ctlGetopt(kern_ctl_ref, u_int32_t, void *, int opt, voi
 void SwitchBluetooth::ctlRcvd(kern_ctl_ref, u_int32_t, void *, int)
 {
     SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
-    if (self && __atomic_exchange_n(&self->clientBlocked, false, __ATOMIC_SEQ_CST))
+    if (self && !__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) &&
+        __atomic_exchange_n(&self->clientBlocked, false, __ATOMIC_SEQ_CST))
         self->signalDeliver();
 }
 
@@ -5912,7 +5977,8 @@ void SwitchBluetooth::setBtWake(bool assertWake)
 
 void SwitchBluetooth::scheduleBtWakeRelease()
 {
-    if (!btWakeAsserted || !lpmEnabled || !lpmTimer || asleep || !chipOn)
+    if (!btWakeAsserted || !lpmEnabled || !lpmTimer || asleep || __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) ||
+        !chipOn)
         return;
     if (__atomic_load_n(&btwakeOpenState, __ATOMIC_ACQUIRE) || !pin(PH5, GPIO_IN))
         return;
@@ -5927,7 +5993,8 @@ void SwitchBluetooth::lpmTimerFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<SwitchBluetooth *>(owner);
     self->lpmTimerArmed = false;
-    if (!self->btWakeAsserted || !self->lpmEnabled || self->asleep || !self->chipOn)
+    if (!self->btWakeAsserted || !self->lpmEnabled || self->asleep ||
+        __atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) || !self->chipOn)
         return;
     // Rising-edge PH5 IRQ or /dev/btwake close re-arms release; do not poll while either holds the chip awake.
     if (__atomic_load_n(&self->btwakeOpenState, __ATOMIC_ACQUIRE) || !self->pin(PH5, GPIO_IN))
@@ -5956,7 +6023,7 @@ void SwitchBluetooth::lpmTimerFired(OSObject *owner, IOTimerEventSource *)
 void SwitchBluetooth::hostWakeAction(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *self = static_cast<SwitchBluetooth *>(owner);
-    if (self->asleep || !self->chipOn)
+    if (self->asleep || __atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) || !self->chipOn)
         return;
     if (!self->pin(PH5, GPIO_IN)) {
         self->setBtWake(true);
@@ -5972,14 +6039,21 @@ void SwitchBluetooth::hostWakeAction(OSObject *owner, IOInterruptEventSource *, 
 void SwitchBluetooth::setBtwakeOpen(bool open)
 {
     __atomic_store_n(&btwakeOpenState, open, __ATOMIC_RELEASE);
-    if (workSignal)
+    if (workSignal && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
         workSignal->trigger(kWorkBtwake);
 }
 
 void SwitchBluetooth::startSleepOnLoop()
 {
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE)) {
+        sleepHostWake = false;
+        sleepDone = true;
+        gate->commandWakeup(&sleepDone, true);
+        return;
+    }
     asleep = true;
     txPaused = true;
+    sleepClearTx = false;
     pendingBaud = 0;
     baudTimer->cancelTimeout();
     if (pendingBaudSettle) {
@@ -5997,13 +6071,24 @@ void SwitchBluetooth::startSleepOnLoop()
     if (state == kBusy) {
         resumeBringUp = true;
         resumeBringUpInitial = buInitialBoot;
+        sleepClearTx = true;
         buPhase = kBuIdle;
         buAfterBaud = kBuIdle;
         buGraceReturn = kBuIdle;
         cmdWaiting = false;
         unwatch();
         setMode(kIdle);
+        setBtWake(false);
         power(false);
+        {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+            txQuiesced = true;
+            if (__atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED) == 0u) {
+                __atomic_store_n(&tx.head, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&tx.tail, 0u, __ATOMIC_RELEASE);
+            }
+            IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+        }
         state = kStarting;
     }
     const bool up = state == kReady && chipOn;
@@ -6054,6 +6139,7 @@ void SwitchBluetooth::advanceSleepOnLoop()
     if (sleepPhase == 1) {
         bringUpTimer->cancelTimeout();
         if (sentCount != 0u || injectOp != 0u) {
+            setBtWake(false);
             sleepBoundary = false;
             sleepPhase = 5;
         } else {
@@ -6146,8 +6232,7 @@ void SwitchBluetooth::advanceSleepOnLoop()
         return;
     }
     if (sleepPhase == 6) {
-        if (sleepHostWake)
-            setBtWake(false);
+        setBtWake(false);
         const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
         switch_mmio_write32(uart, MCR, MCR_CTS_EN);
         IOSimpleLockUnlockEnableInterrupt(hwLock, s);
@@ -6238,13 +6323,39 @@ void SwitchBluetooth::finishSleepOnLoop()
         }
         IOSimpleLockUnlockEnableInterrupt(hwLock, s);
     }
+    if (sleepClearTx) {
+        sleepClearTx = false;
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        __atomic_store_n(&tx.head, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&tx.tail, 0u, __ATOMIC_RELEASE);
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
+    setIrqEnabled(false);
     if (slept)
         deliver();
-    setIrqEnabled(false);
     if (slept) {
         switch_power_journal("SwitchBluetooth: sleep: %u controllers dropped, host wake %s%s%s", sleepLinksDropped,
-                             sleepHostWake ? "on (PH5, PMC 52)" : "off", sleepBoundary ? "" : " (client mid-packet)",
-                             sleepDrained ? "" : "; TX not drained");
+                             sleepHostWake ? "on (PH5, PMC 52)" : "off (chip powered off)",
+                             sleepBoundary ? "" : " (client mid-packet)", sleepDrained ? "" : "; TX not drained");
+        if (!sleepHostWake) {
+            // Host wake is not armed: power off the chip cleanly instead of holding BT_WAKE low all night.
+            setBtWake(false);
+            power(false);
+            lpmEnabled = false;
+            chipDirty = true;
+            slept = false;
+            resumeBringUp = true;
+            resumeBringUpInitial = false;
+            state = kStarting;
+            {
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+                __atomic_store_n(&tx.head, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&tx.tail, 0u, __ATOMIC_RELEASE);
+                IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+            }
+            if (mode == kClient)
+                setMode(kIdle);
+        }
     }
     sleepDone = true;
     gate->commandWakeup(&sleepDone, true);
@@ -6269,7 +6380,7 @@ bool SwitchBluetooth::sleep()
 
 void SwitchBluetooth::wakeOnLoop()
 {
-    if (!asleep) {
+    if (!asleep || __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE)) {
         wakeDone = true;
         return;
     }
@@ -6290,12 +6401,6 @@ void SwitchBluetooth::finishWakeOnLoop()
         hostWakeIrq->enable();
     asleep = slept = false;
     txPaused = false;
-    if (hciSeq.active) {
-        injectTimerSeq = hciSeq.seq;
-        injectTimer->setTimeoutMS(kInjectMs);
-    }
-    if (afhCheckAt != 0)
-        scheduleCoex(afhCheckAt);
     if (disconnectPendingAfterSleep) {
         disconnectPendingAfterSleep = false;
         resumeBringUp = false;
@@ -6310,6 +6415,11 @@ void SwitchBluetooth::finishWakeOnLoop()
         startBringUp(false, initial);
         return;
     }
+    if (hciSeq.active) {
+        injectTimerSeq = hciSeq.seq;
+        injectTimer->setTimeoutMS(kInjectMs);
+    }
+    scheduleCoex();
     if (chipOn && tx.used())
         kickTx();
     pumpTx();
@@ -6327,6 +6437,108 @@ void SwitchBluetooth::wake()
     });
 }
 
+void SwitchBluetooth::shutdown()
+{
+    if (__atomic_exchange_n(&shuttingDown, true, __ATOMIC_ACQ_REL))
+        return;
+    bool needRxDmaSettle = false;
+    bool stopRx = false;
+    bool stopTx = false;
+    if (loop && gate && gate->getWorkLoop() == loop) {
+        onLoop([&] {
+            asleep = true;
+            slept = false;
+            txPaused = true;
+            sleepPhase = 0;
+            sleepHostWake = false;
+            sleepClearTx = false;
+            resumeBringUp = false;
+            resumeBringUpInitial = false;
+            disconnectPendingAfterSleep = false;
+            buPhase = kBuIdle;
+            buAfterBaud = kBuIdle;
+            buGraceReturn = kBuIdle;
+            cmdWaiting = false;
+            pendingBaud = 0;
+            pendingBaudSettle = false;
+            lpmEnabled = false;
+            lpmTimerArmed = false;
+            if (bringUpTimer)
+                bringUpTimer->cancelTimeout();
+            if (baudTimer)
+                baudTimer->cancelTimeout();
+            if (uartTimer)
+                uartTimer->cancelTimeout();
+            if (injectTimer)
+                injectTimer->cancelTimeout();
+            if (coexTimer)
+                coexTimer->cancelTimeout();
+            if (lpmTimer)
+                lpmTimer->cancelTimeout();
+            if (stuckTimer)
+                stuckTimer->cancelTimeout();
+            unwatch();
+            if (hostWakeIrq)
+                hostWakeIrq->disable();
+            setIrqEnabled(false);
+            client = 0;
+            mode = kIdle;
+            switch_wake_bt_reset();
+            switch_wlan_bt_links(0);
+            if (hwReady && uart && gpio && hwLock) {
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+                (void)leaveRxDmaLocked(false);
+                needRxDmaSettle = rxDmaStopPending;
+                stopRx = rxDma != nullptr;
+                stopTx = txDma != nullptr;
+                rxDmaOn = false;
+                rxDmaArmed = false;
+                rxDmaStopPending = false;
+                rxDmaStopKeep = false;
+                rxDmaStopArmed = false;
+                txQuiesced = true;
+                ier = 0;
+                txWanted = false;
+                switch_mmio_write32(uart, IER, 0);
+                switch_mmio_write32(uart, MCR, MCR_CTS_EN);
+                __atomic_store_n(&tx.head, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&tx.tail, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&txDmaBytes, 0u, __ATOMIC_RELEASE);
+                IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+                setBtWake(false);
+                power(false);
+            }
+            uartStep = kUartIdle;
+            uartDone = kUartDoneNone;
+            uartFifoAfterDmaStop = false;
+            if (!sleepDone) {
+                sleepDone = true;
+                gate->commandWakeup(&sleepDone, true);
+            }
+            if (!uartStartDone) {
+                uartStartDone = true;
+                gate->commandWakeup(&uartStartDone, true);
+            }
+            if (!connectFlushDone) {
+                connectAborted = true;
+                connectFlushDone = true;
+                gate->commandWakeup(&connectFlushDone, true);
+            }
+            if (!wakeDone) {
+                wakeDone = true;
+                gate->commandWakeup(&wakeDone, true);
+            }
+        });
+    }
+    if (stopRx && rxDma) {
+        if (needRxDmaSettle)
+            delay_for_interval_with_leeway(kRxDmaSettleUs, 4, NSEC_PER_USEC);
+        tegra_apbdma_stop(rxDma);
+    }
+    if (stopTx && txDma)
+        tegra_apbdma_stop(txDma);
+}
+
 extern "C" bool switch_bluetooth_suspend(void)
 {
     SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
@@ -6337,6 +6549,12 @@ extern "C" void switch_bluetooth_resume(void)
 {
     if (SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE))
         self->wake();
+}
+
+extern "C" void switch_bluetooth_shutdown(void)
+{
+    if (SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE))
+        self->shutdown();
 }
 
 // ---- /dev/btwake ---------------------------------------------------------------------------------------------------

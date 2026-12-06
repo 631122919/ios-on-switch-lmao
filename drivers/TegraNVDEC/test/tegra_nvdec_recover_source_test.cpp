@@ -48,6 +48,11 @@ TEST(NVDECRecoverWiring, SuspendDrainsQueueAndCompletionsBeforeGateSuspendAndBri
     EXPECT_LT(park, settle);
     EXPECT_LT(settle, drainComp);
     EXPECT_LT(drainComp, gateSusp);
+    EXPECT_THAT(Body(source, "bool powerUp(bool *wasOn)"),
+                HasSubstr("tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVDEC);"));
+    EXPECT_THAT(Body(source, "int gateOff(void *, bool drain)\n{"),
+                HasSubstr("tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC)"));
+    EXPECT_THAT(susp, HasSubstr("tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC)"));
 
     const std::string bringUp = Body(source, "void bringUpStages()\n{");
     EXPECT_THAT(bringUp, HasSubstr("gGate.stop();"));

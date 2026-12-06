@@ -234,4 +234,109 @@ TEST(SwitchWlanSource, En0TxStartAndPassthroughStayOffNetGate)
     EXPECT_THAT(scanFn, HasSubstr("kNetBitCachedScan"));
 }
 
+TEST(SwitchWlanSource, ShutdownEarlySleepNonWowAndWowResumeInvariants)
+{
+    const std::string stationHdr = SourceText("../SwitchWLANStation.h");
+    EXPECT_THAT(stationHdr, HasSubstr("void switch_wlan_shutdown(void);"));
+
+    const std::string bridge = SourceText("../SwitchWLANAwdlBridge.cpp");
+    EXPECT_THAT(bridge, HasSubstr("extern \"C\" void switch_wlan_shutdown(void)"));
+    EXPECT_THAT(functionBody(bridge, "extern \"C\" void switch_wlan_shutdown(void)"), HasSubstr("systemShutdown();"));
+
+    const std::string offloads = SourceText("../SwitchWLANOffloads.cpp");
+    const std::string shutdown = functionBody(offloads, "void SwitchWLAN::systemShutdown()");
+    ASSERT_FALSE(shutdown.empty());
+    EXPECT_THAT(shutdown, HasSubstr("__atomic_exchange_n(&shutdownDone_, 1u, __ATOMIC_ACQ_REL)"));
+    EXPECT_THAT(shutdown, HasSubstr("cancelAllTimersLocked();"));
+    EXPECT_THAT(shutdown, HasSubstr("mb_.disableInterrupts();"));
+    EXPECT_THAT(shutdown, HasSubstr("disableMsi();"));
+    EXPECT_THAT(shutdown, HasSubstr("pcie_.disableBusMaster();"));
+    EXPECT_THAT(shutdown, HasSubstr("pcie_.suspendForWow();"));
+    EXPECT_THAT(shutdown, HasSubstr("pcie_.moduleResetLow();"));
+    EXPECT_LT(shutdown.find("pcie_.disableBusMaster();"), shutdown.find("pcie_.suspendForWow();"));
+    EXPECT_LT(shutdown.find("pcie_.suspendForWow();"), shutdown.find("pcie_.moduleResetLow();"));
+
+    const std::string sysSleep = functionBody(offloads, "bool SwitchWLAN::systemSleep()");
+    ASSERT_FALSE(sysSleep.empty());
+    EXPECT_THAT(sysSleep, HasSubstr("if (!bootReadyOnce_)"));
+    EXPECT_THAT(sysSleep, HasSubstr("pcie_.disableBusMaster();"));
+    EXPECT_THAT(sysSleep, HasSubstr("pcie_.suspendForWow();"));
+    EXPECT_THAT(sysSleep, HasSubstr("pcie_.moduleResetLow();"));
+    EXPECT_THAT(sysSleep, HasSubstr("sleepPhase_ = SleepPhase::kParked;"));
+
+    const std::string sysWake = functionBody(offloads, "void SwitchWLAN::systemWake()");
+    ASSERT_FALSE(sysWake.empty());
+    EXPECT_THAT(sysWake, HasSubstr("if (!bootReadyOnce_)"));
+    EXPECT_THAT(sysWake, HasSubstr("startBringUp();"));
+    EXPECT_LT(sysWake.find("startBringUp();"), sysWake.find("startRecover(true);"));
+
+    const std::string park = functionBody(offloads, "void SwitchWLAN::parkFinish(bool wow)");
+    ASSERT_FALSE(park.empty());
+    EXPECT_THAT(park, HasSubstr("mb_.disableInterrupts();"));
+    EXPECT_THAT(park, HasSubstr("pcie_.disableBusMaster();"));
+    EXPECT_THAT(park, HasSubstr("pcie_.suspendForWow();"));
+    EXPECT_THAT(park, HasSubstr("pcie_.moduleResetLow();"));
+    EXPECT_LT(park.find("lost(\"system sleep\");"), park.find("pcie_.disableBusMaster();"));
+    EXPECT_LT(park.find("pcie_.disableBusMaster();"), park.find("pcie_.suspendForWow();"));
+    EXPECT_LT(park.find("pcie_.suspendForWow();"), park.find("pcie_.moduleResetLow();"));
+
+    const std::string fallback = functionBody(offloads, "void SwitchWLAN::fallbackWowResume(");
+    ASSERT_FALSE(fallback.empty());
+    EXPECT_LT(fallback.find("lost(why);"), fallback.find("sleepPhase_ = SleepPhase::kAwake;"));
+    EXPECT_LT(fallback.find("sleepPhase_ = SleepPhase::kAwake;"), fallback.find("startRecover(true);"));
+
+    const std::string startWow = functionBody(offloads, "void SwitchWLAN::startResumeFromWow()");
+    const std::string stepWow = functionBody(offloads, "void SwitchWLAN::stepResumeFromWowPcie()");
+    const std::string finishWow = functionBody(offloads, "void SwitchWLAN::resumeWowFinishIovars()");
+    ASSERT_FALSE(startWow.empty());
+    ASSERT_FALSE(stepWow.empty());
+    ASSERT_FALSE(finishWow.empty());
+    EXPECT_THAT(startWow, Not(HasSubstr("startRecover(true)")));
+    EXPECT_THAT(stepWow, Not(HasSubstr("startRecover(true)")));
+    EXPECT_THAT(finishWow, Not(HasSubstr("startRecover(true)")));
+    EXPECT_THAT(startWow, HasSubstr("fallbackWowResume("));
+    EXPECT_THAT(stepWow, HasSubstr("fallbackWowResume("));
+    EXPECT_THAT(finishWow, HasSubstr("fallbackWowResume("));
+    EXPECT_THAT(finishWow, Not(HasSubstr("en0OffloadApplyAsync()")));
+
+    // Every switch_wlan_awdl_set_wake(false, 0, 0) site must sit inside SleepIoctlScope at an allowed sleepPhase_.
+    size_t pos = 0;
+    unsigned wakeClearSites = 0;
+    while ((pos = offloads.find("switch_wlan_awdl_set_wake(false, 0, 0)", pos)) != std::string::npos) {
+        ++wakeClearSites;
+        const size_t windowStart = pos > 120 ? pos - 120 : 0;
+        EXPECT_THAT(offloads.substr(windowStart, pos - windowStart), HasSubstr("SleepIoctlScope"))
+            << "site " << wakeClearSites;
+        pos += 38;
+    }
+    EXPECT_EQ(wakeClearSites, 4u);
+    EXPECT_LT(stepWow.find("sleepPhase_ = SleepPhase::kResumeIovars;"),
+              stepWow.find("switch_wlan_awdl_set_wake(false, 0, 0);"));
+
+    const std::string sleepFsm = functionBody(offloads, "void SwitchWLAN::startSleepFsm(");
+    EXPECT_THAT(sleepFsm, HasSubstr("cancelStationOpsForSleep();"));
+    const std::string cancelOps = functionBody(offloads, "void SwitchWLAN::cancelStationOpsForSleep()");
+    ASSERT_FALSE(cancelOps.empty());
+    EXPECT_THAT(cancelOps, HasSubstr("scanning_ = false;"));
+    EXPECT_THAT(cancelOps, HasSubstr("joinFsm_->phase = JoinFsm::Phase::kIdle;"));
+    EXPECT_THAT(cancelOps, HasSubstr("macOp_ = {};"));
+
+    const std::string stationFsm = SourceText("../SwitchWLANStationFsm.cpp");
+    const std::string linkDown = functionBody(stationFsm, "void SwitchWLAN::linkDown(");
+    ASSERT_FALSE(linkDown.empty());
+    EXPECT_THAT(linkDown, HasSubstr("SleepPhase::kArmWow"));
+    EXPECT_THAT(linkDown, HasSubstr("parkFinish(false);"));
+
+    const std::string pcie = SourceText("../TegraPCIe.cpp");
+    EXPECT_THAT(pcie, HasSubstr("switch_car_rmw("));
+    EXPECT_THAT(pcie, Not(HasSubstr("car_.")));
+    EXPECT_THAT(pcie, Not(HasSubstr("kCarPA")));
+    const std::string disableBme = functionBody(pcie, "void TegraPcie::disableBusMaster()");
+    ASSERT_FALSE(disableBme.empty());
+    EXPECT_THAT(disableBme, HasSubstr("~kCmdMaster"));
+    EXPECT_THAT(disableBme, HasSubstr("AFI_PEX1_CTRL, kPexRst, 0"));
+    const std::string desc = functionBody(pcie, "void TegraPcie::describe(");
+    EXPECT_THAT(desc, HasSubstr("!controllerUp_"));
+}
+
 }  // namespace

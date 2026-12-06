@@ -134,11 +134,19 @@ TEST(SwitchShutdownSource, SuspendHooksPagingOffAndHaltRestart)
     const std::string devices = SourceText("../SwitchSleepDevices.cpp");
     const CodeText runShut = Block(devices, "bool runShutdownDevices(");
     EXPECT_TRUE(runShut.before("switch_backlight_shutdown()", "switch_als_suspend()"));
-    EXPECT_TRUE(runShut.before("switch_backlight_shutdown()", "switch_displayport_shutdown()"));
+    EXPECT_TRUE(runShut.before("switch_backlight_shutdown()", "switch_display_audio_shutdown()"));
+    EXPECT_TRUE(runShut.before("switch_display_audio_shutdown()", "switch_displayport_shutdown()"));
+    EXPECT_TRUE(runShut.before("switch_displayport_shutdown()", "tegra_display_shutdown()"));
+    EXPECT_TRUE(runShut.before("tegra_display_shutdown()", "tegra_media_suspend()"));
+    EXPECT_TRUE(runShut.before("tegra_media_suspend()", "tegra_gm20b_shutdown()"));
+    EXPECT_TRUE(runShut.before("tegra_gm20b_shutdown()", "tegra_host1x_suspend()"));
+    EXPECT_TRUE(runShut.before("switch_wlan_shutdown()", "switch_usb_shutdown()"));
+    EXPECT_TRUE(runShut.before("switch_bluetooth_shutdown()", "tegra_apbdma_suspend()"));
+    EXPECT_TRUE(runShut.before("switch_audio_shutdown()", "tegra_apbdma_suspend()"));
     EXPECT_TRUE(runShut.has("switch_sensors_suspend();"));
     EXPECT_TRUE(runShut.has("tegra_se_suspend();"));
     EXPECT_TRUE(runShut.has("switch_buttons_suspend();"));
-    EXPECT_TRUE(runShut.has("switch_battery_shutdown();"));
+    EXPECT_TRUE(runShut.before("switch_usb_shutdown();", "switch_battery_shutdown();"));
     EXPECT_TRUE(runShut.before("switch_block_shutdown();", "tegra_apbdma_suspend();"));
 }
 

@@ -59,6 +59,9 @@ TEST(NVENCRecoverWiring, RunAndSuspendDropLocksAndAbortUnarmedFences)
     ASSERT_NE(drainComp, std::string::npos);
     ASSERT_NE(drainGate, std::string::npos);
     EXPECT_LT(drainComp, drainGate);
+    EXPECT_THAT(suspend, HasSubstr("thread_call_cancel_wait(gWatchdog);"));
+    EXPECT_THAT(suspend, HasSubstr("gFlight.abortActiveLocked(switch_host1x_fence_remove);"));
+    EXPECT_NE(suspend.find("switch_nvenc_completions_drain();", drainGate), std::string::npos);
 
     const std::string client = SourceText("../TegraNVENCUserClient.cpp");
     EXPECT_THAT(Body(client, "IOReturn AppleAVE2UserClient::externalMethod("), HasSubstr("isInactive()"));

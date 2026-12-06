@@ -118,6 +118,7 @@ struct gpu_state {
 	struct mutex vm_lock;   /* nvif_vmm_ctor/dtor (under SC7 gate) */
 	struct mutex chan_lock; /* nvif channel/object ctor/dtor (under SC7 gate) */
 	int railed; /* rail-gated (TegraGM20BRail.h): powered down, under tgm_gpu.lock; the gate shut */
+	int shutting_down;
 };
 extern struct gpu_state tgm_gpu;
 
@@ -160,6 +161,7 @@ extern struct mutex tgm_gate_lock;
 void tgm_gate_enter(void);
 int cpu_number(void);
 int tgm_clk_raise(char *line, unsigned int len);
+int tgm_clk_raised_khz(void);
 void tgm_clk_suspend(struct nvkm_device *device);
 int tgm_m2_device_init(struct nvkm_device *device, const char **at);
 extern u64 tgm_cpu_zeroes, tgm_cpu_zero_bytes;
@@ -453,9 +455,11 @@ extern struct iso_state tgm_iso;
 /* CONTRACT.md error codes: 1 MMU fault, 2 GR exception, 3 host error, 4 timeout (a hang, tgm_hang_recover) */
 #define HANG_REPORT "hang: "
 int tgm_chan_killed(struct nvif_event *event, void *repv, u32 repc);
+void tgm_chan_abort_offline(struct tgm_chan *chan);
 void tgm_chan_isolate(struct tgm_chan *chan, const char *report, u64 now);
 int tgm_errors_contained(const char *errors);
 void tgm_iso_deadline(void *arg);
+void tgm_iso_suspend(void);
 enum tgm_hang tgm_hang_recover(struct tgm_chan *late, const char *who, u32 seqno, u64 waited_ns);
 /* gpu_reload.c, tgm_live_lock held: tgm_hang_recover's TGM_HANG_RELOAD. 1 if an engine was reset under chan's context
  * load; a second stuck load with nothing completed since panics. */
@@ -584,6 +588,7 @@ struct idle_state {
 };
 extern struct idle_state tgm_idle;
 int tgm_clock_ceiling_restore(void);
+int tgm_clock_policy_ceiling_khz(void);
 const char *tgm_idle_wake(void);
 u64 tgm_idle_raise(void);
 void tgm_idle_start(void);
@@ -696,6 +701,8 @@ void tgm_promise_kept_first(uint32_t offset, uint32_t value);
 extern const struct switch_gpu_promise_fence tgm_promise_fence;
 int tgm_promise_giveup_open(void);
 void tgm_promise_pass(void);
+void tgm_promise_quiesce(void);
+void tgm_promise_unquiesce(void);
 /* tgm_live_lock held: tgm_chan_check_progress for a waiter whose only hold on the channel is that lock */
 uint64_t tgm_chan_check_progress_locked(struct tgm_chan *chan, const char *who, uint32_t seqno);
 void tgm_present_promise_watch(struct switch_gpu_backing_token *kept);
@@ -798,6 +805,7 @@ void tgm_present_redo_work(void *unused);
 void tgm_present_redo_kick(void);
 /* gpu_present_deadline.c: the present's deadline work item */
 void tgm_present_deadline(void *arg);
+void tgm_present_suspend(void);
 #if TGM_DEBUG_PROBES
 /* gpu_copy_reset.c (TegraGM20BCopyResetABI.h): the armed present is taken by present_copy, looked at on the present
  * channel's nonstall interrupts, and its redo and completion are counted */
@@ -866,11 +874,23 @@ struct scrub_state {
 };
 extern struct scrub_state tgm_scrub;
 void tgm_scrub_open(void);
+void tgm_scrub_suspend(void);
 void tgm_scrub_stats(char *buf, unsigned int len, u64 window_ms);
 void tgm_rail_up_locked(const void *site);
 /* gpu_zcull.c: zcull's layout read from GR's registers, once GR is up (m2) */
 void tgm_zcull_init(struct nvkm_device *device);
 #pragma GCC visibility pop
+
+extern int tgm_rail_shutdown_begin(void);
+extern void switch_gpu_pack_shutdown(void);
+extern void switch_gpu_pack_sleep_begin(void);
+extern void switch_gpu_pack_sleep_end(void);
+extern void switch_gpu_compiler_shutdown(void);
+extern void switch_gpu_bridge_suspend(void);
+extern void switch_gpu_cached_zero_suspend(void);
+extern void switch_gpu_vm_compress_suspend(void);
+extern void switch_gpu_backing_suspend(void);
+extern void switch_gpu_backing_resume(void);
 
 #include "SwitchGpuFenceWaiter.h"
 #include "SwitchGpuIdleCount.h"

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMultiMemoryDescriptor.h>
 #include <kern/clock.h>
@@ -41,6 +42,28 @@ constexpr uint64_t kGpuPageBytes = 4096;
 constexpr uint64_t kDmaMask34 = 0x3ffffffffULL;
 constexpr uint64_t kContigMask = kDmaMask34 & ~(kSwitchGpuPackTierAlign - 1);
 constexpr uint32_t kMaxUplAttempts = 4;
+
+// Coordinates GPU CE copies with sleep_gate(): while sleeping, streaming falls back to CPU reads so
+// frontier still advances for GPU jobs already parked on it without blocking on the shut sleep gate.
+IOLock *gPackCopyLock = nullptr;
+uint32_t gPackSleepDepth = 0;
+bool gPackInCopy = false;
+
+IOLock *packCopyLock()
+{
+	if (IOLock *lock = __atomic_load_n(&gPackCopyLock, __ATOMIC_SEQ_CST))
+		return lock;
+	IOLock *made = IOLockAlloc();
+	if (!made)
+		return nullptr;
+	IOLock *expected = nullptr;
+	if (!__atomic_compare_exchange_n(&gPackCopyLock, &expected, made, false, __ATOMIC_SEQ_CST,
+					 __ATOMIC_SEQ_CST)) {
+		IOLockFree(made);
+		return expected;
+	}
+	return made;
+}
 
 bool collectDescriptorPages(IOMemoryDescriptor *md, uint64_t bytes, uint64_t *pas)
 {
@@ -289,6 +312,21 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 			break;
 		const uint32_t firstChunk = uint32_t(off / kSwitchGpuPackTierAlign);
 		const uint32_t chunks = uint32_t(chunkBytes / kSwitchGpuPackTierAlign);
+		if (haveUpl) {
+			bool useGpuCopy = false;
+			if (IOLock *copyLock = packCopyLock()) {
+				IOLockLock(copyLock);
+				if (!gPackSleepDepth) {
+					gPackInCopy = true;
+					useGpuCopy = true;
+				}
+				IOLockUnlock(copyLock);
+			}
+			if (!useGpuCopy) {
+				ubc_upl_commit_range(upl, 0, upl_size_t(chunkBytes), kCommitFlags);
+				haveUpl = false;
+			}
+		}
 		if (!haveUpl) {
 			vfs_context_t ctx = vfs_context_kernel();
 			for (uint32_t c = 0; c < chunks; ++c) {
@@ -323,6 +361,12 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 #if TGM_STATS
 		stats->copyNs += switch_gpu_pack_now_ns() - copyStart;
 #endif
+		if (IOLock *copyLock = __atomic_load_n(&gPackCopyLock, __ATOMIC_ACQUIRE)) {
+			IOLockLock(copyLock);
+			gPackInCopy = false;
+			IOLockWakeup(copyLock, &gPackInCopy, false);
+			IOLockUnlock(copyLock);
+		}
 		ubc_upl_commit_range(upl, 0, upl_size_t(chunkBytes), kCommitFlags);
 		if (copyErr != 0) {
 			*whyOut = "copy engine failed";
@@ -340,6 +384,29 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 	}
 	IODelete(srcPas, uint64_t, kMaxChunkGpuPages);
 	return ok;
+}
+
+extern "C" void switch_gpu_pack_sleep_begin(void)
+{
+	IOLock *copyLock = packCopyLock();
+	if (!copyLock)
+		return;
+	IOLockLock(copyLock);
+	++gPackSleepDepth;
+	while (gPackInCopy)
+		IOLockSleep(copyLock, &gPackInCopy, THREAD_UNINT);
+	IOLockUnlock(copyLock);
+}
+
+extern "C" void switch_gpu_pack_sleep_end(void)
+{
+	IOLock *copyLock = __atomic_load_n(&gPackCopyLock, __ATOMIC_ACQUIRE);
+	if (!copyLock)
+		return;
+	IOLockLock(copyLock);
+	if (gPackSleepDepth)
+		--gPackSleepDepth;
+	IOLockUnlock(copyLock);
 }
 
 namespace

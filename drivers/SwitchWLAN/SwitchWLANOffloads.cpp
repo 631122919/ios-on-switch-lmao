@@ -1439,13 +1439,39 @@ void SwitchWLAN::wowPatternsClearAsync()
 bool SwitchWLAN::systemSleep()
 {
     bool running = false;
+    bool earlyParked = false;
     bool collectKa = false;
     bool wantMka = false;
     uint8_t srcMac[6] = {};
     locked([&] {
-        running = loop_ != nullptr && bootReadyOnce_ && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE);
-        if (!running)
+        if (!loop_ || __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE))
             return;
+        if (!bootReadyOnce_) {
+            earlyParked = true;
+            bootPublishPending_ = false;
+            const bool chipLive = up_ && !gone_ && !halted_ && sleepPhase_ != SleepPhase::kParked;
+            cancelAllTimersLocked();
+            exitCoalesceLocked(false);
+            if (chipLive)
+                mb_.disableInterrupts();
+            disableMsi();
+            up_ = false;
+            gone_ = false;
+            halted_ = false;
+            wowArmed_ = false;
+            awdlWakeArmed_ = false;
+            bootPhase_ = BootPhase::kIdle;
+            sleepPhase_ = SleepPhase::kParked;
+            syncTxAccept();
+            chip_.cancelBoot();
+            pcie_.disableBusMaster();
+            pcie_.suspendForWow();
+            pcie_.moduleResetLow();
+            failAllIoctls();
+            sleepDone_ = true;
+            return;
+        }
+        running = true;
         const bool canWow =
             up_ && !gone_ && !halted_ && powerOn_ && wowEnabled_ && (status_.state == SWLAN_STA_UP || awdlActive_);
         if (canWow && status_.state == SWLAN_STA_UP) {
@@ -1454,6 +1480,10 @@ bool SwitchWLAN::systemSleep()
             memcpy(srcMac, chipMac_, sizeof(srcMac));
         }
     });
+    if (earlyParked) {
+        switch_power_journal("SwitchWLAN: sleep: parked during bring-up");
+        return false;
+    }
     if (!running) {
         switch_power_journal("SwitchWLAN: sleep: not running");
         return false;
@@ -1501,6 +1531,8 @@ bool SwitchWLAN::systemSleep()
 void SwitchWLAN::systemWake()
 {
     locked([&] {
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE))
+            return;
         if (sleepPhase_ != SleepPhase::kParked && sleepPhase_ != SleepPhase::kArmWow &&
             sleepPhase_ != SleepPhase::kArmWowD3)
             return;
@@ -1514,8 +1546,98 @@ void SwitchWLAN::systemWake()
         sleepDone_ = true;
         wowArmed_ = false;
         gate_->commandWakeup(&sleepDone_);
+        if (!bootReadyOnce_) {
+            bootStarted_ = true;
+            startBringUp();
+            return;
+        }
         startRecover(true);
     });
+}
+
+void SwitchWLAN::systemShutdown()
+{
+    if (__atomic_exchange_n(&shutdownDone_, 1u, __ATOMIC_ACQ_REL))
+        return;
+    __atomic_store_n(&stopping_, 1u, __ATOMIC_RELEASE);
+    auto quiesce = [&] {
+        bootPublishPending_ = false;
+        const bool chipLive = up_ && !gone_ && !halted_ && sleepPhase_ != SleepPhase::kParked;
+        cancelAllTimersLocked();
+        exitCoalesceLocked(false);
+        if (chipLive)
+            mb_.disableInterrupts();
+        disableMsi();
+        up_ = false;
+        wowArmed_ = false;
+        awdlWakeArmed_ = false;
+        bootPhase_ = BootPhase::kIdle;
+        sleepPhase_ = SleepPhase::kParked;
+        syncTxAccept();
+        chip_.cancelBoot();
+        pcie_.disableBusMaster();
+        pcie_.suspendForWow();
+        pcie_.moduleResetLow();
+        failAllIoctls();
+        sleepDone_ = true;
+        if (gate_)
+            gate_->commandWakeup(&sleepDone_);
+    };
+    if (loop_ && gate_ && gate_->getWorkLoop() == loop_)
+        locked(quiesce);
+    else
+        quiesce();
+    if (bootPublishCall_)
+        thread_call_cancel(bootPublishCall_);
+}
+
+void SwitchWLAN::cancelStationOpsForSleep()
+{
+    if (scanning_) {
+        scanning_ = false;
+        scanDone_ = true;
+        if (status_.state == SWLAN_STA_SCANNING)
+            status_.state = SWLAN_STA_IDLE;
+        if (scanStationHeld_) {
+            scanStationHeld_ = false;
+            leaveStationPause();
+        }
+        const bool wasForJoin = scanForJoin_;
+        scanForJoin_ = false;
+        if (!wasForJoin && events_ && events_->scan_done)
+            events_->scan_done();
+    }
+    if (joinFsm_->phase != JoinFsm::Phase::kIdle) {
+        const bool heldPause = joinFsm_->stationPaused;
+        memset(&joinFsm_->params, 0, sizeof(joinFsm_->params));
+        memset(&joinFsm_->plan, 0, sizeof(joinFsm_->plan));
+        joinFsm_->phase = JoinFsm::Phase::kIdle;
+        joinFsm_->stationPaused = false;
+        if (heldPause)
+            leaveStationPause();
+        if (status_.state != SWLAN_STA_UP && status_.state != SWLAN_STA_OFF)
+            setStateLocked(SWLAN_STA_IDLE);
+        status_.result = SWLAN_RES_FAILED;
+        if (events_ && events_->connect_done)
+            events_->connect_done(SWLAN_RES_FAILED);
+    }
+    if (macOp_.phase != MacOpPhase::kIdle || macOpStandalone_) {
+        const bool standalone = macOpStandalone_;
+        if (macOp_.phase != MacOpPhase::kIdle) {
+            memcpy(mac_, chipMac_, 6);
+            memcpy(status_.mac, chipMac_, 6);
+            if (macOp_.wasUp && status_.state == SWLAN_STA_ASSOC)
+                setStateLocked(SWLAN_STA_UP);
+        }
+        macOp_ = {};
+        macOpStandalone_ = false;
+        if (standalone)
+            leaveStationPause();
+    }
+    if (a3PausePending_) {
+        a3PausePending_ = false;
+        a3PauseCb_ = nullptr;
+    }
 }
 
 void SwitchWLAN::startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned kaFrameCount,
@@ -1529,6 +1651,7 @@ void SwitchWLAN::startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned k
     landingTimer_->cancelTimeout();
     a3ExpiryTimer_->cancelTimeout();
     awdlTimer_->cancelTimeout();
+    cancelStationOpsForSleep();
     exitCoalesceLocked(true);
 
     const bool canWow =
@@ -1750,6 +1873,7 @@ void SwitchWLAN::armWowFinalize()
                                 return;
                             if (!okAct) {
                                 if (w->awdlWakeArmed_) {
+                                    const SleepIoctlScope scope(w);
                                     switch_wlan_awdl_set_wake(false, 0, 0);
                                     w->awdlWakeArmed_ = false;
                                 }
@@ -1774,6 +1898,7 @@ void SwitchWLAN::onWowD3Acked()
     const bool d3Ok = mb_.dsState() == swlan::Msgbuf::DS_D3_ACKED;
     if (!d3Ok) {
         if (awdlWakeArmed_) {
+            const SleepIoctlScope scope(this);
             switch_wlan_awdl_set_wake(false, 0, 0);
             awdlWakeArmed_ = false;
         }
@@ -1797,16 +1922,24 @@ void SwitchWLAN::parkFinish(bool wow)
     wowArmed_ = wow;
     if (!wow) {
         if (awdlWakeArmed_) {
+            const SleepIoctlScope scope(this);
             switch_wlan_awdl_set_wake(false, 0, 0);
             awdlWakeArmed_ = false;
         }
+        const bool chipLive = up_ && !gone_ && !halted_;
+        if (chipLive)
+            mb_.disableInterrupts();
+        disableMsi();
         sleepPhase_ = SleepPhase::kParked;
         syncTxAccept();
         if (up_)
             lost("system sleep");
         else
             failAllIoctls();
-        disableMsi();
+        chip_.cancelBoot();
+        pcie_.disableBusMaster();
+        pcie_.suspendForWow();
+        pcie_.moduleResetLow();
         bootPhase_ = BootPhase::kIdle;
     } else {
         sleepPhase_ = SleepPhase::kParked;
@@ -1815,6 +1948,22 @@ void SwitchWLAN::parkFinish(bool wow)
     }
     sleepDone_ = true;
     gate_->commandWakeup(&sleepDone_);
+}
+
+void SwitchWLAN::fallbackWowResume(const char *why)
+{
+    if (sleepPhase_ == SleepPhase::kResumeIovars && up_ && !gone_ && !halted_)
+        mb_.disableInterrupts();
+    wowArmed_ = false;
+    awdlWakeArmed_ = false;
+    // Run lost() before entering kAwake so it cleans up station/AWDL/offload state without arming kRecoverWait.
+    if (up_)
+        lost(why);
+    else
+        failAllIoctls();
+    sleepPhase_ = SleepPhase::kAwake;
+    syncTxAccept();
+    startRecover(true);
 }
 
 void SwitchWLAN::startResumeFromWow()
@@ -1829,9 +1978,7 @@ void SwitchWLAN::startResumeFromWow()
     }
     if (st == swlan::StepStatus::kFailed) {
         IOLog("SwitchWLAN: WoW resume fell back to cold bring-up: %s\n", why_);
-        wowArmed_ = false;
-        sleepPhase_ = SleepPhase::kAwake;
-        startRecover(true);
+        fallbackWowResume("WoW resume PCIe start failed");
         return;
     }
     stepResumeFromWowPcie();
@@ -1850,33 +1997,25 @@ void SwitchWLAN::stepResumeFromWowPcie()
         }
         if (st == swlan::StepStatus::kFailed) {
             IOLog("SwitchWLAN: WoW resume fell back to cold bring-up: %s\n", why_);
-            wowArmed_ = false;
-            sleepPhase_ = SleepPhase::kAwake;
-            startRecover(true);
+            fallbackWowResume("WoW resume PCIe link failed");
             return;
         }
     }
     if (bootEp_.bar0 != ep_.bar0 || bootEp_.bar2 != ep_.bar2) {
         IOLog("SwitchWLAN: WoW resume BARs moved (%#x/%#x); falling back to cold bring-up\n", bootEp_.bar0,
               bootEp_.bar2);
-        wowArmed_ = false;
-        sleepPhase_ = SleepPhase::kAwake;
-        startRecover(true);
+        fallbackWowResume("WoW resume BARs moved");
         return;
     }
     const uint32_t flags = chip_.liveFlags();
     if (flags == 0xFFFFFFFF || (flags & swlan::Chip::kSharedDied) || !pcie_.endpointDecodes()) {
         IOLog("SwitchWLAN: WoW resume chip state lost (flags %#x); falling back to cold bring-up\n", flags);
-        wowArmed_ = false;
-        sleepPhase_ = SleepPhase::kAwake;
-        startRecover(true);
+        fallbackWowResume("WoW resume chip state lost");
         return;
     }
     if (!pcie_.msiEnable(mb_.msiPA(), why_, sizeof(why_))) {
         IOLog("SwitchWLAN: WoW resume MSI failed: %s\n", why_);
-        wowArmed_ = false;
-        sleepPhase_ = SleepPhase::kAwake;
-        startRecover(true);
+        fallbackWowResume("WoW resume MSI failed");
         return;
     }
     attachInterrupt();
@@ -1884,11 +2023,12 @@ void SwitchWLAN::stepResumeFromWowPcie()
     chip_.invalidateWindow();
     mb_.enableInterrupts();
     mb_.informD0();
+    sleepPhase_ = SleepPhase::kResumeIovars;
     if (awdlWakeArmed_) {
+        const SleepIoctlScope scope(this);
         switch_wlan_awdl_set_wake(false, 0, 0);
         awdlWakeArmed_ = false;
     }
-    sleepPhase_ = SleepPhase::kResumeIovars;
     resumeWowFinishIovars();
 }
 
@@ -1909,9 +2049,7 @@ void SwitchWLAN::resumeWowFinishIovars()
                 return;
             if (!ok) {
                 IOLog("SwitchWLAN: WoW resume wowl_clear failed: %s\n", s->why_);
-                s->wowArmed_ = false;
-                s->sleepPhase_ = SleepPhase::kAwake;
-                s->startRecover(true);
+                s->fallbackWowResume("WoW resume wowl_clear failed");
                 return;
             }
             {
@@ -1922,7 +2060,6 @@ void SwitchWLAN::resumeWowFinishIovars()
                 }
                 s->offloadsResumeFromWowAsync();
                 if (s->status_.state == SWLAN_STA_UP) {
-                    s->en0OffloadApplyAsync();
                     uint8_t req[4];
                     swlan::put32(req, 1500);
                     s->ioctlAsync(

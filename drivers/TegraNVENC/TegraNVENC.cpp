@@ -424,8 +424,9 @@ void flightEnded(switch_host1x_fence *fence, int status)
     if (status) {
         IOLockLock(gEngineLock);
         gFlight.markOverdueLocked(slot);
+        const bool enterWatchdog = !gSuspending && !gSuspended && gWatchdog != nullptr;
         IOLockUnlock(gEngineLock);
-        if (gWatchdog)
+        if (enterWatchdog)
             thread_call_enter(gWatchdog);
         return;
     }
@@ -444,7 +445,7 @@ void watchdog(thread_call_param_t, thread_call_param_t)
         bool wasOverdue = false;
         IOLockLock(gEngineLock);
         const bool falconError = __atomic_load_n(gErrors.takenWord(), __ATOMIC_ACQUIRE) != gErrors.onAt();
-        const bool found = !gSuspended && !gFlight.cancelling() &&
+        const bool found = !gSuspending && !gSuspended && !gFlight.cancelling() &&
                            gFlight.findWatchdogLocked(falconError, &threshold, &epoch, &wasOverdue);
         IOLockUnlock(gEngineLock);
         if (!found)
@@ -661,7 +662,7 @@ void bringUpStages()
     }
     haveGate = true;
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_NVENC, engineSuspend, engineResume);
     if (!tegra_nvenc_engine_start())
         IOLog("TegraNVENC: E2 could not register as a memory engine; native pictures go through VIC\n");
     gPublished = !tegra_nvenc_publish();
@@ -1037,8 +1038,15 @@ int gateOff(void *, bool drain)
             IOLockUnlock(gEngineLock);
             const int ret = boundedWait(drainFence);
             IOLockLock(gEngineLock);
-            if (epoch == gFlight.epoch() && (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON))
-                stalled(drainFence);
+            if (epoch == gFlight.epoch() && (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON)) {
+                (void)stalled(drainFence);
+                if (gFlight.inFlight())
+                    gFlight.abortActiveLocked(switch_host1x_fence_remove);
+            } else if (ret) {
+                gFlight.abortActiveLocked(switch_host1x_fence_remove);
+            }
+        } else if (gFlight.inFlight()) {
+            gFlight.abortActiveLocked(switch_host1x_fence_remove);
         }
         gFlight.drainOverdueAndWaitLocked(-5);
         gDraining = false;
@@ -1060,27 +1068,43 @@ void engineSuspend()
     gFlight.wakeLocked();
     while (gFlight.cancelling() || gReserving)
         gFlight.sleepLocked();
+    IOLockUnlock(gEngineLock);
+    if (gWatchdog)
+        thread_call_cancel_wait(gWatchdog);
+    IOLockLock(gEngineLock);
     if (!__atomic_load_n(&gWedged, __ATOMIC_ACQUIRE) && gIssued) {
         const uint32_t drainFence = gBase + gIssued;
         const uint32_t epoch = gFlight.epoch();
         IOLockUnlock(gEngineLock);
         const int ret = boundedWait(drainFence);
+        bool aborted = false;
         if (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON) {
             const bool held = holdGate();
             IOLockLock(gEngineLock);
             if (held && epoch == gFlight.epoch())
                 (void)stalled(drainFence);
+            else if (!held)
+                aborted = true;
             IOLockUnlock(gEngineLock);
             if (held)
                 gGate.release();
+        } else if (ret) {
+            aborted = true;
         }
         IOLockLock(gEngineLock);
+        if (aborted || (ret && gFlight.inFlight()))
+            gFlight.abortActiveLocked(switch_host1x_fence_remove);
+    } else if (gFlight.inFlight()) {
+        gFlight.abortActiveLocked(switch_host1x_fence_remove);
     }
     gFlight.drainOverdueAndWaitLocked(-5);
     gDraining = false;
     IOLockUnlock(gEngineLock);
+    if (gWatchdog)
+        thread_call_cancel_wait(gWatchdog);
     switch_nvenc_completions_drain();
     gGate.drainAndSuspend();
+    switch_nvenc_completions_drain();
     IOLockLock(gEngineLock);
     tegra_nvenc_memory_detach();
     gAttached = false;

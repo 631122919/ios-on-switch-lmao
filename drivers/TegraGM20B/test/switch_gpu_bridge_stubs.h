@@ -124,6 +124,14 @@ inline bool thread_call_cancel(thread_call_t call)
 	return true;
 }
 
+inline bool thread_call_cancel_wait(thread_call_t call)
+{
+	const bool was = call->pending.exchange(false) || call->deadline != 0;
+	call->deadline = 0;
+	++switch_bridge_cancels;
+	return was;
+}
+
 [[noreturn]] void panic(const char *, ...);
 inline unsigned switch_bridge_logs;
 

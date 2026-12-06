@@ -11,6 +11,7 @@ host_test(
     srcs = [
         "switch_engine_gate_test.cpp",
         "//kits/SwitchEngineGate:SwitchEngineGate.h",
+        "//kits/SwitchEngineGate:SwitchSharedPartition.h",
     ],
     copts = [
         "-DDEVELOPMENT=1",
@@ -23,6 +24,7 @@ host_test(
     srcs = [
         "switch_engine_gate_test.cpp",
         "//kits/SwitchEngineGate:SwitchEngineGate.h",
+        "//kits/SwitchEngineGate:SwitchSharedPartition.h",
     ],
     copts = [
         "-DDEVELOPMENT=1",

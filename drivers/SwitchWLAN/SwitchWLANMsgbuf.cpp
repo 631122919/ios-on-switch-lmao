@@ -492,7 +492,8 @@ void Msgbuf::enableInterrupts()
 
 void Msgbuf::disableInterrupts()
 {
-    chip_->write(pcie2_ + kMailboxMask, 0);
+    if (chip_ && pcie2_)
+        chip_->write(pcie2_ + kMailboxMask, 0);
 }
 
 void Msgbuf::rearmInterrupts()

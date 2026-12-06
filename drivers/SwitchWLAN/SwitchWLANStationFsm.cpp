@@ -29,10 +29,14 @@ void SwitchWLAN::enterStationPause(void (*cb)(SwitchWLAN *self, int err))
             self->a3PausePending_ = false;
             auto done = self->a3PauseCb_;
             self->a3PauseCb_ = nullptr;
+            if (!done) {
+                if (!err)
+                    switch_wlan_a3_radio_station_resume();
+                return;
+            }
             if (!err)
                 ++self->a3PauseDepth_;
-            if (done)
-                done(self, err);
+            done(self, err);
         },
         this);
 }
@@ -1064,6 +1068,15 @@ void SwitchWLAN::linkDown(const FwEvent &e)
           counts);
     cancelStatsTimerLocked();
     secured_ = false;
+    if (sleepPhase_ == SleepPhase::kArmWow || sleepPhase_ == SleepPhase::kArmWowD3) {
+        setStateLocked(SWLAN_STA_IDLE);
+        __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
+        switch_bluetooth_awdl_changed();
+        if (events_ && events_->link_lost)
+            events_->link_lost(static_cast<int>(e.reason));
+        parkFinish(false);
+        return;
+    }
     clearSecuritySessionAsync();
     keepAliveSetAsync(0);
     arpOffloadClearAsync();

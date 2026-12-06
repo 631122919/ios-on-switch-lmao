@@ -15,6 +15,7 @@
 #include "TegraMipiCal.h"
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "../TegraGPIO/TegraGPIO.h"
+#include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
@@ -42,7 +43,9 @@ enum : uint32_t {
 constexpr unsigned kClkDisp1 = 27, kClkHost1x = 28, kClkDsi = 32 + 16, kClkMipiCal = 32 + 24;
 constexpr unsigned kClkDsiaLp = 4 * 32 + 19, kClkUartFstMipiCal = 5 * 32 + 17;
 constexpr uint32_t kDiv6 = 10, kDiv2p5 = 3;  // CLK_SRC_DIV(6), CLK_SRC_DIV(2.5)
-constexpr uint32_t kPllEnable = 1u << 30, kPllLock = 1u << 27;
+constexpr uint32_t kPllEnable = 1u << 30, kPllLock = 1u << 27, kPlldClkEnable = 1u << 21;
+constexpr uint32_t kMcHotResetControl = 0x200, kMcHotResetStatus = 0x204, kMcHotResetDc = 1u << 2;
+constexpr uint32_t kReadMuxActive = 1u << 0, kWriteMuxActive = 1u << 2, kDcModeMask = 3u << 5;
 
 // PMC (bytes from 0x7000E400). IO_DPD*_REQ code 1 = DPD off; DSI is DPD bit 2, DSIB DPD2 bit 7 (Linux tegra210_io_pads).
 enum : uint32_t {
@@ -450,6 +453,33 @@ void sendLp(const uint32_t *words, unsigned count)
     gDsi[DSI_TRIGGER] = kDsiTriggerHost;
     waitLpTrigger();
 }
+
+bool dcScanningActive()
+{
+    const uint32_t access = gDc[DC_CMD_STATE_ACCESS];
+    gDc[DC_CMD_STATE_ACCESS] = (access & ~kWriteMuxActive) | kReadMuxActive;
+    const bool active = (gDc[DC_CMD_DISPLAY_COMMAND] & kDcModeMask) != 0u;
+    gDc[DC_CMD_STATE_ACCESS] = access;
+    return active;
+}
+
+void flushDcMcHotReset()
+{
+    tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, true);
+    unsigned settled = 0;
+    for (unsigned poll = 0; poll < 50 && settled < 5; ++poll) {
+        if (!(tegra_smmu_read(kMcHotResetControl) & kMcHotResetDc)) {
+            IOLog("TegraDisplay: DC A MC hot reset request cleared during flush\n");
+            return;
+        }
+        settled = (tegra_smmu_read(kMcHotResetStatus) & kMcHotResetDc) ? settled + 1u : 0u;
+        if (settled < 5)
+            IODelay(10);
+    }
+    if (settled < 5) {
+        IOLog("TegraDisplay: DC A MC hot reset flush timed out (STATUS %#x)\n", tegra_smmu_read(kMcHotResetStatus));
+    }
+}
 }  // namespace
 
 extern "C" uint32_t tegra_display_panel_id(void)
@@ -460,7 +490,10 @@ extern "C" uint32_t tegra_display_panel_id(void)
 extern "C" void tegra_display_power_down(void)
 {
     map();
+    const bool stillScanning = dcScanningActive();
     write(gDc, kDcDisable);
+    if (stillScanning || dcScanningActive())
+        flushDcMcHotReset();
     switch_sleep_mark(SWITCH_STEP_DISPLAY_DC_OFF);
     // DSI off (hekate _display_dsi_soft_reset) and its pads powered down, while its clock still runs: a gated block stalls the bus.
     gDsi[DSI_VIDEO_MODE_CONTROL] = 0;
@@ -474,8 +507,12 @@ extern "C" void tegra_display_power_down(void)
     switch_car_reset_assert(kClkDsi);
     switch_car_clock_disable(kClkMipiCal);
     switch_car_clock_disable(kClkDsi);
+    switch_car_clock_disable(kClkUartFstMipiCal);
+    switch_car_clock_disable(kClkDsiaLp);
     switch_car_reset_assert(kClkDisp1);
     switch_car_clock_disable(kClkDisp1);
+    switch_car_rmw(PLLD_BASE, kPllEnable, 0);
+    switch_car_rmw(PLLD_MISC, kPlldClkEnable, 0);
     switch_sleep_mark(SWITCH_STEP_DISPLAY_CLOCKS_OFF);
 }
 
@@ -500,6 +537,7 @@ extern "C" void tegra_display_power_up(void)
     switch_car_clock_enable(kClkDsi);
     switch_car_reset_deassert(kClkDisp1);
     switch_car_clock_enable(kClkDisp1);
+    tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, false);
     switch_car_clock_enable(kClkUartFstMipiCal);
     switch_car_write(CLK_SOURCE_UART_FST_MIPI_CAL, kDiv6);
     switch_car_clock_enable(kClkDsiaLp);

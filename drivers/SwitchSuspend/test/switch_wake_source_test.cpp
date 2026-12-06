@@ -130,7 +130,7 @@ TEST(SwitchWakeSource, BluetoothPeeksEveryPacket)
     EXPECT_THAT(acl, HasSubstr("switch_wake_bt_acl(acl, peek - 1);"));
     EXPECT_THAT(acl, Not(HasSubstr("dark")));
     EXPECT_THAT(bt, HasSubstr("switch_wake_bt_gone("));
-    EXPECT_EQ(Count(bt, "switch_wake_bt_reset();"), 2u);
+    EXPECT_EQ(Count(bt, "switch_wake_bt_reset();"), 3u);
     const std::string wake = SourceText("../SwitchWake.cpp");
     EXPECT_THAT(wake, Not(HasSubstr("switch_buttons_home_pulse")));
     EXPECT_THAT(wake, HasSubstr("uint8_t click = step.click;"));

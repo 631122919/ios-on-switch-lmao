@@ -570,7 +570,13 @@ void SwitchTouch::teardown()
                 self->tornDown = true;
                 self->pendingPowerDown = true;
                 self->pendingBringUp = false;
-                self->powerDownWaitAls = false;
+                if (self->stateLock) {
+                    IOLockLock(self->stateLock);
+                    self->powerDownWaitAls = false;
+                    IOLockUnlock(self->stateLock);
+                } else {
+                    self->powerDownWaitAls = false;
+                }
                 self->bringUpState = BringUpState::Idle;
 #if DEVELOPMENT || DEBUG
                 self->watchdogArmed = false;
@@ -679,9 +685,10 @@ void SwitchTouch::alsCallEntry(void *param0, void *)
         const int want = self->alsTarget;
         if (want < 0 || want == self->alsNotified) {
             self->alsCallBusy = false;
+            const bool shouldKick = notifiedOff || self->powerDownWaitAls;
             IOLockWakeup(self->stateLock, &self->i2cInFlight, false);
             IOLockUnlock(self->stateLock);
-            if (notifiedOff && !__atomic_load_n(&self->stopped, __ATOMIC_ACQUIRE) && self->kick)
+            if (shouldKick && !__atomic_load_n(&self->stopped, __ATOMIC_ACQUIRE) && self->kick)
                 self->kick->interruptOccurred(nullptr, nullptr, 0);
             return;
         }
@@ -1261,6 +1268,7 @@ void SwitchTouch::kickOccurred(OSObject *owner, IOInterruptEventSource *, int)
     int xferStatus = 0;
     bool anyBusy = false;
     bool alsDone = false;
+    bool waitingAls = false;
 
     IOLockLock(self->stateLock);
     if (self->busInitDone) {
@@ -1278,6 +1286,7 @@ void SwitchTouch::kickOccurred(OSObject *owner, IOInterruptEventSource *, int)
         xferStatus = self->i2cStatus;
         self->i2cDone = false;
     }
+    waitingAls = self->powerDownWaitAls;
     alsDone = !self->alsCallBusy && (self->alsTarget < 0 || self->alsNotified == self->alsTarget);
     IOLockUnlock(self->stateLock);
 
@@ -1312,16 +1321,19 @@ void SwitchTouch::kickOccurred(OSObject *owner, IOInterruptEventSource *, int)
             self->handleI2cCompletion(completed, xferStatus);
     }
 
-    if (self->powerDownWaitAls && alsDone && self->i2cOp == I2cOp::None) {
+    if (waitingAls && alsDone && self->i2cOp == I2cOp::None) {
+        IOLockLock(self->stateLock);
         self->powerDownWaitAls = false;
+        IOLockUnlock(self->stateLock);
         self->continuePowerDown();
     }
 
     IOLockLock(self->stateLock);
     anyBusy = self->i2cInFlight || self->busInitBusy || self->checkPathsBusy;
+    waitingAls = self->powerDownWaitAls;
     IOLockUnlock(self->stateLock);
 
-    if (self->i2cOp == I2cOp::None && !anyBusy && !self->powerDownWaitAls) {
+    if (self->i2cOp == I2cOp::None && !anyBusy && !waitingAls) {
         if (self->pendingPowerDown) {
             self->startPowerDown();
         } else if (self->pendingBringUp) {
@@ -2001,9 +2013,23 @@ void SwitchTouch::startPowerDown()
 #endif
     if (alsSupplied) {
         alsSupplied = false;
-        powerDownWaitAls = true;
-        notifyAlsSupply(false);  // first: the sensor powers down off-loop while it still has LDO6
-        return;
+        bool waitAls = false;
+        if (stateLock && alsCall) {
+            IOLockLock(stateLock);
+            if (alsNotified <= 0 && !alsCallBusy) {
+                alsTarget = alsNotified;
+                powerDownWaitAls = false;
+            } else {
+                alsTarget = 0;
+                powerDownWaitAls = true;
+                waitAls = true;
+            }
+            IOLockUnlock(stateLock);
+        }
+        if (waitAls) {
+            (void)thread_call_enter(alsCall);  // first: the sensor powers down off-loop while it still has LDO6
+            return;
+        }
     }
     continuePowerDown();
 }

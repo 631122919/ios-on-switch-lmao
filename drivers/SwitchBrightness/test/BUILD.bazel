@@ -24,6 +24,7 @@ host_shims(
         "IOKit/IOTimerEventSource.h",
         "IOKit/IOWorkLoop.h",
         "kern/clock.h",
+        "kern/sched_prim.h",
         "kern/thread_call.h",
         "pexpert/pexpert.h",
     ],

@@ -98,6 +98,13 @@ inline void thread_call_cancel(thread_call_t call)
 	call->deadline = 0;
 }
 
+inline bool thread_call_cancel_wait(thread_call_t call)
+{
+	const bool was = call->pending.exchange(false) || call->deadline != 0;
+	call->deadline = 0;
+	return was;
+}
+
 extern uint64_t switch_zero_now;
 
 inline uint64_t mach_absolute_time()

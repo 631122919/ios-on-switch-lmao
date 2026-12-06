@@ -312,9 +312,15 @@ bool acquireChargerSync()
     IOLock *lock = boostLock();
     if (!lock)
         return false;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
     IOLockLock(lock);
-    while (gChargerBusy)
-        IOLockSleep(lock, &gChargerBusy, THREAD_UNINT);
+    while (gChargerBusy) {
+        if (IOLockSleepDeadline(lock, &gChargerBusy, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && gChargerBusy) {
+            IOLockUnlock(lock);
+            return false;
+        }
+    }
     gChargerBusy = true;
     IOLockUnlock(lock);
     return true;

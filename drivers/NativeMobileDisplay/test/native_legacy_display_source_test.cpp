@@ -733,3 +733,49 @@ TEST(DisplayIdentitySource, GopDisplayNubPublishesDotPitchForGetDotPitch)
     EXPECT_TRUE(dotPitch.has(R"(provider->getProperty("dot-pitch"))"));
     EXPECT_TRUE(dotPitch.has("switch_osdata_value(property, pitch)"));
 }
+
+TEST(DisplayPowerSource, ShutdownQuiescesUnconditionallyAndPowerDownFlushesMcAndGatesClocks)
+{
+    const std::string header = SourceText("../TegraDisplayPower.h");
+    EXPECT_THAT(header, HasSubstr("void tegra_display_shutdown(void);"));
+
+    const CodeText shutdown = Block(display(), "extern \"C\" void tegra_display_shutdown(void)");
+    EXPECT_TRUE(shutdown.before("display->quiesceAsyncForSuspend();", "d->beginQuiesceForShutdown("));
+    EXPECT_TRUE(shutdown.before("d->beginQuiesceForShutdown(", "display->waitScanoutHaltedOffGate(deadline)"));
+    EXPECT_TRUE(shutdown.before("display->waitScanoutHaltedOffGate(deadline)", "d->finishQuiesceForShutdown("));
+
+    const CodeText streams = method("void quiesceStreamsForShutdown()");
+    EXPECT_TRUE(streams.has("suspendCompletionFlip();"));
+    EXPECT_TRUE(streams.has("switch_host1x_display_cancel(&mediaHostStream)"));
+    EXPECT_TRUE(streams.has("drainPresentWorker();"));
+
+    const CodeText beginShutdown = method("bool beginQuiesceForShutdown(");
+    EXPECT_TRUE(beginShutdown.has("quiesceStreamsForShutdown();"));
+    EXPECT_TRUE(beginShutdown.before("setScanout(false);", "beginWaitScanoutHalted("));
+    EXPECT_TRUE(method("bool beginQuiesceForSuspend(").has("switch_host1x_display_cancel(&mediaHostStream)"));
+
+    const CodeText planesResume = Block(SourceText("../SwitchPlanesResume.h"), "void planesResume()");
+    EXPECT_TRUE(planesResume.has("planeReserveBandwidth(now, true)"));
+    EXPECT_TRUE(planesResume.has("if (planeLatch.requested()) armFlipDeadline();"));
+    EXPECT_TRUE(planesResume.before("planeReserveBandwidth(held, true)", "planeFlipOnly(held);"));
+
+    const std::string powerSrc = SourceText("../TegraDisplayPower.cpp");
+    const CodeText down = Block(powerSrc, "extern \"C\" void tegra_display_power_down(void)");
+    EXPECT_TRUE(down.before("const bool stillScanning = dcScanningActive();", "write(gDc, kDcDisable);"));
+    EXPECT_TRUE(down.before("write(gDc, kDcDisable);", "flushDcMcHotReset();"));
+    EXPECT_TRUE(down.has("switch_car_clock_disable(kClkUartFstMipiCal);"));
+    EXPECT_TRUE(down.has("switch_car_clock_disable(kClkDsiaLp);"));
+    EXPECT_TRUE(down.has("switch_car_rmw(PLLD_BASE, kPllEnable, 0);"));
+    EXPECT_TRUE(down.has("switch_car_rmw(PLLD_MISC, kPlldClkEnable, 0);"));
+
+    const CodeText flush = Block(powerSrc, "void flushDcMcHotReset()");
+    EXPECT_TRUE(flush.has("tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, true);"));
+    EXPECT_TRUE(flush.has("tegra_smmu_read(kMcHotResetStatus)"));
+
+    const CodeText up = Block(powerSrc, "extern \"C\" void tegra_display_power_up(void)");
+    EXPECT_TRUE(up.before("switch_car_clock_enable(kClkDisp1);",
+                          "tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, false);"));
+    EXPECT_TRUE(up.has("switch_car_clock_enable(kClkUartFstMipiCal);"));
+    EXPECT_TRUE(up.has("switch_car_clock_enable(kClkDsiaLp);"));
+    EXPECT_TRUE(up.has("setPlld("));
+}

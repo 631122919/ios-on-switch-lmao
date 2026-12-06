@@ -156,8 +156,8 @@ TEST(SwitchAudioSource, CodecUnmutedOnlyWhileTheI2sClocks)
     EXPECT_NE(unmute, std::string::npos);
     EXPECT_GT(unmute, hardware);
     EXPECT_THAT(Between(d, "void SwitchAudio::codecPowerUp()", "\n}\n"), Not(HasSubstr("mute(false)")));
-    const std::string sleep = Between(d, "void SwitchAudio::systemSleep(bool entering)", "} else {");
-    EXPECT_LT(sleep.find("codecStep(kCodecMute)"), sleep.find("&SwitchAudio::sleepGated"));
+    const std::string suspend = Between(d, "void SwitchAudio::systemSuspend()", "\n}\n");
+    EXPECT_LT(suspend.find("codecStep(kCodecMute)"), suspend.find("&SwitchAudio::sleepGated"));
 }
 
 TEST(SwitchAudioSource, CodecPowerPadDrivenBeforeItsFirstRead)
@@ -414,12 +414,16 @@ TEST(SwitchAudioSource, ApeGateLockHierarchyAndRefcounting)
     for (const char *forbidden : {"acquireApe", "releaseApe", "apeGate.suspend", "apeGate.drainAndSuspend"})
         EXPECT_THAT(sleepGated, Not(HasSubstr(forbidden)));
 
-    const std::string sleep = Between(audio, "void SwitchAudio::systemSleep(bool entering)", "\n}\n");
-    EXPECT_THAT(sleep, HasSubstr("const LockGuard lock(requestLock);"));
-    EXPECT_THAT(sleep, HasSubstr("apeGate.drainAndSuspend();"));
-    EXPECT_THAT(sleep, HasSubstr("apeGate.resume();"));
-    EXPECT_LT(sleep.find("&SwitchAudio::sleepGated"), sleep.find("releaseApe();"));
-    EXPECT_LT(sleep.find("releaseApe();"), sleep.find("apeGate.drainAndSuspend();"));
+    const std::string suspend = Between(audio, "void SwitchAudio::systemSuspend()", "\n}\n");
+    EXPECT_THAT(suspend, HasSubstr("const LockGuard lock(requestLock);"));
+    EXPECT_THAT(suspend, HasSubstr("apeGate.drainAndSuspend();"));
+    EXPECT_LT(suspend.find("&SwitchAudio::sleepGated"), suspend.find("releaseApe();"));
+    EXPECT_LT(suspend.find("releaseApe();"), suspend.rfind("apeGate.drainAndSuspend();"));
+
+    const std::string resume = Between(audio, "void SwitchAudio::systemResume(bool darkWake)", "\n}\n");
+    EXPECT_THAT(resume, HasSubstr("apeGate.resume();"));
+    EXPECT_THAT(resume, HasSubstr("const LockGuard lock(requestLock);"));
+    EXPECT_LT(resume.find("apeGate.resume();"), resume.find("const LockGuard lock(requestLock);"));
 
     EXPECT_THAT(Driver(), Not(HasSubstr("apeHeld")));
     const std::string acq = Between(clocks, "bool SwitchAudio::acquireApe()", "\n}\n");
@@ -638,4 +642,73 @@ TEST(SwitchAudioSource, BuiltInInputMatchesSupportedRatesAndClockDomain)
     const std::string zts = Between(plugin, "static OSStatus GetZeroTimeStamp(", "\n}\n");
     EXPECT_THAT(zts, HasSubstr("atomic_load_explicit(&gMicTicksPerFrame, memory_order_acquire)"));
     EXPECT_THAT(plugin, Not(HasSubstr("gHostTicksPerFrame")));
+}
+
+TEST(SwitchAudioSource, ShutdownLazyDarkWakePmcRollbackAndDisplayAudioHooks)
+{
+    const std::string pubHdr = SourceText("../SwitchAudio.h");
+    for (const char *decl : {
+             "void switch_audio_suspend(void);",
+             "void switch_audio_resume(void);",
+             "void switch_audio_resume_mode(bool darkWake);",
+             "void switch_audio_shutdown(void);",
+             "void switch_display_audio_suspend(void);",
+             "void switch_display_audio_shutdown(void);",
+         })
+        EXPECT_THAT(pubHdr, HasSubstr(decl));
+
+    const std::string audio = SourceText("../SwitchAudio.cpp");
+    EXPECT_THAT(audio, HasSubstr("extern \"C\" void switch_audio_shutdown(void)"));
+    EXPECT_THAT(audio, HasSubstr("extern \"C\" void switch_audio_resume_mode(bool darkWake)"));
+    const std::string resumeCompat = Between(audio, "extern \"C\" void switch_audio_resume(void)", "\n}\n");
+    EXPECT_THAT(resumeCompat, HasSubstr("switch_audio_resume_mode(false);"));
+
+    const std::string shutdown = Between(audio, "void SwitchAudio::systemShutdown()", "\n}\n");
+    EXPECT_THAT(shutdown, HasSubstr("SwitchAudioPowerState::kShuttingDown"));
+    EXPECT_THAT(shutdown, HasSubstr("codecStep(kCodecMute);"));
+    EXPECT_THAT(shutdown, HasSubstr("codecShutdownGated"));
+    EXPECT_THAT(shutdown, HasSubstr("apeGate.drainAndSuspend();"));
+    EXPECT_LT(shutdown.find("codecStep(kCodecMute);"), shutdown.find("codecShutdownGated"));
+    EXPECT_LT(shutdown.find("codecShutdownGated"), shutdown.find("apeGate.drainAndSuspend();"));
+
+    const std::string suspend = Between(audio, "void SwitchAudio::systemSuspend()", "\n}\n");
+    EXPECT_THAT(suspend, HasSubstr("SwitchAudioPowerState::kDarkDeferred"));
+
+    const std::string clocks = SourceText("../SwitchAudioClocks.cpp");
+    const std::string acq = Between(clocks, "bool SwitchAudio::acquireApe()", "\n}\n");
+    EXPECT_LT(acq.find("switch_audio_can_acquire_ape"), acq.find("apeGate.use()"));
+
+    const std::string off = Between(clocks, "bool SwitchAudio::apePartitionOff()", "\n}\n");
+    const size_t pmcOff = off.find("if (switch_pmc_partition_off(kPartitionAudId))");
+    ASSERT_NE(pmcOff, std::string::npos);
+    const std::string rollback = off.substr(pmcOff);
+    EXPECT_THAT(rollback, HasSubstr("switch_car_clock_enable(id)"));
+    EXPECT_THAT(rollback, HasSubstr("switch_car_reset_deassert(id)"));
+    EXPECT_THAT(rollback, HasSubstr("tegra_mc_hot_reset(kMcHotResetCtrl1, kMcHotResetApe, false)"));
+    EXPECT_LT(rollback.find("switch_car_clock_enable(id)"), rollback.find("switch_car_reset_deassert(id)"));
+    EXPECT_LT(rollback.find("switch_car_reset_deassert(id)"),
+              rollback.find("tegra_mc_hot_reset(kMcHotResetCtrl1, kMcHotResetApe, false)"));
+
+    const std::string stream = SourceText("../SwitchAudioStream.cpp");
+    const std::string req = Between(stream, "IOReturn SwitchAudio::request(uint32_t selector)", "\n}\n");
+    EXPECT_LT(req.find("SwitchAudioRequestAction::kRejectNotReady"), req.find("hold.acquire()"));
+    EXPECT_LT(req.find("realizeWakeLocked()"), req.find("hold.acquire()"));
+
+    const std::string codec = SourceText("../SwitchAudioCodec.cpp");
+    EXPECT_THAT(Between(codec, "void SwitchAudio::codecMute()", "\n}\n"), HasSubstr("drainCodecQueue(50)"));
+    const std::string quiesce = Between(codec, "void SwitchAudio::codecQuiesce(bool powerOffCodec)", "\n}\n");
+    EXPECT_THAT(quiesce, HasSubstr("speakerRouteDownBegin()"));
+    EXPECT_THAT(quiesce, HasSubstr("speakerRouteDownFinish()"));
+    EXPECT_THAT(quiesce, HasSubstr("headphoneRouteDownBegin()"));
+    EXPECT_THAT(quiesce, HasSubstr("headphoneRouteDownFinish()"));
+    EXPECT_THAT(quiesce, HasSubstr("kCodecBiasOffMS"));
+    EXPECT_LT(quiesce.find("drainCodecQueue(50)"), quiesce.find("speakerRouteDownBegin()"));
+    EXPECT_LT(quiesce.find("codec.powerOff()"), quiesce.rfind("codec.cancelPending()"));
+
+    const std::string display = SourceText("../SwitchDisplayAudio.cpp");
+    EXPECT_THAT(display, HasSubstr("extern \"C\" void switch_display_audio_suspend(void)"));
+    EXPECT_THAT(display, HasSubstr("extern \"C\" void switch_display_audio_shutdown(void)"));
+    const std::string dispSleep = Between(display, "IOReturn SwitchAudio::displaySleepGated(", "\n}\n");
+    EXPECT_THAT(dispSleep, HasSubstr("displayShuttingDown = true"));
+    EXPECT_THAT(dispSleep, HasSubstr("if (self->displayAsleep == entering)"));
 }

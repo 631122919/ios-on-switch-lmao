@@ -377,7 +377,9 @@ host_test(
     data = [
         "//drivers/SwitchBrightness:TegraPanel.cpp",
         "//drivers/NativeMobileDisplay:SwitchScanoutHalt.h",
+        "//drivers/NativeMobileDisplay:SwitchPlanesResume.h",
         "//drivers/NativeMobileDisplay:TegraDisplayPower.cpp",
+        "//drivers/NativeMobileDisplay:TegraDisplayPower.h",
         "//kits/qemu:LegacyDisplayProbe.cpp",
         "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchScanoutRetirement.h",

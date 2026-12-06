@@ -506,6 +506,7 @@ host_test(
         "//drivers/SwitchWLAN:SwitchWLANMsgbuf.cpp",
         "//drivers/SwitchWLAN:SwitchWLANNet.cpp",
         "//drivers/SwitchWLAN:SwitchWLANOffloads.cpp",
+        "//drivers/SwitchWLAN:SwitchWLANStation.h",
         "//drivers/SwitchWLAN:SwitchWLANStationFsm.cpp",
         "//drivers/SwitchWLAN:SwitchWLANUserClient.cpp",
         "//drivers/SwitchWLAN:SwitchWLANWorkSignal.cpp",

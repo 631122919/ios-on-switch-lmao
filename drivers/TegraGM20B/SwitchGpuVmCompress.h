@@ -256,6 +256,7 @@ int switch_gpu_vm_compress_batch(const uint64_t *src_pas, uint8_t *dst_bufs, uin
 int switch_gpu_vm_compress_batch_pages(const uint64_t *src_pas, uint8_t *dst_bufs,
 				       uint32_t *out_sizes, uint32_t count, uint32_t page_bytes,
 				       uint32_t limit);
+void switch_gpu_vm_compress_suspend(void);
 
 #ifdef __cplusplus
 }

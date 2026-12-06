@@ -201,8 +201,20 @@ int tegra_host1x_syncpt_release_failed(uint32_t, uint32_t threshold, uint32_t in
 void tegra_host1x_set_strict(void)
 {}
 
-void tegra_host1x_set_sleep_client(void (*)(), void (*)())
+void tegra_host1x_set_sleep_client(enum tegra_host1x_sleep_engine, void (*)(), void (*)())
 {}
+
+inline uint32_t gNvjpgPartitionOwners = 0;
+
+void tegra_nvjpg_partition_acquire(uint32_t owner)
+{
+    __atomic_fetch_or(&gNvjpgPartitionOwners, owner, __ATOMIC_ACQ_REL);
+}
+
+bool tegra_nvjpg_partition_release(uint32_t owner)
+{
+    return __atomic_and_fetch(&gNvjpgPartitionOwners, ~owner, __ATOMIC_ACQ_REL) == 0;
+}
 
 int tegra_host1x_submit_on(uint32_t channel, const uint32_t *words, uint32_t count)
 {

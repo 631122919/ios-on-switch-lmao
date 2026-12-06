@@ -579,3 +579,25 @@ void switch_gpu_compiler_close(const void *owner)
 		      declined ? "unavailable (no compiler comes: their processes compile them)"
 			       : "failed (held by two compilers that went)");
 }
+
+extern "C" void switch_gpu_compiler_shutdown(void)
+{
+	if (!__atomic_load_n(&gBroker.lock, __ATOMIC_ACQUIRE))
+		return;
+	Request *sends = nullptr;
+	IOLockLock(gBroker.lock);
+	gBroker.declined = true;
+	gBroker.compiler = nullptr;
+	gBroker.announced = nullptr;
+	replaceThread(gBroker.taker, nullptr);
+	for (thread_t &worker : gBroker.workers)
+		replaceThread(worker, nullptr);
+#if SWITCH_GPU_COMPILER_LINE
+	gBroker.compilerPid = 0;
+#endif
+	finishAll(TegraGM20BCompileUnavailable, &sends);
+	IOLockWakeup(gBroker.lock, &gBroker.requests, false);
+	const uint32_t generation = gBroker.generation;
+	IOLockUnlock(gBroker.lock);
+	send(sends, generation);
+}

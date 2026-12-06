@@ -264,14 +264,14 @@ public:
             platform_.log(line);
     }
 
-    void suspend()
+    int suspend()
     {
-        suspendImpl(false);
+        return suspendImpl(false);
     }
 
-    void drainAndSuspend()
+    int drainAndSuspend()
     {
-        suspendImpl(true);
+        return suspendImpl(true);
     }
 
     // The engine's `on` restores what its own resume could not (its address space).
@@ -396,7 +396,7 @@ private:
         platform_.unlock();
     }
 
-    void suspendImpl(bool drainUsers)
+    int suspendImpl(bool drainUsers)
     {
         platform_.lock();
         asleep_ = true;
@@ -404,17 +404,38 @@ private:
         waitIdleArming();
         platform_.cancel();
         __atomic_fetch_and(&state_, ~(kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+        // Unlock around cancelWait so an already-dispatched expire() blocked on platform_.lock() can observe asleep_
+        // and exit before suspend returns, preventing it from running after resume().
+        platform_.unlock();
+        platform_.cancelWait();
+        platform_.lock();
         while (held_ || (drainUsers && (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kUserMask) != 0)) {
             if (held_)
                 platform_.sleep(&held_);
             else
                 platform_.sleep(&state_);
         }
-        if (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kPowered)
-            (void)ops_.off(ops_.engine, true);
-        __atomic_store_n(&lastActivityUs_, 0, __ATOMIC_RELAXED);
-        __atomic_fetch_and(&state_, ~(kPowered | kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+        int result = 0;
+        char line[160];
+        line[0] = 0;
+        if (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kPowered) {
+            result = ops_.off(ops_.engine, true);
+            if (result == SWITCH_ENGINE_GATE_OFF) {
+                __atomic_store_n(&lastActivityUs_, 0, __ATOMIC_RELAXED);
+                __atomic_fetch_and(&state_, ~(kPowered | kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+            } else {
+                __atomic_fetch_and(&state_, ~(kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+                snprintf(line, sizeof(line), "%s: suspend power-off failed (%d); engine stays marked powered",
+                         ops_.name, result);
+            }
+        } else {
+            __atomic_store_n(&lastActivityUs_, 0, __ATOMIC_RELAXED);
+            __atomic_fetch_and(&state_, ~(kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+        }
         platform_.unlock();
+        if (line[0])
+            platform_.log(line);
+        return result;
     }
 
     int useSlow()

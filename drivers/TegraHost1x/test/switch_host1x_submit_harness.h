@@ -349,6 +349,9 @@ void switch_host1x_errors_start(IOWorkLoop *, volatile uint8_t *)
 void switch_host1x_errors_stop()
 {}
 
+void switch_host1x_errors_drain()
+{}
+
 void switch_host1x_errors_resume()
 {}
 

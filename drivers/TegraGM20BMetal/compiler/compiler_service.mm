@@ -16,6 +16,7 @@
 #include <malloc/malloc.h>
 #include <os/log.h>
 #include <pthread/qos.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
@@ -148,9 +149,12 @@ constexpr std::chrono::milliseconds kPoolIdleDelay{5000};
 class Service {
 public:
     void serve();
+    [[noreturn]] void shutdown();
 
 private:
-    io_connect_t connection_ = 0;
+    std::atomic<io_connect_t> connection_{0};
+    std::atomic<bool> opened_{false};
+    std::atomic<bool> shuttingDown_{false};
     std::string root_;
     Engine engine_;
     Store store_;
@@ -195,8 +199,11 @@ private:
 
     int call(uint32_t method, const void *in, size_t inSize, void *out, size_t outSize)
     {
+        const io_connect_t conn = connection_.load(std::memory_order_acquire);
+        if (!conn)
+            return kIOReturnNotOpen;
         size_t outBytes = outSize;
-        return IOConnectCallStructMethod(connection_, method, in, inSize, outSize ? out : nullptr,
+        return IOConnectCallStructMethod(conn, method, in, inSize, outSize ? out : nullptr,
                                          outSize ? &outBytes : nullptr);
     }
 
@@ -309,7 +316,7 @@ void Service::persist()
                      errno);
     if (!log_.persist())
         os_log_error(logger(), "SwitchShaderCompiler: the request log not synced (%d)", errno);
-    if (store_.needsCompaction()) {
+    if (!shuttingDown_.load(std::memory_order_acquire) && store_.needsCompaction()) {
         std::string why;
         if (!publisher_.compactBackground(
                 [this](bool &compacted, std::string &err) {
@@ -500,8 +507,9 @@ void Service::take(uint64_t stack)
 bool Service::connect(std::string &why, StartFailure &failure)
 {
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+    io_connect_t conn = 0;
     const kern_return_t opened =
-        service ? IOServiceOpen(service, mach_task_self(), TegraGM20BOpenType, &connection_) : KERN_FAILURE;
+        service ? IOServiceOpen(service, mach_task_self(), TegraGM20BOpenType, &conn) : KERN_FAILURE;
     if (service)
         IOObjectRelease(service);
     if (opened) {
@@ -510,6 +518,7 @@ bool Service::connect(std::string &why, StartFailure &failure)
         failure = connectFailure(opened);
         return why = text, false;
     }
+    connection_.store(conn, std::memory_order_release);
     const TegraGM20BAbiCompilerAnnounce in = {restarts(), 0};
     call(TegraGM20BMethodCompilerAnnounce, &in, sizeof in, nullptr, 0);
     return true;
@@ -519,14 +528,15 @@ bool Service::connect(std::string &why, StartFailure &failure)
 // creation of a state the pack, the seed and the store lack, by name (TegraGM20BMetalComplete.h kNoCompilerComes)
 void Service::decline()
 {
-    if (connection_)
+    if (connection_.load(std::memory_order_acquire))
         call(TegraGM20BMethodCompilerDecline, nullptr, 0, nullptr, 0);
 }
 
 bool Service::kernelGaveUp()
 {
     TegraGM20BAbiCompilerInfoReply info = {};
-    return connection_ && !call(TegraGM20BMethodCompilerInfo, nullptr, 0, &info, sizeof info) &&
+    return connection_.load(std::memory_order_acquire) &&
+           !call(TegraGM20BMethodCompilerInfo, nullptr, 0, &info, sizeof info) &&
            (info.flags & TegraGM20BCompilerDeclined);
 }
 
@@ -590,11 +600,25 @@ void Service::open(uint64_t stack)
     log_.defer();
     if (enterSandbox(root_, why) == SandboxResult::Failed)
         os_log_error(logger(), "SwitchShaderCompiler: running without its sandbox: %{public}s", why.c_str());
+    opened_.store(true, std::memory_order_release);
     os_log(logger(), "SwitchShaderCompiler: serving at %llu ms of uptime",
            (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000));
 #if SWITCH_DEBUG && SWITCH_METAL_STATS
     logFootprint(logger(), "serving");
 #endif
+}
+
+[[noreturn]] void Service::shutdown()
+{
+    if (shuttingDown_.exchange(true, std::memory_order_acq_rel))
+        _exit(0);
+    // On iOS 27 (running as root under launchd), decline during SIGTERM so the kernel sets gBroker.declined = true
+    // and wakes waiting Metal clients immediately instead of stalling them until SIGKILL.
+    if (!geteuid())
+        decline();
+    if (opened_.load(std::memory_order_acquire))
+        persister_.flush();
+    _exit(0);
 }
 
 // The requests an earlier store was made from, made again as background work nobody waits for, one at a time: the pool
@@ -804,6 +828,15 @@ extern "C" __attribute__((visibility("default"))) int switch_shader_compiler_mai
     // Never destroyed: the take thread, the pool's workers and a pending sync of the store still run while exit()
     // runs static destructors
     static switch_compiler::Service &service = *new switch_compiler::Service;
+    signal(SIGTERM, SIG_IGN);
+    dispatch_source_t sigterm =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    if (sigterm) {
+        dispatch_source_set_event_handler(sigterm, ^{
+            service.shutdown();
+        });
+        dispatch_resume(sigterm);
+    }
     IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
     IONotificationPortSetDispatchQueue(port, dispatch_get_main_queue());
     io_iterator_t matches = 0;

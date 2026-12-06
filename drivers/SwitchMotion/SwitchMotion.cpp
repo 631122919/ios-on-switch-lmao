@@ -1416,7 +1416,7 @@ void SwitchMotion::finishAsyncIdle()
         return;
     if (pendingGiveUpOff) {
         pendingGiveUpOff = false;
-        if (!busError) {
+        if (!busError && !suspended && !suspending) {
             seqHead = seqTail = 0;
             enqueueProgram(false, false, 0, 1);
             startSeq(SeqDone::ApplyOff);
@@ -1477,6 +1477,31 @@ void SwitchMotion::giveUp()
     on[Accel] = on[Gyro] = false;
     irq->disable();
     watchdog->cancelTimeout();
+    bool transferActive = false;
+    if (spiLock) {
+        IOLockLock(spiLock);
+        transferActive = spiInFlight || spiDone;
+        IOLockUnlock(spiLock);
+    }
+    if (!transferActive) {
+        seqHead = seqTail = 0;
+        seqRmwWritePhase = false;
+        seqDone = SeqDone::None;
+        asyncMode = AsyncMode::Idle;
+    } else if (asyncMode == AsyncMode::Seq) {
+        seqHead = seqTail = 0;
+        seqDone = SeqDone::None;
+    }
+    if (suspended) {
+        pendingGiveUpOff = false;
+        return;
+    }
+    if (suspending) {
+        pendingGiveUpOff = false;
+        if (asyncMode == AsyncMode::Idle)
+            finishAsyncIdle();
+        return;
+    }
     if (wasConverting && !busError) {
         if (asyncMode == AsyncMode::Idle) {
             seqHead = seqTail = 0;
@@ -2349,7 +2374,13 @@ void SwitchMotion::suspend()
                     self->converting = false;
                     self->on[Accel] = self->on[Gyro] = false;
                     self->suspending = false;
-                    self->suspended = true;
+                    if (self->spiLock) {
+                        IOLockLock(self->spiLock);
+                        self->suspended = true;
+                        IOLockUnlock(self->spiLock);
+                    } else {
+                        self->suspended = true;
+                    }
                 }
             }
             return kIOReturnSuccess;
@@ -2363,6 +2394,7 @@ void SwitchMotion::suspend()
             if (IOLockSleepDeadline(spiLock, &spiInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
                 break;
         }
+        suspended = true;
         IOLockUnlock(spiLock);
     }
     tegra_spi_suspend(kBus);

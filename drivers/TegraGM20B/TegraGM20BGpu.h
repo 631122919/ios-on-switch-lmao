@@ -42,6 +42,7 @@ void tgm_wake(void);
 int tgm_rail_down(void);
 void tgm_rail_up(void);
 int tgm_railed(void);
+int tgm_shutting_down(void);
 int tgm_gpu_awake_idle_for_bg(void);
 int tgm_rail_sc7_hold(void);
 void tgm_rail_sc7_release(void);

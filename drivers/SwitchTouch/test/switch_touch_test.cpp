@@ -1970,6 +1970,13 @@ static void scenarioEvReadyBreaksMidBatch()
     check(gFtm4.intEnabled && gFtm4.sensing, "FTM4 recovered after EvReady");
 }
 
+static std::vector<bool> gAlsSupplyEvents;
+
+extern "C" void switch_als_supply(bool on)
+{
+    gAlsSupplyEvents.push_back(on);
+}
+
 static void scenarioDisplayPowerAndSuspendAsync()
 {
     bringUp();
@@ -1988,6 +1995,59 @@ static void scenarioDisplayPowerAndSuspendAsync()
     switch_touch_resume();
     driveBringUp();
     check(gResetLine == 1 && gFtm4.intEnabled && gFtm4.sensing, "resume brought panel back");
+}
+
+static void scenarioPowerDownWhileAlsUnnotified()
+{
+    bringUp();
+    // Power down cleanly first so alsNotified reaches 0.
+    switch_touch_display_power(false);
+    gRunUntil(gNow + 5000000);
+    check(gResetLine == 0 && (gPmic.regs[0x2f] & 0xc0) == 0, "initial power-down completed");
+    check(!gAlsSupplyEvents.empty() && !gAlsSupplyEvents.back(), "ALS notified off before second bring-up");
+    const size_t alsEventsBefore = gAlsSupplyEvents.size();
+
+    // Bring display back up, delaying thread calls so alsCall stays pending when PowerReadyWait sets alsSupplied=true.
+    gThreadCallDelayNs = 50000000ULL;
+    switch_touch_display_power(true);
+    IOTimerEventSource *timer = IOTimerEventSource::last;
+    check(timer != nullptr, "bring-up timer exists");
+    bool firedPowerReady = false;
+    for (unsigned step = 0; step < 200 && !firedPowerReady; ++step) {
+        const bool timerDue = timer->armed && timer->ms <= 20;
+        const bool hasQueued = !gQueue.empty();
+        if (!timerDue && !hasQueued)
+            break;
+        const uint64_t timerAt = timerDue ? gNow + static_cast<uint64_t>(timer->ms) * 1000000ULL : UINT64_MAX;
+        if (hasQueued && gQueue.begin()->first <= timerAt) {
+            gRunUntil(gQueue.begin()->first);
+        } else {
+            const bool isPowerReadyWait = gResetLine == 1 && timer->ms == 10;
+            gRunUntil(timerAt);
+            timer->armed = false;
+            timer->action(timer->owner, timer);
+            if (isPowerReadyWait)
+                firedPowerReady = true;
+        }
+    }
+    check(firedPowerReady, "reached PowerReadyWait where alsSupplied became true");
+    check(gAlsSupplyEvents.size() == alsEventsBefore, "alsCall has not notified ALS on yet (alsNotified == 0)");
+
+    // Let PowerReadyCount I2C complete (~1 ms), still well before the 50 ms delayed alsCall runs.
+    gRunUntil(gNow + 2000000ULL);
+    check(gAlsSupplyEvents.size() == alsEventsBefore, "alsNotified still 0 right before suspend");
+
+    // Suspend now: startPowerDown() must immediately drop TOUCH_RESET and LDO6 instead of deadlocking for 2 s.
+    const uint64_t suspendStart = gNow;
+    switch_touch_suspend();
+    const uint64_t suspendElapsed = gNow - suspendStart;
+    gThreadCallDelayNs = 0;
+    check(gResetLine == 0 && (gPmic.regs[0x2f] & 0xc0) == 0,
+          "suspend dropped TOUCH_RESET and LDO6 immediately when alsNotified == 0");
+    check(suspendElapsed < 100000000ULL,
+          format("suspend completed promptly without 2 s powerDownWaitAls timeout (took %" PRIu64 " ms)",
+                 suspendElapsed / 1000000ULL));
+    check(gAlsSupplyEvents.size() == alsEventsBefore, "canceled ALS-on notification never fired spurious ALS events");
 }
 
 // The contact stamp the CPU governor's rung and the display's touch rules read: a contact down, moved or lifted in a
@@ -2249,4 +2309,9 @@ TEST(SwitchTouch, EvReadyBreaksMidBatch)
 TEST(SwitchTouch, DisplayPowerAndSuspendAsync)
 {
     run(scenarioDisplayPowerAndSuspendAsync);
+}
+
+TEST(SwitchTouch, PowerDownWhileAlsUnnotified)
+{
+    run(scenarioPowerDownWhileAlsUnnotified);
 }

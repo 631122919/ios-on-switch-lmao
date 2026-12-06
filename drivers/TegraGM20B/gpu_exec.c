@@ -842,7 +842,8 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 			  NVDEF(NV906F, SEMAPHORED, OPERATION, ACQ_GEQ) |
 				  NVDEF(NV906F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED));
 #if TGM_STATS
-	WRITE_ONCE(chan->stat_sub_ptimer[(chan->submitted + 1) % CHAN_NSTAMPS], tgm_clock_ptimer_now());
+	WRITE_ONCE(chan->stat_sub_ptimer[(chan->submitted + 1) % CHAN_NSTAMPS],
+		   tgm_clock_ptimer_now());
 #else
 	/* without the statistics no hold sample reads the start stamp */
 	if (chan->high)
@@ -951,6 +952,8 @@ int tgm_chan_exec(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t
 {
 	int ret = 0;
 
+	if (READ_ONCE(tgm_gpu.shutting_down))
+		return -ENODEV;
 	tgm_gate_enter();
 	ret = chan_exec(chan, pushes, count, seqno, prof, NULL, 0, 1, 0);
 	gate_leave();

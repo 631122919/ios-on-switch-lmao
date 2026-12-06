@@ -82,7 +82,6 @@ PRODUCT_IDENTITY = (
     'partition-style',
     'ephemeral-data-mode',
     'multiuser-sessions',
-    'has-applelpm',
     'has-boot-chime',
     'udid-version',
     'chrome-identifier',
@@ -266,6 +265,7 @@ def _product(tree: list, apple: list) -> None:
             put(product, key, identity[key])
     put(product, 'model', apple_properties(apple, '/')['model'])
     put(product, 'artwork-display-gamut', DISPLAY_GAMUT.encode() + b'\0')
+    put(product, 'has-applelpm', u32(0))
     audio = child(product, 'audio')
     put(audio, 'wireless-splitter', u32(1))  # as UniXNU's 21H461 profile
     apple_audio = apple_properties(apple, '/product/audio')
@@ -365,6 +365,8 @@ def _capabilities(tree: list) -> None:
     put(child(tree, 'chosen'), 'display-corner-radius', u32(0))
     product = child(tree, 'product')
     put(product, 'display-corner-radius', u32(0))
+    # No Apple Low Power Mode firmware exists on Switch; force 0 so powerd/SpringBoard do not invoke it at critical battery.
+    put(product, 'has-applelpm', u32(0))
     # MobileGestalt's volume-buttons answer is whether /buttons has function-button_volup; nothing here resolves the
     # function (SwitchButtons owns the buttons; AppleM68Buttons, which would, is not prelinked). J120's GPIO bytes under
     # every identity: only their presence is read (J181's resolve through its AOP's 'btnR').

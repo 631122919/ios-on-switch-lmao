@@ -918,3 +918,9 @@ extern "C" void switch_wlan_resume(void)
     if (gSwitchWlanDriver)
         gSwitchWlanDriver->systemWake();
 }
+
+extern "C" void switch_wlan_shutdown(void)
+{
+    if (gSwitchWlanDriver)
+        gSwitchWlanDriver->systemShutdown();
+}

@@ -109,9 +109,11 @@ host_test(
     name = "switch_bluetooth_source_test",
     srcs = ["switch_bluetooth_source_test.cpp"],
     data = [
+        "//drivers/SwitchBluetooth:BlueTool/BlueTool.c",
         "//drivers/SwitchBluetooth:BlueTool/BlueTool.entitlements",
         "//drivers/SwitchBluetooth:BlueTool/BlueTool27.entitlements",
         "//drivers/SwitchBluetooth:SwitchBluetooth.cpp",
+        "//drivers/SwitchBluetooth:SwitchBluetooth.h",
         "//drivers/SwitchBluetooth:SwitchBluetoothHci.h",
         "//drivers/SwitchBluetooth:SwitchBluetoothLinks.h",
         "//drivers/SwitchBluetooth:SwitchBluetoothWorkSignal.cpp",

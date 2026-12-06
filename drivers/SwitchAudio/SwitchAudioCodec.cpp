@@ -385,8 +385,11 @@ void SwitchAudio::codecMute()
         pauseTimer->cancelTimeout();
         pauseRampPending = false;
     }
-    if (!codecProbing)
+    if (!codecProbing) {
         codec.mute(true);
+        if (codecApeHeld && apeGate.powered())
+            drainCodecQueue(50);
+    }
 }
 
 void SwitchAudio::codecPause()
@@ -846,17 +849,54 @@ void SwitchAudio::codecQuiesce(bool powerOffCodec)
         if (releaseStreamHold)
             releaseApe();
     }
+    const bool wasProbing = codecProbing;
+    const switch_audio::CodecPhase prevPhase = codecSeq.phase();
     codecProbing = false;
-    codec.cancelPending();
+    const bool canTalk = !wasProbing && SwitchRT5639::answering() && codecApeHeld && apeGate.powered();
+    if (canTalk) {
+        // Let any queued kCodecMute write land before ramping down output amplifiers and dropping PZ4.
+        drainCodecQueue(50);
+    } else {
+        codec.cancelPending();
+    }
     codecSeq.reset();
-    if (SwitchRT5639::answering() && codecApeHeld && apeGate.powered()) {
+    if (canTalk) {
+        const auto settle = [this](uint32_t ms) {
+            drainCodecQueue(50);
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+            uint32_t settleToken = 0;
+            while (mach_absolute_time() < deadline) {
+                if (codecGate->commandSleep(&settleToken, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+                    break;
+            }
+        };
+        if (codec.route() == rt5639::kRouteSpeaker || prevPhase == switch_audio::CodecPhase::kSpkUpWaitUnmute ||
+            prevPhase == switch_audio::CodecPhase::kSpkDownWait) {
+            codec.speakerRouteDownBegin();
+            settle(switch_audio::kCodecSpeakerDownMS);
+            codec.speakerRouteDownFinish();
+        } else if (codec.route() == rt5639::kRouteHeadphones || prevPhase == switch_audio::CodecPhase::kHpUpWaitDepop ||
+                   prevPhase == switch_audio::CodecPhase::kHpDownWait) {
+            codec.headphoneRouteDownBegin();
+            settle(switch_audio::kCodecHeadphoneDownMS);
+            codec.headphoneRouteDownFinish();
+        } else if (prevPhase == switch_audio::CodecPhase::kSpkUpWaitClassD) {
+            codec.speakerRouteDownEarly();
+        } else if (prevPhase == switch_audio::CodecPhase::kHpUpWaitAmp) {
+            codec.headphoneRouteDownEarly();
+        }
         if (captureCodecOn)
             codec.powerCaptureOff();
-        if (powerOffCodec)
+        if (powerOffCodec) {
             codec.powerOff();
-        else if (codec.biasIsOn() || codec.route() != rt5639::kRouteNone)
+            settle(switch_audio::kCodecBiasOffMS);
+        } else if (codec.biasIsOn() || codec.route() != rt5639::kRouteNone) {
             codec.biasOff();
-        drainCodecQueue(50);
+            drainCodecQueue(50);
+        } else {
+            drainCodecQueue(50);
+        }
     }
     codec.cancelPending();
     codecOn = false;

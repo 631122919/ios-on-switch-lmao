@@ -459,6 +459,8 @@ int switch_gpu_backing_pending(struct switch_gpu_backing *backing, uint32_t acce
 			       uint32_t *engines, uint32_t *cpu_owners);
 /* 0 when the backing is private, unpinned elsewhere and idle enough to park; -95 unsupported, -16 busy. */
 int switch_gpu_backing_parkable(struct switch_gpu_backing *backing);
+void switch_gpu_backing_suspend(void);
+void switch_gpu_backing_resume(void);
 
 #ifdef __cplusplus
 }

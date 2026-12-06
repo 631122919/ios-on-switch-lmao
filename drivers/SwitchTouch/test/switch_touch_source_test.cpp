@@ -244,6 +244,19 @@ TEST(SwitchTouchSource, AsyncI2CAndLifecycleContracts)
     EXPECT_THAT(hid, HasSubstr("temperature::removeDevice(this)"));
 }
 
+TEST(SwitchTouchSource, PowerDownHandlesUnnotifiedAlsWithoutTimeout)
+{
+    const std::string touch = SourceText("../SwitchTouch.cpp");
+    const std::string down = Body(touch, "void SwitchTouch::startPowerDown(");
+    ASSERT_FALSE(down.empty());
+    EXPECT_THAT(down, HasSubstr("if (alsNotified <= 0 && !alsCallBusy)"));
+    EXPECT_THAT(down, HasSubstr("powerDownWaitAls = false;"));
+    const std::string als = Body(touch, "void SwitchTouch::alsCallEntry(");
+    ASSERT_FALSE(als.empty());
+    EXPECT_THAT(als, HasSubstr("const bool shouldKick = notifiedOff || self->powerDownWaitAls;"));
+    EXPECT_THAT(als, HasSubstr("if (shouldKick &&"));
+}
+
 TEST(SwitchTouchSource, HidInjectionIsDebugOnlyRootOnlyAndSilent)
 {
     const std::string inject = SourceText("../SwitchHIDInject.cpp");

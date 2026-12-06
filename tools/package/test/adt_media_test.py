@@ -103,6 +103,17 @@ class Identity(unittest.TestCase):
             self.assertEqual(product.get(key), apple.get(key), key)
         self.assertEqual(product['model'], properties(self.apple)['model'])
         self.assertEqual(product['artwork-display-gamut'], b'sRGB\0')
+        self.assertEqual(product['has-applelpm'], struct.pack('<I', 0))
+
+    def test_product_forces_has_applelpm_zero_even_when_apple_enables_it(self):
+        mutated, _ = self.adt_edit.adt_parse(apple_tree())
+        self.adt_edit.put(self.adt_edit.child(mutated, 'product'), 'has-applelpm', struct.pack('<I', 1))
+        adt = self.adt_edit.with_ipad_identity(
+            self.adt_edit.ipad_adt(switch_tree()),
+            self.adt_edit.adt_serialize(mutated),
+        )
+        tree, _ = self.adt_edit.adt_parse(adt)
+        self.assertEqual(properties(find(tree, 'product'))['has-applelpm'], struct.pack('<I', 0))
 
     def test_backlight_white_point_type_is_apples(self):
         chosen, apple = properties(find(self.tree, 'chosen')), properties(find(self.apple, 'backlight'))

@@ -238,7 +238,7 @@ uint32_t pmc(uint32_t offset)
 // An enabled PMC tree with something pending drives its GIC line. A powered-down GPU has none (and no PMC to read).
 bool pmcPending()
 {
-	if (__atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE))
+	if (__atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE) || tgm_railed() || tgm_shutting_down())
 		return false;
 	return ((pmc(PMC_INTR_0) != 0u) && ((pmc(PMC_INTR_EN_0) & 1) != 0u)) ||
 	       ((pmc(PMC_INTR_1) != 0u) && ((pmc(PMC_INTR_EN_1) & 1) != 0u));
@@ -401,7 +401,11 @@ int idleOn(event_t event, Current current, nvxnu_u32 seq, nvxnu_u64 deadline_ns)
 template <typename Current>
 void wakeDueOn(event_t event, Current current, nvxnu_u32 seq, const char *what, nvxnu_u32 value)
 {
+	if (__atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE) || tgm_railed() || tgm_shutting_down())
+		return;
 	if (current() != seq || sleepUntil(event, current, seq, nvxnu_nanotime() + kGraceNs))
+		return;
+	if (__atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE) || tgm_railed() || tgm_shutting_down())
 		return;
 	gpuPanic("lost", what, value);
 }
@@ -608,7 +612,8 @@ extern "C" void nvxnu_irq_start(void)
 // (stall first, matching the stall -> nonstall lock order), so any pass already running finishes before this returns.
 extern "C" void nvxnu_irq_suspend(void)
 {
-	if (!__atomic_load_n(&gIrqActive, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&gIrqActive, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE))
 		return;
 	for (auto *source : gIrqSources)
 		source->disable();
@@ -618,6 +623,30 @@ extern "C" void nvxnu_irq_suspend(void)
 	};
 	gStallLoop->runAction(markOff, nullptr);
 	gIrqLoop->runAction(markOff, nullptr);
+}
+
+extern "C" int nvxnu_irq_is_off(void)
+{
+	return __atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+}
+
+extern "C" void nvxnu_irq_drain(void)
+{
+	if (!__atomic_load_n(&gIrqActive, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE))
+		return;
+	gIrqLoop->runAction(
+		[](OSObject *, void *, void *, void *, void *) -> IOReturn {
+			if (__atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE))
+				return kIOReturnSuccess;
+			(void)tgm_chans_completed();
+			tgm_present_pass();
+			tgm_promise_pass();
+			wakeAfterPass();
+			switch_gpu_backing_completed();
+			return kIOReturnSuccess;
+		},
+		nullptr);
 }
 
 // A channel's teardown, after it cleared its slot of tgm_chan_table: an empty action on the pass's work loop, which runs
@@ -765,6 +794,7 @@ extern "C" void switch_gpu_backing_cache(const uint64_t *pages, uint32_t count, 
 extern "C" void switch_gpu_backing_retire(void);
 extern "C" void switch_gpu_backing_expire(void);
 static void *switch_backing_retire_work, *switch_backing_expiry_work;
+static uint64_t switch_backing_expiry_deadline;
 
 extern "C" int switch_gpu_backing_prepare_retirement(void)
 {
@@ -795,6 +825,7 @@ extern "C" uint64_t switch_gpu_backing_time_ns(void)
 
 extern "C" void switch_gpu_backing_arm_expiry(uint64_t deadline_ns)
 {
+	__atomic_store_n(&switch_backing_expiry_deadline, deadline_ns, __ATOMIC_RELEASE);
 	if (!deadline_ns) {
 		nvxnu_work_cancel(switch_backing_expiry_work);
 		return;
@@ -802,6 +833,19 @@ extern "C" void switch_gpu_backing_arm_expiry(uint64_t deadline_ns)
 	const uint64_t now = nvxnu_nanotime();
 	nvxnu_work_schedule_after(switch_backing_expiry_work,
 				  deadline_ns > now ? deadline_ns - now : 1);
+}
+
+extern "C" void switch_gpu_backing_suspend(void)
+{
+	nvxnu_work_cancel_wait(switch_backing_expiry_work);
+}
+
+extern "C" void switch_gpu_backing_resume(void)
+{
+	const uint64_t deadline_ns =
+		__atomic_load_n(&switch_backing_expiry_deadline, __ATOMIC_ACQUIRE);
+	if (deadline_ns)
+		switch_gpu_backing_arm_expiry(deadline_ns);
 }
 
 // The system's page faults so far (every vm_fault) and those that zero-filled a page: XNU's own counters, as vm_stat reads

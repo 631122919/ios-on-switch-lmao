@@ -652,6 +652,12 @@ IOReturn SwitchAudio::request(uint32_t selector)
         return gate->runAction(&SwitchAudio::requestGated, &args);
     }
     const bool run = selector == SwitchAudioStartOutput || selector == SwitchAudioStartInput;
+    const auto ps = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    const SwitchAudioRequestAction reqAction = switch_audio_request_action(ps, run);
+    if (reqAction == SwitchAudioRequestAction::kRejectNotReady)
+        return kIOReturnNotReady;
+    if (reqAction == SwitchAudioRequestAction::kRealizeWakeThenProceed && !realizeWakeLocked())
+        return kIOReturnNotReady;
     const uint32_t bit = (selector == SwitchAudioStartOutput || selector == SwitchAudioStopOutput)
                              ? SwitchAudioOutputRunning
                              : SwitchAudioInputRunning;

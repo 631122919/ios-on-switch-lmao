@@ -558,11 +558,13 @@ struct StubThreadCall {
 
 typedef StubThreadCall *thread_call_t;
 
+inline uint64_t gThreadCallDelayNs = 0;
+
 inline void stubScheduleThreadCall(thread_call_t call)
 {
     call->pending = true;
     const uint64_t tok = ++call->token;
-    gSchedule(gNow, [call, tok] {
+    gSchedule(gNow + gThreadCallDelayNs, [call, tok] {
         if (!call->pending || call->token != tok)
             return;
         call->pending = false;

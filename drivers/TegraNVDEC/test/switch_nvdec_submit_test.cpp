@@ -100,6 +100,9 @@ struct TestGatePlatform {
     void cancel()
     {}
 
+    void cancelWait()
+    {}
+
     void stop()
     {}
 
@@ -1467,6 +1470,32 @@ TEST_F(SwitchNVDECSubmitTest, ACompletionRunsOnceFromRetirementBeforeItsRecordCo
     EXPECT_FALSE(completed[0].queueLocked);
     EXPECT_EQ(waitSequence(sequence), 0);
     EXPECT_EQ(gQueue.jobs[0].completion.done, nullptr);
+}
+
+TEST_F(SwitchNVDECSubmitTest, CompletionEnqueuesBeforeQueueCountDropsToZero)
+{
+    uint32_t countDuringCompletion = 0;
+    bool parkAllowedDuringCompletion = true;
+
+    struct Probe {
+        uint32_t *count;
+        bool *parkAllowed;
+    } probe{&countDuringCompletion, &parkAllowedDuringCompletion};
+
+    uint64_t sequence = nextTestSequence + 1;
+    ASSERT_EQ(submit({[](void *ctx, uint32_t, int) {
+                          auto *p = static_cast<Probe *>(ctx);
+                          *p->count = gQueue.count;
+                          *p->parkAllowed = switch_nvdec_jobs_park(false);
+                      },
+                      &probe}),
+              0);
+    interrupt(0);
+    semantic(sequence);
+    EXPECT_EQ(countDuringCompletion, 1u) << "completion.done must run before gQueue.count decrements to 0";
+    EXPECT_FALSE(parkAllowedDuringCompletion) << "park must not observe an empty queue before completion.done";
+    EXPECT_EQ(gQueue.count, 0u);
+    EXPECT_TRUE(switch_nvdec_jobs_park(false));
 }
 
 TEST_F(SwitchNVDECSubmitTest, AFailedProducersJobCompletesWithItsError)

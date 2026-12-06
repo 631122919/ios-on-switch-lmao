@@ -77,6 +77,9 @@ struct TestGatePlatform {
     void cancel()
     {}
 
+    void cancelWait()
+    {}
+
     void stop()
     {}
 

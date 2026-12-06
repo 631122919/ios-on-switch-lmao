@@ -70,6 +70,8 @@ struct fences_state {
 
 struct gpu_state {
 	int stage;
+	int railed;
+	int shutting_down;
 	struct nvkm_device *device;
 };
 
@@ -89,6 +91,21 @@ u32 nvxnu_wake_seq(void);
 u64 nvxnu_nanotime(void);
 int nvxnu_idle(u32 seq, u64 deadline_ns);
 void nvxnu_wake_due(u32 seq, const char *what, u32 seqno);
+
+static inline int nvxnu_irq_is_off(void)
+{
+	return 0;
+}
+
+static inline int gate_try(void)
+{
+	return 1;
+}
+
+static inline void gate_leave(void)
+{
+}
+
 void nvxnu_dcache_clean(const void *va, u64 size);
 void nvxnu_dcache_inval(const void *va, u64 size);
 void nvxnu_dcache_clean_inval(const void *va, u64 size);

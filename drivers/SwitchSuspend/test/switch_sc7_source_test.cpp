@@ -298,13 +298,22 @@ TEST(SwitchSc7Source, GicI2cApbdmaAndSeQuiesceAndRestoreCleanly)
     const std::string devices = SourceText("../SwitchSleepDevices.cpp");
     const CodeText sleepDev(Block(devices, "SwitchSleepWakeFlags switch_sleep_devices()"));
     EXPECT_TRUE(sleepDev.before("switch_backlight_suspend();", "tegra_display_suspend"));
+    EXPECT_TRUE(sleepDev.before("switch_display_audio_suspend();", "switch_displayport_suspend();"));
     EXPECT_TRUE(sleepDev.before("switch_displayport_suspend();", "tegra_display_suspend"));
+    EXPECT_TRUE(sleepDev.before("tegra_display_suspend", "tegra_media_suspend();"));
+    EXPECT_TRUE(sleepDev.before("tegra_media_suspend();", "tegra_gm20b_suspend"));
+    EXPECT_TRUE(sleepDev.before("tegra_gm20b_suspend", "tegra_host1x_suspend"));
+    EXPECT_TRUE(sleepDev.before("switch_wlan_suspend()", "switch_usb_suspend"));
     EXPECT_EQ(sleepDev.count("tegra_apbdma_suspend"), 0u);
     EXPECT_TRUE(sleepDev.before("switch_block_save_trim_cursor();", "switch_nvram_flush()"));
     EXPECT_TRUE(sleepDev.before("switch_battery_flush_nvram();", "switch_nvram_flush()"));
     const CodeText wakeDev(Block(devices, "void switch_wake_devices(bool darkWake)"));
     EXPECT_TRUE(wakeDev.before("switch_block_resume", "switch_power_journal_resume();"));
     EXPECT_TRUE(wakeDev.before("switch_sensors_resume", "switch_thermal_resume"));
+    EXPECT_TRUE(wakeDev.before("tegra_host1x_resume", "tegra_gm20b_resume"));
+    EXPECT_TRUE(wakeDev.before("tegra_gm20b_resume", "tegra_media_resume();"));
+    EXPECT_TRUE(wakeDev.before("tegra_media_resume();", "tegra_display_resume_mode(darkWake);"));
+    EXPECT_TRUE(wakeDev.has("switch_audio_resume_mode(darkWake);"));
     EXPECT_TRUE(wakeDev.has("switch_buttons_resume();"));
     EXPECT_EQ(wakeDev.count("tegra_apbdma_resume"), 0u);
     EXPECT_TRUE(wakeDev.before("tegra_display_resume_mode(darkWake);", "switch_backlight_resume();"));
@@ -357,10 +366,11 @@ TEST(SwitchSc7Source, LockedAudioAndRefcounted5vContracts)
     const CodeText apeDown(
         Block(SourceText("../../SwitchAudio/SwitchAudioClocks.cpp"), "bool SwitchAudio::apePartitionOff()"));
     EXPECT_TRUE(apeDown.has("switch_pmc_partition_off(kPartitionAudId)"));
-    const CodeText audioSleep(
-        Block(SourceText("../../SwitchAudio/SwitchAudio.cpp"), "void SwitchAudio::systemSleep(bool entering)"));
-    EXPECT_TRUE(audioSleep.has("apeGate.drainAndSuspend();"));
-    EXPECT_TRUE(audioSleep.has("apeGate.resume();"));
+    const std::string audioSrc = SourceText("../../SwitchAudio/SwitchAudio.cpp");
+    const CodeText audioSuspend(Block(audioSrc, "void SwitchAudio::systemSuspend()"));
+    const CodeText audioResume(Block(audioSrc, "void SwitchAudio::systemResume(bool darkWake)"));
+    EXPECT_TRUE(audioSuspend.has("apeGate.drainAndSuspend();"));
+    EXPECT_TRUE(audioResume.has("apeGate.resume();"));
 
     const std::string backlight = SourceText("../../SwitchBrightness/SwitchBacklight.cpp");
     EXPECT_TRUE(Block(backlight, "void SwitchBacklight::powerOff()").has("switch_wlan_display_power(false);"));

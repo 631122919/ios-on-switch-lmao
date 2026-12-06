@@ -229,7 +229,8 @@ TEST(SwitchBluetoothSource, Sc7SleepAndWakeGuardsAvoidDeadlocksAndWedging)
     EXPECT_TRUE(finishWake.has("setIrqEnabled(true);"));
     EXPECT_TRUE(finishWake.has("if (hciSeq.active)"));
     EXPECT_FALSE(finishWake.has("SWITCH_BT_INJ_NONE"));
-    EXPECT_TRUE(finishWake.has("if (afhCheckAt != 0)"));
+    EXPECT_TRUE(finishWake.has("scheduleCoex();"));
+    EXPECT_FALSE(finishWake.has("if (afhCheckAt != 0)"));
     EXPECT_TRUE(finishWake.has("if (disconnectPendingAfterSleep)"));
     EXPECT_TRUE(finishWake.has("if (resumeBringUp)"));
 }
@@ -380,6 +381,89 @@ TEST(SwitchBluetoothSource, CarMappingStagedCasAndApcfStackFix)
     const auto apcf = switch_ios::test::Block(hci, "SWITCH_BT_HCI_FN bool switch_bt_hci_seq_start_apcf(");
     EXPECT_FALSE(apcf.has("cmds[SWITCH_LE_MAX_COMMANDS]"));
     EXPECT_TRUE(apcf.has("switch_le_filter_program(f, s->apcf_cmds, SWITCH_LE_MAX_COMMANDS)"));
+}
+
+TEST(SwitchBluetoothSource, ShutdownGuardsPostSleepBtWakeAndBlueToolDeepsleep)
+{
+    const std::string hdr = SourceText("../SwitchBluetooth.h");
+    EXPECT_THAT(hdr, HasSubstr("void switch_bluetooth_shutdown(void);"));
+
+    const std::string bt = SourceText("../SwitchBluetooth.cpp");
+    EXPECT_THAT(bt, HasSubstr("#include <sys/reboot.h>"));
+    EXPECT_THAT(bt, HasSubstr("extern \"C\" void switch_bluetooth_shutdown(void)"));
+
+    const auto shutdown = switch_ios::test::Block(bt, "void SwitchBluetooth::shutdown()");
+    EXPECT_TRUE(shutdown.has("__atomic_exchange_n(&shuttingDown, true, __ATOMIC_ACQ_REL)"));
+    EXPECT_TRUE(shutdown.has("setIrqEnabled(false);"));
+    EXPECT_TRUE(shutdown.has("switch_mmio_write32(uart, IER, 0);"));
+    EXPECT_TRUE(shutdown.has("tegra_apbdma_stop(rxDma);"));
+    EXPECT_TRUE(shutdown.has("tegra_apbdma_stop(txDma);"));
+    EXPECT_TRUE(shutdown.has("setBtWake(false);"));
+    EXPECT_TRUE(shutdown.has("power(false);"));
+
+    const auto finishDisc = switch_ios::test::Block(bt, "void SwitchBluetooth::finishClientDisconnect()");
+    EXPECT_TRUE(finishDisc.has("get_system_inshutdown()"));
+    EXPECT_TRUE(finishDisc.has("shuttingDown"));
+    EXPECT_TRUE(finishDisc.has("if (inShutdown)"));
+    EXPECT_TRUE(finishDisc.has("setBtWake(false);"));
+
+    const auto disc = switch_ios::test::Block(bt, "errno_t SwitchBluetooth::ctlDisconnect(");
+    EXPECT_TRUE(disc.has("get_system_inshutdown()"));
+    EXPECT_TRUE(disc.has("shuttingDown"));
+
+    const auto conn = switch_ios::test::Block(bt, "errno_t SwitchBluetooth::ctlConnect(");
+    EXPECT_TRUE(conn.has("get_system_inshutdown()"));
+    EXPECT_TRUE(conn.has("shuttingDown"));
+
+    const auto bringUp = switch_ios::test::Block(bt, "void SwitchBluetooth::startBringUp(");
+    EXPECT_TRUE(bringUp.has("get_system_inshutdown()"));
+    EXPECT_TRUE(bringUp.has("shuttingDown"));
+
+    const auto resumeRx = switch_ios::test::Block(bt, "bool SwitchBluetooth::resumeRx()");
+    EXPECT_TRUE(resumeRx.has("asleep"));
+    EXPECT_TRUE(resumeRx.has("shuttingDown"));
+
+    const auto clientSend = switch_ios::test::Block(bt, "errno_t SwitchBluetooth::clientSend(");
+    EXPECT_TRUE(clientSend.has("shuttingDown"));
+    EXPECT_TRUE(clientSend.has("if (asleep)"));
+
+    const std::string finishSleepBody = switch_ios::test::Body(bt, "void SwitchBluetooth::finishSleepOnLoop()");
+    const size_t irqOffPos = finishSleepBody.find("setIrqEnabled(false);");
+    const size_t deliverPos = finishSleepBody.find("deliver();");
+    ASSERT_NE(irqOffPos, std::string::npos);
+    ASSERT_NE(deliverPos, std::string::npos);
+    EXPECT_LT(irqOffPos, deliverPos);
+    EXPECT_THAT(finishSleepBody, HasSubstr("if (!sleepHostWake)"));
+    EXPECT_THAT(finishSleepBody, HasSubstr("power(false);"));
+    EXPECT_THAT(finishSleepBody, HasSubstr("if (sleepClearTx)"));
+
+    const auto startSleep = switch_ios::test::Block(bt, "void SwitchBluetooth::startSleepOnLoop()");
+    EXPECT_TRUE(startSleep.has("sleepClearTx = true;"));
+    EXPECT_TRUE(startSleep.has("__atomic_store_n(&tx.head, 0u, __ATOMIC_RELEASE)"));
+    EXPECT_TRUE(startSleep.has("__atomic_store_n(&tx.tail, 0u, __ATOMIC_RELEASE)"));
+
+    const auto advanceSleep = switch_ios::test::Block(bt, "void SwitchBluetooth::advanceSleepOnLoop()");
+    EXPECT_FALSE(advanceSleep.has("if (sleepHostWake)\n            setBtWake(false);"));
+    EXPECT_TRUE(advanceSleep.has("setBtWake(false);"));
+
+    const auto deliver = switch_ios::test::Block(bt, "void SwitchBluetooth::deliver()");
+    EXPECT_TRUE(deliver.has("isInternalInjectReply(avail)"));
+    EXPECT_TRUE(deliver.has("!asleep && !__atomic_load_n(&shuttingDown"));
+
+    const auto injectDone = switch_ios::test::Block(bt, "void SwitchBluetooth::onInjectComplete(");
+    EXPECT_TRUE(injectDone.has("!asleep && !__atomic_load_n(&shuttingDown"));
+
+    const auto linkEv = switch_ios::test::Block(bt, "void SwitchBluetooth::linkEvent(");
+    EXPECT_TRUE(linkEv.has("!asleep && !__atomic_load_n(&shuttingDown"));
+
+    const auto schedCoex = switch_ios::test::Block(bt, "void SwitchBluetooth::scheduleCoex(");
+    EXPECT_TRUE(schedCoex.has("asleep || __atomic_load_n(&shuttingDown"));
+
+    const std::string blueTool = SourceText("../BlueTool/BlueTool.c");
+    const auto answerFn = switch_ios::test::Block(blueTool, "static void answer(");
+    EXPECT_TRUE(answerFn.has("\"kMsgArgs\""));
+    EXPECT_TRUE(answerFn.has("\"script\""));
+    EXPECT_TRUE(answerFn.has("\"deepsleep\""));
 }
 
 }  // namespace
