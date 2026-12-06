@@ -14,7 +14,11 @@ ios_binary(
     name = "SwitchActivation",
     srcs = ["SwitchActivation.mm"],
     out = "build/switch-appleid/libSwitchActivation.dylib",
-    hdrs = ["SwitchActivation.h"],
+    hdrs = [
+        "SwitchActivation.h",
+        "SwitchImageRebind.h",
+        "SwitchObjCHook.h",
+    ],
     copts = [
         "-O2",
         "-Wall",

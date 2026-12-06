@@ -28,8 +28,10 @@ lint_files()
     "SwitchAppleID",
     "SwitchGrandSlam",
     "SwitchITunesCloud",
+    "SwitchImageRebind",
     "SwitchMescal",
     "SwitchObjCABI",
+    "SwitchObjCHook",
     "SwitchPushToken",
 ]]
 
@@ -52,6 +54,8 @@ host_test(
         ":ActivationTests",
         ":SwitchActivation_header",
         ":SwitchActivation_source",
+        ":SwitchImageRebind_header",
+        ":SwitchObjCHook_header",
     ],
     copts = [
         "-x",
