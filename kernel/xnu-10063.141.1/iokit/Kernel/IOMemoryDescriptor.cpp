@@ -5567,7 +5567,7 @@ switchMemoryUsesStandardUnmap(const IOMemoryDescriptor *memory, bool *isGeneral)
 
 static IOReturn
 switchDoUnmapDetached(
-	IOMemoryDescriptor *    memory,
+	uint64_t                memoryFlags,
 	vm_map_t                addressMap,
 	mach_vm_address_t       address,
 	mach_vm_size_t          length,
@@ -5579,7 +5579,7 @@ switchDoUnmapDetached(
 	if (kIOMapOverwrite & options) {
 		err = KERN_SUCCESS;
 	} else {
-		if ((addressMap == kernel_map) && (kIOMemoryBufferPageable & memory->getFlags())) {
+		if ((addressMap == kernel_map) && (kIOMemoryBufferPageable & memoryFlags)) {
 			addressMap = IOPageableMapForAddress(address);
 		}
 #if DEBUG
@@ -5606,15 +5606,18 @@ switchDoUnmapDetached(
 IOReturn
 IOMemoryMap::unmap( void )
 {
-	IOReturn                        err = kIOReturnSuccess;
-	vm_map_t                        addressMap = NULL;
-	mach_vm_address_t               address = 0;
-	mach_vm_size_t                  length = 0;
-	IOOptionBits                    options = 0;
-	OSSharedPtr<IOMemoryDescriptor> memory;
-	bool                            doStandardUnmap = false;
-	bool                            isGeneral = false;
-	const bool                      heldLock = IORecursiveLockHaveLock(gIOMemoryLock);
+	IOReturn             err = kIOReturnSuccess;
+	vm_map_t             addressMap = NULL;
+	mach_vm_address_t    address = 0;
+	mach_vm_size_t       length = 0;
+	IOOptionBits         options = 0;
+	uint64_t             memoryFlags = 0;
+	// Raw pointer: IOBufferMemoryDescriptor::free() unmaps reserved->map while retainCount == 0xffff;
+	// kIOMapFlagUnmapping blocks IOMemoryMap::free()/redirect() from clearing fMemory until cleared.
+	IOMemoryDescriptor * memory = NULL;
+	bool                 doStandardUnmap = false;
+	bool                 isGeneral = false;
+	const bool           heldLock = IORecursiveLockHaveLock(gIOMemoryLock);
 
 	LOCK;
 
@@ -5629,7 +5632,8 @@ IOMemoryMap::unmap( void )
 			address = fAddress;
 			length = fLength;
 			options = fOptions;
-			memory = fMemory;
+			memory = fMemory.get();
+			memoryFlags = memory->getFlags();
 			doStandardUnmap = true;
 			fUserClientUnmap |= kIOMapFlagUnmapping;
 		} else {
@@ -5649,11 +5653,11 @@ IOMemoryMap::unmap( void )
 	if (doStandardUnmap) {
 		if (isGeneral) {
 			IOTimeStampIntervalConstantFiltered traceInterval(IODBG_MDESC(IOMDESC_UNMAP),
-			    VM_KERNEL_ADDRHIDE(memory.get()), VM_KERNEL_ADDRHIDE(this), 0);
-			err = switchDoUnmapDetached(memory.get(), addressMap, address, length, options, this);
+			    VM_KERNEL_ADDRHIDE(memory), VM_KERNEL_ADDRHIDE(this), 0);
+			err = switchDoUnmapDetached(memoryFlags, addressMap, address, length, options, this);
 			traceInterval.setEndArg1(err);
 		} else {
-			err = switchDoUnmapDetached(memory.get(), addressMap, address, length, options, this);
+			err = switchDoUnmapDetached(memoryFlags, addressMap, address, length, options, this);
 		}
 
 		LOCK;

@@ -281,4 +281,22 @@ TEST(SwitchCacheHardeningSource, PretranslatedLocksAndPrefetchAtomics)
     EXPECT_NE(psave.find("switch_vm_prefetch_wait_save_delay("), std::string::npos);
 }
 
+TEST(SwitchCacheHardeningSource, IOMemoryMapUnmapDoesNotRetainFreeingMemory)
+{
+    for (const char *path : {
+             "../xnu-12377.121.6/iokit/Kernel/IOMemoryDescriptor.cpp",
+             "../xnu-10063.141.1/iokit/Kernel/IOMemoryDescriptor.cpp",
+         }) {
+        SCOPED_TRACE(path);
+        const std::string src = SourceText(path);
+        const std::string unmap = Between(src, "IOMemoryMap::unmap( void )", "IOMemoryMap::taskDied( void )");
+        ASSERT_FALSE(unmap.empty());
+        EXPECT_EQ(unmap.find("OSSharedPtr<IOMemoryDescriptor>"), std::string::npos);
+        EXPECT_EQ(unmap.find("memory = fMemory;"), std::string::npos);
+        EXPECT_NE(unmap.find("memory = fMemory.get();"), std::string::npos);
+        EXPECT_NE(unmap.find("memoryFlags = memory->getFlags();"), std::string::npos);
+        EXPECT_NE(unmap.find("switchDoUnmapDetached(memoryFlags,"), std::string::npos);
+    }
+}
+
 }  // namespace
