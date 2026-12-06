@@ -57,6 +57,7 @@
 #include "TegraVICSurface.h"
 #include "SwitchVICSurfaceAccess.h"
 #include "SwitchVICTransform.h"
+#include "SwitchVICUserSubmit.h"
 #include "SwitchVICMapping.h"
 #include "SwitchVICJobs.h"
 #include "SwitchVICEvents.h"
@@ -739,6 +740,62 @@ static IOReturn kernelTest(const Conn *conn, const IOExternalMethodArguments *a)
 }
 #endif
 
+struct PendingGuard {
+    Conn *conn = nullptr;
+    bool active = false;
+
+    explicit PendingGuard(Conn *c) : conn(c)
+    {
+        IOLockLock(conn->lock);
+        if (!__atomic_load_n(&conn->closing, __ATOMIC_ACQUIRE)) {
+            ++conn->pending;
+            active = true;
+        }
+        IOLockUnlock(conn->lock);
+    }
+
+    PendingGuard(const PendingGuard &) = delete;
+    PendingGuard &operator=(const PendingGuard &) = delete;
+
+    ~PendingGuard()
+    {
+        if (!active)
+            return;
+        IOLockLock(conn->lock);
+        if (--conn->pending == 0 && __atomic_load_n(&conn->closing, __ATOMIC_ACQUIRE))
+            IOLockWakeup(conn->lock, &conn->pending, false);
+        IOLockUnlock(conn->lock);
+    }
+};
+
+IOReturn userTransform(Conn *conn, const void *in, uint32_t size)
+{
+    if (size != sizeof(SwitchVICUserTransformRequest))
+        return kIOReturnBadArgument;
+    PendingGuard guard(conn);
+    if (!guard.active)
+        return kIOReturnAborted;
+    SwitchVICUserTransformRequest req;
+    memcpy(&req, in, sizeof(req));
+    return switch_vic_user_transform(&req, current_task());
+}
+
+IOReturn userCompose(Conn *conn, const void *in, uint32_t size)
+{
+    if (size != sizeof(SwitchVICUserComposeRequest))
+        return kIOReturnBadArgument;
+    PendingGuard guard(conn);
+    if (!guard.active)
+        return kIOReturnAborted;
+    auto *req = IONew(SwitchVICUserComposeRequest, 1);
+    if (!req)
+        return kIOReturnNoMemory;
+    memcpy(req, in, sizeof(*req));
+    const IOReturn ret = switch_vic_user_compose(req, current_task());
+    IODelete(req, SwitchVICUserComposeRequest, 1);
+    return ret;
+}
+
 // --- The client's vtable slots ------------------------------------------------------------------------------------
 IOReturn tegra_vic_external_method(const IOUserClient *self, uint32_t selector, const IOExternalMethodArguments *a,
                                    const IOExternalMethodDispatch *dispatch, const OSObject *target,
@@ -792,6 +849,14 @@ IOReturn tegra_vic_external_method(const IOUserClient *self, uint32_t selector, 
     case 8:  // diagnostics
     case 9:  // transform estimation
         return kIOReturnUnsupported;
+    case SWITCH_VIC_SEL_USER_TRANSFORM:
+        if (a->scalarInputCount || a->scalarOutputCount || a->structureOutputSize || !a->structureInput)
+            return kIOReturnBadArgument;
+        return userTransform(conn, a->structureInput, a->structureInputSize);
+    case SWITCH_VIC_SEL_USER_COMPOSE:
+        if (a->scalarInputCount || a->scalarOutputCount || a->structureOutputSize || !a->structureInput)
+            return kIOReturnBadArgument;
+        return userCompose(conn, a->structureInput, a->structureInputSize);
     default:
         return kIOReturnBadArgument;
     }

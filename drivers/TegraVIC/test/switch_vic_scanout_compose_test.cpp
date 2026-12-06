@@ -271,4 +271,19 @@ TEST_F(SwitchVICScanoutCompose, ASourceWithoutItsFrameIsRefused)
     EXPECT_EQ(submit(), -22);
     EXPECT_EQ(submissions, 0u);
 }
+
+TEST_F(SwitchVICScanoutCompose, EightSourcesComposeInOneJob)
+{
+    SwitchVICComposeSource eight[kSwitchVICComposeSources] = {};
+    for (uint32_t i = 0; i < kSwitchVICComposeSources; ++i) {
+        eight[i] = (i & 1) ? sources[1] : sources[0];
+        eight[i].slot.dstX = (i & 3) * 160;
+        eight[i].slot.dstY = (i / 4) * 360;
+        eight[i].slot.dstW = 160;
+        eight[i].slot.dstH = 360;
+    }
+    ASSERT_EQ(switch_vic_scanout_compose(eight, kSwitchVICComposeSources, &targetBacking, layout, target, &output), 0);
+    EXPECT_EQ(submissions, 1u);
+    EXPECT_EQ(lastJob.count, 6u + 4u * 2u + 4u * 1u);
+}
 }  // namespace

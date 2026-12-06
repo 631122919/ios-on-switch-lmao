@@ -45,6 +45,7 @@ kernel_driver(
         "SwitchVICTotals.cpp",
         "SwitchVICSurfaceBacking.cpp",
         "SwitchVICTransform.cpp",
+        "SwitchVICUserSubmit.cpp",
         "SwitchVICTurn.cpp",
         "SwitchVICTurnRun.cpp",
         "SwitchVICEncodeInput.cpp",

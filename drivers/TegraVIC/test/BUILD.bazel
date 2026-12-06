@@ -1009,3 +1009,59 @@ host_test(
     srcs = ["switch_vic_reservation_source_test.cpp"],
     data = ["//drivers/TegraVIC:TegraVICUserClient.cpp"],
 )
+
+host_test(
+    name = "switch_vic_user_plan_test",
+    srcs = [
+        "switch_vic_user_plan_test.cpp",
+        "vic_model.h",
+        "vic_model_color.h",
+        "//drivers/TegraVIC:SwitchSurfaceColor.h",
+        "//drivers/TegraVIC:SwitchVICUserABI.h",
+        "//drivers/TegraVIC:SwitchVICUserPlan.h",
+        "//drivers/TegraVIC:TegraVICColor.h",
+        "//drivers/TegraVIC:TegraVICCompose.h",
+        "//drivers/TegraVIC:TegraVICConfig.h",
+        "//drivers/TegraVIC:TegraVICFormats.h",
+        "//drivers/TegraVIC:TegraVICRequest.h",
+    ],
+)
+
+host_shims(
+    name = "user_submit_kernel",
+    headers = [
+        "IOKit/IOBufferMemoryDescriptor.h",
+        "IOKit/IOLib.h",
+        "IOKit/IOMemoryDescriptor.h",
+        "IOKit/IOReturn.h",
+        "IOKit/IOTypes.h",
+        "kern/task.h",
+    ],
+    stubs = "switch_vic_user_submit_stubs.h",
+)
+
+host_test(
+    name = "switch_vic_user_submit_test",
+    srcs = [
+        "switch_vic_user_submit_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
+        "//drivers/TegraVIC:SwitchSurfaceColor.h",
+        "//drivers/TegraVIC:SwitchVICJobs.h",
+        "//drivers/TegraVIC:SwitchVICMapping.h",
+        "//drivers/TegraVIC:SwitchVICQueue.h",
+        "//drivers/TegraVIC:SwitchVICUserABI.h",
+        "//drivers/TegraVIC:SwitchVICUserPlan.h",
+        "//drivers/TegraVIC:SwitchVICUserSubmit.h",
+        "//drivers/TegraVIC:TegraVIC.h",
+        "//drivers/TegraVIC:TegraVICColor.h",
+        "//drivers/TegraVIC:TegraVICCompose.h",
+        "//drivers/TegraVIC:TegraVICConfig.h",
+        "//drivers/TegraVIC:TegraVICFormats.h",
+        "//drivers/TegraVIC:TegraVICRequest.h",
+        "//kits/SwitchDMA:SwitchDMAPages.h",
+        "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchDMA:SwitchHwPage.h",
+    ],
+    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICUserSubmit.cpp"],
+    deps = [":user_submit_kernel"],
+)
