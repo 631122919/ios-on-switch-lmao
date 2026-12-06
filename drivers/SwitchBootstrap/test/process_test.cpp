@@ -272,28 +272,41 @@ int main()
     assert(switch_bootstrap_run_daemon("exec", plist, &daemon_status) == EINVAL);
     switch_failed_stage.clear();
     switch_fake_exit = 0;
-    switch_expected_timeout = 180;
+    switch_expected_timeout = 195;
     char registrar[] = "/usr/libexec/switch-appregd";
     char register_sileo[] = "--register-sileo";
     char *const registration[] = {registrar, register_sileo, nullptr};
     assert(switch_bootstrap_run(registrar, registration) == 0);
     char finish[] = "--finish-migration";
     char *const migration[] = {registrar, finish, nullptr};
-    switch_expected_timeout = 185;
     switch_temporary_exits = 1;
-    switch_spawn_count = 0;
+    switch_spawn_count = switch_delay_seconds = 0;
     assert(switch_bootstrap_run(registrar, migration) == 0);
+    assert(switch_spawn_count == 2 && switch_delay_seconds == 1);
+    switch_temporary_exits = 1;
+    switch_spawn_count = switch_delay_seconds = 0;
+    assert(switch_bootstrap_run(registrar, registration) == 0);
     assert(switch_spawn_count == 2 && switch_delay_seconds == 1);
     switch_fake_exit = EX_UNAVAILABLE;
     switch_spawn_count = 0;
     assert(switch_bootstrap_run(registrar, migration) == EIO && switch_spawn_count == 1);
     switch_fake_exit = EX_TEMPFAIL;
-    switch_spawn_count = 0;
-    switch_expected_timeout = 180;
-    assert(switch_bootstrap_run(registrar, registration) == EIO && switch_spawn_count == 1);
-    switch_expected_timeout = 185;
     switch_spawn_count = switch_delay_seconds = 0;
-    assert(switch_bootstrap_run(registrar, migration) == EIO && switch_spawn_count == 3 && switch_delay_seconds == 3);
+    assert(switch_bootstrap_run(registrar, registration) == ETIMEDOUT && switch_spawn_count == 3 &&
+           switch_delay_seconds == 3);
+    switch_spawn_count = switch_delay_seconds = 0;
+    assert(switch_bootstrap_run(registrar, migration) == ETIMEDOUT && switch_spawn_count == 3 &&
+           switch_delay_seconds == 3);
+    switch_fake_exit = 0;
+    switch_failed_stage = "timeout";
+    switch_spawn_count = switch_delay_seconds = 0;
+    assert(switch_bootstrap_run(registrar, registration) == ETIMEDOUT && switch_spawn_count == 3 &&
+           switch_delay_seconds == 3);
+    switch_spawn_count = switch_delay_seconds = 0;
+    assert(switch_bootstrap_run(registrar, migration) == ETIMEDOUT && switch_spawn_count == 3 &&
+           switch_delay_seconds == 3);
+    switch_failed_stage.clear();
+    switch_fake_exit = EX_TEMPFAIL;
     switch_bootstrap_set_budget(1500);
     switch_expected_timeout = 1;
     switch_spawn_count = switch_delay_seconds = 0;

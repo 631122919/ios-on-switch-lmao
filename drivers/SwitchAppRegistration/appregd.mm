@@ -41,7 +41,7 @@ static NSString *const kUnregister = @"Unregister";
 static NSString *const kIdentifier = @"BundleIdentifier";
 static NSString *const kToken = @"Token";
 static NSString *const kPath = @"Path";
-static const int64_t kSaveTimeout = 60 * NSEC_PER_SEC;
+static const int64_t kSaveTimeout = 180 * NSEC_PER_SEC;
 
 static os_log_t logger;
 
@@ -129,7 +129,7 @@ int switch_apply_package_registration(NSString *path, NSString *identifier, NSAr
         [observer cancel:uuid];
         os_log_error(logger, "SwitchAppRegistration: %{public}s %{public}@ (%{public}@): %{public}@",
                      remove ? "remove" : "register", identifier, path, error);
-        return EX_SOFTWARE;
+        return switch_app_registration_is_transient_error(error) ? EX_TEMPFAIL : EX_SOFTWARE;
     }
     const BOOL saved = [[observer savedBy:dispatch_time(DISPATCH_TIME_NOW, kSaveTimeout)] containsObject:identifier];
     if (saved)
@@ -245,8 +245,9 @@ static BOOL writeAppliedTokens(NSArray<NSString *> *tokens, NSError **error)
                                error:error];
 }
 
-static int applyJournal(void)
+static int applyJournalOnce(BOOL *canRetry)
 {
+    *canRetry = NO;
     const SwitchSteadyStatePaths statePaths = defaultSteadyStatePaths();
     NSArray<NSString *> *prunedApplied = nil;
     if (switch_steady_state_matches(&statePaths, &prunedApplied)) {
@@ -310,8 +311,22 @@ static int applyJournal(void)
         NSError *stateError = nil;
         if (!switch_steady_state_save(&statePaths, &stateError) && stateError)
             os_log_error(logger, "SwitchAppRegistration: %{public}@ not written: %{public}@", kStatePath, stateError);
+        return EXIT_SUCCESS;
     }
-    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+    *canRetry = YES;
+    return EXIT_FAILURE;
+}
+
+static int applyJournal(void)
+{
+    static const unsigned kJournalAttempts = 3;
+    for (unsigned attempt = 1;; ++attempt) {
+        BOOL canRetry = NO;
+        const int status = applyJournalOnce(&canRetry);
+        if (status == EXIT_SUCCESS || !canRetry || attempt == kJournalAttempts)
+            return status;
+        sleep(attempt * 5);
+    }
 }
 
 int main(int argc, char **argv)

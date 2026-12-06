@@ -206,7 +206,20 @@ static void switch_save_apps_state(NSDictionary<NSString *, NSString *> *state)
                     error:nil];
 }
 
-static int switch_apply_app(NSString *path, NSString *oldIdentifier, BOOL remove, BOOL skipUnchanged,
+static NSMutableDictionary<NSString *, NSString *> *switch_registered_bootstrap_apps(void)
+{
+    NSMutableDictionary<NSString *, NSString *> *registered = [NSMutableDictionary new];
+    NSDictionary *installed = switch_registered_app_paths();
+    for (NSString *path in installed) {
+        NSString *canonical = switch_app_path(path);
+        if (canonical)
+            registered[canonical] = installed[path];
+    }
+    return registered;
+}
+
+static int switch_apply_app(NSString *path, BOOL remove, BOOL skipUnchanged, BOOL sileoOnly,
+                            NSMutableDictionary<NSString *, NSString *> **registeredMap,
                             NSMutableDictionary<NSString *, NSString *> *savedState, BOOL *stateDirty)
 {
     int error = 0;
@@ -232,6 +245,15 @@ static int switch_apply_app(NSString *path, NSString *oldIdentifier, BOOL remove
     NSString *registered = identifier ? switch_registered_app_path(identifier) : nil;
     if (registered && ![switch_app_path(registered) isEqual:path])
         return EX_NOPERM;
+    NSString *oldIdentifier = nil;
+    if (*registeredMap) {
+        oldIdentifier = (*registeredMap)[path];
+    } else if (!remove && registered) {
+        oldIdentifier = identifier;
+    } else if (remove || !sileoOnly) {
+        *registeredMap = switch_registered_bootstrap_apps();
+        oldIdentifier = (*registeredMap)[path];
+    }
     if (skipUnchanged && !remove && oldIdentifier && [oldIdentifier isEqual:identifier] && registered &&
         [switch_app_path(registered) isEqual:path] && fingerprint && [savedState[path] isEqualToString:fingerprint] &&
         switch_installed_record(path, identifier, nil))
@@ -262,22 +284,11 @@ static int switch_apply_app(NSString *path, NSString *oldIdentifier, BOOL remove
     return status;
 }
 
-static NSMutableDictionary<NSString *, NSString *> *switch_registered_bootstrap_apps(void)
-{
-    NSMutableDictionary<NSString *, NSString *> *registered = [NSMutableDictionary new];
-    NSDictionary *installed = switch_registered_app_paths();
-    for (NSString *path in installed) {
-        NSString *canonical = switch_app_path(path);
-        if (canonical)
-            registered[canonical] = installed[path];
-    }
-    return registered;
-}
-
 int switch_registration_apps(NSArray<NSString *> *arguments, NSString **output)
 {
     const BOOL migration = [arguments isEqual:@[ @"--finish-migration" ]];
-    const BOOL sileo = migration || [arguments isEqual:@[ @"--register-sileo" ]];
+    const BOOL sileoOnly = [arguments isEqual:@[ @"--register-sileo" ]];
+    const BOOL sileo = migration || sileoOnly;
     NSString *sileoPath = [switch_apps_root stringByAppendingPathComponent:@"Applications/Sileo.app"];
     if (sileo) {
         int error = 0;
@@ -307,9 +318,10 @@ int switch_registration_apps(NSArray<NSString *> *arguments, NSString **output)
         os_log_error(OS_LOG_DEFAULT, "SwitchAppRegistration: %{public}@", nativeError);
         return EX_UNAVAILABLE;
     }
-    NSMutableDictionary<NSString *, NSString *> *registered = switch_registered_bootstrap_apps();
     NSMutableOrderedSet<NSString *> *paths = [NSMutableOrderedSet new];
     NSMutableSet<NSString *> *remove = [NSMutableSet new];
+    NSMutableDictionary<NSString *, NSString *> *registered =
+        (options.all || options.list || !options.unregister.empty()) ? switch_registered_bootstrap_apps() : nil;
     if (options.all) {
         NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:applications error:&nativeError];
         if (!names)
@@ -338,8 +350,8 @@ int switch_registration_apps(NSArray<NSString *> *arguments, NSString **output)
     BOOL stateDirty = NO;
     int status = EX_OK;
     for (NSString *path in paths) {
-        const int result =
-            switch_apply_app(path, registered[path], [remove containsObject:path], migration, savedState, &stateDirty);
+        const int result = switch_apply_app(path, [remove containsObject:path], migration, sileoOnly, &registered,
+                                            savedState, &stateDirty);
         if (result && !status)
             status = result;
     }
