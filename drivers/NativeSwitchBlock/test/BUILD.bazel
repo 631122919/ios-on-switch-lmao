@@ -358,3 +358,47 @@ host_test(
     ] + FILES_VOLUME_SRCS,
     data = ["//install:testdata/switch-card-1tb.json"],
 )
+
+host_test(
+    name = "sd_ring_test",
+    srcs = [
+        "sd_ring_test.cpp",
+        "//drivers/NativeSwitchBlock:SwitchSdRing.h",
+    ],
+    copts = ["-O1"],
+)
+
+host_test(
+    name = "sd_block_cache_test",
+    srcs = [
+        "sd_block_cache_test.cpp",
+        "//drivers/NativeSwitchBlock:SwitchBlockCache.h",
+    ],
+    copts = ["-O1"],
+)
+
+# The same cache as a release kernel compiles it (its stats compiled out).
+host_test(
+    name = "sd_block_cache_release_test",
+    srcs = [
+        "sd_block_cache_test.cpp",
+        "//drivers/NativeSwitchBlock:SwitchBlockCache.h",
+    ],
+    copts = [
+        "-O1",
+        "-UDEVELOPMENT",
+        "-DDEVELOPMENT=0",
+        "-UDEBUG",
+        "-DDEBUG=0",
+        "-DSWITCH_STATS_IO=0",
+    ],
+    defines = ["KERNEL"],
+)
+
+host_test(
+    name = "sd_flush_policy_test",
+    srcs = [
+        "sd_flush_policy_test.cpp",
+        "//drivers/NativeSwitchBlock:SwitchSdFlushPolicy.h",
+    ],
+)

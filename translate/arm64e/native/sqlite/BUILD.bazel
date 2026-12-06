@@ -47,6 +47,14 @@ a64x_dsc_splice(
         "_dsc_sqlite3_stub_ourl_lock " + _LIBSQLITE + " - 1a00e4e20 d0f639d0 0",
         "_dsc_sqlite3_stub_ourl_unlock " + _LIBSQLITE + " - 1a00e4e30 f0f639d0 0",
     ],
+    inplace = [
+        # openDatabase: default WAL auto-checkpoint 1000 -> 4000 pages (mov w1, #1000 -> mov w1, #4000).
+        _LIBSQLITE + " - 19e82a73c 0 52807d01 5281f401",
+        # unixSync: F_FULLFSYNC (51) -> F_BARRIERFSYNC (85) so fullfsync uses SwitchSD ordered barriers.
+        _LIBSQLITE + " - 19e87a38c 0 52800669 52800aa9",
+        # WAL/persist sync helper: F_FULLFSYNC (51) -> F_BARRIERFSYNC (85).
+        _LIBSQLITE + " - 19e8d0890 0 52800669 52800aa9",
+    ],
 )
 
 host_test(

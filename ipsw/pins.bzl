@@ -147,11 +147,11 @@ IPSWS = {
             "kernel_virt_base": "0xfffffff00307c000",
             "kernelcache_sha256": "250337d45598da0e5cc578413704981368afe92f84b3450dc956e21da1b21bd4",
             "pretranslated": {
-                "a64x-cache-pretranslated.bin": "2a0b441463e0ccaaa13ffc388d7ed301355d715f1c23a11fda91c318f2f6bf73",
+                "a64x-cache-pretranslated.bin": "216e3f3d797ec98da19a1eed8336424145c3e999b89ae868137c65479c8d9d69",
                 "app_cryptex.trustcache": "d7167aca1e591acdfd694b6a9b929e0d976d5b5394f5b2b8355555cdb7746cef",
                 "os.trustcache": "c793a030959b4eb5e76bd8975e053b44638ba4be00afc7e1b12ac7cafac3a950",
                 "os.updates.json": "e4993a1b929134716c90caf1a7cb14cacd6bc6728360bdb510a7ce9a699207e5",
-                "system_cryptex.trustcache": "83156d8fb06d6eb7970baa509944d422bc53e654bdb11e6afaf39e2849d32272",
+                "system_cryptex.trustcache": "b8933496de57bf656473c631ff8e91fa192771cefb12d483f1bb4a86829660d5",
             },
             "quartzcore_metallib_sha256": "342e3ee16a83e7b04837dcdadf4a786020711e3179afcf0ca50a461e7331218b",
         },

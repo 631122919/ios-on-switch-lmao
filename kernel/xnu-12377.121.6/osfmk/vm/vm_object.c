@@ -107,6 +107,7 @@
 #endif
 #include <switch/prefetch_vm.h>
 #include <switch/pmap_hint.h>
+#include <switch/readahead_policy.h>
 
 #if VM_OBJECT_ACCESS_TRACKING
 uint64_t vm_object_access_tracking_reads = 0;
@@ -7132,6 +7133,26 @@ switch_cluster_hint_align(vm_object_t object, vm_object_offset_t *start, vm_size
 }
 #endif
 
+static void
+switch_cluster_rdonly_align(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
+    vm_object_fault_info_t fault_info, vm_object_offset_t orig_start, int sequential_run,
+    int sequential_behavior, vm_behavior_t behavior)
+{
+	uint64_t lo = 0, hi = 0;
+
+	if (!vnode_pager_get_is_rdonly(object->pager)) {
+		return;
+	}
+	if (!switch_readahead_rdonly_window(
+	    orig_start, *start, *length,
+	    sequential_run, sequential_behavior == VM_BEHAVIOR_RSEQNTL,
+	    object->pages_used, object->pages_created, (int)behavior,
+	    (uint32_t)PAGE_SIZE, switch_readahead_rdonly_base_bytes(), &lo, &hi)) {
+		return;
+	}
+	(void)switch_cluster_grow(object, start, length, limit, fault_info, lo, hi);
+}
+
 
 __private_extern__ void
 vm_object_cluster_size(vm_object_t object, vm_object_offset_t *start,
@@ -7151,7 +7172,7 @@ vm_object_cluster_size(vm_object_t object, vm_object_offset_t *start,
 	boolean_t               look_ahead  = TRUE;
 	boolean_t               isSSD = FALSE;
 	uint32_t                throttle_limit;
-	int                     sequential_run;
+	int                     sequential_run = 0;
 	int                     sequential_behavior = VM_BEHAVIOR_SEQUENTIAL;
 	vm_size_t               max_ph_size;
 	vm_size_t               min_ph_size;
@@ -7486,6 +7507,10 @@ out:
 #if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		switch_cluster_hint_align(object, start, length, switch_limit, fault_info, orig_start);
 #endif
+		if (max_length > PAGE_SIZE) {
+			switch_cluster_rdonly_align(object, start, length, switch_limit, fault_info, orig_start,
+			    sequential_run, sequential_behavior, behavior);
+		}
 		switch_cluster_chunk_align(object, start, length, switch_limit, fault_info);
 	}
 

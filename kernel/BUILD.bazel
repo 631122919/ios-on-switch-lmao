@@ -161,6 +161,7 @@ filegroup(
         "//kits/SwitchFalcon:all_files",
         "//kits/SwitchIdle:all_files",
         "//kits/SwitchLinux:all_files",
+        "//kits/SwitchLzfse:all_files",
         "//kits/SwitchMMIO:all_files",
         "//kits/SwitchMath:all_files",
         "//kits/SwitchRefusal:all_files",
@@ -374,6 +375,7 @@ kernel_archive(
         "//kits/SwitchDMA:SwitchDMA",
         "//kits/SwitchFalcon:SwitchFalcon",
         "//kits/SwitchLinux:SwitchLinux",
+        "//kits/SwitchLzfse:SwitchLzfse",
         "//kits/SwitchScratch:SwitchScratch",
     ],
 )

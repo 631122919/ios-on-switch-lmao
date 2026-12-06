@@ -43,6 +43,8 @@ py_library(
         "gpt.py",
         "host.py",
         "keys.py",
+        "linearize.py",
+        "linearize_fs.py",
         "manifest.py",
         "owners.py",
         "pack.py",
@@ -68,6 +70,12 @@ py_library(
         "//tools/common:sudo",
         "//tools/trustcache",
     ],
+)
+
+py_binary(
+    name = "linearize",
+    srcs = ["linearize.py"],
+    deps = [":lib"],
 )
 
 py_binary(
@@ -248,6 +256,7 @@ py_library(
     "fill",
     "host",
     "keys",
+    "linearize",
     "manifest",
     "overlay_index",
     "owners",

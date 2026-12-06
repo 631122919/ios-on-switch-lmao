@@ -1670,6 +1670,7 @@ __enum_decl(vm_grab_options_t, uint32_t, {
 	VM_PAGE_GRAB_VM_PRIV            = 0x00000004,
 	VM_PAGE_GRAB_PRIME              = 0x00000008,
 	VM_PAGE_GRAB_ZERO_FILL          = 0x00000010,
+	VM_PAGE_GRAB_DMA_READ           = 0x00000020,
 
 	/* architecture/platform-specific flags */
 #if CONFIG_SECLUDED_MEMORY

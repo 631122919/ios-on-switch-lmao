@@ -42,11 +42,19 @@ TEST(SdQueueSource, MergeChains)
                              R"(&bounds\))"));
     EXPECT_TRUE(Search(pick, R"(switchGatherReads\(head, first, maxSectors, kMaxChain, kMergeScan, &start, )"
                              R"(&sectors,\s*maxGap,\s*gapBudget,\s*&bounds\))"));
-    // r14-sdcq: gaps only on reads while gap reads are on, within the cost model's bounds.
-    EXPECT_THAT(pick, HasSubstr("const uint32_t maxGap = gapsOn ? kGapSectors : 0;"));
-    EXPECT_THAT(pick, HasSubstr("const uint32_t gapBudget = gapsOn ? kGapBudget : 0;"));
+    // r14-sdcq: gaps only on reads while gap reads are on, scaled dynamically for DDR200 vs SDR104/HS.
+    EXPECT_THAT(pick, HasSubstr("const uint32_t maxGap = gapsOn ? gapSectorsLimit() : 0;"));
+    EXPECT_THAT(pick, HasSubstr("const uint32_t gapBudget = gapsOn ? gapBudgetLimit() : 0;"));
+    const std::string pickRead = body("Request *NativeSwitchBlock::pickReadLocked(");
+    EXPECT_THAT(pickRead, HasSubstr("const uint32_t maxGap = gapsOn ? gapSectorsLimit() : 0;"));
+    EXPECT_THAT(pickRead, HasSubstr("const uint32_t gapBudget = gapsOn ? gapBudgetLimit() : 0;"));
     EXPECT_TRUE(
         Search(source, R"(constexpr uint32_t kGapSectors = 32 \* 1024 / kSector, kGapBudget = 64 \* 1024 / kSector)"));
+    EXPECT_TRUE(Search(
+        source,
+        R"(constexpr uint32_t kGapSectorsDdr200 = 64 \* 1024 / kSector, kGapBudgetDdr200 = 256 \* 1024 / kSector)"));
+    EXPECT_THAT(source, HasSubstr("return ddr200 ? kGapSectorsDdr200 : kGapSectors;"));
+    EXPECT_THAT(source, HasSubstr("return ddr200 ? kGapBudgetDdr200 : kGapBudget;"));
     // The scan reaches as far as a chain can hold: never fewer than the old rule's queue-adjacent requests.
     EXPECT_THAT(source, HasSubstr("constexpr unsigned kMergeScan = kMaxChain;"));
     // Both chains are checked via O(1) incremental bounds before unlinking (and full chain order verified outside
@@ -121,7 +129,7 @@ TEST(SdQueueSource, ReplayReadsAreKnownByTheKernelsReplayThread)
               Index(io, "switchSdClassOf("));
     EXPECT_THAT(io, HasSubstr("switchSdClassOf(static_cast<uint8_t>(priority >> 6), replay)"));
     EXPECT_LT(Index(io, "switchSdClassOf("), Index(io, "owner->submit(spec)"));
-    EXPECT_TRUE(Search(io, R"(shared,\s*replay,\s*fua,\s*\*completion,)"));
+    EXPECT_TRUE(Search(io, R"(shared,\s*replay,\s*fua,\s*false,\s*false,\s*0,\s*\*completion,)"));
     const std::string pick = body("Request *NativeSwitchBlock::pickLocked(");
     EXPECT_LT(Index(pick, "switchSdAgeReplay(head, pickNs, queuedReads, queuedReplay);"), Index(pick, "switchSdPick("));
     EXPECT_THAT(driver(), Not(HasSubstr("gPrefetchThread")));
@@ -143,7 +151,15 @@ TEST(SdQueueSource, GapChains)
     const std::string table = body("SwitchAdmaRefusal NativeSwitchBlock::buildTable(");
     EXPECT_EQ(Count(table, "staging.addSink(sinkPA, gap(r))"), 1u);
     EXPECT_EQ(Count(table, "table.addSealed(sinkPA, gap(r))"), 1u);
-    EXPECT_EQ(Count(table, "gap(r) > static_cast<uint64_t>(kGapSectors) * kSector || !sinkPA"), 2u);
+    EXPECT_THAT(table, HasSubstr("const uint64_t maxGapBytes = static_cast<uint64_t>(gapSectorsLimit()) * kSector;"));
+    EXPECT_EQ(Count(table, "write || gap(r) > maxGapBytes || !sinkPA"), 2u);
+    // Sink covers the full 64 KiB DDR200 gap; setup allocates kSinkBytes and syncLines skips it.
+    EXPECT_THAT(source,
+                HasSubstr("constexpr uint64_t kSinkBytes = static_cast<uint64_t>(kGapSectorsDdr200) * kSector;"));
+    EXPECT_THAT(body("bool NativeSwitchBlock::setup()"),
+                HasSubstr("switch_dma_alloc(&sinkMemory, static_cast<size_t>(kSinkBytes),"));
+    EXPECT_THAT(body("void NativeSwitchBlock::prepareDirect("), HasSubstr("sinkPA ? kSinkBytes : 0"));
+    EXPECT_THAT(body("void NativeSwitchBlock::finishDirect("), HasSubstr("sinkPA ? kSinkBytes : 0"));
     // Toward the requests gaps are skipped; from them (writes) every byte must be covered.
     EXPECT_THAT(body("bool NativeSwitchBlock::stageChain("), HasSubstr("toClient);"));
     // The cache maintenance leaves the sink alone.

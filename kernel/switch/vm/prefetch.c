@@ -513,9 +513,14 @@ void switch_prefetch_volumes_mounted(mount_t root_mount, mount_t data_mount)
 void switch_boot_io_report(void)
 {}
 
+extern void switch_app_prefetch_boot_complete(void) __attribute__((weak));
+
 void switch_boot_io_complete(void)
 {
     (void)switch_vm_prefetch_stop(SWITCH_PREFETCH_STOP_BOOT_COMPLETE);
+    if (switch_app_prefetch_boot_complete != NULL) {
+        switch_app_prefetch_boot_complete();
+    }
 }
 
 /* The replay thread's exit after a stop waits for its in-flight reads (at most 1.5 MiB at the card) and, after Boot

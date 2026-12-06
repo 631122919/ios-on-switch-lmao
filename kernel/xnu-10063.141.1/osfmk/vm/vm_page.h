@@ -1497,6 +1497,7 @@ extern void             switch_vm_contig64_ctx_leave(
 #define VM_PAGE_GRAB_SECLUDED     0x00000001
 #endif /* CONFIG_SECLUDED_MEMORY */
 #define VM_PAGE_GRAB_Q_LOCK_HELD  0x00000002
+#define VM_PAGE_GRAB_DMA_READ     0x00000004
 
 extern vm_page_t        vm_page_grablo(void);
 

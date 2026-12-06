@@ -557,6 +557,16 @@ vnode_pager_get_decmpfs_chunk(
 	return vnode_pager_decmpfs_chunk(vnode_pager_lookup(mem_obj)->vnode_handle);
 }
 
+boolean_t
+vnode_pager_get_is_rdonly(
+	memory_object_t         mem_obj)
+{
+	if (mem_obj == MEMORY_OBJECT_NULL || mem_obj->mo_pager_ops != &vnode_pager_ops) {
+		return FALSE;
+	}
+	return vnode_pager_is_rdonly(vnode_pager_lookup(mem_obj)->vnode_handle);
+}
+
 #if FBDP_DEBUG_OBJECT_NO_PAGER
 kern_return_t
 vnode_pager_get_forced_unmount(

@@ -11,10 +11,11 @@ Preboot  the two cryptex images, checked against the IPSW pins
 import os
 import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from tools.common import files, hashing
-from tools.install import cryptex_record, host, owners as ownership, progress
+from tools.install import cryptex_record, host, linearize, owners as ownership, progress
 
 SKIP = ('.fseventsd', '.Spotlight-V100', '.Trashes')
 
@@ -153,3 +154,30 @@ def merge_tree(source: str | Path, target: Path, owners: ownership.Owners | None
             if owners:
                 owners.set(destination, 0, 0, 0o755 if path.is_dir() else 0o644)
     log(f'{what}: {count} files')
+
+
+def optimize_layout(
+    data: Path,
+    preboot: Path | None,
+    log: host.Log,
+    *,
+    traces: Sequence[Path] = (),
+    decompress_zlib: bool = True,
+) -> dict[str, linearize.LinearizeReport]:
+    """Linearize hot-boot files on mounted writable Data and Preboot volumes in launch order."""
+    reports = {
+        'data': linearize.linearize_volume(
+            data,
+            traces=traces,
+            config=linearize.LinearizeConfig(volume=linearize.VOL_DATA, decompress_zlib=decompress_zlib),
+        )
+    }
+    log(reports['data'].format_summary())
+    if preboot is not None:
+        reports['preboot'] = linearize.linearize_volume(
+            preboot,
+            traces=traces,
+            config=linearize.LinearizeConfig(volume=linearize.VOL_SYSTEM_CRYPTEX, decompress_zlib=False),
+        )
+        log(reports['preboot'].format_summary())
+    return reports

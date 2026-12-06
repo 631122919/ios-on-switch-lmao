@@ -277,6 +277,8 @@ def main():
     # 2b. the selected kind's declared sites (kits/SwitchABI/sites.py), in the translated text: every original word is
     # checked where it is written, so a word a64x rewrote fails the build by its site. Before the branches into the
     # kernel are re-aimed (no site is a branch) and before the FIPS MACs, which cover the final text.
+    static_sites = [site for site in declared if site.branch_to is None]
+    branch_sites = [site for site in declared if site.branch_to is not None]
     text = blobs["__PLK_TEXT_EXEC"]
     for site in declared:
         if site.bundle not in sel:
@@ -284,7 +286,7 @@ def main():
         if not any(sec["va"] <= site.at < sec["va"] + sec["size"] and sec["flags"] & 0x80000400
                    for s in segs_of[site.bundle] for sec in s["sections"]):
             raise SystemExit("%s %#x: a declared site outside its code" % (site.bundle, site.at))
-    abi_sites.apply(declared, lambda va: struct.unpack_from("<I", text, va - text_lo)[0],
+    abi_sites.apply(static_sites, lambda va: struct.unpack_from("<I", text, va - text_lo)[0],
                 lambda va, word: struct.pack_into("<I", text, va - text_lo, word))
     # 3. pointers
     pointer_sites = []
@@ -387,6 +389,26 @@ def main():
     text.extend(bytes(stub_va - text_lo - len(text)))
     text.extend(stub_area)
     text.extend(bytes(-len(text) % PAGE))
+    # 4a. declared branch splices into our native kernel (after Step 4 kernel-branch rebinding, before FIPS MACs).
+    # Each site was passed as P <va> to a64kext, preventing a64opt from cloning the function or redirecting callers.
+    if branch_sites:
+        splice_writes = []
+        for site in branch_sites:
+            orig = struct.unpack_from("<I", d, kc.va2off(site.at))[0]
+            if orig != site.original:
+                raise SystemExit("%s %#x: %08x where the table has %08x (%s)"
+                                 % (site.bundle, site.at, orig, site.original, site.why))
+            j = bisect.bisect_right(isl_starts, site.at) - 1
+            if j >= 0 and site.at < islands[j][1]:
+                raise SystemExit("%s %#x: declared branch splice in a data island" % (site.bundle, site.at))
+            dest = nsym.get(site.branch_to)
+            if dest is None or not in_our_text(dest):
+                raise SystemExit("%s %#x: branch splice target %s missing or not executable in our kernel"
+                                 % (site.bundle, site.at, site.branch_to))
+            splice_writes.append((site.at, abi_sites.encode_branch(site.at + slide, dest)))
+        for va, word in splice_writes:
+            struct.pack_into("<I", text, va - text_lo, word)
+            br["declared splice"] += 1
     # 4b. FIPS integrity MACs over the final text, while the headers still hold the kernelcache's addresses
     fips_macs = write_fips_macs(sorted(sel), kc, blobs, blob_at)
     # 5. kext headers: slid segment/section addresses, arm64 subtype ALL, no LINKEDIT mapping

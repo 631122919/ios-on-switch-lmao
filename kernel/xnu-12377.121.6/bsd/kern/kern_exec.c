@@ -127,6 +127,8 @@
 #include <switch/spawn.h>
 #include <sys/process_policy.h>
 #include <switch/identity.h>
+#include <switch/app_prefetch.h>
+#include <switch/ephemeral_scratch.h>
 #include <sys/codesign.h>
 #include <sys/random.h>
 #include <crypto/sha1.h>
@@ -3196,6 +3198,17 @@ encapsulated_binary:
 		 */
 		{
 			const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+			if (switch_app_prefetch_exec_classify != NULL) {
+				const bool is_app_default = (imgp->ip_px_sa != NULL &&
+				    (((struct _posix_spawnattr *)imgp->ip_px_sa)->psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK) ==
+				    POSIX_SPAWN_PROC_TYPE_APP_DEFAULT);
+				const uint64_t fsid = (imgp->ip_vattr != NULL && VATTR_IS_SUPPORTED(imgp->ip_vattr, va_fsid)) ?
+				    (uint64_t)imgp->ip_vattr->va_fsid : 0ULL;
+				const uint64_t file_id = (imgp->ip_vattr != NULL && VATTR_IS_SUPPORTED(imgp->ip_vattr, va_fileid)) ?
+				    imgp->ip_vattr->va_fileid : 0ULL;
+				imgp->ip_switch_app_key = switch_app_prefetch_exec_classify(
+				    path, imgp->ip_vp, (uint64_t)imgp->ip_arch_offset, fsid, file_id, is_app_default);
+			}
 			if (strnstr(path, ".app/", strlen(path)) != NULL) {
 				switch_perf_hint(3);
 			}
@@ -5578,6 +5591,12 @@ bad:
 		if (imgp->ip_switch_connectivity_tg != NULL) {
 			switch_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), imgp->ip_switch_connectivity_tg);
 		}
+		if (imgp->ip_switch_app_key != 0ULL && switch_app_prefetch_on_exec != NULL) {
+			const bool is_app_default = (imgp->ip_px_sa != NULL &&
+			    (((struct _posix_spawnattr *)imgp->ip_px_sa)->psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK) ==
+			    POSIX_SPAWN_PROC_TYPE_APP_DEFAULT);
+			switch_app_prefetch_on_exec(proc_getpid(p), imgp->ip_switch_app_key, is_app_default);
+		}
 		switch_stall_exec(imgp->ip_new_thread);
 	}
 
@@ -6312,6 +6331,9 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
 		}
 		if (imgp->ip_switch_connectivity_tg != NULL) {
 			switch_task_isolate_thread_group(new_task, imgp->ip_switch_connectivity_tg);
+		}
+		if (imgp->ip_switch_app_key != 0ULL && switch_app_prefetch_on_exec != NULL) {
+			switch_app_prefetch_on_exec(proc_getpid(p), imgp->ip_switch_app_key, false);
 		}
 		switch_stall_exec(imgp->ip_new_thread);
 	}
@@ -10449,6 +10471,10 @@ load_init_program(proc_t p)
 	switch_boot_steps_mark(&steps, "pretranslated");
 	switch_protection_capture();
 	switch_boot_steps_mark(&steps, "protection");
+	if (switch_ephemeral_scratch_mount != NULL) {
+		switch_ephemeral_scratch_mount();
+		switch_boot_steps_mark(&steps, "ephemeral tmp");
+	}
 	/* The replay starts after the steps above. Started ahead of them, the 17 overlay unions took 528 to 834 ms
 	 * where 13 cryptex unions before it took 41 ms: their lookups on Data most likely waited behind its bulk
 	 * card reads. */

@@ -121,6 +121,7 @@
 #endif /* defined(__arm64__) */
 #include <switch/ram.h>
 #include <switch/pmap_hint.h>
+#include <switch/dma_clean.h>
 
 #if MACH_ASSERT
 
@@ -3698,6 +3699,7 @@ vm_page_grablo(void)
 	counter_inc(&vm_page_grab_count);
 	VM_DEBUG_EVENT(vm_page_grab, VM_PAGE_GRAB, DBG_FUNC_NONE, 0, 1, 0, 0);
 
+	switch_dma_page_clear(ptoa(VM_PAGE_GET_PHYS_PAGE(mem)));
 	return mem;
 }
 
@@ -3774,6 +3776,15 @@ vm_page_grab(void)
 boolean_t       hibernate_rebuild_needed = FALSE;
 #endif /* HIBERNATION */
 
+static inline vm_page_t
+switch_vm_page_grab_dma_clean(vm_page_t mem, int grab_options)
+{
+	if (mem != VM_PAGE_NULL && (grab_options & VM_PAGE_GRAB_DMA_READ) == 0) {
+		switch_dma_page_clear(ptoa(VM_PAGE_GET_PHYS_PAGE(mem)));
+	}
+	return mem;
+}
+
 vm_page_t
 vm_page_grab_options(
 	int grab_options)
@@ -3808,7 +3819,7 @@ vm_page_grab_options(
 					vm_page_assign_special_state(mem, VM_PAGE_SPECIAL_Q_BG);
 				}
 			}
-			return mem;
+			return switch_vm_page_grab_dma_clean(mem, grab_options);
 		}
 	}
 #endif
@@ -3856,7 +3867,7 @@ restart:
 				vm_page_assign_special_state(mem, VM_PAGE_SPECIAL_Q_BG);
 			}
 		}
-		return mem;
+		return switch_vm_page_grab_dma_clean(mem, grab_options);
 	}
 	enable_preemption();
 
@@ -3886,7 +3897,7 @@ restart:
 	    vm_page_free_count <= vm_page_free_target &&
 	    (mem = vm_get_delayed_page(grab_options)) != NULL)) {
 		assert(!mem->vmp_realtime);
-		return mem;
+		return switch_vm_page_grab_dma_clean(mem, grab_options);
 	}
 
 	vm_free_page_lock_spin();
@@ -3935,7 +3946,7 @@ restart:
 				VM_DEBUG_EVENT(vm_page_grab, VM_PAGE_GRAB, DBG_FUNC_NONE, grab_options, 0, 0, 0);
 
 				assert(!mem->vmp_realtime);
-				return mem;
+				return switch_vm_page_grab_dma_clean(mem, grab_options);
 			}
 		}
 #else /* CONFIG_SECLUDED_MEMORY */
@@ -4104,7 +4115,7 @@ restart:
 			}
 		}
 	}
-	return mem;
+	return switch_vm_page_grab_dma_clean(mem, grab_options);
 }
 
 #if CONFIG_SECLUDED_MEMORY
@@ -7512,6 +7523,10 @@ cpm_allocate(
 	 *	ordered by ascending physical address.
 	 */
 	assert(vm_page_verify_contiguous(pages, npages));
+
+	for (vm_page_t m = pages; m != VM_PAGE_NULL; m = NEXT_PAGE(m)) {
+		switch_dma_page_clear(ptoa(VM_PAGE_GET_PHYS_PAGE(m)));
+	}
 
 	if (flags & KMA_ZERO) {
 #if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT

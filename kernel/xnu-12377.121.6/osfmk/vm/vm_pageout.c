@@ -130,6 +130,7 @@
 #include <vm/vm_mteinfo_internal.h>
 #endif /* HAS_MTE */
 #include <switch/prefetch_vm.h>
+#include <switch/dma_clean.h>
 
 #if UPL_DEBUG
 #include <libkern/OSDebug.h>
@@ -6795,6 +6796,11 @@ vm_object_upl_request(
 		grab_options |= VM_PAGE_GRAB_SECLUDED;
 	}
 #endif /* CONFIG_SECLUDED_MEMORY */
+	if ((cntrl_flags & UPL_RET_ONLY_ABSENT) &&
+	    !(cntrl_flags & (UPL_COPYOUT_FROM | UPL_WILL_MODIFY)) &&
+	    !object->internal && object->pager != MEMORY_OBJECT_NULL) {
+		grab_options |= VM_PAGE_GRAB_DMA_READ;
+	}
 
 	/*
 	 * we can lock in the paging_offset once paging_in_progress is set
@@ -7154,6 +7160,9 @@ check_busy:
 					}
 
 					dst_page = vm_object_page_grab(object);
+					if (dst_page != VM_PAGE_NULL) {
+						switch_dma_page_clear(ptoa(VM_PAGE_GET_PHYS_PAGE(dst_page)));
+					}
 				}
 				if (dst_page == VM_PAGE_NULL) {
 					/*
@@ -7198,6 +7207,9 @@ check_busy:
 					continue;
 				}
 				vm_page_insert(dst_page, object, dst_offset);
+				if (grab_options & VM_PAGE_GRAB_DMA_READ) {
+					switch_dma_page_begin_upl_read(ptoa(VM_PAGE_GET_PHYS_PAGE(dst_page)));
+				}
 
 				dst_page->vmp_absent = TRUE;
 				dst_page->vmp_busy = FALSE;

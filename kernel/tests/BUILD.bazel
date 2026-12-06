@@ -151,6 +151,7 @@
 #
 #   bazel test //kernel/tests:all
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
@@ -3002,4 +3003,219 @@ host_test(
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_map.c",
     ],
     includes = ["."],
+)
+
+host_test(
+    name = "switch_vfs_fastpath_test",
+    srcs = ["switch_vfs_fastpath_test.cpp"],
+    data = [
+        "//kernel/xnu-10063.141.1/bsd:vfs/kpi_vfs.c",
+        "//kernel/xnu-12377.121.6/bsd:vfs/kpi_vfs.c",
+        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_cluster.c",
+    ],
+)
+
+copy_file(
+    name = "switch_apfs_fletcher64_hdr",
+    src = "//kernel/switch:include/switch/apfs_fletcher64.h",
+    out = "switch/apfs_fletcher64.h",
+)
+
+cc_library(
+    name = "apfs_fletcher64_asm",
+    testonly = True,
+    srcs = ["//kernel/switch:vfs/apfs_fletcher64.S"],
+    target_compatible_with = ["@platforms//cpu:arm64"],
+)
+
+host_test(
+    name = "switch_apfs_fletcher64_test",
+    srcs = [
+        "switch/apfs_fletcher64.h",
+        "switch_apfs_fletcher64_test.cpp",
+    ],
+    includes = ["."],
+    target_compatible_with = ["@platforms//cpu:arm64"],
+    deps = [":apfs_fletcher64_asm"],
+)
+
+copy_file(
+    name = "switch_dma_clean",
+    src = "//kernel/switch:include/switch/dma_clean.h",
+    out = "switch/dma_clean.h",
+)
+
+host_test(
+    name = "switch_dma_clean_test",
+    srcs = [
+        "switch/dma_clean.h",
+        "switch_dma_clean_test.cpp",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_fsync_policy",
+    src = "//kernel/switch:include/switch/fsync_policy.h",
+    out = "switch/fsync_policy.h",
+)
+
+host_test(
+    name = "switch_fsync_policy_test",
+    srcs = [
+        "switch/fsync_policy.h",
+        "switch_fsync_policy_test.cpp",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_readahead_policy",
+    src = "//kernel/switch:include/switch/readahead_policy.h",
+    out = "switch/readahead_policy.h",
+)
+
+host_test(
+    name = "switch_readahead_policy_test",
+    srcs = [
+        "switch/readahead_policy.h",
+        "switch_readahead_policy_test.cpp",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_block_express_hdr",
+    src = "//kernel/switch:include/switch/block_express.h",
+    out = "switch/block_express.h",
+)
+
+host_test(
+    name = "switch_block_express_test",
+    srcs = [
+        "switch/block_express.h",
+        "switch_block_express_test.cpp",
+    ],
+    data = [
+        "//kernel/switch:vfs/block_express.c",
+        "//kernel/xnu-10063.141.1/bsd:miscfs/specfs/spec_vnops.c",
+        "//kernel/xnu-10063.141.1/bsd:vfs/kpi_vfs.c",
+        "//kernel/xnu-10063.141.1/bsd:vfs/vfs_subr.c",
+        "//kernel/xnu-10063.141.1/bsd:vm/vnode_pager.c",
+        "//kernel/xnu-12377.121.6/bsd:miscfs/specfs/spec_vnops.c",
+        "//kernel/xnu-12377.121.6/bsd:vfs/kpi_vfs.c",
+        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_subr.c",
+        "//kernel/xnu-12377.121.6/bsd:vm/vnode_pager.c",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_app_prefetch_model",
+    src = "//kernel/switch:vm/app_prefetch_model.h",
+    out = "app_prefetch_model.h",
+)
+
+host_test(
+    name = "switch_app_prefetch_test",
+    srcs = [
+        "app_prefetch_model.h",
+        "switch_app_prefetch_test.cpp",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_ephemeral_scratch_hdr",
+    src = "//kernel/switch:include/switch/ephemeral_scratch.h",
+    out = "switch/ephemeral_scratch.h",
+)
+
+copy_file(
+    name = "switch_ephemeral_scratch_model",
+    src = "//kernel/switch:vfs/ephemeral_scratch_model.h",
+    out = "ephemeral_scratch_model.h",
+)
+
+copy_file(
+    name = "switch_ephemeral_scratch_data",
+    src = "//kernel/switch:vfs/ephemeral_scratch_data.h",
+    out = "ephemeral_scratch_data.h",
+)
+
+host_test(
+    name = "switch_ephemeral_scratch_test",
+    srcs = [
+        "ephemeral_scratch_data.h",
+        "ephemeral_scratch_model.h",
+        "switch/ephemeral_scratch.h",
+        "switch_ephemeral_scratch_test.cpp",
+    ],
+    includes = ["."],
+)
+
+_LZFSE_HDRS = [
+    "lzfse.h",
+    "lzfse_encode_tables.h",
+    "lzfse_fse.h",
+    "lzfse_internal.h",
+    "lzfse_tunables.h",
+    "lzvn_decode_base.h",
+    "lzvn_encode_base.h",
+]
+
+[
+    copy_file(
+        name = "lzfse_hdr_" + h.replace(".", "_"),
+        src = "@lzfse//:src/" + h,
+        out = "lzfse_inc/" + h,
+    )
+    for h in _LZFSE_HDRS
+]
+
+cc_library(
+    name = "lzfse_host_codec",
+    testonly = True,
+    srcs = [
+        "@lzfse//:src/lzfse_decode.c",
+        "@lzfse//:src/lzfse_decode_base.c",
+        "@lzfse//:src/lzfse_encode.c",
+        "@lzfse//:src/lzfse_encode_base.c",
+        "@lzfse//:src/lzfse_fse.c",
+        "@lzfse//:src/lzvn_decode_base.c",
+        "@lzfse//:src/lzvn_encode_base.c",
+    ],
+    hdrs = ["lzfse_inc/" + h for h in _LZFSE_HDRS],
+    copts = [
+        "-DHAVE_LABELS_AS_VALUES=0",
+        "-DNDEBUG",
+    ],
+    includes = ["lzfse_inc"],
+)
+
+host_library(
+    name = "switch_decmpfs_native",
+    srcs = [
+        "//kernel/switch:vfs/decmpfs_codec.h",
+        "//kernel/switch:vfs/decmpfs_native.c",
+        "//kernel/switch:vfs/decmpfs_rsrc.h",
+    ],
+    hdrs = ["//kernel/switch:include/switch/decmpfs_native.h"],
+    copts = ["-Ikernel/switch/include"],
+    defines = ["SWITCH_DECMPFS_HAS_LZFSE=1"],
+    deps = [":lzfse_host_codec"],
+)
+
+host_test(
+    name = "switch_decmpfs_native_test",
+    srcs = ["switch_decmpfs_native_test.cpp"],
+    copts = ["-Ikernel/switch/include"],
+    linkopts = [
+        "-lcompression",
+        "-lz",
+    ],
+    deps = [
+        ":lzfse_host_codec",
+        ":switch_decmpfs_native",
+    ],
 )

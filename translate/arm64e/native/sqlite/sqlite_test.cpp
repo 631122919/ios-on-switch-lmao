@@ -417,10 +417,18 @@ TEST_F(SqliteFixture, PureArmv80AndExpectedCounts)
 {
     ASSERT_EQ(b.nunits, 1u);
     EXPECT_EQ(b.nentries, 15u);
+    EXPECT_EQ(b.ninplace, 3u);
     const a64x_splice_unit &su = b.units[0];
     for (uint32_t off = 0; off < su.text_size; off += 4) {
         uint32_t w = readU32(b.code + su.code_off + off);
         ASSERT_EQ(a64x_classify(w), A64X_OK) << "off=0x" << std::hex << off << " word=0x" << w;
+    }
+    for (uint32_t i = 0; i < b.ninplace; i++) {
+        const a64x_splice_inplace &p = b.inplace[i];
+        for (uint32_t k = 0; k < p.nwords; k++) {
+            uint32_t w = readU32(b.code + p.patch_off + 4u * k);
+            ASSERT_EQ(a64x_classify(w), A64X_OK) << "inplace " << i << " word " << k << " word=0x" << std::hex << w;
+        }
     }
 }
 
@@ -671,6 +679,92 @@ TEST_F(SqliteFixture, Utf8StringAtoiHashAndWalChecksum)
             EXPECT_EQ(got[1], want[1]);
         }
     }
+}
+
+TEST_F(SqliteFixture, InplaceBarrierFsyncAndWalAutocheckpoint)
+{
+    const a64x_splice_inplace *wal_ckpt = nullptr;
+    const a64x_splice_inplace *unix_sync = nullptr;
+    const a64x_splice_inplace *wal_sync = nullptr;
+    for (uint32_t i = 0; i < b.ninplace; i++) {
+        const a64x_splice_inplace &ip = b.inplace[i];
+        EXPECT_STREQ(a64x_splice_str(&b, ip.dylib_off), "/usr/lib/libsqlite3.dylib");
+        EXPECT_STREQ(a64x_splice_str(&b, ip.sym_off), "");
+        EXPECT_EQ(ip.offset, 0u);
+        ASSERT_EQ(ip.nwords, 1u);
+        if (ip.target_va == 0x19e82a73cull)
+            wal_ckpt = &ip;
+        else if (ip.target_va == 0x19e87a38cull)
+            unix_sync = &ip;
+        else if (ip.target_va == 0x19e8d0890ull)
+            wal_sync = &ip;
+    }
+    ASSERT_NE(wal_ckpt, nullptr);
+    ASSERT_NE(unix_sync, nullptr);
+    ASSERT_NE(wal_sync, nullptr);
+
+    EXPECT_EQ(readU32(b.code + wal_ckpt->stock_off), 0x52807d01u);   // mov w1, #1000
+    EXPECT_EQ(readU32(b.code + wal_ckpt->patch_off), 0x5281f401u);   // mov w1, #4000
+    EXPECT_EQ(readU32(b.code + unix_sync->stock_off), 0x52800669u);  // mov w9, #51 (F_FULLFSYNC)
+    EXPECT_EQ(readU32(b.code + unix_sync->patch_off), 0x52800aa9u);  // mov w9, #85 (F_BARRIERFSYNC)
+    EXPECT_EQ(readU32(b.code + wal_sync->stock_off), 0x52800669u);   // mov w9, #51 (F_FULLFSYNC)
+    EXPECT_EQ(readU32(b.code + wal_sync->patch_off), 0x52800aa9u);   // mov w9, #85 (F_BARRIERFSYNC)
+
+    void *p = mmap(nullptr, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    ASSERT_NE(p, MAP_FAILED);
+    pthread_jit_write_protect_np(0);
+    auto *code = static_cast<uint32_t *>(p);
+
+    // Slot 0: unixSync command-selection sequence (0x19e87a374..0x19e87a390) with patched word at +0x18.
+    uint32_t *fn_unix_sync = code;
+    fn_unix_sync[0] = 0x12000c28u;  // and w8, w1, #0xf
+    fn_unix_sync[1] = 0x71000d1fu;  // cmp w8, #3
+    fn_unix_sync[2] = 0x52800aa8u;  // mov w8, #85
+    fn_unix_sync[3] = 0x1a9f0108u;  // csel w8, w8, wzr, eq
+    fn_unix_sync[4] = 0x39420009u;  // ldrb w9, [x0, #128]
+    fn_unix_sync[5] = 0x721f013fu;  // tst w9, #0x2
+    fn_unix_sync[6] = readU32(b.code + unix_sync->patch_off);
+    fn_unix_sync[7] = 0x1a890101u;  // csel w1, w8, w9, eq
+    fn_unix_sync[8] = 0x2a0103e0u;  // mov w0, w1
+    fn_unix_sync[9] = 0xd65f03c0u;  // ret
+
+    // Slot 16: WAL/persist sync helper command-selection sequence (0x19e8d0888..0x19e8d089c) with patched word.
+    uint32_t *fn_wal_sync = code + 16;
+    fn_wal_sync[0] = 0x39420009u;  // ldrb w9, [x0, #128]
+    fn_wal_sync[1] = 0x721f013fu;  // tst w9, #0x2
+    fn_wal_sync[2] = readU32(b.code + wal_sync->patch_off);
+    fn_wal_sync[3] = 0x52800aaau;  // mov w10, #85
+    fn_wal_sync[4] = 0x1a890140u;  // csel w0, w10, w9, eq
+    fn_wal_sync[5] = 0xd65f03c0u;  // ret
+
+    // Slot 32: openDatabase default WAL auto-checkpoint immediate (0x19e82a73c).
+    uint32_t *fn_wal_ckpt = code + 32;
+    fn_wal_ckpt[0] = readU32(b.code + wal_ckpt->patch_off);
+    fn_wal_ckpt[1] = 0x2a0103e0u;  // mov w0, w1
+    fn_wal_ckpt[2] = 0xd65f03c0u;  // ret
+
+    sys_icache_invalidate(p, 16384);
+    pthread_jit_write_protect_np(1);
+
+    auto run_unix_sync = reinterpret_cast<uint32_t (*)(const uint8_t *, uint32_t)>(fn_unix_sync);
+    auto run_wal_sync = reinterpret_cast<uint32_t (*)(const uint8_t *)>(fn_wal_sync);
+    auto run_wal_ckpt = reinterpret_cast<uint32_t (*)()>(fn_wal_ckpt);
+
+    uint8_t fake_file[144] = {};
+    fake_file[128] = 0x00u;                           // UNIXFILE_FULLFSYNC off
+    EXPECT_EQ(run_unix_sync(fake_file, 0x02u), 0u);   // SQLITE_SYNC_NORMAL -> fsync(fd)
+    EXPECT_EQ(run_unix_sync(fake_file, 0x03u), 85u);  // SQLITE_SYNC_FULL -> F_BARRIERFSYNC
+    EXPECT_EQ(run_wal_sync(fake_file), 85u);          // F_BARRIERFSYNC
+
+    fake_file[128] = 0x02u;                           // UNIXFILE_FULLFSYNC on
+    EXPECT_EQ(run_unix_sync(fake_file, 0x02u), 85u);  // downgraded from F_FULLFSYNC (51)
+    EXPECT_EQ(run_unix_sync(fake_file, 0x03u), 85u);  // downgraded from F_FULLFSYNC (51)
+    EXPECT_EQ(run_unix_sync(fake_file, 0x13u), 85u);  // SQLITE_SYNC_FULL | DATAONLY -> F_BARRIERFSYNC
+    EXPECT_EQ(run_wal_sync(fake_file), 85u);          // downgraded from F_FULLFSYNC (51)
+
+    EXPECT_EQ(run_wal_ckpt(), 4000u);
+
+    munmap(p, 16384);
 }
 
 }  // namespace

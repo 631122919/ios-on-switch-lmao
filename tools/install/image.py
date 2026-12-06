@@ -222,6 +222,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--scratch', help='where the container is composed and kept (sparse; about 15 GB used)')
     parser.add_argument('--log')
     parser.add_argument('--inputs', action='append', help='a JSON file of the inputs below (//install:image_inputs)')
+    parser.add_argument(
+        '--linearize',
+        action='store_true',
+        help='linearize hot-boot files on Data and Preboot in launch order and pre-decompress small zlib decmpfs',
+    )
+    parser.add_argument(
+        '--prefetch-trace',
+        action='append',
+        default=[],
+        help='SWCHPF03 .boot-prefetch or .user-prefetch trace for --linearize (repeatable)',
+    )
     for name in INPUTS:
         parser.add_argument('--' + name.replace('_', '-'))
     args = parser.parse_args(argv)

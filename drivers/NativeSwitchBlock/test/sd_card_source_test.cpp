@@ -94,7 +94,8 @@ TEST(SdCardSource, WriteCacheContract)
     EXPECT_THAT(complete, HasSubstr("r->fua"));
     EXPECT_THAT(complete, HasSubstr("fuaPending"));
     EXPECT_THAT(driver(), Not(HasSubstr("admaSelected")));
-    EXPECT_THAT(body("IOReturn NativeSwitchBlockDevice::doSynchronize("), HasSubstr("owner->synchronize(window)"));
+    EXPECT_THAT(body("IOReturn NativeSwitchBlockDevice::doSynchronize("),
+                HasSubstr("owner->synchronize(window, options)"));
     EXPECT_THAT(body("IOReturn NativeSwitchBlockDevice::doSynchronizeCache()"),
                 HasSubstr("owner->synchronize(window)"));
     EXPECT_THAT(body("IOReturn NativeSwitchBlock::synchronize("), HasSubstr("syncLocked(window, true, klass)"));
@@ -149,4 +150,32 @@ TEST(SdCardSource, TuneStepClearsFull32BitStatus)
     const size_t secondClear = Index(step, "w32(STATUS, 0xffffffff);", cmd);
     EXPECT_LT(firstClear, cmd);
     EXPECT_LT(cmd, secondClear);
+}
+
+TEST(SdCardSource, BarrierRingCacheAndFxEventContract)
+{
+    const std::string &source = driver();
+    EXPECT_THAT(source, HasSubstr("#include \"SwitchSdRing.h\""));
+    EXPECT_THAT(source, HasSubstr("#include \"SwitchSdFlushPolicy.h\""));
+    EXPECT_THAT(source, HasSubstr("#include \"SwitchSdCacheHost.h\""));
+
+    const std::string configure = body("bool NativeSwitchBlockDevice::configure(");
+    EXPECT_THAT(configure, HasSubstr("features->setObject(kIOStorageFeatureBarrier, kOSBooleanTrue);"));
+
+    const std::string perf = body("void NativeSwitchBlock::configurePerfFeatures(");
+    EXPECT_THAT(perf, HasSubstr("switchSdEnableFxEvent("));
+    EXPECT_THAT(perf, HasSubstr("switchSdEnableCardMaintenance("));
+    EXPECT_THAT(perf, HasSubstr("switchSdEnableHostMaintenance("));
+
+    const std::string maint = body("void NativeSwitchBlock::stepHostMaintLocked(");
+    EXPECT_THAT(maint, HasSubstr("switchSdReadMaintUrgency("));
+    EXPECT_THAT(maint, HasSubstr("switchSdStartHostMaintenance("));
+    EXPECT_THAT(body("void NativeSwitchBlock::pollHostMaintLocked("), HasSubstr("switchSdPollHostMaintenance("));
+
+    EXPECT_THAT(body("extern \"C\" void switch_sd_cache_pressure_shrink("), HasSubstr("shrinkCacheForPressure()"));
+
+    for (const char *fn :
+         {"void NativeSwitchBlock::stop(", "void NativeSwitchBlock::suspend()", "void NativeSwitchBlock::shutdown()"}) {
+        EXPECT_THAT(body(fn), HasSubstr("thread_call_cancel_wait(cacheFlushCall)")) << fn;
+    }
 }

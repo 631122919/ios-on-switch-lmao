@@ -65,7 +65,7 @@ LEGACY = struct(
 # XNU_<version>, which kernel/switch's code and hook headers test.)
 _DRIVER_FEATURES = ["kernel_iokit_cxx", "kernel_osfmk_c", "kernel_warnings", "kernel_plain_asm"]
 
-_LANG = {"c": "c", "cpp": "cxx", "s": "asm"}
+_LANG = {"c": "c", "cpp": "cxx", "s": "asm", "S": "asm"}
 
 def _one(target):
     if type(target) == "list":
@@ -372,7 +372,7 @@ xnu_objects_rule = rule(
         "sdkroot": attr.label(mandatory = True, allow_files = True, cfg = outer_transition),
         "segments": attr.string_list_dict(doc = "per object: setsegname passes (arguments), in order"),
         "srcs": attr.label_list(allow_files = [".c", ".cpp", ".s"], doc = "the vendored sources objects names"),
-        "switch_srcs": attr.label_list(allow_files = [".c", ".cpp", ".s"], doc = "kernel/switch's sources (switch:<path>)"),
+        "switch_srcs": attr.label_list(allow_files = [".c", ".cpp", ".s", ".S"], doc = "kernel/switch's sources (switch:<path>)"),
         "tree_headers": attr.label_list(allow_files = True, doc = "the kernel tree's headers XNU includes"),
         "xnu_headers": attr.label_list(allow_files = True, doc = "XNU's source headers (every component's :headers)"),
         "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),

@@ -20,6 +20,7 @@
 #include <sys/errno.h>
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
+#include <switch/app_prefetch.h>
 #include <switch/prefetch_vm.h>
 #include <switch/shutdown.h>
 #include "SwitchPowerTrail.h"
@@ -104,6 +105,8 @@ void switch_shutdown_begin(int howto)
         switch_gpu_pack_shutdown_request();
     if (switch_prefetch_shutdown != NULL)
         switch_prefetch_shutdown();
+    if (switch_app_prefetch_shutdown != NULL)
+        switch_app_prefetch_shutdown();
     if (switch_gpu_pack_shutdown != NULL)
         switch_gpu_pack_shutdown();
     last_step = "boot replay and GPU pack stopped";
@@ -149,6 +152,8 @@ void switch_shutdown_begin(int howto __unused)
         switch_gpu_pack_shutdown_request();
     if (switch_prefetch_shutdown != NULL)
         switch_prefetch_shutdown();
+    if (switch_app_prefetch_shutdown != NULL)
+        switch_app_prefetch_shutdown();
     if (switch_gpu_pack_shutdown != NULL)
         switch_gpu_pack_shutdown();
 }

@@ -124,6 +124,7 @@ static_assert(SWITCH_PMAP_TTE_BLOCK_SH_ISH == ARM_TTE_BLOCK_SH(SH_INNER_MEMORY),
 
 #include <san/kasan.h>
 #include <sys/cdefs.h>
+#include <switch/dma_clean.h>
 
 #if defined(HAS_APPLE_PAC)
 #include <ptrauth.h>
@@ -8466,6 +8467,9 @@ pmap_enter_options_internal(
 			}
 #endif
 
+			if ((prot & VM_PROT_WRITE) != 0 || (options & PMAP_OPTIONS_MAP_TPRO) != 0) {
+				switch_dma_page_clear(pa);
+			}
 			committed = pmap_enter_pte(pmap, pte_p, &spte, pte, v);
 			if (!committed) {
 				pvh_unlock(pai);
@@ -9415,6 +9419,7 @@ fillPage(
 	unsigned int   *addr;
 	int             count;
 
+	switch_dma_page_clear(ptoa(pn));
 	addr = (unsigned int *) phystokv(ptoa(pn));
 	count = PAGE_SIZE / sizeof(unsigned int);
 	while (count--) {
@@ -10135,6 +10140,24 @@ pmap_unlock_phys_page(ppnum_t pn)
 	{ simple_unlock(&phys_backup_lock);}
 }
 
+bool
+switch_pmap_run_if_unmapped(uint64_t pa, bool (*fn)(uint64_t))
+{
+#if !XNU_MONITOR
+	if (!pa_valid(pa)) {
+		return false;
+	}
+	const unsigned int pai = pa_index(pa);
+	pvh_lock(pai);
+	const bool ok = pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL) && fn(pa);
+	pvh_unlock(pai);
+	return ok;
+#else
+	(void)pa; (void)fn;
+	return false;
+#endif
+}
+
 #if !defined(APPLE_ARM64_ARCH_FAMILY)
 /*
  * Make EL0 cache maintenance on this CPU trap or not, as the user address space about to run here needs (see
@@ -10719,6 +10742,7 @@ arm_clear_fast_fault_with_flush_range(
 
 			pte_set_was_writeable(tmplate, false);
 			ppattr_pa_set_bits(pa, PP_ATTR_REFERENCED | PP_ATTR_MODIFIED);
+			switch_dma_page_clear(pa);
 		} else if ((fault_type & VM_PROT_READ) && ((spte & ARM_PTE_AF) != ARM_PTE_AF)) {
 			tmplate = spte | ARM_PTE_AF;
 

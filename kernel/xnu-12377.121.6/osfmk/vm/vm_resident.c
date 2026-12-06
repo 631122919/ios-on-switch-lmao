@@ -143,6 +143,7 @@ static_assert(!XNU_VM_HAS_LOPAGE,
 #endif /* defined(__arm64__) */
 #include <switch/ram.h>
 #include <switch/pmap_hint.h>
+#include <switch/dma_clean.h>
 
 /*
  * During single threaded early boot we don't initialize all pages.
@@ -5214,6 +5215,9 @@ vm_page_grab_finalize(vm_grab_options_t grab_options __kdebug_only, vm_page_t me
 
 	if (grab_options & VM_PAGE_GRAB_ZERO_FILL) {
 		vm_page_zero_fill(mem);
+	} else if ((grab_options & VM_PAGE_GRAB_DMA_READ) == 0 &&
+	    mem != VM_PAGE_NULL && mem != VM_PAGE_PRIMED) {
+		switch_dma_page_clear(ptoa(VM_PAGE_GET_PHYS_PAGE(mem)));
 	}
 	return mem;
 }
@@ -9108,6 +9112,10 @@ cpm_allocate(
 	 *	ordered by ascending physical address.
 	 */
 	assert(vm_page_verify_contiguous(pages, npages));
+
+	for (vm_page_t m = pages; m != VM_PAGE_NULL; m = NEXT_PAGE(m)) {
+		switch_dma_page_clear(ptoa(VM_PAGE_GET_PHYS_PAGE(m)));
+	}
 
 	if (flags & KMA_ZERO) {
 #if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT

@@ -265,7 +265,7 @@ TEST_F(BundleFixture, PureArmv80AndExpectedCounts)
     EXPECT_EQ(b.nunits, 42u);
     EXPECT_EQ(b.nentries, 653u);
     EXPECT_EQ(b.nimports, 598u);
-    EXPECT_EQ(b.ninplace, 729u);
+    EXPECT_EQ(b.ninplace, 732u);
 
     for (uint32_t ui = 0; ui < b.nunits; ui++) {
         const a64x_splice_unit &u = b.units[ui];

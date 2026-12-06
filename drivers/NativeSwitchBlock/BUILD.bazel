@@ -38,6 +38,7 @@ kernel_driver(
         "SwitchCryptex.cpp",
         "SwitchSdVolume.cpp",
     ],
+    hdrs = ["//kernel/switch:include/switch/block_express.h"],
     copts = BLOCK_FLAGS,
     hdr_deps = [
         "diagnostics/switch",

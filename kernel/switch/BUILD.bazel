@@ -13,12 +13,15 @@ exports_files(
 )
 
 # The sources and hook headers kernel/tests reads or compiles on the host.
-exports_files(glob([
-    "include/switch/*.h",
-    "*/*.c",
-    "*/*.cpp",
-    "*/*.h",
-]))
+exports_files(
+    glob([
+        "include/switch/*.h",
+        "*/*.c",
+        "*/*.cpp",
+        "*/*.h",
+        "*/*.S",
+    ]),
+)
 
 filegroup(
     name = "srcs",
@@ -27,6 +30,7 @@ filegroup(
             "*/*.c",
             "*/*.cpp",
             "*/*.s",
+            "*/*.S",
         ],
         allow_empty = True,
         exclude = ["include/**"],
