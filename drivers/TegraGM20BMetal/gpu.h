@@ -1740,6 +1740,8 @@ private:
     std::deque<StoreRegion> storeRegions_;
     uint64_t heapStoresAt_ = 0;
     SlotLookup slotLookup_;
+    uint64_t slotLookupGen_ = 0;
+    uint32_t slotLookupOps_ = 0;
     std::vector<Bo> inPlaceImports_;  // the pages programs run from in place, held as long as the device
     Ring push_, upload_;
     // rings replaced by larger ones, freed once the GPU passed the seqno

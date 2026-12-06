@@ -1207,16 +1207,35 @@ bool Device::placeInPlace(ProgramPages &pages, const uint8_t *file, uint64_t fil
     return true;
 }
 
-// lock_ held: a slot the shader compiler's store holds (switch_compiler::Store::putProgramSlots: on pages of its own, zeros
-// through the prefetch past its end) run in place from this process's mapping of the store. False: the store holds none of
-// its bytes, or the window has no room for another mapping (the slot is then copied).
+// lock_ held (released across slotLookup_ and placeInPlace): a slot the shader compiler's store holds
+// (switch_compiler::Store::putProgramSlots: on pages of its own, zeros through the prefetch past its end) run in place
+// from this process's mapping of the store. False: the store holds none of its bytes, or the window has no room for
+// another mapping (the slot is then copied).
 bool Device::placeFromStore(const uint8_t *slot, uint32_t size, uint64_t &offset)
 {
+    if (closing_ || !slotLookup_)
+        return false;
+    SlotLookup lookup = slotLookup_;
+    const uint64_t gen = slotLookupGen_;
+    ++slotLookupOps_;
+    ++offLockChunkOps_;
+    auto finish = [&] {
+        const bool lookupDone = --slotLookupOps_ == 0;
+        const bool chunkDone = --offLockChunkOps_ == 0;
+        if (lookupDone || chunkDone)
+            chunkReady_.notify_all();
+    };
     const uint8_t *mapping = nullptr;
     uint64_t bytes = 0;
-    const uint8_t *at = slotLookup_(slot, size, mapping, bytes);
-    if (!at)
+    const uint8_t *at = nullptr;
+    {
+        ScopedUnlock ul(lock_);
+        at = lookup(slot, size, mapping, bytes);
+    }
+    if (!at || closing_ || slotLookupGen_ != gen) {
+        finish();
         return false;
+    }
     StoreRegion *region = nullptr;
     for (StoreRegion &r : storeRegions_)
         if (r.mapping == mapping)
@@ -1224,18 +1243,26 @@ bool Device::placeFromStore(const uint8_t *slot, uint32_t size, uint64_t &offset
     if (!region) {
         const uint64_t after = storeRegions_.empty() ? heapStoresAt_ : storeRegions_.back().pages.windowEnd();
         const uint64_t window = (after + kHeapStep - 1) & ~(kHeapStep - 1), page = k_.info().page_size;
-        if (window + (bytes + page - 1) / page * page > heap_.bytes)
+        if (window + (bytes + page - 1) / page * page > heap_.bytes) {
+            finish();
             return false;
+        }
         region = &storeRegions_.emplace_back(StoreRegion{mapping, {}});
         region->pages.reset(0, bytes, (bytes + page - 1) / page * page, window);
     }
-    return placeInPlace(region->pages, mapping, uint64_t(at - mapping), size, true, offset);
+    const bool placed = placeInPlace(region->pages, mapping, uint64_t(at - mapping), size, true, offset);
+    finish();
+    return placed;
 }
 
 void Device::runSlotsFrom(SlotLookup lookup)
 {
-    std::lock_guard<gm20b::Mutex> l(lock_);
+    std::unique_lock<gm20b::Mutex> l(lock_);
     slotLookup_ = std::move(lookup);
+    ++slotLookupGen_;
+    chunkReady_.wait(l, [&] {
+        return slotLookupOps_ == 0;
+    });
 }
 
 // lock_ held: the CPU's view of window offset `at`: the pack's or a store's mapping, or the heap part holding it (null:
