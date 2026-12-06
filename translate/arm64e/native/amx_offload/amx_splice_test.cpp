@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: MIT
+#include <Accelerate/Accelerate.h>
+#include <gtest/gtest.h>
+
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#include <sys/mman.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "switch_amx_abi.h"
+
+extern "C" {
+#include "translate/arm64e/a64x/a64x.h"
+#include "translate/arm64e/macho/splice.h"
+}
+
+namespace {
+
+constexpr const char *kBundlePath = "translate/arm64e/native/amx_offload/amx_offload_24b119.a64xsplice";
+
+std::vector<uint8_t> slurp(const char *path)
+{
+    std::ifstream f(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+uint32_t readU32(const uint8_t *p)
+{
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+void writeU32(uint8_t *p, uint32_t v)
+{
+    std::memcpy(p, &v, sizeof(v));
+}
+
+struct LoadedUnit {
+    uint8_t *mem = nullptr;
+    size_t map_size = 0;
+    const a64x_splice_bundle *bundle = nullptr;
+    uint32_t unit_idx = UINT32_MAX;
+
+    LoadedUnit() = default;
+    LoadedUnit(const LoadedUnit &) = delete;
+    LoadedUnit &operator=(const LoadedUnit &) = delete;
+
+    ~LoadedUnit()
+    {
+        if (mem)
+            munmap(mem, map_size);
+    }
+
+    bool load(const a64x_splice_bundle &b, const char *unit_name,
+              const std::map<std::string, const void *> &import_mocks)
+    {
+        bundle = &b;
+        unit_idx = UINT32_MAX;
+        for (uint32_t i = 0; i < b.nunits; ++i) {
+            if (std::strcmp(a64x_splice_str(&b, b.units[i].name_off), unit_name) == 0) {
+                unit_idx = i;
+                break;
+            }
+        }
+        if (unit_idx == UINT32_MAX)
+            return false;
+
+        const a64x_splice_unit &u = b.units[unit_idx];
+        const size_t tramp_bytes = static_cast<size_t>(u.nimports) * 20u;
+        const size_t need = ((u.total_size + 15u) & ~15u) + tramp_bytes;
+        map_size = (need + 16383u) & ~16383u;
+        void *p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (p == MAP_FAILED)
+            return false;
+        mem = static_cast<uint8_t *>(p);
+
+        pthread_jit_write_protect_np(0);
+        std::memcpy(mem, b.code + u.code_off, u.total_size);
+        const uint64_t base = reinterpret_cast<uint64_t>(mem);
+
+        for (uint32_t i = 0; i < u.nrelocs; ++i) {
+            const a64x_splice_reloc &r = b.relocs[u.first_reloc + i];
+            const uint32_t orig = readU32(mem + r.insn_off);
+            uint32_t out = 0;
+            bool ok = false;
+            if (r.kind == A64X_SPLICE_RELOC_PAGE21)
+                ok = a64x_splice_patch_adrp(orig, base + r.insn_off, base + r.target_off, &out);
+            else if (r.kind == A64X_SPLICE_RELOC_PAGEOFF12)
+                ok = a64x_splice_patch_pageoff12(orig, base + r.target_off, &out);
+            else if (r.kind == A64X_SPLICE_RELOC_ADR21)
+                ok = a64x_splice_patch_adr(orig, base + r.insn_off, base + r.target_off, &out);
+            if (!ok) {
+                pthread_jit_write_protect_np(1);
+                return false;
+            }
+            writeU32(mem + r.insn_off, out);
+        }
+
+        // Reuse one in-page trampoline per mocked target so ADRP+ADD pairs targeting the same import resolve identically.
+        std::map<std::string, uint64_t> tramp_for_key;
+        size_t tramp_off = (u.total_size + 15u) & ~15u;
+        auto getTramp = [&](const std::string &key, uint64_t target) -> uint64_t {
+            auto it = tramp_for_key.find(key);
+            if (it != tramp_for_key.end())
+                return it->second;
+            const uint64_t va = base + tramp_off;
+            writeU32(mem + tramp_off + 0, 0xD2800010u | (static_cast<uint32_t>((target >> 0) & 0xFFFFu) << 5));
+            writeU32(mem + tramp_off + 4, 0xF2A00010u | (static_cast<uint32_t>((target >> 16) & 0xFFFFu) << 5));
+            writeU32(mem + tramp_off + 8, 0xF2C00010u | (static_cast<uint32_t>((target >> 32) & 0xFFFFu) << 5));
+            writeU32(mem + tramp_off + 12, 0xF2E00010u | (static_cast<uint32_t>((target >> 48) & 0xFFFFu) << 5));
+            writeU32(mem + tramp_off + 16, 0xD61F0200u);
+            tramp_off += 20;
+            tramp_for_key[key] = va;
+            return va;
+        };
+
+        for (uint32_t i = 0; i < u.nimports; ++i) {
+            const a64x_splice_import &im = b.imports[u.first_import + i];
+            const char *sym = a64x_splice_str(&b, im.sym_off);
+            char key[128];
+            if (sym[0])
+                std::snprintf(key, sizeof(key), "%s+%lld", sym, static_cast<long long>(im.addend));
+            else
+                std::snprintf(key, sizeof(key), "0x%llx+%lld", static_cast<unsigned long long>(im.target_va),
+                              static_cast<long long>(im.addend));
+            auto it = import_mocks.find(key);
+            if (it == import_mocks.end()) {
+                pthread_jit_write_protect_np(1);
+                return false;
+            }
+            const uint64_t tramp_va = getTramp(key, reinterpret_cast<uint64_t>(it->second));
+            uint32_t patched = 0;
+            bool ok = false;
+            if (im.is_call == A64X_SPLICE_IMP_B || im.is_call == A64X_SPLICE_IMP_BL)
+                ok = a64x_splice_patch_branch26(base + im.insn_off, tramp_va, im.is_call == A64X_SPLICE_IMP_BL,
+                                                &patched);
+            else if (im.is_call == A64X_SPLICE_IMP_PAGE21)
+                ok = a64x_splice_patch_adrp(readU32(mem + im.insn_off), base + im.insn_off, tramp_va, &patched);
+            else if (im.is_call == A64X_SPLICE_IMP_PAGEOFF12)
+                ok = a64x_splice_patch_pageoff12(readU32(mem + im.insn_off), tramp_va, &patched);
+            if (!ok) {
+                pthread_jit_write_protect_np(1);
+                return false;
+            }
+            writeU32(mem + im.insn_off, patched);
+        }
+
+        sys_icache_invalidate(mem, map_size);
+        pthread_jit_write_protect_np(1);
+        return true;
+    }
+
+    template <typename Fn> Fn entry(const char *sym) const
+    {
+        const a64x_splice_unit &u = bundle->units[unit_idx];
+        for (uint32_t i = 0; i < u.nentries; ++i) {
+            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
+            if (std::strcmp(a64x_splice_str(bundle, e.sym_off), sym) == 0)
+                return reinterpret_cast<Fn>(mem + e.code_off);
+        }
+        return nullptr;
+    }
+
+    template <typename Fn> Fn entryByVa(uint64_t va) const
+    {
+        const a64x_splice_unit &u = bundle->units[unit_idx];
+        for (uint32_t i = 0; i < u.nentries; ++i) {
+            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
+            if (e.target_va == va)
+                return reinterpret_cast<Fn>(mem + e.code_off);
+        }
+        return nullptr;
+    }
+};
+
+// Mock dynamic loader hooks capturing dlopen/dlsym calls and routing to the real host libSwitchAMX symbols.
+struct MockDlState {
+    int dlopen_calls = 0;
+    int dlsym_calls = 0;
+    bool return_null_handle = false;
+    std::string last_path;
+    int last_mode = 0;
+};
+
+MockDlState g_dl;
+int g_fake_handle_sentinel = 0x5A17C4;
+
+void *mockDlopen(const char *path, int mode)
+{
+    ++g_dl.dlopen_calls;
+    g_dl.last_path = path ? path : "";
+    g_dl.last_mode = mode;
+    if (g_dl.return_null_handle)
+        return nullptr;
+    if (!path || std::strcmp(path, SWITCH_AMX_DYLIB_PATH) != 0)
+        return nullptr;
+    return &g_fake_handle_sentinel;
+}
+
+void *mockDlsym(void *handle, const char *sym)
+{
+    ++g_dl.dlsym_calls;
+    if (handle != &g_fake_handle_sentinel || !sym)
+        return nullptr;
+    if (std::strcmp(sym, "switch_amx_cblas_sgemm") == 0)
+        return reinterpret_cast<void *>(&switch_amx_cblas_sgemm);
+    if (std::strcmp(sym, "switch_amx_vdsp_mmul") == 0)
+        return reinterpret_cast<void *>(&switch_amx_vdsp_mmul);
+    if (std::strcmp(sym, "switch_amx_vimage_box_argb8888") == 0)
+        return reinterpret_cast<void *>(&switch_amx_vimage_box_argb8888);
+    if (std::strcmp(sym, "switch_amx_vimage_tent_argb8888") == 0)
+        return reinterpret_cast<void *>(&switch_amx_vimage_tent_argb8888);
+    if (std::strcmp(sym, "switch_amx_bnns_matmul") == 0)
+        return reinterpret_cast<void *>(&switch_amx_bnns_matmul);
+    if (std::strcmp(sym, "switch_amx_bnns_fc") == 0)
+        return reinterpret_cast<void *>(&switch_amx_bnns_fc);
+    return nullptr;
+}
+
+struct FallbackLog {
+    int blas_lp64_calls = 0;
+    int blas_nl_calls = 0;
+    int blas_ilp64_calls = 0;
+    int vdsp_calls = 0;
+    int box_calls = 0;
+    int tent_calls = 0;
+    int bnns_mm_calls = 0;
+    int bnns_fc_calls = 0;
+
+    int last_order = 0;
+    int last_ta = 0;
+    int last_tb = 0;
+    int64_t last_M = 0;
+    int64_t last_N = 0;
+    int64_t last_K = 0;
+    float last_alpha = 0.0f;
+    float last_beta = 0.0f;
+    const void *last_A = nullptr;
+    const void *last_B = nullptr;
+    void *last_C = nullptr;
+    int64_t last_lda = 0;
+    int64_t last_ldb = 0;
+    int64_t last_ldc = 0;
+    uint32_t last_flags = 0;
+};
+
+FallbackLog g_fb;
+
+void mockOrigSgemm(int order, int ta, int tb, int M, int N, int K, float alpha, const float *A, int lda, const float *B,
+                   int ldb, float beta, float *C, int ldc)
+{
+    ++g_fb.blas_lp64_calls;
+    g_fb.last_order = order;
+    g_fb.last_ta = ta;
+    g_fb.last_tb = tb;
+    g_fb.last_M = M;
+    g_fb.last_N = N;
+    g_fb.last_K = K;
+    g_fb.last_alpha = alpha;
+    g_fb.last_beta = beta;
+    g_fb.last_A = A;
+    g_fb.last_B = B;
+    g_fb.last_C = C;
+    g_fb.last_lda = lda;
+    g_fb.last_ldb = ldb;
+    g_fb.last_ldc = ldc;
+}
+
+void mockOrigSgemmNewLapack(int order, int ta, int tb, int M, int N, int K, float alpha, const float *A, int lda,
+                            const float *B, int ldb, float beta, float *C, int ldc)
+{
+    ++g_fb.blas_nl_calls;
+    g_fb.last_M = M;
+    g_fb.last_N = N;
+    g_fb.last_K = K;
+    g_fb.last_ldb = ldb;
+    g_fb.last_ldc = ldc;
+    g_fb.last_B = B;
+    g_fb.last_C = C;
+    (void)order;
+    (void)ta;
+    (void)tb;
+    (void)alpha;
+    (void)A;
+    (void)lda;
+    (void)beta;
+}
+
+void mockOrigSgemmIlp64(int order, int ta, int tb, int64_t M, int64_t N, int64_t K, float alpha, const float *A,
+                        int64_t lda, const float *B, int64_t ldb, float beta, float *C, int64_t ldc)
+{
+    ++g_fb.blas_ilp64_calls;
+    g_fb.last_M = M;
+    g_fb.last_N = N;
+    g_fb.last_K = K;
+    g_fb.last_lda = lda;
+    g_fb.last_ldb = ldb;
+    g_fb.last_ldc = ldc;
+    g_fb.last_alpha = alpha;
+    g_fb.last_beta = beta;
+    g_fb.last_A = A;
+    g_fb.last_B = B;
+    g_fb.last_C = C;
+    (void)order;
+    (void)ta;
+    (void)tb;
+}
+
+void mockOrigVdspMmul(const float *A, ptrdiff_t IA, const float *B, ptrdiff_t IB, float *C, ptrdiff_t IC, size_t M,
+                      size_t N, size_t P)
+{
+    ++g_fb.vdsp_calls;
+    g_fb.last_A = A;
+    g_fb.last_B = B;
+    g_fb.last_C = C;
+    g_fb.last_M = static_cast<int64_t>(M);
+    g_fb.last_N = static_cast<int64_t>(N);
+    g_fb.last_K = static_cast<int64_t>(P);
+    g_fb.last_lda = IA;
+    g_fb.last_ldb = IB;
+    g_fb.last_ldc = IC;
+}
+
+ptrdiff_t mockOrigBox(const SwitchVImageBuffer *src, const SwitchVImageBuffer *dst, void *tmp, size_t ox, size_t oy,
+                      uint32_t kh, uint32_t kw, const uint8_t *bg, uint32_t flags)
+{
+    ++g_fb.box_calls;
+    g_fb.last_A = src;
+    g_fb.last_C = const_cast<SwitchVImageBuffer *>(dst);
+    g_fb.last_M = kh;
+    g_fb.last_N = kw;
+    g_fb.last_flags = flags;
+    (void)tmp;
+    (void)ox;
+    (void)oy;
+    (void)bg;
+    return 4242;
+}
+
+ptrdiff_t mockOrigTent(const SwitchVImageBuffer *src, const SwitchVImageBuffer *dst, void *tmp, size_t ox, size_t oy,
+                       uint32_t kh, uint32_t kw, const uint8_t *bg, uint32_t flags)
+{
+    ++g_fb.tent_calls;
+    g_fb.last_A = src;
+    g_fb.last_C = const_cast<SwitchVImageBuffer *>(dst);
+    g_fb.last_M = kh;
+    g_fb.last_N = kw;
+    g_fb.last_flags = flags;
+    (void)tmp;
+    (void)ox;
+    (void)oy;
+    (void)bg;
+    return 4343;
+}
+
+int mockOrigBnnsMatMul(bool ta, bool tb, float alpha, const SwitchBnnsNDArray *A, const SwitchBnnsNDArray *B,
+                       const SwitchBnnsNDArray *C, void *ws, const void *fp)
+{
+    ++g_fb.bnns_mm_calls;
+    g_fb.last_ta = ta ? 1 : 0;
+    g_fb.last_tb = tb ? 1 : 0;
+    g_fb.last_alpha = alpha;
+    g_fb.last_A = A;
+    g_fb.last_B = B;
+    g_fb.last_C = const_cast<SwitchBnnsNDArray *>(C);
+    (void)ws;
+    (void)fp;
+    return 77;
+}
+
+int mockOrigBnnsFc(const SwitchBnnsFCParams *lp, const void *fp)
+{
+    ++g_fb.bnns_fc_calls;
+    g_fb.last_A = lp;
+    g_fb.last_B = fp;
+    return 88;
+}
+
+std::vector<float> makeRandomFloats(size_t n, uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    std::vector<float> out(n);
+    for (float &v : out)
+        v = d(rng);
+    return out;
+}
+
+TEST(AmxSpliceBundle, OpensCleanlyIsPureArmv80AndFitsReal24B119DscAdrpRange)
+{
+    const std::vector<uint8_t> raw = slurp(kBundlePath);
+    ASSERT_FALSE(raw.empty()) << kBundlePath;
+
+    a64x_splice_bundle b{};
+    char err[256] = {};
+    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+    EXPECT_EQ(b.nunits, 4u);
+    EXPECT_EQ(b.nentries, 8u);
+
+    // Every single instruction word in every splice unit must be ARMv8.0-clean.
+    for (uint32_t ui = 0; ui < b.nunits; ++ui) {
+        const a64x_splice_unit &u = b.units[ui];
+        EXPECT_GT(u.text_size, 0u);
+        for (uint32_t o = 0; o < u.text_size; o += 4) {
+            const uint32_t w = readU32(b.code + u.code_off + o);
+            EXPECT_EQ(a64x_classify(w), A64X_OK)
+                << a64x_splice_str(&b, u.name_off) << "+0x" << std::hex << o << " word=0x" << w;
+        }
+    }
+
+    // Verify exact 24B119 DSC ADRP+ADD reach from every Accelerate library to libdyld (_dlopen, _dlsym).
+    constexpr uint64_t kRealUnitVas[] = {0x2484078d4ull, 0x247b31210ull, 0x24759ee8cull, 0x24914d9e0ull};
+    constexpr uint64_t kDyldTargets[] = {0x1804602acull, 0x18046058cull};
+    for (uint64_t pc : kRealUnitVas) {
+        for (uint64_t tgt : kDyldTargets) {
+            uint32_t adrpOut = 0;
+            uint32_t addOut = 0;
+            EXPECT_TRUE(a64x_splice_patch_adrp(0x90000010u, pc, tgt, &adrpOut))
+                << "ADRP out of +-4 GiB range: " << std::hex << pc << " -> " << tgt;
+            EXPECT_TRUE(a64x_splice_patch_pageoff12(0x91000210u, tgt, &addOut));
+        }
+    }
+}
+
+TEST(AmxSpliceBundle, BlasSpliceGatesThresholdsOffloadsToMetalAndPreservesFallbackArgs)
+{
+    const std::vector<uint8_t> raw = slurp(kBundlePath);
+    a64x_splice_bundle b{};
+    char err[256] = {};
+    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+
+    LoadedUnit unit;
+    ASSERT_TRUE(unit.load(b, "blas_24b119",
+                          {
+                              {"_dlopen+0", reinterpret_cast<const void *>(&mockDlopen)},
+                              {"0x18046058c+0", reinterpret_cast<const void *>(&mockDlsym)},
+                              {"_cblas_sgemm+4", reinterpret_cast<const void *>(&mockOrigSgemm)},
+                              {"_cblas_sgemm$NEWLAPACK+4", reinterpret_cast<const void *>(&mockOrigSgemmNewLapack)},
+                              {"_cblas_sgemm$NEWLAPACK$ILP64+4", reinterpret_cast<const void *>(&mockOrigSgemmIlp64)},
+                          }));
+
+    using Lp64Fn =
+        void (*)(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
+    using Ilp64Fn = void (*)(int, int, int, int64_t, int64_t, int64_t, float, const float *, int64_t, const float *,
+                             int64_t, float, float *, int64_t);
+
+    auto fnSgemm = unit.entry<Lp64Fn>("_cblas_sgemm");
+    auto fnNewLapack = unit.entry<Lp64Fn>("_cblas_sgemm$NEWLAPACK");
+    auto fnIlp64 = unit.entry<Ilp64Fn>("_cblas_sgemm$NEWLAPACK$ILP64");
+    ASSERT_NE(fnSgemm, nullptr);
+    ASSERT_NE(fnNewLapack, nullptr);
+    ASSERT_NE(fnIlp64, nullptr);
+
+    // 1. Small matrix (< 262144) bypasses dlopen completely and forwards every argument intact.
+    g_dl = {};
+    g_fb = {};
+    float smallA[16]{}, smallB[16]{}, smallC[16]{};
+    fnSgemm(SWITCH_CBLAS_ROW_MAJOR, SWITCH_CBLAS_TRANS, SWITCH_CBLAS_NO_TRANS, 32, 32, 32, 2.25f, smallA, 40, smallB,
+            44, -1.5f, smallC, 48);
+    EXPECT_EQ(g_dl.dlopen_calls, 0);
+    EXPECT_EQ(g_fb.blas_lp64_calls, 1);
+    EXPECT_EQ(g_fb.last_M, 32);
+    EXPECT_EQ(g_fb.last_N, 32);
+    EXPECT_EQ(g_fb.last_K, 32);
+    EXPECT_EQ(g_fb.last_lda, 40);
+    EXPECT_EQ(g_fb.last_ldb, 44);
+    EXPECT_EQ(g_fb.last_ldc, 48);
+    EXPECT_FLOAT_EQ(g_fb.last_alpha, 2.25f);
+    EXPECT_FLOAT_EQ(g_fb.last_beta, -1.5f);
+    EXPECT_EQ(g_fb.last_A, smallA);
+    EXPECT_EQ(g_fb.last_B, smallB);
+    EXPECT_EQ(g_fb.last_C, smallC);
+
+    // 2. Large matrix (>= 262144) executes end-to-end through splice -> dlopen -> Metal GPU SGEMM.
+    switch_amx_set_gpu_disabled(false);
+    switch_amx_reset_stats();
+    g_dl = {};
+    g_fb = {};
+    constexpr int M = 80, N = 72, K = 64;
+    std::vector<float> A = makeRandomFloats(M * K, 11);
+    std::vector<float> B = makeRandomFloats(K * N, 12);
+    std::vector<float> C(M * N, 0.0f);
+    std::vector<float> refC(M * N, 0.0f);
+
+    fnSgemm(SWITCH_CBLAS_ROW_MAJOR, SWITCH_CBLAS_NO_TRANS, SWITCH_CBLAS_NO_TRANS, M, N, K, 1.5f, A.data(), K, B.data(),
+            N, 0.0f, C.data(), N);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_dl.dlsym_calls, 1);
+    EXPECT_EQ(g_dl.last_path, SWITCH_AMX_DYLIB_PATH);
+    EXPECT_EQ(g_dl.last_mode, 0x85);
+    EXPECT_EQ(g_fb.blas_lp64_calls, 0);
+
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K, 1.5f, A.data(), K, B.data(), N, 0.0f, refC.data(),
+                N);
+    float maxErr = 0.0f;
+    for (size_t i = 0; i < C.size(); ++i)
+        maxErr = std::max(maxErr, std::fabs(C[i] - refC[i]));
+    EXPECT_LE(maxErr, 1e-4f);
+
+    // Also verify NEWLAPACK and ILP64 entrypoints compute identically on GPU.
+    std::fill(C.begin(), C.end(), 0.0f);
+    fnNewLapack(SWITCH_CBLAS_ROW_MAJOR, SWITCH_CBLAS_NO_TRANS, SWITCH_CBLAS_NO_TRANS, M, N, K, 1.5f, A.data(), K,
+                B.data(), N, 0.0f, C.data(), N);
+    EXPECT_EQ(g_fb.blas_nl_calls, 0);
+    for (size_t i = 0; i < C.size(); ++i)
+        EXPECT_LE(std::fabs(C[i] - refC[i]), 1e-4f);
+
+    std::fill(C.begin(), C.end(), 0.0f);
+    fnIlp64(SWITCH_CBLAS_ROW_MAJOR, SWITCH_CBLAS_NO_TRANS, SWITCH_CBLAS_NO_TRANS, M, N, K, 1.5f, A.data(), K, B.data(),
+            N, 0.0f, C.data(), N);
+    EXPECT_EQ(g_fb.blas_ilp64_calls, 0);
+    for (size_t i = 0; i < C.size(); ++i)
+        EXPECT_LE(std::fabs(C[i] - refC[i]), 1e-4f);
+
+    // 3. Absent libSwitchAMX.dylib (dlopen returns NULL) restores every arg and tail-calls original.
+    g_dl = {};
+    g_dl.return_null_handle = true;
+    g_fb = {};
+    fnIlp64(SWITCH_CBLAS_ROW_MAJOR, SWITCH_CBLAS_NO_TRANS, SWITCH_CBLAS_NO_TRANS, M, N, K, 3.0f, A.data(), K, B.data(),
+            N, 0.5f, C.data(), N);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.blas_ilp64_calls, 1);
+    EXPECT_EQ(g_fb.last_M, M);
+    EXPECT_EQ(g_fb.last_N, N);
+    EXPECT_EQ(g_fb.last_K, K);
+    EXPECT_EQ(g_fb.last_ldb, N);
+    EXPECT_EQ(g_fb.last_ldc, N);
+    EXPECT_FLOAT_EQ(g_fb.last_alpha, 3.0f);
+    EXPECT_FLOAT_EQ(g_fb.last_beta, 0.5f);
+    g_dl.return_null_handle = false;
+}
+
+TEST(AmxSpliceBundle, VdspAndVImageBlurSplicesEndToEnd)
+{
+    const std::vector<uint8_t> raw = slurp(kBundlePath);
+    a64x_splice_bundle b{};
+    char err[256] = {};
+    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+
+    LoadedUnit vdspUnit;
+    ASSERT_TRUE(vdspUnit.load(b, "vdsp_24b119",
+                              {
+                                  {"_dlopen+0", reinterpret_cast<const void *>(&mockDlopen)},
+                                  {"0x18046058c+0", reinterpret_cast<const void *>(&mockDlsym)},
+                                  {"_vDSP_mmul+4", reinterpret_cast<const void *>(&mockOrigVdspMmul)},
+                              }));
+
+    using VdspFn =
+        void (*)(const float *, ptrdiff_t, const float *, ptrdiff_t, float *, ptrdiff_t, size_t, size_t, size_t);
+    auto fnMmul = vdspUnit.entry<VdspFn>("_vDSP_mmul");
+    ASSERT_NE(fnMmul, nullptr);
+
+    g_dl = {};
+    g_fb = {};
+    constexpr size_t M = 64, N = 64, P = 64;
+    std::vector<float> A = makeRandomFloats(M * P, 21);
+    std::vector<float> B = makeRandomFloats(P * N, 22);
+    std::vector<float> C(M * N, 0.0f);
+    std::vector<float> refC(M * N, 0.0f);
+
+    // Non-unit stride bypasses dlopen directly.
+    fnMmul(A.data(), 2, B.data(), 1, C.data(), 1, M, N, P);
+    EXPECT_EQ(g_dl.dlopen_calls, 0);
+    EXPECT_EQ(g_fb.vdsp_calls, 1);
+    EXPECT_EQ(g_fb.last_K, static_cast<int64_t>(P));
+
+    // Unit-stride large matrix executes on Metal GPU and matches Apple vDSP_mmul.
+    switch_amx_set_gpu_disabled(false);
+    g_dl = {};
+    g_fb = {};
+    fnMmul(A.data(), 1, B.data(), 1, C.data(), 1, M, N, P);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.vdsp_calls, 0);
+    vDSP_mmul(A.data(), 1, B.data(), 1, refC.data(), 1, M, N, P);
+    for (size_t i = 0; i < C.size(); ++i)
+        EXPECT_LE(std::fabs(C[i] - refC[i]), 1e-4f);
+
+    LoadedUnit blurUnit;
+    ASSERT_TRUE(blurUnit.load(b, "vimage_blur_24b119",
+                              {
+                                  {"_dlopen+0", reinterpret_cast<const void *>(&mockDlopen)},
+                                  {"0x18046058c+0", reinterpret_cast<const void *>(&mockDlsym)},
+                                  {"_vImageBoxConvolve_ARGB8888+4", reinterpret_cast<const void *>(&mockOrigBox)},
+                                  {"_vImageTentConvolve_ARGB8888+4", reinterpret_cast<const void *>(&mockOrigTent)},
+                              }));
+
+    using BlurFn = ptrdiff_t (*)(const SwitchVImageBuffer *, const SwitchVImageBuffer *, void *, size_t, size_t,
+                                 uint32_t, uint32_t, const uint8_t *, uint32_t);
+    auto fnBox = blurUnit.entry<BlurFn>("_vImageBoxConvolve_ARGB8888");
+    auto fnTent = blurUnit.entry<BlurFn>("_vImageTentConvolve_ARGB8888");
+    ASSERT_NE(fnBox, nullptr);
+    ASSERT_NE(fnTent, nullptr);
+
+    std::mt19937 rng(303);
+    std::vector<uint32_t> img(256 * 256);
+    for (uint32_t &px : img)
+        px = rng();
+    std::vector<uint32_t> out(256 * 256, 0);
+    std::vector<uint32_t> ref(256 * 256, 0);
+    SwitchVImageBuffer sb{img.data(), 256, 256, 256 * 4u};
+    SwitchVImageBuffer db{out.data(), 256, 256, 256 * 4u};
+
+    // kvImageGetTempBufferSize must bypass dlopen and return Apple's query result.
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnBox(&sb, &db, nullptr, 0, 0, 15, 15, nullptr, kvImageEdgeExtend | kvImageGetTempBufferSize), 4242);
+    EXPECT_EQ(g_dl.dlopen_calls, 0);
+    EXPECT_EQ(g_fb.box_calls, 1);
+
+    // Large tent blur executes on Metal GPU and matches Apple vImageTentConvolve_ARGB8888 within 1 LSB.
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnTent(&sb, &db, nullptr, 0, 0, 15, 15, nullptr, kvImageEdgeExtend), kvImageNoError);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.tent_calls, 0);
+
+    vImage_Buffer vSrc{img.data(), 256, 256, 256 * 4u};
+    vImage_Buffer vRef{ref.data(), 256, 256, 256 * 4u};
+    ASSERT_EQ(vImageTentConvolve_ARGB8888(&vSrc, &vRef, nullptr, 0, 0, 15, 15, nullptr, kvImageEdgeExtend),
+              kvImageNoError);
+    int maxDiff = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        for (int ch = 0; ch < 4; ++ch) {
+            const int g = static_cast<int>((out[i] >> (ch * 8)) & 0xFFu);
+            const int w = static_cast<int>((ref[i] >> (ch * 8)) & 0xFFu);
+            maxDiff = std::max(maxDiff, std::abs(g - w));
+        }
+    }
+    EXPECT_LE(maxDiff, 1);
+}
+
+TEST(AmxSpliceBundle, BnnsMatMulAndFullyConnectedSplicesEndToEnd)
+{
+    const std::vector<uint8_t> raw = slurp(kBundlePath);
+    a64x_splice_bundle b{};
+    char err[256] = {};
+    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+
+    LoadedUnit bnnsUnit;
+    ASSERT_TRUE(bnnsUnit.load(b, "bnns_24b119",
+                              {
+                                  {"_dlopen+0", reinterpret_cast<const void *>(&mockDlopen)},
+                                  {"0x18046058c+0", reinterpret_cast<const void *>(&mockDlsym)},
+                                  {"_BNNSMatMul+4", reinterpret_cast<const void *>(&mockOrigBnnsMatMul)},
+                                  {"0x248bb5f7c+4", reinterpret_cast<const void *>(&mockOrigBnnsFc)},
+                              }));
+
+    using MatMulFn = int (*)(bool, bool, float, const SwitchBnnsNDArray *, const SwitchBnnsNDArray *,
+                             const SwitchBnnsNDArray *, void *, const void *);
+    using FcFn = int (*)(const SwitchBnnsFCParams *, const void *);
+
+    auto fnMatMul = bnnsUnit.entry<MatMulFn>("_BNNSMatMul");
+    auto fnFc = bnnsUnit.entryByVa<FcFn>(0x248bb5f7cull);
+    ASSERT_NE(fnMatMul, nullptr);
+    ASSERT_NE(fnFc, nullptr);
+
+    // Small FP32 MatMul bypasses dlopen cleanly.
+    std::vector<float> sA = makeRandomFloats(16 * 16, 401);
+    std::vector<float> sB = makeRandomFloats(16 * 16, 402);
+    std::vector<float> sC(16 * 16, 0.0f);
+    SwitchBnnsNDArray dA{}, dB{}, dC{};
+    dA.layout = dB.layout = dC.layout = SWITCH_BNNS_LAYOUT_ROW_MAJOR;
+    dA.size[0] = dA.size[1] = dB.size[0] = dB.size[1] = dC.size[0] = dC.size[1] = 16;
+    dA.data = sA.data();
+    dB.data = sB.data();
+    dC.data = sC.data();
+    dA.data_type = dB.data_type = dC.data_type = SWITCH_BNNS_DTYPE_FLOAT32;
+
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnMatMul(false, true, 1.5f, &dA, &dB, &dC, nullptr, nullptr), 77);
+    EXPECT_EQ(g_dl.dlopen_calls, 0);
+    EXPECT_EQ(g_fb.bnns_mm_calls, 1);
+    EXPECT_EQ(g_fb.last_tb, 1);
+    EXPECT_FLOAT_EQ(g_fb.last_alpha, 1.5f);
+
+    // Large FP32 MatMul routes through Metal GPU.
+    switch_amx_set_gpu_disabled(false);
+    std::vector<float> lA = makeRandomFloats(72 * 64, 403);
+    std::vector<float> lB = makeRandomFloats(64 * 68, 404);
+    std::vector<float> lC(72 * 68, 0.0f);
+    std::vector<float> lRef(72 * 68, 0.0f);
+    dA.size[0] = 64;
+    dA.size[1] = 72;
+    dA.data = lA.data();
+    dB.size[0] = 68;
+    dB.size[1] = 64;
+    dB.data = lB.data();
+    dC.size[0] = 68;
+    dC.size[1] = 72;
+    dC.data = lC.data();
+
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnMatMul(false, false, 1.0f, &dA, &dB, &dC, nullptr, nullptr), 0);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.bnns_mm_calls, 0);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 72, 68, 64, 1.0f, lA.data(), 64, lB.data(), 68, 0.0f,
+                lRef.data(), 68);
+    for (size_t i = 0; i < lC.size(); ++i)
+        EXPECT_LE(std::fabs(lC[i] - lRef[i]), 1e-4f);
+
+    // Small FP16 MatMul MUST still intercept (never fall into libBNNS's ARMv8.2 FP16 trap storms).
+    std::vector<uint16_t> hA(16 * 16, 0x3C00u);  // 1.0 in IEEE FP16
+    std::vector<uint16_t> hB(16 * 16, 0x3C00u);
+    std::vector<uint16_t> hC(16 * 16, 0);
+    dA.size[0] = dA.size[1] = dB.size[0] = dB.size[1] = dC.size[0] = dC.size[1] = 16;
+    dA.data = hA.data();
+    dB.data = hB.data();
+    dC.data = hC.data();
+    dA.data_type = dB.data_type = dC.data_type = SWITCH_BNNS_DTYPE_FLOAT16;
+
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnMatMul(false, false, 1.0f, &dA, &dB, &dC, nullptr, nullptr), 0);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.bnns_mm_calls, 0);
+    // 16 * (1.0 * 1.0) == 16.0 == 0x4C00 in IEEE FP16.
+    EXPECT_EQ(hC[0], 0x4C00u);
+
+    // FullyConnected splice: small FP32 bypasses, large FP32 offloads to GPU.
+    SwitchBnnsFCParams fc{};
+    fc.i_desc.layout = fc.w_desc.layout = fc.o_desc.layout = SWITCH_BNNS_LAYOUT_ROW_MAJOR;
+    fc.i_desc.data_type = fc.w_desc.data_type = fc.o_desc.data_type = SWITCH_BNNS_DTYPE_FLOAT32;
+    fc.i_desc.size[0] = 16;
+    fc.i_desc.size[1] = 16;
+    fc.i_desc.data = sA.data();
+    fc.w_desc.size[0] = 16;
+    fc.w_desc.size[1] = 16;
+    fc.w_desc.data = sB.data();
+    fc.o_desc.size[0] = 16;
+    fc.o_desc.size[1] = 16;
+    fc.o_desc.data = sC.data();
+
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnFc(&fc, nullptr), 88);
+    EXPECT_EQ(g_dl.dlopen_calls, 0);
+    EXPECT_EQ(g_fb.bnns_fc_calls, 1);
+
+    std::vector<float> fcIn = makeRandomFloats(64 * 64, 501);
+    std::vector<float> fcW = makeRandomFloats(64 * 64, 502);
+    std::vector<float> fcOut(64 * 64, 0.0f);
+    fc.i_desc.size[0] = 64;
+    fc.i_desc.size[1] = 64;
+    fc.i_desc.data = fcIn.data();
+    fc.w_desc.size[0] = 64;
+    fc.w_desc.size[1] = 64;
+    fc.w_desc.data = fcW.data();
+    fc.o_desc.size[0] = 64;
+    fc.o_desc.size[1] = 64;
+    fc.o_desc.data = fcOut.data();
+
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnFc(&fc, nullptr), 0);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.bnns_fc_calls, 0);
+    std::vector<float> fcRef(64 * 64, 0.0f);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, 64, 64, 64, 1.0f, fcIn.data(), 64, fcW.data(), 64, 0.0f,
+                fcRef.data(), 64);
+    for (size_t i = 0; i < fcOut.size(); ++i)
+        EXPECT_LE(std::fabs(fcOut[i] - fcRef[i]), 1e-4f);
+}
+
+}  // namespace
