@@ -813,6 +813,14 @@ extern "C" void switch_emc_gpu_submit(void)
         emc->hint();
 }
 
+extern "C" void switch_emc_io_burst(void)
+{
+    if (__atomic_load_n(&gTopHeld, __ATOMIC_RELAXED) || __atomic_load_n(&gRaisePending, __ATOMIC_RELAXED))
+        return;
+    if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
+        emc->hint();
+}
+
 extern "C" int switch_emc_display_reserve(uint64_t bytes_per_second)
 {
     if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE)) {

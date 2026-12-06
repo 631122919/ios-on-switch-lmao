@@ -28,7 +28,7 @@ _Static_assert(sizeof(lzfse_decoder_state) <= SWITCH_DECMPFS_SCRATCH_BYTES,
 #endif
 #endif
 
-#define SWITCH_DECMPFS_POOL_SLOTS     4u
+#define SWITCH_DECMPFS_POOL_SLOTS     8u
 #define SWITCH_DECMPFS_CHUNK_IN_BYTES (68u * 1024u)
 #define SWITCH_DECMPFS_ZALLOC_SLOTS   4u
 

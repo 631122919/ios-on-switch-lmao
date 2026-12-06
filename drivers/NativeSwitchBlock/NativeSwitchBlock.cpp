@@ -56,6 +56,7 @@
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchBrightness/SwitchBrightness.h"
+#include "../SwitchPower/SwitchEMC.h"
 #include "../SwitchPower/SwitchPower.h"
 #include "block_backend.h"
 #include "NativeSwitchBlock.h"
@@ -78,6 +79,7 @@ uint64_t kvtophys(vm_offset_t va);
 #include "SwitchSdBus.h"
 #include "SwitchSdCard.h"
 #include "SwitchSdCardDetect.h"
+#include "SwitchSdClock.h"
 #include "SwitchSdPipeline.h"
 #include "SwitchSdTrim.h"
 #include "SwitchSdWait.h"
@@ -332,13 +334,11 @@ enum : uint32_t {
     PLL_ENABLE = 1u << 30,
     PLLC4_IDDQ = 1u << 18,
     PLLC4_LOCK_DETECT = 1u << 30,
-    // PLLC4 = 38.4 MHz / M 4 * N 104 = 998.4 MHz, P 1; OUT2 is VCO / 5 = 199.68 MHz (hekate clock.c:602).
-    PLLC4_CONFIG = (104u << 8) | 4u,
-    PLLC4_DIVIDERS = 0x00f8ffffu,
+    PLLC4_DIVIDERS = kSwitchSdPllc4DividersMask,
     // CLK_SOURCE bits 31:29 (hekate clock.c:725-727); PLLP_OUT0 is 408 MHz with a U7.1 divider below.
-    SOURCE_PLLP = 0,
-    SOURCE_PLLC4_OUT2 = 3,
-    SOURCE_PLLC4_OUT0 = 7,
+    SOURCE_PLLP = kSwitchSdSourcePllp,
+    SOURCE_PLLC4_OUT2 = kSwitchSdSourcePllc4Out2,
+    SOURCE_PLLC4_OUT0 = kSwitchSdSourcePllc4Out0,
     PLLP_KHZ = 408000,
     APB_GP_HIDREV = 0x804,
     APB_SDMMC1_CLK_LOOPBACK = 0x8d4,
@@ -363,24 +363,13 @@ constexpr uint8_t kPmicAddress = 0x3c, kPmicLdo2 = 0x27, kLdoVoltage = 0x3f, kLd
 // T210B01 SDMMC1 default sampling tap (hekate sdmmc_driver.c:131; U-Boot tegra_mmc.c:540 the same).
 constexpr uint32_t kTapB01 = 11;
 
-// SDR104 clocks, fastest first. The card stays in the SDR104 mode it switched to and the host in SDR104
-// timing, re-tuned at each clock, as hekate's own fallback SDR82 does (sdmmc.c:1556-1561 sets the card to
-// SDR104, sdmmc_driver.c:340 the host to SDR104 timing, clock.c:772-774 PLLP / 2.5, sdmmc_driver.c:771
-// tunes it; sd.c:96-117 steps down to it after errors). Below that, the SDHCI divider halves
-// PLLC4_OUT2. carDivider is CLK_SOURCE's U7.1 field (hekate CLK_SRC_DIV(d) = 2 * (d - 1),
-// clock.h:202), divider the SDHCI one (base / 2n, 0 = base).
-struct Speed {
-    uint32_t source, carDivider, divider, kHz;
-};
-
-constexpr Speed kSpeeds[] = {{SOURCE_PLLC4_OUT2, 0, 0, 199680},
-                             {SOURCE_PLLP, 3, 0, 163200},
-                             {SOURCE_PLLC4_OUT2, 0, 1, 99840},
-                             {SOURCE_PLLC4_OUT2, 0, 2, 49920}};
-constexpr unsigned kSpeedCount = sizeof(kSpeeds) / sizeof(kSpeeds[0]);
-// UHS DDR200 (hekate clock.c:793-799, sdmmc.c:1426-1464): PLLC4_OUT0 (998.4 MHz) / CAR 2.5 (3) = 399.36 MHz,
-// SDHCI /2 (divider 1) in UHS_DDR50 host mode -> 199.68 MHz DDR (~170-190 MB/s on non-DLL cards).
-constexpr uint32_t kDdr200CmdSys = 14, kDdr200CarDivider = 3, kDdr200SdhciDivider = 1, kDdr200KHz = 199680;
+// SDR104 clocks (SwitchSdClock.h), fastest first: 207.36 MHz (PLLC4 N=108, SD spec max <208 MHz) ->
+// 199.68 MHz (PLLC4 N=104) -> 163.20 MHz (PLLP/2.5) -> 99.84 MHz -> 49.92 MHz.
+constexpr auto &kSpeeds = kSwitchSdSpeeds;
+constexpr unsigned kSpeedCount = kSwitchSdSpeedCount;
+// UHS DDR200 (hekate clock.c:793-799, sdmmc.c:1426-1464): PLLC4_OUT0 / CAR 2.5 (3) / SDHCI 2 (1) in UHS_DDR50 host
+// mode -> 207.36 MHz DDR (N=108) or 199.68 MHz DDR (N=104).
+constexpr uint32_t kDdr200CmdSys = 14, kDdr200CarDivider = 3, kDdr200SdhciDivider = 1;
 
 #if SWITCH_RECORDER || SWITCH_STATS_IO
 // Each pick of the queue in the flight recorder's ring (our tracepoint subclass, DBG_DRIVERS/18, which its filter keeps;
@@ -810,6 +799,9 @@ class NativeSwitchBlock : public IOService {
     bool tuned = false;
     bool ddr200 = false;
     bool ddr200Allowed = true;
+    bool sd208Allowed = true;
+    bool pllc4Owned = false;
+    uint32_t pllc4Config = kSwitchSdPllc4Config200;
     unsigned speed = 0;
     // System sleep and shutdown: the worker stops between commands while suspended; the card was in 1.8 V signalling
     // at boot (so it is taken back there after SC7); LBA 1 as read at boot, compared after re-initialization.
@@ -1079,7 +1071,8 @@ class NativeSwitchBlock : public IOService {
     void setTiming(int uhs, bool highSpeed, int source, uint32_t carDivider, uint32_t divider);
     bool calibratePads();
     bool switchTo1V8(uint8_t ldo2);
-    bool enablePllc4();
+    bool enablePllc4(uint32_t targetConfig);
+    bool reprogramPllc4(uint32_t targetConfig, int parkUhs);
     void tuneStep(int manualTap = -1);
     bool tune();
     bool tuneDdr200(uint32_t *windowOut = nullptr);
@@ -1985,6 +1978,8 @@ int NativeSwitchBlock::issue(uint32_t lba, uint32_t sectors, bool write, unsigne
         return -1;
     if (!claimBus(write ? SwitchSdUse::kWrite : SwitchSdUse::kRead))
         return 1;
+    if (sectors >= kSwitchSdEmcBurstSectors)
+        switch_emc_io_burst();
     w32(STATUS, 0xffffffff);
     const uint64_t address = descriptors ? (descPA ? descPA : slots[0].tablePA) : bouncePA;
     selectDma(descriptors != 0);
@@ -4124,13 +4119,14 @@ void NativeSwitchBlock::checkVmPressureAndShrink()
 
 void NativeSwitchBlock::shrinkCacheForPressure()
 {
-    if (!cacheHost)
+    if (!cacheHost || !cacheHost->hasShrinkableMemoryApprox())
         return;
     const uint32_t active = cacheHost->activeSlabsApprox();
     const uint32_t minSlabs = cacheHost->minSlabsCount();
-    if (active <= minSlabs)
+    const uint32_t warmSlabEq = (cacheHost->activeWarmArenasApprox() + 15u) / 16u;
+    const uint32_t excess = warmSlabEq + (active > minSlabs ? (active - minSlabs) : 0u);
+    if (!excess)
         return;
-    const uint32_t excess = active - minSlabs;
     const uint32_t delta = excess / 2u > 2u ? excess / 2u : 2u;
     bool needWake = false;
     (void)cacheHost->shrinkBy(delta, &needWake);
@@ -4793,8 +4789,8 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                     self->suspended) {
                     break;
                 }
-                if (self->cacheHost && self->cacheHost->activeSlabsApprox() > self->cacheHost->minSlabsCount() &&
-                    vm_page_free_target != 0u && vm_page_free_count < vm_page_free_target) {
+                if (self->cacheHost && self->cacheHost->hasShrinkableMemoryApprox() && vm_page_free_target != 0u &&
+                    vm_page_free_count < vm_page_free_target) {
                     __atomic_store_n(&self->workerSleeping, false, __ATOMIC_RELEASE);
                     IOLockUnlock(self->queueLock);
                     self->checkVmPressureAndShrink();
@@ -4950,7 +4946,7 @@ void NativeSwitchBlock::logThroughput()
     for (const uint64_t count : stats.bounced)
         bounced += count;
     const uint64_t perRequest = stats.direct ? stats.descriptors * 10 / stats.direct : 0;
-    char extras[192] = "";
+    char extras[256] = "";
 #if SWITCH_STATS_IO
     // SwitchSdBus.h: commands refused at their PRESENT_STATE read and DAT0 releases awaited by CMD13 (both 0 per the
     // spec).
@@ -4986,17 +4982,18 @@ void NativeSwitchBlock::logThroughput()
 #if SWITCH_BLOCK_CACHE_STATS
     if (cacheHost) {
         SwitchSdCacheHostStats hs = {};
-        cacheHost->snapshotStats(&hs, nullptr);
+        SwitchWarmCacheStats ws = {};
+        cacheHost->snapshotStats(&hs, nullptr, &ws);
         const size_t at = strlen(extras);
-        snprintf(extras + at, sizeof(extras) - at, " ram %uM hit %llu wb %llu fl %llu csy %llu",
-                 cacheHost->activeSlabsApprox() * 4u, hs.readHitOps, hs.writeAbsorbOps, hs.flushCmds,
-                 hs.coalescedSyncs);
+        snprintf(extras + at, sizeof(extras) - at, " ram %uM+%uM hit %llu/%llu wb %llu fl %llu csy %llu",
+                 cacheHost->activeSlabsApprox() * 4u, cacheHost->warmCacheKibApprox() >> 10, hs.readHitOps,
+                 hs.warmReadHitOps, hs.writeAbsorbOps, hs.flushCmds, hs.coalescedSyncs);
     }
 #endif
     const uint64_t readRate = stats.readNs ? stats.readBytes * 10000 / stats.readNs : 0;
     const uint64_t writeRate = stats.writeNs ? stats.writeBytes * 10000 / stats.writeNs : 0;
     // Periodic: to the log only (os_log), never the boot console.
-    char out[680];
+    char out[768];
     snprintf(
         out, sizeof(out),
         "SwitchSD: %llu rq %llu MiB avg %lluK | busy %llu.%llus copy %llums sync %llums %llu.%llu MB/s "
@@ -5019,10 +5016,28 @@ void NativeSwitchBlock::logThroughput()
 #if SWITCH_STATS_IO
 size_t NativeSwitchBlock::formatTotals(char *out, size_t size) const
 {
-    const size_t at = static_cast<size_t>(
+    size_t at = static_cast<size_t>(
         snprintf(out, size, "setup_us=%llu submitted=%llu serviced=%llu irq=%llu ",
                  (setupEndedNs - setupBeganNs) / 1000, __atomic_load_n(&submitted, __ATOMIC_RELAXED),
                  __atomic_load_n(&serviced, __ATOMIC_RELAXED), __atomic_load_n(&stats.interrupts, __ATOMIC_RELAXED)));
+    if (at >= size)
+        return size - 1;
+#if SWITCH_BLOCK_CACHE_STATS
+    if (cacheHost) {
+        SwitchSdCacheHostStats hs = {};
+        SwitchWarmCacheStats ws = {};
+        cacheHost->snapshotStats(&hs, nullptr, &ws);
+        const int n =
+            snprintf(out + at, size - at,
+                     "cache_kib=%u zcache_kib=%u cache_hits=%llu zcache_hits=%llu zcache_inserts=%llu zcache_zero=%llu "
+                     "zcache_incomp=%llu zcache_logical_kib=%llu zcache_stored_kib=%llu ",
+                     cacheHost->activeSlabsApprox() * 4096u, cacheHost->warmCacheKibApprox(), hs.readHitOps,
+                     hs.warmReadHitOps, ws.inserts, ws.zeroBlocks, ws.incompressible,
+                     static_cast<uint64_t>(ws.liveEntries) * 4ULL, ws.storedBytes >> 10);
+        if (n > 0)
+            at += static_cast<size_t>(n) < size - at ? static_cast<size_t>(n) : size - at - 1;
+    }
+#endif
     return at < size ? at + switchSdFormatTotals(gIo, out + at, size - at) : size - 1;
 }
 
@@ -5584,22 +5599,74 @@ bool NativeSwitchBlock::switchTo1V8(uint8_t ldo2)
 
 // hekate _clock_enable_pllc4 (clock.c:586). PLLC4 only feeds SDMMC on this platform; one already
 // running with other dividers belongs to someone else and is left alone (no SDR104 then).
-bool NativeSwitchBlock::enablePllc4()
+bool NativeSwitchBlock::enablePllc4(uint32_t targetConfig)
 {
     const uint32_t base = switch_mmio_read32(car, CAR_PLLC4_BASE);
-    if (base & PLL_ENABLE)
-        return (base & PLLC4_DIVIDERS) == PLLC4_CONFIG && ((base & PLL_LOCK) != 0u);
-    switch_mmio_write32(car, CAR_PLLC4_MISC, PLLC4_LOCK_DETECT);
-    switch_mmio_write32(car, CAR_PLLC4_BASE, switch_mmio_read32(car, CAR_PLLC4_BASE) & ~PLLC4_IDDQ);
-    IODelay(10);
-    switch_mmio_write32(car, CAR_PLLC4_BASE, PLLC4_CONFIG);
-    switch_mmio_write32(car, CAR_PLLC4_BASE, PLLC4_CONFIG | PLL_ENABLE);
-    (void)switch_mmio_wait32(car, CAR_PLLC4_BASE, PLL_LOCK, PLL_LOCK, 1000);
-    IODelay(2);
-    if (switch_mmio_read32(car, CAR_PLLC4_BASE) & PLL_LOCK)
+    if (base & PLL_ENABLE) {
+        pllc4Owned = false;
+        const uint32_t divs = base & PLLC4_DIVIDERS;
+        if (switchSdPllc4ConfigRecognized(divs) && ((base & PLL_LOCK) != 0u)) {
+            pllc4Config = divs;
+            return true;
+        }
+        return false;
+    }
+    const auto lockConfig = [&](uint32_t cfg) {
+        switch_mmio_write32(car, CAR_PLLC4_MISC, PLLC4_LOCK_DETECT);
+        switch_mmio_write32(car, CAR_PLLC4_BASE, switch_mmio_read32(car, CAR_PLLC4_BASE) & ~PLLC4_IDDQ);
+        IODelay(10);
+        switch_mmio_write32(car, CAR_PLLC4_BASE, cfg);
+        switch_mmio_write32(car, CAR_PLLC4_BASE, cfg | PLL_ENABLE);
+        (void)switch_mmio_wait32(car, CAR_PLLC4_BASE, PLL_LOCK, PLL_LOCK, 1000);
+        IODelay(2);
+        return (switch_mmio_read32(car, CAR_PLLC4_BASE) & PLL_LOCK) != 0u;
+    };
+    if (lockConfig(targetConfig)) {
+        pllc4Owned = true;
+        pllc4Config = targetConfig;
         return true;
+    }
+    if (targetConfig != kSwitchSdPllc4Config200) {
+        switch_mmio_write32(car, CAR_PLLC4_BASE, switch_mmio_read32(car, CAR_PLLC4_BASE) & ~PLL_ENABLE);
+        IODelay(2);
+        sd208Allowed = false;
+        if (lockConfig(kSwitchSdPllc4Config200)) {
+            pllc4Owned = true;
+            pllc4Config = kSwitchSdPllc4Config200;
+            return true;
+        }
+    }
     switch_mmio_write32(car, CAR_PLLC4_BASE,
                         (switch_mmio_read32(car, CAR_PLLC4_BASE) & ~PLL_ENABLE) | PLLC4_IDDQ);  // back as it was
+    pllc4Owned = false;
+    return false;
+}
+
+bool NativeSwitchBlock::reprogramPllc4(uint32_t targetConfig, int parkUhs)
+{
+    if (pllc4Config == targetConfig)
+        return true;
+    if (!pllc4Owned)
+        return false;
+    // Park SDMMC1 on PLLP while PLLC4 is disabled so the card never sees a glitching clock.
+    setTiming(parkUhs, false, SOURCE_PLLP, kPllpDivider48MHz, 1);
+    switch_mmio_write32(car, CAR_PLLC4_BASE, switch_mmio_read32(car, CAR_PLLC4_BASE) & ~PLL_ENABLE);
+    IODelay(2);
+    switch_mmio_write32(car, CAR_PLLC4_MISC, PLLC4_LOCK_DETECT);
+    switch_mmio_write32(car, CAR_PLLC4_BASE, targetConfig);
+    switch_mmio_write32(car, CAR_PLLC4_BASE, targetConfig | PLL_ENABLE);
+    (void)switch_mmio_wait32(car, CAR_PLLC4_BASE, PLL_LOCK, PLL_LOCK, 1000);
+    IODelay(2);
+    if (switch_mmio_read32(car, CAR_PLLC4_BASE) & PLL_LOCK) {
+        pllc4Config = targetConfig;
+        return true;
+    }
+    switch_mmio_write32(car, CAR_PLLC4_BASE, switch_mmio_read32(car, CAR_PLLC4_BASE) & ~PLL_ENABLE);
+    IODelay(2);
+    switch_mmio_write32(car, CAR_PLLC4_BASE, pllc4Config);
+    switch_mmio_write32(car, CAR_PLLC4_BASE, pllc4Config | PLL_ENABLE);
+    (void)switch_mmio_wait32(car, CAR_PLLC4_BASE, PLL_LOCK, PLL_LOCK, 1000);
+    IODelay(2);
     return false;
 }
 
@@ -5710,14 +5777,29 @@ bool NativeSwitchBlock::tune()
 bool NativeSwitchBlock::clockAndTune(unsigned from)
 {
     for (unsigned i = from; i < kSpeedCount; ++i) {
+        const bool is208 = kSpeeds[i].pllc4Config == kSwitchSdPllc4Config208;
+        if (is208 && !sd208Allowed)
+            continue;
+        if (kSpeeds[i].pllc4Config != 0u && kSpeeds[i].pllc4Config != pllc4Config &&
+            !reprogramPllc4(kSpeeds[i].pllc4Config, UHS_SDR104)) {
+            continue;
+        }
         setTiming(UHS_SDR104, false, static_cast<int>(kSpeeds[i].source), kSpeeds[i].carDivider, kSpeeds[i].divider);
-        if (tune()) {
+        bool ok = tune();
+        if (ok && is208) {
+            uint32_t statusR1 = 0;
+            const int statusErr = cardCommand(13, rca << 16, RSP_R1, &statusR1);
+            ok = !statusErr && !(statusR1 & R1_ERRORS) && ((statusR1 >> 9) & 0xf) == 4;
+        }
+        if (ok) {
             speed = i;
             tuned = true;
             busMode = "SDR104";
             busKHz = kSpeeds[i].kHz;
             return true;
         }
+        if (is208)
+            sd208Allowed = false;
         IOLog("SwitchSD: no SDR104 sampling window at %u kHz\n", kSpeeds[i].kHz);
     }
     return false;
@@ -5738,6 +5820,16 @@ void NativeSwitchBlock::retune(bool slower)
                   window);
             return;
         }
+        if (pllc4Config == kSwitchSdPllc4Config208 && reprogramPllc4(kSwitchSdPllc4Config200, UHS_DDR50)) {
+            sd208Allowed = false;
+            setTiming(UHS_DDR50, false, SOURCE_PLLC4_OUT0, kDdr200CarDivider, kDdr200SdhciDivider);
+            if (tuneDdr200(&window)) {
+                busKHz = kSwitchSdDdr200KHz200;
+                IOLog("SwitchSD: DDR200 stepped down to %u kHz, tap %u (window %u)\n", busKHz,
+                      (r32(VENDOR_CLOCK) >> 16) & 0xff, window);
+                return;
+            }
+        }
         // Step down from DDR200 to SDR104 without cutting card power (preserving any dirty volatile write cache).
         setTiming(UHS_DDR50, false, SOURCE_PLLP, kPllpDivider48MHz, 1);
         (void)switchFunction(true, 1, 0);
@@ -5753,6 +5845,8 @@ void NativeSwitchBlock::retune(bool slower)
               "boot with switch-no-sd-ddr200",
               r16(HOST_CONTROL2), stats.errors);
     }
+    if (slower && speed < kSpeedCount && kSpeeds[speed].pllc4Config == kSwitchSdPllc4Config208)
+        sd208Allowed = false;
     if (slower ? !clockAndTune(speed + 1) : !tune() && !clockAndTune(speed + 1)) {
         panic("SwitchSD: SDR104 tuning finds no sampling window down to %u kHz (hc2 0x%04x, %llu errors); "
               "boot with switch-no-sd-uhs",
@@ -5780,7 +5874,9 @@ bool NativeSwitchBlock::raiseBusSpeed()
     // With switch-no-sd-uhs nothing below runs (no CMD0, no PLLC4, no PMIC access).
     unsigned off = 0;
     unsigned noDdr200 = 0;
+    unsigned no208 = 0;
     ddr200Allowed = !(PE_parse_boot_argn("switch-no-sd-ddr200", &noDdr200, sizeof(noDdr200)) && noDdr200);
+    sd208Allowed = !(PE_parse_boot_argn("switch-no-sd-208", &no208, sizeof(no208)) && no208);
     const char *skip = nullptr;
     uint8_t ldo2 = 0;
     if (PE_parse_boot_argn("switch-no-sd-uhs", &off, sizeof(off)) && off) {
@@ -5797,7 +5893,7 @@ bool NativeSwitchBlock::raiseBusSpeed()
         skip = "PMIC (I2C5 0x3c) not reachable";
     } else if ((ldo2 & kLdoVoltage) != kLdo3V3) {
         skip = "LDO2 not at 3.3 V";
-    } else if (!enablePllc4()) {
+    } else if (!enablePllc4(switchSdTargetPllc4Config(sd208Allowed))) {
         skip = "PLLC4 busy with other dividers or no lock";
     }
     if (skip) {
@@ -5930,15 +6026,26 @@ bool NativeSwitchBlock::reinitialize(uint32_t baseKHz, uint8_t ldo2, bool uhs, b
             const int setErr = switchFunction(true, 1, kDdr200CmdSys);
             if (!setErr && ((cmdBuf[16] >> 4) & 0xf) == kDdr200CmdSys) {
                 setTiming(UHS_DDR50, false, SOURCE_PLLC4_OUT0, kDdr200CarDivider, kDdr200SdhciDivider);
-                const bool tuneOk = tuneDdr200(&ddr200Window);
+                bool tuneOk = tuneDdr200(&ddr200Window);
                 uint32_t statusR1 = 0;
-                const int statusErr = tuneOk ? cardCommand(13, rca << 16, RSP_R1, &statusR1) : -1;
+                int statusErr = tuneOk ? cardCommand(13, rca << 16, RSP_R1, &statusR1) : -1;
+                if ((!tuneOk || statusErr || (statusR1 & R1_ERRORS) || ((statusR1 >> 9) & 0xf) != 4) &&
+                    pllc4Config == kSwitchSdPllc4Config208 && reprogramPllc4(kSwitchSdPllc4Config200, UHS_DDR50)) {
+                    IOLog("SwitchSD: DDR200 at 207.36 MHz failed (window %u, CMD13 err %d); stepping down to 199.68 "
+                          "MHz\n",
+                          ddr200Window, statusErr);
+                    sd208Allowed = false;
+                    setTiming(UHS_DDR50, false, SOURCE_PLLC4_OUT0, kDdr200CarDivider, kDdr200SdhciDivider);
+                    tuneOk = tuneDdr200(&ddr200Window);
+                    statusR1 = 0;
+                    statusErr = tuneOk ? cardCommand(13, rca << 16, RSP_R1, &statusR1) : -1;
+                }
                 if (tuneOk && !statusErr && !(statusR1 & R1_ERRORS) && ((statusR1 >> 9) & 0xf) == 4) {
                     ddr200 = true;
                     tuned = true;
                     speed = 0;
                     busMode = "DDR200";
-                    busKHz = kDdr200KHz;
+                    busKHz = switchSdPllc4Ddr200KHz(pllc4Config);
                 } else {
                     IOLog("SwitchSD: DDR200 rejected (window %u < %u, CMD13 err %d); power-cycling to SDR104\n",
                           ddr200Window, kSdMinTuneWindow, statusErr);
@@ -6595,7 +6702,7 @@ void NativeSwitchBlock::resume()
     powerOnController();
     if (irqNub)
         irqNub->enableInterrupt(0);
-    const bool uhs = lowVoltageBus && enablePllc4();
+    const bool uhs = lowVoltageBus && enablePllc4(switchSdTargetPllc4Config(sd208Allowed));
     if (lowVoltageBus && !uhs)
         panic("SwitchSD: PLLC4 does not lock after sleep (PLLC4_BASE 0x%08x)", switch_mmio_read32(car, CAR_PLLC4_BASE));
     (void)reinitialize(PLLP_KHZ * 2 / (kPllpDivider48MHz + 2), 0xc0 | kLdo3V3, uhs, true);
@@ -6661,6 +6768,10 @@ void NativeSwitchBlock::setupHostCache()
         IOLog("SwitchSD: host block cache disabled (switch-sd-cache-mb=0)\n");
         return;
     }
+    uint32_t zcacheMb = kSwitchWarmDefaultMb;
+    (void)PE_parse_boot_argn("switch-sd-zcache-mb", &zcacheMb, sizeof(zcacheMb));
+    if (zcacheMb > kSwitchWarmMaxArenas / 4u)
+        zcacheMb = kSwitchWarmMaxArenas / 4u;
     uint32_t wbArg = 1u;
     (void)PE_parse_boot_argn("switch-sd-wb", &wbArg, sizeof(wbArg));
     uint32_t strictArg = 0u;
@@ -6672,15 +6783,15 @@ void NativeSwitchBlock::setupHostCache()
     const auto cacheableRange = [](uint64_t pa, size_t len) {
         return allDmaPages(pa, len, DmaPage::kCacheable);
     };
-    if (!host->init(targetMb, wbArg != 0u, mode, kAdmaDmaLimit, cacheableRange)) {
+    if (!host->init(targetMb, wbArg != 0u, mode, kAdmaDmaLimit, cacheableRange, zcacheMb)) {
         IOFree(host, sizeof(SwitchSdCacheHost));
         IOLog("SwitchSD: host block cache allocation failed; continuing without RAM cache\n");
         return;
     }
     cacheFlushCall = thread_call_allocate(&NativeSwitchBlock::cacheFlushTimerFired, this);
     cacheHost = host;
-    IOLog("SwitchSD: host block cache %u MiB (%s, %s)\n", cacheHost->activeSlabsApprox() * 4u,
-          cacheHost->writeBackConfigured() ? "write-back" : "read-only",
+    IOLog("SwitchSD: host block cache %u MiB + %u MiB warm LZ4 (%s, %s)\n", cacheHost->activeSlabsApprox() * 4u,
+          cacheHost->warmCacheKibApprox() >> 10, cacheHost->writeBackConfigured() ? "write-back" : "read-only",
           mode == SwitchSdFlushMode::kFlushStrict ? "strict flush" : "coalesced 250 ms flush");
 }
 

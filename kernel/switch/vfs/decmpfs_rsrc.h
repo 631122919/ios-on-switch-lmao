@@ -4,7 +4,7 @@
 
 #include "decmpfs_codec.h"
 
-#define SWITCH_DECMPFS_BATCH_CHUNKS   4u
+#define SWITCH_DECMPFS_BATCH_CHUNKS   8u
 #define SWITCH_DECMPFS_MAX_XATTR_TEMP (1024u * 1024u)
 
 static inline uint8_t *switch_decmpfs_direct_vec_ptr(const struct switch_decmpfs_iovec *vec, int nvec, size_t out_off,

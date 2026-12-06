@@ -573,10 +573,10 @@ TEST(SwitchDecmpfsNative, SlotReuseCustomCodecsAndConcurrentThreads)
               0);
     EXPECT_EQ(custom_out, (Bytes{0xB5u, 0x85u, 0x95u, 0xE5u}));
 
-    // 8 threads (> 4 pooled slots) alternate Zlib/LZFSE/LZVN across pooled + transient slots.
+    // 10 threads (> 8 pooled slots) alternate Zlib/LZFSE/LZVN across pooled + transient slots.
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
-    for (int t = 0; t < 8; t++) {
+    for (int t = 0; t < 10; t++) {
         threads.emplace_back([&, t]() {
             for (int iter = 0; iter < 12; iter++) {
                 const int kind = (t + iter) % 3;
@@ -593,6 +593,56 @@ TEST(SwitchDecmpfsNative, SlotReuseCustomCodecsAndConcurrentThreads)
         th.join();
     }
     EXPECT_EQ(failures.load(), 0);
+}
+
+TEST(SwitchDecmpfsNative, EightChunkCoalescedFetch)
+{
+    constexpr size_t kChunks = 8u;
+    const size_t total_size = kChunks * SWITCH_DECMPFS_CHUNK_SIZE;
+    const Bytes plain = MakePattern(total_size, 101u);
+    std::vector<Bytes> chunks;
+    size_t comp_total = 0u;
+    for (size_t c = 0; c < kChunks; c++) {
+        const size_t off = c * SWITCH_DECMPFS_CHUNK_SIZE;
+        const Bytes part(plain.begin() + static_cast<std::ptrdiff_t>(off),
+                         plain.begin() + static_cast<std::ptrdiff_t>(off + SWITCH_DECMPFS_CHUNK_SIZE));
+        chunks.push_back(LzfseCompressApple(part));
+        comp_total += chunks.back().size();
+    }
+    const Bytes rsrc = BuildOffsetRsrc(chunks);
+    const uint64_t data_base = static_cast<uint64_t>((kChunks + 1u) * 4u);
+
+    MemReader reader = {&rsrc, {}, 0, false};
+    Bytes out(total_size);
+    const switch_decmpfs_iovec vec = {out.data(), out.size()};
+    const switch_decmpfs_rsrc_req req = {SWITCH_DECMPFS_TYPE_LZFSE_RSRC,
+                                         total_size,
+                                         rsrc.size(),
+                                         MemReadCallback,
+                                         &reader,
+                                         0ULL,
+                                         total_size,
+                                         &vec,
+                                         1,
+                                         nullptr};
+    uint64_t got = 0ULL;
+    ASSERT_EQ(switch_decmpfs_fetch_rsrc(&req, &got), 0);
+    EXPECT_EQ(got, total_size);
+    EXPECT_EQ(out, plain);
+
+    // All 8 chunks must be fetched in a single coalesced payload read covering [data_base, data_base + comp_total).
+    size_t payload_reads = 0u;
+    bool saw_full_span = false;
+    for (const auto &span : reader.reads) {
+        if (span.first >= data_base) {
+            payload_reads++;
+            if (span.first == data_base && span.second == data_base + comp_total) {
+                saw_full_span = true;
+            }
+        }
+    }
+    EXPECT_EQ(payload_reads, 1u);
+    EXPECT_TRUE(saw_full_span);
 }
 
 TEST(SwitchDecmpfsNative, AdjustRangeAndDecodeChunksBatch)

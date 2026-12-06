@@ -86,7 +86,34 @@ void releaseBringUpActivatesSha384AndSha512OffloadOnSe1()
     EXPECT_EQ(memcmp(hw512, sw512, sizeof sw512), 0);
 
     EXPECT_EQ(se_model::engines[0].sha512Ops, se1Before + 2u) << "sub-bulk SHA-384/512 must run on SE1 (MCCIF)";
-    EXPECT_EQ(se_model::engines[1].sha512Ops, se2Before) << "SE2 (AHB) stays conservatively gated below kBulk";
+    EXPECT_EQ(se_model::engines[1].sha512Ops, se2Before) << "SE2 (AHB) stays gated below kSha512AhbCutover";
+
+    // At kSha512AhbCutover (64 KiB): SE1 is still preferred when idle, and SE2 absorbs spillover when SE1 is busy.
+    std::vector<uint8_t> bigBuf(kSha512AhbCutover);
+    for (size_t i = 0; i < bigBuf.size(); ++i)
+        bigBuf[i] = static_cast<uint8_t>(i * 41u + 7u);
+    alignas(8) uint64_t swBig[8];
+    memcpy(swBig, se_ref::kSha512Init, sizeof swBig);
+    se_ref::sha512Compress(swBig, bigBuf.size() / 128, bigBuf.data());
+
+    alignas(8) uint64_t hwBig1[8];
+    memcpy(hwBig1, se_ref::kSha512Init, sizeof hwBig1);
+    EXPECT_EQ(switch_digest_compress_hook(&kRefSha512, reinterpret_cast<ccdigest_state_t>(hwBig1), bigBuf.size() / 128,
+                                          bigBuf.data()),
+              0);
+    EXPECT_EQ(memcmp(hwBig1, swBig, sizeof swBig), 0);
+    EXPECT_EQ(se_model::engines[0].sha512Ops, se1Before + 3u) << "idle SE1 takes 64 KiB SHA-512 first";
+    EXPECT_EQ(se_model::engines[1].sha512Ops, se2Before);
+
+    gEngines[0].busy = true;
+    alignas(8) uint64_t hwBig2[8];
+    memcpy(hwBig2, se_ref::kSha512Init, sizeof hwBig2);
+    EXPECT_EQ(switch_digest_compress_hook(&kRefSha512, reinterpret_cast<ccdigest_state_t>(hwBig2), bigBuf.size() / 128,
+                                          bigBuf.data()),
+              0);
+    gEngines[0].busy = false;
+    EXPECT_EQ(memcmp(hwBig2, swBig, sizeof swBig), 0);
+    EXPECT_EQ(se_model::engines[1].sha512Ops, se2Before + 1u) << "busy SE1 spills >=64 KiB SHA-512 onto SE2 (AHB)";
 }
 
 void releaseAhbOnlyBootKeepsSubBulkSha512Off()

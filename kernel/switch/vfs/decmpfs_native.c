@@ -17,7 +17,8 @@
 #include "decmpfs_rsrc.h"
 
 #define SWITCH_DECMPFS_WORKERS        3u
-#define SWITCH_DECMPFS_COALESCE_MAX   (272u * 1024u)
+#define SWITCH_DECMPFS_MAX_BATCHES    4u
+#define SWITCH_DECMPFS_COALESCE_MAX   (528u * 1024u)
 #define SWITCH_DECMPFS_MAX_STACK_VECS 8
 
 int switch_decmpfs_decompress_chunk(uint32_t compression_type, const uint8_t *src, size_t src_len, uint8_t *dst,
@@ -129,17 +130,16 @@ struct switch_decmpfs_batch {
     uint32_t next_idx;
     uint32_t active_workers;
     int error;
-    uint64_t generation;
+    bool busy;
+    bool closing;
+    int done_event;
 };
 
 static LCK_GRP_DECLARE(g_decmpfs_lck_grp, "switch-decmpfs");
 static LCK_MTX_DECLARE(g_worker_lock, &g_decmpfs_lck_grp);
-static struct switch_decmpfs_batch g_batch;
-static bool g_batch_busy;
-static bool g_batch_closing;
+static struct switch_decmpfs_batch g_batches[SWITCH_DECMPFS_MAX_BATCHES];
 static uint32_t g_workers_ready;
 static int g_worker_event;
-static int g_done_event;
 
 static void switch_decmpfs_batch_record_err(int *dst, int err)
 {
@@ -168,24 +168,37 @@ static void switch_decmpfs_run_batch_work(struct switch_decmpfs_batch *b)
     switch_decmpfs_slot_release(slot);
 }
 
+static struct switch_decmpfs_batch *switch_decmpfs_pick_batch_locked(uint32_t *rr)
+{
+    for (uint32_t n = 0u; n < SWITCH_DECMPFS_MAX_BATCHES; n++) {
+        uint32_t idx = (*rr + n) % SWITCH_DECMPFS_MAX_BATCHES;
+        struct switch_decmpfs_batch *b = &g_batches[idx];
+        if (b->busy && !b->closing && __atomic_load_n(&b->error, __ATOMIC_ACQUIRE) == 0 &&
+            __atomic_load_n(&b->next_idx, __ATOMIC_RELAXED) < b->count) {
+            *rr = (idx + 1u) % SWITCH_DECMPFS_MAX_BATCHES;
+            return b;
+        }
+    }
+    return NULL;
+}
+
 __attribute__((noreturn)) static void switch_decmpfs_worker_loop(void *param __unused, wait_result_t w __unused)
 {
-    uint64_t seen_gen = 0ULL;
+    uint32_t rr = 0u;
     for (;;) {
         lck_mtx_lock(&g_worker_lock);
-        while (!g_batch_busy || g_batch_closing || g_batch.generation == seen_gen ||
-               __atomic_load_n(&g_batch.next_idx, __ATOMIC_RELAXED) >= g_batch.count) {
+        struct switch_decmpfs_batch *b = NULL;
+        while ((b = switch_decmpfs_pick_batch_locked(&rr)) == NULL) {
             lck_mtx_sleep(&g_worker_lock, LCK_SLEEP_DEFAULT, (event_t)&g_worker_event, THREAD_UNINT);
         }
-        seen_gen = g_batch.generation;
-        g_batch.active_workers++;
+        b->active_workers++;
         lck_mtx_unlock(&g_worker_lock);
 
-        switch_decmpfs_run_batch_work(&g_batch);
+        switch_decmpfs_run_batch_work(b);
 
         lck_mtx_lock(&g_worker_lock);
-        if (--g_batch.active_workers == 0u) {
-            thread_wakeup((event_t)&g_done_event);
+        if (--b->active_workers == 0u) {
+            thread_wakeup((event_t)&b->done_event);
         }
         lck_mtx_unlock(&g_worker_lock);
     }
@@ -198,28 +211,41 @@ static bool switch_decmpfs_try_parallel_batch(const struct switch_decmpfs_chunk_
         return false;
     }
     lck_mtx_lock(&g_worker_lock);
-    if (g_batch_busy) {
+    struct switch_decmpfs_batch *b = NULL;
+    for (uint32_t i = 0u; i < SWITCH_DECMPFS_MAX_BATCHES; i++) {
+        if (!g_batches[i].busy) {
+            b = &g_batches[i];
+            break;
+        }
+    }
+    if (b == NULL) {
         lck_mtx_unlock(&g_worker_lock);
         return false;
     }
-    g_batch_busy = true;
-    g_batch_closing = false;
-    g_batch = (struct switch_decmpfs_batch){tasks, codecs, count, 0u, 0u, 0, g_batch.generation + 1ULL};
+    b->tasks = tasks;
+    b->codecs = codecs;
+    b->count = count;
+    b->next_idx = 0u;
+    b->active_workers = 0u;
+    b->error = 0;
+    b->closing = false;
+    b->busy = true;
     thread_wakeup((event_t)&g_worker_event);
     lck_mtx_unlock(&g_worker_lock);
 
     SWITCH_DECMPFS_STAT_INC(g_decmpfs_parallel_batches);
-    switch_decmpfs_run_batch_work(&g_batch);
+    switch_decmpfs_run_batch_work(b);
 
     lck_mtx_lock(&g_worker_lock);
-    g_batch_closing = true;
-    while (g_batch.active_workers > 0u) {
-        lck_mtx_sleep(&g_worker_lock, LCK_SLEEP_DEFAULT, (event_t)&g_done_event, THREAD_UNINT);
+    b->closing = true;
+    while (b->active_workers > 0u) {
+        lck_mtx_sleep(&g_worker_lock, LCK_SLEEP_DEFAULT, (event_t)&b->done_event, THREAD_UNINT);
     }
-    *out_err = g_batch.error;
-    g_batch.tasks = NULL;
-    g_batch_closing = false;
-    g_batch_busy = false;
+    *out_err = b->error;
+    b->tasks = NULL;
+    b->codecs = NULL;
+    b->closing = false;
+    b->busy = false;
     lck_mtx_unlock(&g_worker_lock);
     return true;
 }
@@ -504,8 +530,8 @@ void switch_decmpfs_init(void)
             switch_decmpfs_is_xattr_type(k_types[i]) ? &switch_decmpfs_xattr_reg : &switch_decmpfs_rsrc_reg;
         (void)register_decmpfs_decompressor(k_types[i], reg);
     }
-    os_log(OS_LOG_DEFAULT, "SwitchDecmpfs: registered %zu native types (%u workers)",
-           sizeof(k_types) / sizeof(k_types[0]), spawned);
+    os_log(OS_LOG_DEFAULT, "SwitchDecmpfs: registered %zu native types (%u workers, %u batches)",
+           sizeof(k_types) / sizeof(k_types[0]), spawned, SWITCH_DECMPFS_MAX_BATCHES);
 }
 #elif defined(KERNEL)
 bool switch_decmpfs_is_native_reg(const void *reg __unused)

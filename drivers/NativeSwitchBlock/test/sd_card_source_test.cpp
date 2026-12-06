@@ -179,3 +179,17 @@ TEST(SdCardSource, BarrierRingCacheAndFxEventContract)
         EXPECT_THAT(body(fn), HasSubstr("thread_call_cancel_wait(cacheFlushCall)")) << fn;
     }
 }
+
+TEST(SdCardSource, Pllc4SpecMaxMarginingAndEmcBurstContract)
+{
+    const std::string &source = driver();
+    EXPECT_THAT(source, HasSubstr("#include \"SwitchSdClock.h\""));
+    EXPECT_THAT(body("bool NativeSwitchBlock::raiseBusSpeed()"), HasSubstr("switch-no-sd-208"));
+
+    const std::string reprog = body("bool NativeSwitchBlock::reprogramPllc4(");
+    EXPECT_THAT(reprog, HasSubstr("if (!pllc4Owned)"));
+    EXPECT_LT(Index(reprog, "setTiming(parkUhs, false, SOURCE_PLLP"), Index(reprog, "& ~PLL_ENABLE"));
+
+    const std::string issue = body("int NativeSwitchBlock::issue(");
+    EXPECT_THAT(issue, HasSubstr("switch_emc_io_burst()"));
+}

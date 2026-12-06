@@ -140,6 +140,8 @@ struct SwitchBlockCacheConfig {
     uint32_t probationTargetPct = 25;
 };
 
+using SwitchCacheCleanEvictFn = void (*)(void *ctx, uint64_t blockIdx, const uint8_t *data);
+
 #if SWITCH_BLOCK_CACHE_STATS
 struct SwitchCacheStats {
     uint64_t readHits;
@@ -210,6 +212,12 @@ public:
         st = {};
 #endif
         return true;
+    }
+
+    void setCleanEvictCallback(SwitchCacheCleanEvictFn fn, void *ctx)
+    {
+        cleanEvictFn = fn;
+        cleanEvictCtx = ctx;
     }
 
     int32_t addSlab(uint8_t *va, uint64_t pa, void *handle)
@@ -670,6 +678,8 @@ private:
 
     PendingDiscard pendingDiscardBuf[kSwitchCacheMaxPendingDiscards] = {};
     uint32_t pendingDiscardCount = 0;
+    SwitchCacheCleanEvictFn cleanEvictFn = nullptr;
+    void *cleanEvictCtx = nullptr;
 
 #if SWITCH_BLOCK_CACHE_STATS
     SwitchCacheStats st = {};
@@ -877,6 +887,8 @@ private:
         } else {
             return kSwitchCacheNoSlot;
         }
+        if (cleanEvictFn && slots[victim].blockIdx != kSwitchCacheNoBlock)
+            cleanEvictFn(cleanEvictCtx, slots[victim].blockIdx, slotVa(victim));
         hashRemove(victim);
         --slabs[victim >> kSwitchCacheSlabShift].cleanCount;
         resetSlot(victim, kSlotFree);

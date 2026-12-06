@@ -11,6 +11,7 @@
 #include "../../kits/SwitchDMA/SwitchDMABuffer.h"
 #include "SwitchBlockCache.h"
 #include "SwitchSdFlushPolicy.h"
+#include "SwitchWarmBlockCache.h"
 
 constexpr uint32_t kSwitchSdCacheMaxCopyBytes = 256u * 1024u;
 constexpr uint32_t kSwitchSdCacheMaxCopySectors = kSwitchSdCacheMaxCopyBytes / kSwitchCacheSectorBytes;
@@ -62,6 +63,8 @@ struct SwitchSdCacheFlushFinish {
 struct SwitchSdCacheHostStats {
     uint64_t readHitOps;
     uint64_t readHitBytes;
+    uint64_t warmReadHitOps;
+    uint64_t warmReadHitBytes;
     uint64_t writeAbsorbOps;
     uint64_t writeAbsorbBytes;
     uint64_t flushCmds;
@@ -69,6 +72,7 @@ struct SwitchSdCacheHostStats {
     uint64_t coalescedSyncs;
     uint64_t syncDrains;
     uint64_t shrinkReclaimed;
+    uint64_t warmShrinkReclaimed;
 };
 #endif
 
@@ -78,7 +82,7 @@ class SwitchSdCacheHost {
 public:
     template <typename PageCheckFn>
     bool init(uint32_t targetMb, bool enableWriteBack, SwitchSdFlushMode flushMode, uint64_t maxDmaAddr,
-              PageCheckFn &&isCacheableRange)
+              PageCheckFn &&isCacheableRange, uint32_t zcacheMb = kSwitchWarmDefaultMb)
     {
         if (!targetMb)
             return false;
@@ -133,6 +137,8 @@ public:
                 switch_dma_free(&allocs[i]);
         }
 
+        initWarmCache(zcacheMb);
+
         policy.configure(flushMode);
         writeBackOn = enableWriteBack && (flushMode != SwitchSdFlushMode::kFlushStrict);
         minSlabsCfg = minSlabs;
@@ -144,6 +150,8 @@ public:
     void destroy()
     {
         ready = false;
+        cache.setCleanEvictCallback(nullptr, nullptr);
+        destroyWarmCache();
         for (uint32_t i = 0; i < kSwitchCacheMaxSlabs; ++i) {
             if (slabBufs[i].memory)
                 switch_dma_free(&slabBufs[i]);
@@ -177,22 +185,46 @@ public:
             return SwitchSdCacheIoResult::kMiss;
         }
         bool ok = true;
+        bool missFallback = false;
+#if SWITCH_BLOCK_CACHE_STATS
+        bool usedWarm = false;
+#endif
         uint32_t dstOff = 0;
         for (uint64_t b = firstBlock; b <= lastBlock; ++b) {
             const SwitchCacheLookup hit = cache.lookupBlock(b, true);
-            if (!hit.hit() || !stageFn(dstOff, hit.va, kSwitchCacheBlockBytes, true)) {
-                ok = false;
-                break;
+            if (hit.hit()) {
+                if (!stageFn(dstOff, hit.va, kSwitchCacheBlockBytes, true)) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                if (!warmBlockScratch || !warmCache.lookup(b, warmBlockScratch)) {
+                    missFallback = true;
+                    break;
+                }
+#if SWITCH_BLOCK_CACHE_STATS
+                usedWarm = true;
+#endif
+                if (!stageFn(dstOff, warmBlockScratch, kSwitchCacheBlockBytes, true)) {
+                    ok = false;
+                    break;
+                }
             }
             dstOff += kSwitchCacheBlockBytes;
         }
 #if SWITCH_BLOCK_CACHE_STATS
-        if (ok) {
+        if (ok && !missFallback) {
             ++hostStats.readHitOps;
             hostStats.readHitBytes += dstOff;
+            if (usedWarm) {
+                ++hostStats.warmReadHitOps;
+                hostStats.warmReadHitBytes += dstOff;
+            }
         }
 #endif
         IOLockUnlock(lock);
+        if (missFallback)
+            return SwitchSdCacheIoResult::kMiss;
         return ok ? SwitchSdCacheIoResult::kHit : SwitchSdCacheIoResult::kError;
     }
 
@@ -232,6 +264,7 @@ public:
             IOLockUnlock(lock);
             return out;
         }
+        (void)warmCache.invalidateRange(firstBlock, lastBlock);
         if (nowNs > lastRootMutationNs)
             lastRootMutationNs = nowNs;
         const bool hadDeadline = policy.hasDeadline();
@@ -257,6 +290,7 @@ public:
         const uint64_t firstBlock = lba / kSwitchCacheBlockSectors;
         const uint64_t lastBlock = (lba + sectors - 1ULL) / kSwitchCacheBlockSectors;
         IOLockLock(lock);
+        (void)warmCache.invalidateRange(firstBlock, lastBlock);
         if (directWriteCount < kSwitchSdCacheMaxDirectWrites) {
             directWrites[directWriteCount++] = {firstBlock, lastBlock};
         } else {
@@ -308,6 +342,7 @@ public:
         const uint64_t firstBlock = lba / kSwitchCacheBlockSectors;
         const uint64_t lastBlock = (lba + sectors - 1ULL) / kSwitchCacheBlockSectors;
         IOLockLock(lock);
+        (void)warmCache.invalidateRange(firstBlock, lastBlock);
         for (uint64_t b = firstBlock; b <= lastBlock; ++b) {
             const SwitchCacheLookup hit = cache.lookupBlock(b, false);
             if (hit.hit() && !hit.dirty)
@@ -330,6 +365,7 @@ public:
                                sectors <= kSwitchSdCacheMaxCopySectors && queuedNs > lastRootMutationNs &&
                                !overlapsDirectWriteLocked(firstBlock, lastBlock) && hasAllocatableCleanSlotLocked();
         if (canIngest) {
+            (void)warmCache.invalidateRange(firstBlock, lastBlock);
             const uint32_t bytes = sectors * kSwitchCacheSectorBytes;
             if (directKva) {
                 (void)cache.ingestCleanSectors(lba, sectors, directKva);
@@ -348,7 +384,10 @@ public:
     {
         if (!ready || !sectors)
             return;
+        const uint64_t firstBlock = lba / kSwitchCacheBlockSectors;
+        const uint64_t lastBlock = (lba + sectors - 1ULL) / kSwitchCacheBlockSectors;
         IOLockLock(lock);
+        (void)warmCache.invalidateRange(firstBlock, lastBlock);
         if (nowNs > lastRootMutationNs)
             lastRootMutationNs = nowNs;
         const SwitchCacheDiscardResult res = cache.discardSectors(lba, sectors);
@@ -532,30 +571,45 @@ public:
             *outNeedWake = false;
         if (!ready || !deltaSlabs)
             return 0;
+        uint8_t *warmToFree[kSwitchWarmMaxArenas] = {};
+        uint32_t warmFreeCount = 0;
         switch_dma_buffer toFree[kSwitchCacheMaxSlabs] = {};
         uint32_t freeCount = 0;
         IOLockLock(lock);
-        const uint32_t cur = cache.activeSlabs();
-        if (cur <= minSlabsCfg) {
-            IOLockUnlock(lock);
-            return 0;
+        uint32_t remSlabs = deltaSlabs;
+        const uint32_t warmCur = warmCache.activeArenas();
+        if (warmCur > 0) {
+            const uint32_t wantArenas = remSlabs > (kSwitchWarmMaxArenas / 16u) ? kSwitchWarmMaxArenas : remSlabs * 16u;
+            warmFreeCount = warmCache.shrinkArenas(wantArenas, warmToFree, kSwitchWarmMaxArenas);
+            for (uint32_t i = 0; i < warmFreeCount; ++i)
+                warmArenaBufs[warmCur - 1u - i] = nullptr;
+            const uint32_t warmSlabsFreed = (warmFreeCount + 15u) / 16u;
+            remSlabs = remSlabs > warmSlabsFreed ? (remSlabs - warmSlabsFreed) : 0u;
+#if SWITCH_BLOCK_CACHE_STATS
+            hostStats.warmShrinkReclaimed += warmFreeCount;
+#endif
         }
-        const uint32_t target = (cur > deltaSlabs && cur - deltaSlabs > minSlabsCfg) ? (cur - deltaSlabs) : minSlabsCfg;
-        SwitchCacheSlabInfo infos[kSwitchCacheMaxSlabs] = {};
-        const uint32_t n = cache.shrinkToSlabs(target, infos, kSwitchCacheMaxSlabs);
-        for (uint32_t i = 0; i < n; ++i) {
-            toFree[freeCount++] = slabBufs[infos[i].slabIdx];
-            slabBufs[infos[i].slabIdx] = {};
+        const uint32_t cur = cache.activeSlabs();
+        if (remSlabs > 0 && cur > minSlabsCfg) {
+            const uint32_t target = (cur > remSlabs && cur - remSlabs > minSlabsCfg) ? (cur - remSlabs) : minSlabsCfg;
+            SwitchCacheSlabInfo infos[kSwitchCacheMaxSlabs] = {};
+            const uint32_t n = cache.shrinkToSlabs(target, infos, kSwitchCacheMaxSlabs);
+            for (uint32_t i = 0; i < n; ++i) {
+                toFree[freeCount++] = slabBufs[infos[i].slabIdx];
+                slabBufs[infos[i].slabIdx] = {};
+            }
+#if SWITCH_BLOCK_CACHE_STATS
+            hostStats.shrinkReclaimed += freeCount;
+#endif
         }
         if (outNeedWake)
             *outNeedWake = cache.hasDrainingSlabs();
-#if SWITCH_BLOCK_CACHE_STATS
-        hostStats.shrinkReclaimed += freeCount;
-#endif
         syncAtomicsLocked();
         IOLockUnlock(lock);
+        for (uint32_t i = 0; i < warmFreeCount; ++i)
+            IOFree(warmToFree[i], kSwitchWarmArenaBytes);
         freeBufferList(toFree, freeCount);
-        return freeCount;
+        return freeCount + ((warmFreeCount + 15u) / 16u);
     }
 
     void setSuspended(bool value)
@@ -612,6 +666,21 @@ public:
         return __atomic_load_n(&approxSlabs, __ATOMIC_ACQUIRE);
     }
 
+    uint32_t activeWarmArenasApprox() const
+    {
+        return __atomic_load_n(&approxWarmArenas, __ATOMIC_ACQUIRE);
+    }
+
+    uint32_t warmCacheKibApprox() const
+    {
+        return activeWarmArenasApprox() * (kSwitchWarmArenaBytes >> 10);
+    }
+
+    bool hasShrinkableMemoryApprox() const
+    {
+        return activeWarmArenasApprox() != 0u || activeSlabsApprox() > minSlabsCfg;
+    }
+
     uint32_t minSlabsCount() const
     {
         return minSlabsCfg;
@@ -665,13 +734,16 @@ public:
     }
 
 #if SWITCH_BLOCK_CACHE_STATS
-    void snapshotStats(SwitchSdCacheHostStats *outHost, SwitchCacheStats *outCache)
+    void snapshotStats(SwitchSdCacheHostStats *outHost, SwitchCacheStats *outCache,
+                       SwitchWarmCacheStats *outWarm = nullptr)
     {
         IOLockLock(lock);
         if (outHost)
             *outHost = hostStats;
         if (outCache)
             *outCache = cache.stats();
+        if (outWarm)
+            *outWarm = warmCache.stats();
         IOLockUnlock(lock);
     }
 #endif
@@ -691,8 +763,10 @@ private:
 
     IOLock *lock = nullptr;
     SwitchBlockCache cache = {};
+    SwitchWarmBlockCache warmCache = {};
     SwitchSdFlushPolicy policy = {};
     switch_dma_buffer slabBufs[kSwitchCacheMaxSlabs] = {};
+    uint8_t *warmArenaBufs[kSwitchWarmMaxArenas] = {};
 
     SwitchCacheSlot *slotTable = nullptr;
     size_t slotTableBytes = 0;
@@ -702,6 +776,12 @@ private:
     uint8_t *copyScratch = nullptr;
     SwitchCacheFlushRun *flushRuns = nullptr;
     uint32_t *flushSlots = nullptr;
+
+    SwitchWarmEntry *warmEntries = nullptr;
+    uint32_t *warmBuckets = nullptr;
+    uint8_t *warmCompScratch = nullptr;
+    uint16_t *warmLz4Hash = nullptr;
+    uint8_t *warmBlockScratch = nullptr;
 
     DirectWriteRange directWrites[kSwitchSdCacheMaxDirectWrites] = {};
     uint32_t directWriteCount = 0;
@@ -722,6 +802,7 @@ private:
     uint32_t approxDirty = 0;
     uint32_t approxCapacity = 0;
     uint32_t approxSlabs = 0;
+    uint32_t approxWarmArenas = 0;
     uint32_t approxWaiters = 0;
     bool approxSealed = false;
     bool approxDraining = false;
@@ -764,10 +845,68 @@ private:
         return slotTable && hashBuckets && sortScratch && copyScratch && flushRuns && flushSlots;
     }
 
+    void initWarmCache(uint32_t zcacheMb)
+    {
+        if (!zcacheMb)
+            return;
+        uint32_t wantArenas = zcacheMb > (kSwitchWarmMaxArenas / 4u) ? kSwitchWarmMaxArenas : (zcacheMb * 4u);
+        warmEntries = static_cast<SwitchWarmEntry *>(IOMalloc(kSwitchWarmMaxEntries * sizeof(SwitchWarmEntry)));
+        warmBuckets = static_cast<uint32_t *>(IOMalloc(kSwitchWarmHashBuckets * sizeof(uint32_t)));
+        warmCompScratch = static_cast<uint8_t *>(IOMalloc(kSwitchLz4BlockBytes));
+        warmLz4Hash = static_cast<uint16_t *>(IOMalloc(kSwitchLz4HashSize * sizeof(uint16_t)));
+        warmBlockScratch = static_cast<uint8_t *>(IOMalloc(kSwitchLz4BlockBytes));
+        if (!warmEntries || !warmBuckets || !warmCompScratch || !warmLz4Hash || !warmBlockScratch ||
+            !warmCache.init(warmEntries, kSwitchWarmMaxEntries, warmBuckets, kSwitchWarmHashBuckets, warmCompScratch,
+                            warmLz4Hash)) {
+            destroyWarmCache();
+            return;
+        }
+        for (uint32_t i = 0; i < wantArenas; ++i) {
+            auto *const buf = static_cast<uint8_t *>(IOMalloc(kSwitchWarmArenaBytes));
+            if (!buf)
+                break;
+            const int32_t idx = warmCache.addArena(buf);
+            if (idx >= 0) {
+                warmArenaBufs[idx] = buf;
+            } else {
+                IOFree(buf, kSwitchWarmArenaBytes);
+                break;
+            }
+        }
+        if (warmCache.activeArenas() == 0) {
+            destroyWarmCache();
+            return;
+        }
+        cache.setCleanEvictCallback(&SwitchSdCacheHost::onTier1CleanEvict, this);
+    }
+
+    void destroyWarmCache()
+    {
+        warmCache.clear();
+        for (uint32_t i = 0; i < kSwitchWarmMaxArenas; ++i) {
+            if (warmArenaBufs[i]) {
+                IOFree(warmArenaBufs[i], kSwitchWarmArenaBytes);
+                warmArenaBufs[i] = nullptr;
+            }
+        }
+        freePtr(warmEntries, kSwitchWarmMaxEntries * sizeof(SwitchWarmEntry));
+        freePtr(warmBuckets, kSwitchWarmHashBuckets * sizeof(uint32_t));
+        freePtr(warmCompScratch, kSwitchLz4BlockBytes);
+        freePtr(warmLz4Hash, kSwitchLz4HashSize * sizeof(uint16_t));
+        freePtr(warmBlockScratch, kSwitchLz4BlockBytes);
+    }
+
+    static void onTier1CleanEvict(void *ctx, uint64_t blockIdx, const uint8_t *data)
+    {
+        auto *const self = static_cast<SwitchSdCacheHost *>(ctx);
+        if (!self->shutdown && !self->suspended && self->warmCache.activeArenas() != 0)
+            (void)self->warmCache.insert(blockIdx, data);
+    }
+
     bool allBlocksHitLocked(uint64_t firstBlock, uint64_t lastBlock)
     {
         for (uint64_t b = firstBlock; b <= lastBlock; ++b) {
-            if (!cache.lookupBlock(b, false).hit())
+            if (!cache.lookupBlock(b, false).hit() && !warmCache.contains(b))
                 return false;
         }
         return true;
@@ -850,6 +989,7 @@ private:
         __atomic_store_n(&approxDirty, cache.dirtySlots() + cache.flushingSlots(), __ATOMIC_RELEASE);
         __atomic_store_n(&approxCapacity, cache.liveSlots(), __ATOMIC_RELEASE);
         __atomic_store_n(&approxSlabs, cache.activeSlabs(), __ATOMIC_RELEASE);
+        __atomic_store_n(&approxWarmArenas, warmCache.activeArenas(), __ATOMIC_RELEASE);
         __atomic_store_n(&approxWaiters, waiterCount, __ATOMIC_RELEASE);
         __atomic_store_n(&approxSealed, cache.flushedEpochId() < cache.flushBarrierEpochId(), __ATOMIC_RELEASE);
         __atomic_store_n(&approxDraining, cache.hasDrainingSlabs(), __ATOMIC_RELEASE);

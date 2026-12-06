@@ -221,11 +221,13 @@ struct AlgState {
 AlgState gAlg[ALGS];
 // From this many bytes an algorithm goes to the engines. A57 has ARMv8-CE for SHA-1, SHA-256 and AES (so those stay on
 // the CPU below kBulk unless a debug timing run measures lower), but no FEAT_SHA512 (ARMv8.2), so SHA-384 and SHA-512
-// offload to SE1 (MCCIF) from kSha512Cutover up in both debug and release kernels. SE2 (AHB) stays conservatively gated
-// below kBulk unless a debug timing run proves it fast enough.
+// offload to SE1 (MCCIF) from kSha512Cutover up in both debug and release kernels, and spill onto SE2 (AHB) when SE1
+// is busy from kSha512AhbCutover up.
 constexpr size_t kBulk = 2u << 20;
 constexpr size_t kSha512Cutover = 16u << 10;
+constexpr size_t kSha512AhbCutover = 64u << 10;
 size_t gCutover[ALGS] = {kBulk, kBulk, kBulk, kSha512Cutover, kSha512Cutover, kBulk, kBulk, kBulk, kBulk, kBulk};
+size_t gSha512AhbCutover = kSha512AhbCutover;
 bool gSha512AllowAhb;
 // The driver's own known-answer and timing threads: every size to the engines, whatever the cutover.
 thread_t gForced[2];
@@ -1569,8 +1571,8 @@ extern "C" int tegra_se_digest(unsigned which, const void *in, size_t len, uint8
         tally(gUnreachable, len);
         return -1;
     }
-    const bool mccifOnly = !isForced && (alg == SHA384 || alg == SHA512) && len < kBulk &&
-                           !__atomic_load_n(&gSha512AllowAhb, __ATOMIC_ACQUIRE);
+    const size_t ahbCut = __atomic_load_n(&gSha512AhbCutover, __ATOMIC_ACQUIRE);
+    const bool mccifOnly = !isForced && (alg == SHA384 || alg == SHA512) && len < ahbCut;
     Engine *e = acquireFiltered(mccifOnly ? AcquireFilter::MccifOnly : AcquireFilter::Any);
     if (!e)
         return -1;
@@ -1620,8 +1622,8 @@ int compressHook(const struct ccdigest_info *original, ccdigest_state_t state, s
     uint32_t *s = reinterpret_cast<uint32_t *>(state);
     uint32_t before[16];
     memcpy(before, s, static_cast<size_t>(words) * 4);
-    const bool mccifOnly = !isForced && (alg == SHA384 || alg == SHA512) && len < kBulk &&
-                           !__atomic_load_n(&gSha512AllowAhb, __ATOMIC_ACQUIRE);
+    const size_t ahbCut = __atomic_load_n(&gSha512AhbCutover, __ATOMIC_ACQUIRE);
+    const bool mccifOnly = !isForced && (alg == SHA384 || alg == SHA512) && len < ahbCut;
     Engine *e = acquireFiltered(mccifOnly ? AcquireFilter::MccifOnly : AcquireFilter::Any);
     if (!e)
         return -1;
@@ -2188,7 +2190,7 @@ void runParallelTiming(const Dma &in)
     setForced(0, current_thread());
     bool aborted = false;
     size_t cutover[ALGS] = {};
-    bool sha512AhbFast = true;
+    size_t sha512AhbCut = 0;
     bool sha512SawAhb = false;
     for (const Row &row : kRows) {
         if (isSleeping()) {
@@ -2235,13 +2237,10 @@ void runParallelTiming(const Dma &in)
             break;
         if (row.alg == SHA384 || row.alg == SHA512) {
             sha512SawAhb |= sawAhb;
-            if (sawMccif && mccifCut < kBulk) {
+            if (sawAhb && ahbCut > sha512AhbCut)
+                sha512AhbCut = ahbCut;
+            if (sawMccif && mccifCut < kBulk)
                 rowCut = mccifCut;
-                if (sawAhb && ahbCut > mccifCut)
-                    sha512AhbFast = false;
-            } else if (sawAhb && ahbCut >= kBulk) {
-                sha512AhbFast = false;
-            }
         }
         if (rowCut > cutover[row.alg])
             cutover[row.alg] = rowCut;  // the slowest variant of the algorithm decides
@@ -2253,7 +2252,9 @@ void runParallelTiming(const Dma &in)
         release(&out);
         return;
     }
-    __atomic_store_n(&gSha512AllowAhb, sha512SawAhb && sha512AhbFast, __ATOMIC_RELEASE);
+    const bool allowAhb = sha512SawAhb && sha512AhbCut > 0 && sha512AhbCut < kBulk;
+    __atomic_store_n(&gSha512AllowAhb, allowAhb, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSha512AhbCutover, allowAhb ? sha512AhbCut : kBulk, __ATOMIC_RELEASE);
     char line[256];
     int at = snprintf(line, sizeof line, "TegraSE: cutover (bytes; CPU below):");
     for (unsigned alg = 0; alg < ALGS; ++alg) {
