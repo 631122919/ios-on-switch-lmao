@@ -24,6 +24,15 @@ host_test(
     data = [
         "//drivers/ArmCpu:ArmCpu.cpp",
         "//drivers/ArmCpu:ArmCpuIdle.cpp",
+        "//drivers/ArmCpu:ArmCpuTune.cpp",
+    ],
+)
+
+host_test(
+    name = "armcpu_tune_test",
+    srcs = [
+        "armcpu_tune_test.cpp",
+        "//drivers/ArmCpu:ArmCpuTune.h",
     ],
 )
 

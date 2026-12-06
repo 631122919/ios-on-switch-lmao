@@ -57,3 +57,24 @@ TEST(ArmCpuSource, UsesMmioHelpersEventWaitsAndAtomics)
     EXPECT_THAT(Body(cpu, "void ArmCpu::startThread("), HasSubstr("thread_wakeup("));
     EXPECT_THAT(Body(cpu, "static void gicV2IpiObserved("), HasSubstr("thread_wakeup("));
 }
+
+TEST(ArmCpuSource, TunesA57AndMselectAcrossBootSecondaryC7AndSc7WithoutHotPathLogs)
+{
+    const std::string cpu = SourceText("../ArmCpu.cpp");
+    const std::string idle = SourceText("../ArmCpuIdle.cpp");
+    const std::string tune = SourceText("../ArmCpuTune.cpp");
+
+    EXPECT_THAT(Body(cpu, "bool ArmCpu::start("), HasSubstr("armcpu::tune::initBoot("));
+    EXPECT_THAT(Body(cpu, "void ArmCpu::initCPU("), HasSubstr("armcpu::tune::applyCore("));
+    const std::string resume = Body(cpu, "void ArmCpu::resumeCPU()");
+    EXPECT_THAT(resume, HasSubstr("armcpu::tune::applyCore("));
+    EXPECT_THAT(resume, HasSubstr("armcpu::tune::restoreMselect("));
+    EXPECT_THAT(Body(idle, "void resumed("), HasSubstr("armcpu::tune::applyCore("));
+
+    EXPECT_THAT(tune, HasSubstr("PE_parse_boot_argn(\"switch-no-a57-tune\""));
+    EXPECT_THAT(tune, Not(HasSubstr("*reinterpret_cast<volatile")));
+    EXPECT_THAT(Body(tune, "void applyCore()"), Not(HasSubstr("IOLog")));
+    EXPECT_THAT(Body(tune, "void restoreMselect()"), Not(HasSubstr("IOLog")));
+    EXPECT_THAT(Body(tune, "bool applyCoreRegisters("), Not(HasSubstr("IOLog")));
+    EXPECT_THAT(Body(tune, "void applyMselectRegisters("), Not(HasSubstr("IOLog")));
+}

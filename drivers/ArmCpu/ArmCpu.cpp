@@ -22,6 +22,7 @@
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "ArmCpuIdle.h"
+#include "ArmCpuTune.h"
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
 // not exported to IOKit; the IRQ path calls the real kernel implementation.
@@ -239,6 +240,7 @@ static bool waitClear(uintptr_t base, unsigned offset, uint32_t mask)
 static OSSharedPtr<IOMemoryMap> gDistMap, gRedistMap;
 static uintptr_t gDist = 0, gFrames = 0;
 static uint64_t gDistPhys = 0;
+static constexpr uint64_t kTegra210DistPhys = 0x50041000ULL;
 static uintptr_t gV2CpuIf = 0;
 static uint8_t gV2BootTarget = 0;
 static uint32_t gV2CpuCtlr = 0;
@@ -683,6 +685,7 @@ bool ArmCpu::start(IOService *provider)
     if (!prepareGic() || !IOCPU::start(provider)) {
         return false;
     }
+    armcpu::tune::initBoot(gicV2 && gDistPhys == kTegra210DistPhys);
     cpuName = OSSymbol::withCStringNoCopy("ARM architectural boot CPU");
     if (cpuName == nullptr) {
         return false;
@@ -782,7 +785,6 @@ void ArmCpu::pmuInterrupt(OSObject *, void *refCon, IOService *, int)
 // PMI always lands on the core whose PMOVSCLR_EL0 asserted the line.
 void ArmCpu::registerPmuInterrupt()
 {
-    constexpr uint64_t kTegra210DistPhys = 0x50041000ULL;
     constexpr uint32_t kPmuIntidBase = 32U + 144U;
     if (!gicV2 || pmiHandler == nullptr || logicalId >= SWITCH_SMP_CORE_COUNT || gDistPhys != kTegra210DistPhys) {
         IOLog("ArmCpu: CPU%u PMU interrupt not registered (GICv2 %d, PMI handler %d, distributor %#llx)\n", logicalId,
@@ -1117,6 +1119,7 @@ void ArmCpu::initCPU(bool boot)
         }
         __atomic_store_n(&armcpu_smp_step[logicalId], 6U, __ATOMIC_RELEASE);
         enableGic();
+        armcpu::tune::applyCore();
         // The shared IOCPUInterruptController blocks registrations until every core is enabled, so the secondary cores
         // install their handler directly. ml_install_interrupt_handler() records it in the calling core's cpu_data.
         ml_install_interrupt_handler(this, static_cast<int>(logicalId), this,
@@ -1377,6 +1380,10 @@ void ArmCpu::resumeCPU()
     const uint64_t mpidr = readMpidr();
     if ((mpidr & 0xff00ffffffULL) != (affinity & 0xff00ffffffULL)) {
         panic("ArmCpu: CPU%u resumed on MPIDR %#llx, expected %#llx", logicalId, mpidr, affinity);
+    }
+    armcpu::tune::applyCore();
+    if (!secondary) {
+        armcpu::tune::restoreMselect();
     }
     configureBankedV2();
     if (!secondary) {
