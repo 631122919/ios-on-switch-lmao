@@ -3823,6 +3823,37 @@ host_test(
     ],
 )
 
+host_shims(
+    name = "switch_gpu_smmu_padded_kernel",
+    headers = [
+        "IOKit/IOBufferMemoryDescriptor.h",
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+    ],
+    stubs = "switch_gpu_smmu_padded_stubs.h",
+)
+
+host_test(
+    name = "switch_gpu_smmu_padded_test",
+    srcs = [
+        "switch_gpu_smmu_padded_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuSmmu.cpp",
+        "//drivers/TegraGM20B:SwitchGpuSmmu.h",
+        "//drivers/TegraSMMU:TegraSMMU.h",
+        "//drivers/TegraSMMU:TegraSMMUDomain.h",
+        "//drivers/TegraSMMU:TegraSMMUEngine.cpp",
+        "//drivers/TegraSMMU:TegraSMMUEngine.h",
+        "//drivers/TegraSMMU:TegraSMMUIdentity.h",
+        "//drivers/TegraSMMU:TegraSMMUPublish.h",
+        "//drivers/TegraSMMU:TegraSMMURamView.h",
+        "//drivers/TegraSMMU:TegraSMMUSpace.h",
+        "//kits/SwitchDMA:SwitchDMABuffer.h",
+        "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchDMA:SwitchHwPage.h",
+    ],
+    deps = [":switch_gpu_smmu_padded_kernel"],
+)
+
 genrule(
     name = "switch_gpu_mem_smmu_source",
     testonly = True,

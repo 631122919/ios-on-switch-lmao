@@ -290,6 +290,11 @@ int switch_gpu_vm_volatile_kind_ok(uint8_t, int)
 	return 1;
 }
 
+uint64_t switch_gpu_vm_mapped_range(const tgm_mem *, uint64_t, uint64_t, uint64_t range, uint8_t)
+{
+	return range;
+}
+
 int switch_gpu_vm_prepare(void *, uint64_t va, uint64_t range, tgm_mem *mem, uint64_t offset,
 			  uint8_t, switch_gpu_mapping **out)
 {

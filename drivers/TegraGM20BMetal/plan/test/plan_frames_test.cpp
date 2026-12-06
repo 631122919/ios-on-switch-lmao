@@ -2,6 +2,7 @@
 // Golden graphs of recorded frames: their nodes, and the barriers the edge rules place against today's unconditional
 // prologue. The glass frames are Core Animation's as a Mac recorded them with tile shaders denied (the Apple3 path); the
 // scroll frame's composition is assumed from pacing.list's measured shape.
+#include "../plan_lower.h"
 #include "../plan_validate.h"
 #include "fixtures.h"
 #include "today_model.h"
@@ -138,6 +139,38 @@ TEST(Frames, MixedEngines)
     expectCounts(f.relaxed, {6, 0, 1, 7, 4}, "edges and the barrier probes");
     EXPECT_EQ(f.edges.switchDrains, 2u);
     EXPECT_EQ(f.edges.setReference, 1u) << "the indirect draw reads arguments the GPU wrote";
+}
+
+TEST(Frames, ProvenOnChipEnablesZeroDrainAndTwoD)
+{
+    const Caps proven = chipCaps(kProvenOnChip);
+    for (const auto &[name, r] : std::vector<std::pair<const char *, Recording>>{
+             {"glass0", glassFrame0()},
+             {"glass0_compute", glassFrame0Compute()},
+             {"glass1", glassFrame1()},
+             {"scroll", scrollFrame(true)},
+             {"mixed", mixedFrame()},
+         }) {
+        const Built b = plan(r, proven, JobContext{});
+        EXPECT_TRUE(validate(r, b, Answers{}, ChannelState{}).plannable()) << name;
+        EXPECT_EQ(b.graph.entry & (FlushShaderData | WaitForIdle), 0u) << name;
+        const std::vector<EmitOp> ops = lower(b.graph, r, JobContext{});
+        EXPECT_FALSE(ops.empty()) << name;
+    }
+
+    EXPECT_EQ(countGraph(plan(glassFrame0(), proven, JobContext{}).graph).wfi, 0u);
+    EXPECT_EQ(countGraph(plan(glassFrame1(), proven, JobContext{}).graph).wfi, 0u);
+    EXPECT_EQ(countGraph(plan(scrollFrame(true), proven, JobContext{}).graph).drains, 0u);
+
+    const Built mixed = plan(mixedFrame(), proven, JobContext{});
+    bool sawTwodResolve = false;
+    for (const Node &n : mixed.graph.nodes)
+        if (n.rule == Rule::ResolveTwoD)
+            sawTwodResolve = true;
+    EXPECT_TRUE(sawTwodResolve);
+    const Counts c = countGraph(mixed.graph);
+    EXPECT_EQ(c.tiledFlushes, 3u) << "2D resolve drops one tiled-cache flush vs 3D resolve draw";
+    EXPECT_GE(c.switchDrains, 4u) << "engine switches elide explicit WFI drains";
 }
 
 }  // namespace

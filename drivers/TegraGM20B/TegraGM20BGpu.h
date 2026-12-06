@@ -166,6 +166,11 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, uint64_t va, uint64_t range, s
 			       struct switch_gpu_mapping **mapping);
 /* Whether a map of `kind` may be volatile: every map path (now, prepared, installed) refuses a compressed one. */
 int switch_gpu_vm_volatile_kind_ok(uint8_t kind, int vol);
+/* Actual PTE byte span for a map of (mem, va, offset, range, kind): equals range for uncompressed or exact
+ * 64 KiB-aligned compressed binds, rounds whole-tail binds of tail-padded SMMU compressible memory up to the
+ * padded 64 KiB granule, and returns 0 when invalid. */
+uint64_t switch_gpu_vm_mapped_range(const struct tgm_mem *mem, uint64_t va, uint64_t offset,
+				    uint64_t range, uint8_t kind);
 int switch_gpu_mapping_needs_ltc_flush(const struct switch_gpu_mapping *mapping);
 void switch_gpu_mapping_mark_l2_clean(struct switch_gpu_mapping *mapping);
 void switch_gpu_mapping_mark_l2_flushed(struct switch_gpu_mapping *mapping);

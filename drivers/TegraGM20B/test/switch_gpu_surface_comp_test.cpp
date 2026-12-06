@@ -35,6 +35,16 @@ TEST(SwitchGpuSurfaceComp, PanelScanoutAndIneligibleSurfacesStayUncompressed)
 		  0u);
 	EXPECT_EQ(switch_gpu_surface_comp_kind(512, 512, 4, 16 * kGranule + 4096, 16 * kGranule, 0,
 					       1, 1),
+		  SWITCH_GPU_KIND_C32_2CRA);
+	EXPECT_EQ(switch_gpu_surface_comp_kind(640, 360, 4, 225ULL * 4096, 225ULL * 4096, 0, 1, 1),
+		  SWITCH_GPU_KIND_C32_2CRA);
+	EXPECT_EQ(
+		switch_gpu_surface_comp_kind(1280, 720, 8, 1800ULL * 4096, 1800ULL * 4096, 0, 1, 1),
+		SWITCH_GPU_KIND_C64_2CRA);
+	EXPECT_EQ(switch_gpu_surface_comp_kind(128, 128, 4, 15ULL * 4096, 15ULL * 4096, 0, 1, 1),
+		  0u);
+	EXPECT_EQ(switch_gpu_surface_comp_kind(512, 512, 4, 16 * kGranule + 512, 16 * kGranule, 0,
+					       1, 1),
 		  0u);
 	EXPECT_EQ(switch_gpu_surface_comp_kind(512, 512, 4, 16 * kGranule, 17 * kGranule, 0, 1, 1),
 		  0u);

@@ -295,9 +295,10 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 			switch_gpu_backing_describe(s.backing, &info);
 		mapPages = info.page_count;
 		mapBytes = static_cast<uint64_t>(mapPages) << 12;
-		if (!s.backing || !info.pages || !mapPages || mapBytes < bytes ||
-		    mapBytes > kPresentSurfaceSpan || mapBytes > fullBytes ||
-		    (mapPages % TGM_COMP_PAGES) != 0u) {
+		const uint32_t paddedPages = switch_gpu_smmu_padded_pages(mapPages);
+		const uint64_t paddedBytes = static_cast<uint64_t>(paddedPages) << 12;
+		if (!s.backing || !info.pages || mapPages < TGM_COMP_PAGES || !paddedPages ||
+		    mapBytes < bytes || paddedBytes > kPresentSurfaceSpan || mapBytes > fullBytes) {
 			switch_gpu_backing_release(s.backing);
 			memory->complete();
 			memory->release();
@@ -393,8 +394,7 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 		bool gotCanonical =
 			switch_gpu_backing_tgm_mem_existing(s.backing, s.npages, &s.mem) == 0;
 		if (!gotCanonical && mapBytes == fullBytes &&
-		    s.npages >= SWITCH_GPU_SMMU_GRANULE_PAGES &&
-		    ((s.npages % TGM_COMP_PAGES) != 0u || !switch_gpu_compression_on()) &&
+		    s.npages >= SWITCH_GPU_SMMU_GRANULE_PAGES && !switch_gpu_compression_on() &&
 		    switch_gpu_smmu_ready())
 			gotCanonical =
 				switch_gpu_backing_tgm_mem_big(s.backing, s.npages, &s.mem) == 0;

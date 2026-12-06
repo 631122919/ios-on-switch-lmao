@@ -464,6 +464,8 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 	u64 smmu_iova = 0;
 	u32 smmu_npages = 0;
 	u64 *smmu_pages = NULL;
+	u32 comp_pages = npages;
+	u64 ctor_bytes = 0;
 	u64 asked = 0;
 	int ret = 0;
 	if (tgm_gpu.stage < 2)
@@ -473,13 +475,19 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 		return -ENOMEM;
 	/* GM20B's L2 sits upstream of Tegra SMMU and tags lines by pre-SMMU address (BIT(34)|iova
 	 * vs direct PA). Only canonical backing-owned memory acquires an SMMU IOVA: mode 1 compacts
-	 * exact 64 KiB-multiple compressible allocations; mode 2 compacts the 64 KiB-aligned prefix
-	 * of uncompressed allocations under the headroom reserve, keeping any tail on direct PA. */
+	 * compressible allocations >= 64 KiB (tail-padding non-64 KiB multiples with the shared SMMU
+	 * sink page); mode 2 compacts the 64 KiB-aligned prefix of uncompressed allocations under
+	 * the headroom reserve, keeping any tail on direct PA. */
 	if (smmu_mode == 1 && compute_comp && switch_gpu_smmu_should_map(pas, npages) &&
 	    mem_smmu_pages_unique(pas, npages)) {
-		smmu_iova = switch_gpu_smmu_map(pas, npages);
-		if (smmu_iova)
-			smmu_npages = npages;
+		const u32 padded = switch_gpu_smmu_padded_pages(npages);
+		if (padded) {
+			smmu_iova = padded > npages
+					    ? switch_gpu_smmu_map_padded(pas, npages, padded)
+					    : switch_gpu_smmu_map(pas, npages);
+			if (smmu_iova)
+				smmu_npages = padded;
+		}
 	} else if (smmu_mode == 2 && switch_gpu_smmu_should_map_big(pas, npages) &&
 		   mem_smmu_pages_unique(pas, npages)) {
 		const u32 prefix = switch_gpu_smmu_prefix_pages(npages);
@@ -489,7 +497,8 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 			smmu_npages = prefix;
 	}
 	if (smmu_iova) {
-		smmu_pages = kmalloc_array(npages, sizeof(*smmu_pages), GFP_KERNEL);
+		const u32 alloc_pages = smmu_npages > npages ? smmu_npages : npages;
+		smmu_pages = kmalloc_array(alloc_pages, sizeof(*smmu_pages), GFP_KERNEL);
 		if (smmu_pages) {
 			uint32_t i = 0;
 			for (i = 0; i < smmu_npages; ++i) {
@@ -514,8 +523,10 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 	}
 	if (smmu_pages)
 		effective = smmu_pages;
+	if (smmu_npages > npages)
+		comp_pages = smmu_npages;
 	if (compute_comp)
-		page = (u8)tgm_comp_page_shift(effective, npages);
+		page = (u8)tgm_comp_page_shift(effective, comp_pages);
 	args.dma = (dma_addr_t *)effective;
 	mem->bytes = (u64)npages << PAGE_SHIFT;
 	mem->page = page;
@@ -524,13 +535,16 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 	mem->smmu_iova = smmu_iova;
 	mem->smmu_npages = smmu_npages;
 	mem->smmu_pages = smmu_pages;
+	ctor_bytes = (page >= TGM_COMP_SHIFT && smmu_npages > npages)
+			     ? ((u64)smmu_npages << PAGE_SHIFT)
+			     : mem->bytes;
 	asked = stats_on() && lock_wait_ns ? nvxnu_nanotime() : 0;
 	tgm_gate_enter();
 	mutex_lock(&tgm_gpu.mem_lock);
 	if (asked)
 		*lock_wait_ns = nvxnu_nanotime() - asked;
 	ret = nvif_mem_ctor_type(&tgm_gpu.mmu, "bo", NVIF_CLASS_MEM_GF100, tgm_gpu.mem_type, page,
-				 mem->bytes, &args, sizeof(args), &mem->mem);
+				 ctor_bytes, &args, sizeof(args), &mem->mem);
 	if (!ret)
 		mem_prepare_big_views(mem);
 	mutex_unlock(&tgm_gpu.mem_lock);

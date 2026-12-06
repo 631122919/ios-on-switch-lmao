@@ -92,6 +92,43 @@ IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &change
 	const Binding *same = switch_gpu_binding_find(binds_, nbinds_, op.va, op.range);
 	if (same && bindingIs(*same, op, bo))
 		return kIOReturnSuccess;
+	const uint64_t pteRange = (!unmap && !sparse && bo && bo->mem)
+					  ? switch_gpu_vm_mapped_range(bo->mem, op.va, op.bo_offset,
+								       op.range, uint8_t(op.kind))
+					  : op.range;
+	if (pteRange > op.range) {
+		if (packClient_.gpuBytes && op.va < TGM_PACK_WINDOW_VA + packClient_.gpuBytes &&
+		    op.va + pteRange > TGM_PACK_WINDOW_VA) {
+			noteBind(TGM_BIND_REFUSED, op.va, op.range, bo, op.bo_offset,
+				 uint8_t(op.kind));
+			switch_refusal("vm-bind", "arguments",
+				       "op %u of VA %#llx+%#llx (padded %#llx): overlaps pack "
+				       "window",
+				       op.op, op.va, op.range, pteRange);
+			return kIOReturnBadArgument;
+		}
+		const uint64_t tailStart = op.va + op.range;
+		const uint64_t tailEnd = op.va + pteRange;
+		for (uint32_t i = 0; i < nbinds_; ++i) {
+			const Binding &b = binds_[i];
+			uint64_t from = 0, span = 0;
+			uint64_t bEnd = b.va + b.range;
+			if (b.retirement && b.retirement->mapping &&
+			    !switch_gpu_mapping_span(b.retirement->mapping, &from, &span) &&
+			    from + span > bEnd)
+				bEnd = from + span;
+			const bool removedWhole = op.va <= b.va && b.va + b.range <= tailStart;
+			if (!removedWhole && b.va < tailEnd && bEnd > tailStart) {
+				noteBind(TGM_BIND_REFUSED, op.va, op.range, bo, op.bo_offset,
+					 uint8_t(op.kind));
+				switch_refusal("vm-bind", "tail-overlap",
+					       "op %u of VA %#llx+%#llx (padded %#llx): tail "
+					       "overlaps binding %#llx+%#llx",
+					       op.op, op.va, op.range, pteRange, b.va, b.range);
+				return kIOReturnBadArgument;
+			}
+		}
+	}
 	// Everything a cut and the new binding need, before any binding changes.
 	if (nbinds_ + 2 > cap_binds_) {
 		uint32_t cap = cap_binds_ ? cap_binds_ * 2 : 64;
@@ -122,7 +159,8 @@ IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &change
 								     : kIOReturnSuccess;
 	// Work queued now may still use what the range held: its PTEs stay until that work completes, and a Map's
 	// new PTEs wait for retirement behind the bind epoch. With none queued, both happen here.
-	const bool queued = workQueued(op.va, op.range);
+	const uint64_t checkRange = pteRange > op.range ? pteRange : op.range;
+	const bool queued = workQueued(op.va, checkRange);
 	const uint32_t after = switch_gpu_binding_upper(binds_, nbinds_, op.va + op.range - 1);
 	changed = changed ||
 		  (!cut && after && binds_[after - 1].va + binds_[after - 1].range > op.va);

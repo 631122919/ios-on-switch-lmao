@@ -275,7 +275,7 @@ IOReturn AGXDeviceUserClient::boImport(const TegraGM20BAbiBoImport *in,
 		releaseBo(bo);
 		return ioreturn(refused);
 	}
-	const bool wantCompMem = in->surface_id != 0 && (bo->npages % TGM_COMP_PAGES) == 0 &&
+	const bool wantCompMem = in->surface_id != 0 && bo->npages >= TGM_COMP_PAGES &&
 				 switch_gpu_smmu_ready() && switch_gpu_compression_on();
 	const bool wantBigMem = !wantCompMem && in->surface_id != 0 &&
 				bo->npages >= SWITCH_GPU_SMMU_GRANULE_PAGES &&

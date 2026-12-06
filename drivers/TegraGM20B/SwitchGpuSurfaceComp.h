@@ -29,7 +29,8 @@ static inline uint32_t switch_gpu_surface_comp_kind(uint32_t width, uint32_t hei
 {
 	if (!comp_enabled || !smmu_ready || scanned)
 		return 0;
-	if (!alloc_bytes || (alloc_bytes & 0xffffULL) != 0ULL || layout_bytes > alloc_bytes)
+	if (alloc_bytes < 0x10000ULL || (alloc_bytes & 0xfffULL) != 0ULL ||
+	    layout_bytes > alloc_bytes)
 		return 0;
 	if (bpp == 8u)
 		return SWITCH_GPU_KIND_C64_2CRA;

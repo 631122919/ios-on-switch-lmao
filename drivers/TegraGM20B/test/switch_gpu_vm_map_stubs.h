@@ -110,6 +110,8 @@ struct tgm_mem {
 	u32 npages;
 	switch_gpu_memory_view *big_views;
 	bool big_views_ready;
+	u64 smmu_iova = 0;
+	u32 smmu_npages = 0;
 };
 
 struct switch_gpu_mapping_entry {
