@@ -16,6 +16,7 @@ py_library(
         "//drivers/TegraGM20BMetal:__pkg__",
         "//gpu:__subpackages__",
         "//apps/hwtest:__pkg__",
+        "//tools/gpu:__pkg__",
     ],
 )
 

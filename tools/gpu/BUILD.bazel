@@ -43,11 +43,18 @@ py_binary(
     srcs = ["seed.py"],
 )
 
+py_library(
+    name = "compute_corpus",
+    srcs = ["compute_corpus.py"],
+    deps = ["//tools/gpu/shaders:metallib"],
+)
+
 # Runs the pack generator (--generator: drivers/TegraGM20BMetal/pack/make_pack.py, by path). The generator's modules
 # are each step's own inputs, not this tool's runfiles: a module edit reruns only the steps that run it.
 py_binary(
     name = "make_pack",
     srcs = ["make_pack.py"],
+    deps = [":compute_corpus"],
 )
 
 # One bucket of the pack (--generator: drivers/TegraGM20BMetal/pack/directbucket.py): its own tool, so a bucket's
@@ -81,6 +88,7 @@ py_library(
     name = "make_pack_steps",
     srcs = ["make_pack.py"],
     visibility = ["//drivers/TegraGM20BMetal:__pkg__"],
+    deps = [":compute_corpus"],
 )
 
 py_test(
@@ -96,7 +104,11 @@ py_test(
         "RAWPACK_BUILDS": " ".join(IPSWS.keys()),
         "RAWPACK_CORPUS": "$(rootpath //drivers/TegraGM20BMetal:precompile/corpus.log)",
     },
-    deps = [":make_pack_steps"],
+    deps = [
+        ":compute_corpus",
+        ":make_pack_steps",
+        "//tools/gpu/shaders:metallib",
+    ],
 )
 
 # Adds the states a device made at run time to the precompile corpus, from a pulled logarchive (logharvest.py)

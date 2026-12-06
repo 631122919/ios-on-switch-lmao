@@ -382,12 +382,24 @@ def _seed_pipeline_pack_impl(ctx):
     kind = ctx.attr.ipsw[IpswInfo].kind
     archives = [f for f in ctx.files.archives if f.basename == kind + ".tsv"]
     app_states = [f for f in ctx.files.app_states if f.basename == kind + ".log"]
+    corpus_args = ctx.actions.args()
+    corpus_args.add("corpus")
+    corpus_args.add("--corpus", ctx.file.corpus)
+    corpus_args.add("--out", lines)
+    corpus_args.add("--report", corpus_report)
+    corpus_args.add("--build", ctx.attr.ipsw[IpswInfo].build)
+    corpus_args.add("--root", crawl.base_root + "/root")
+    corpus_args.add("--data-dir", crawl.base_root + "/data")
+    corpus_args.add_all(ctx.files.device_libraries, before_each = "--data")
+    corpus_args.add_all(archives, before_each = "--archives")
+    corpus_args.add_all(app_states, before_each = "--app-states")
     ctx.actions.run(
         executable = ctx.executable._tool,
-        arguments = ["corpus", "--corpus", ctx.file.corpus.path, "--out", lines.path, "--report", corpus_report.path] +
-                    ["--build", ctx.attr.ipsw[IpswInfo].build] + ["--archives=" + f.path for f in archives] +
-                    ["--app-states=" + f.path for f in app_states],
-        inputs = [ctx.file.corpus] + archives + app_states,
+        arguments = [corpus_args],
+        inputs = depset(
+            [ctx.file.corpus] + archives + app_states + ctx.files.device_libraries,
+            transitive = [crawl.base_files],
+        ),
         outputs = [lines, corpus_report],
         mnemonic = "MetalRawCorpus",
         progress_message = "Picking the pack's corpus lines",

@@ -46,14 +46,26 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tools.gpu.compute_corpus import (
+    archive_compute_facts_lines,
+    quartzcore_compute_dispatch_lines,
+    ui_compute_facts_lines,
+)
+
 PROBE_LABEL = ' label=com.apple.coreanimation.'
 LIBRARY = re.compile(r' lib=\S+')
+DATA_LIBRARY = re.compile(r' lib=data:([0-9a-f]{64})(?= |$)')
+INSTALLED_APP = re.compile(r'/private/var/containers/Bundle/Application/[0-9A-Fa-f-]+/([^/\s]+\.app/)')
 # A function a state links (" | <vl|vp|fl|fp> <function> lib=<library> ..."), which any library may hold
 LINKED_LIBRARY = re.compile(r'( \| [vf][lp] \S+) lib=\S+')
 FRAMEWORK_LIBRARY = re.compile(r' lib=/System/Library/(?:Private)?Frameworks/(\w+)\.framework/default\.metallib')
 # A bundle's library or a framework's resource library (VideoProcessors' *.bundle, AppleCVAPhoto's Resources/): the
 # runtime keys its states by their functions' AIR
 OS_LIBRARY = re.compile(r' lib=/System/Library/\S+?\.(?:bundle|framework/Resources)/\S+\.metallib')
+EXTENSION_LIBRARY = re.compile(
+    r' lib=(?:/System/Library/ExtensionKit/Extensions/[^/\s]+\.appex/default'
+    r'|/private/var/staged_system_apps/[^/\s]+\.app/Extensions/[^/\s]+\.appex/default)\.metallib'
+)
 QUARTZCORE = '/QuartzCore.framework/'
 STAGE_LIBRARY = re.compile(r' \| [vf] \S+( lib=\S+)')
 # A state of no fragment function (TegraGM20BMetalStates.mm packs it from its vertex function's library alone)
@@ -121,18 +133,56 @@ def app_line(line: str) -> bool:
     )
 
 
+def relocate_library(line: str) -> str:
+    """Map an installed system app container UUID path to its crawled staged_system_apps path."""
+    return INSTALLED_APP.sub(r'/private/var/staged_system_apps/\1', line)
+
+
+def extension_line(line: str) -> bool:
+    """Whether an R line's functions are one system appex's default.metallib, linking nothing."""
+    stages = STAGE_LIBRARY.findall(line)
+    return (
+        len(stages) == (1 if NO_FRAGMENT.search(line) else 2)
+        and len(set(stages)) == 1
+        and bool(EXTENSION_LIBRARY.fullmatch(stages[0]))
+        and not LINKED_LIBRARY.search(line)
+    )
+
+
+def filter_staged_data(lines: list[str], data_dir: str | None, data_files: list[str]) -> tuple[list[str], int]:
+    """Drop lines referencing lib=data:<sha> when no <sha>.metallib is staged in data_dir or data_files."""
+    available = {Path(p).stem for p in data_files if p.endswith('.metallib')}
+    if data_dir:
+        directory = Path(data_dir)
+        if directory.is_dir():
+            available.update(p.stem for p in directory.glob('*.metallib'))
+    kept, dropped = [], 0
+    for line in lines:
+        shas = DATA_LIBRARY.findall(line)
+        if shas and not all(sha in available for sha in shas):
+            dropped += 1
+            continue
+        kept.append(line)
+    return kept, dropped
+
+
 def probe_lines(corpus: str) -> list[str]:
     """Return the corpus lines directpack.mm makes, as it reads them (a D line keeps its libraries).
 
     Not a dispatch shape of our own apps' kernels: their tests ask for kernels no pack holds (gpu.gm20b.archive_miss,
     gpu.gm20b.kernel_direct), and the probe's root holds their library.
     """
-    return [
-        line if framework_line(line) or line.startswith('D ') else LIBRARY.sub('', line)
-        for line in corpus.split('\n')
-        if (line.startswith('R ') and ' ok=1 ' in line and (PROBE_LABEL in line or framework_line(line)))
-        or (line.startswith('D ok=1 ') and not APP_LIBRARY.search(line))
-    ]
+    out = []
+    for raw in corpus.split('\n'):
+        line = relocate_library(raw)
+        if line.startswith('R ') and ' ok=1 ' in line:
+            if framework_line(line) or extension_line(line):
+                out.append(line)
+            elif PROBE_LABEL in line:
+                out.append(LIBRARY.sub('', line))
+        elif line.startswith('D ok=1 ') and not APP_LIBRARY.search(line):
+            out.append(line)
+    return out
 
 
 def alpha_one(fields: str) -> str:
@@ -424,6 +474,51 @@ STEPS = {
 }
 
 
+def _append_unique(lines: list[str], seen: set[str], extra: list[str], report: list[str], label: str) -> None:
+    added = [line for line in extra if line not in seen]
+    lines += added
+    seen.update(added)
+    if added:
+        report.append(f'{label}: {len(added)} lines')
+
+
+def run_corpus(args: argparse.Namespace) -> None:
+    lines, report = own_build(probe_lines(Path(args.corpus).read_text()), args.build)
+    if args.data_dir or args.data:
+        lines, unstaged = filter_staged_data(lines, args.data_dir, args.data)
+        if unstaged:
+            report.append(f'device-data lines without a staged library left out: {unstaged}')
+    archive_text = Path(args.archives).read_text() if args.archives else ''
+    if archive_text:
+        harvested = set(lines)
+        # no device named them: states of tier 1 (pack/make_pack.py cold_line), unless a harvested line is theirs
+        lines += [
+            line.replace(' samples=', ' tier=1 samples=', 1)
+            for line in archive_lines(archive_text)
+            if line not in harvested
+        ]
+        _append_unique(
+            lines, harvested, archive_backdrop_capture_lines(archive_text), report, 'archive backdrop capture kernels'
+        )
+    if args.build == '24B119':
+        seen = set(lines)
+        if archive_text and args.root:
+            _append_unique(
+                lines, seen, archive_compute_facts_lines(archive_text, Path(args.root)), report, 'archive compute facts'
+            )
+        if args.root:
+            _append_unique(lines, seen, ui_compute_facts_lines(Path(args.root)), report, 'ui/mps compute facts')
+        _append_unique(lines, seen, quartzcore_compute_dispatch_lines(), report, 'quartzcore compute dispatches')
+    lines = stand_in_lines(lines)
+    if args.app_states:
+        own = app_states(Path(args.app_states).read_text())
+        lines += own
+        report.append(f"our own apps' states: {len(own)} lines ({Path(args.app_states).name})")
+    Path(args.out).write_text(''.join(line + '\n' for line in lines))
+    Path(args.report).write_text(''.join(line + '\n' for line in report))
+    print('\n'.join(report))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     steps = parser.add_subparsers(dest='step', required=True)
@@ -432,6 +527,9 @@ def main() -> None:
         corpus.add_argument('--' + name, required=True)
     corpus.add_argument('--archives')
     corpus.add_argument('--app-states')
+    corpus.add_argument('--root')
+    corpus.add_argument('--data-dir')
+    corpus.add_argument('--data', action='append', default=[])
     corpus.add_argument('--build', required=True)
     corpus.add_argument('--report', required=True)
     for step, names in STEPS.items():
@@ -446,28 +544,7 @@ def main() -> None:
     steps.choices['link'].add_argument('--archives')
     args = parser.parse_args()
     if args.step == 'corpus':
-        lines, report = own_build(probe_lines(Path(args.corpus).read_text()), args.build)
-        if args.archives:
-            archive_text = Path(args.archives).read_text()
-            harvested = set(lines)
-            # no device named them: states of tier 1 (pack/make_pack.py cold_line), unless a harvested line is theirs
-            lines += [
-                line.replace(' samples=', ' tier=1 samples=', 1)
-                for line in archive_lines(archive_text)
-                if line not in harvested
-            ]
-            backdrop = [line for line in archive_backdrop_capture_lines(archive_text) if line not in harvested]
-            lines += backdrop
-            if backdrop:
-                report.append(f'archive backdrop capture kernels: {len(backdrop)} lines')
-        lines = stand_in_lines(lines)
-        if args.app_states:
-            own = app_states(Path(args.app_states).read_text())
-            lines += own
-            report.append(f"our own apps' states: {len(own)} lines ({Path(args.app_states).name})")
-        Path(args.out).write_text(''.join(line + '\n' for line in lines))
-        Path(args.report).write_text(''.join(line + '\n' for line in report))
-        print('\n'.join(report))
+        run_corpus(args)
         return
     root = Path.cwd()
     work = fresh(root / f'_make_pack_{args.step}_{os.getpid()}')

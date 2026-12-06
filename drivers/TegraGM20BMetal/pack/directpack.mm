@@ -397,15 +397,19 @@ int main(int argc, char **argv)
                 return true;
             },
             [&](const probe::Kernel &k) {
-                std::unique_ptr<gm20b::KernelDispatch> ask;
-                probe::dispatchOf(k.shape, k.shape.threads, k.textures, ask);
                 gm20b::ComputeRecord rec;
                 std::string why;
                 uint32_t facts[4] = {};
-                const gm20b::CompileOutcome outcome =
-                    !offline::kernelFacts(k.descriptor, facts, why)
-                        ? gm20b::CompileOutcome::Refused
-                        : direct.kernel(k.descriptor, ask->dispatch(), k.key, rec, why);
+                gm20b::CompileOutcome outcome = gm20b::CompileOutcome::Refused;
+                if (offline::kernelFacts(k.descriptor, facts, why)) {
+                    if (k.shape.factsOnly) {
+                        outcome = gm20b::CompileOutcome::Made;
+                    } else {
+                        std::unique_ptr<gm20b::KernelDispatch> ask;
+                        probe::dispatchOf(k.shape, k.shape.threads, k.textures, ask);
+                        outcome = direct.kernel(k.descriptor, ask->dispatch(), k.key, rec, why);
+                    }
+                }
                 kernel(w, k.key, outcome, why, rec, facts);
                 kernels[uint32_t(outcome)]++;
                 if (reflected.insert(k.key.substr(0, k.key.find(" | tg="))).second) {

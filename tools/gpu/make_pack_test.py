@@ -1,8 +1,11 @@
 import os
 import re
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from tools.gpu import compute_corpus
 from tools.gpu.make_pack import (
     FORMAT_STAND_INS,
     OS_BUILD,
@@ -11,12 +14,16 @@ from tools.gpu.make_pack import (
     app_line,
     app_states,
     archive_backdrop_capture_lines,
+    extension_line,
+    filter_staged_data,
     framework_line,
     own_build,
     probe_lines,
+    relocate_library,
     stand_in,
     stand_in_lines,
 )
+from tools.gpu.shaders import metallib
 
 STATE = (
     'samples=1 topo=0 ds=260/260 c0=80:15:0:1:0:0:1:0:0 | v a lib=/x/default.metallib  | f b lib=/x/default.metallib | '
@@ -74,6 +81,11 @@ class CorpusTags(unittest.TestCase):
             tag = OS_BUILD.search(line.split(' | ', 1)[0])
             self.assertIsNotNone(tag, line[:200])
             self.assertLessEqual(set(tag[1].split(',')), builds, line[:200])
+
+    def test_no_truncated_os_log_lines(self):
+        corpus = Path(os.environ['RAWPACK_CORPUS']).read_text().splitlines()
+        truncated = [line[:120] for line in corpus if '<…>' in line]
+        self.assertEqual(truncated, [])
 
 
 class YcbcrStandIn(unittest.TestCase):
@@ -272,6 +284,127 @@ class ArchiveBackdropCapture(unittest.TestCase):
                 for line in lines
             )
         )
+
+
+class ExtensionsAndStagedData(unittest.TestCase):
+    MERCURY = '/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/default.metallib'
+    INSTALLED = (
+        '/private/var/containers/Bundle/Application/F7D686ED-248C-4E54-B17D-4CEB80C94774/'
+        'PridePosterApp.app/Extensions/PridePosterExtension.appex/default.metallib'
+    )
+    STAGED = '/private/var/staged_system_apps/PridePosterApp.app/Extensions/PridePosterExtension.appex/default.metallib'
+
+    def test_relocates_installed_system_apps_and_keeps_extension_render_lines(self):
+        self.assertEqual(relocate_library(f'lib={self.INSTALLED}'), f'lib={self.STAGED}')
+        installed_r = lines_of(self.INSTALLED, self.INSTALLED)
+        mercury_r = lines_of(self.MERCURY, self.MERCURY)
+        installed_d = f'D ok=1 tg=32,1,1 edge=0,0,0 threads=0 | form=f opt=0 | k setup lib={self.INSTALLED}  |'
+        self.assertFalse(framework_line(mercury_r))
+        self.assertTrue(extension_line(mercury_r))
+        self.assertTrue(extension_line(relocate_library(installed_r)))
+        self.assertEqual(
+            probe_lines('\n'.join((installed_r, mercury_r, installed_d))),
+            [
+                lines_of(self.STAGED, self.STAGED),
+                mercury_r,
+                f'D ok=1 tg=32,1,1 edge=0,0,0 threads=0 | form=f opt=0 | k setup lib={self.STAGED}  |',
+            ],
+        )
+
+    def test_filters_unstaged_device_data_libraries(self):
+        present = 'a' * 64
+        missing = 'b' * 64
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / 'data'
+            data_dir.mkdir()
+            (data_dir / f'{present}.metallib').write_bytes(b'')
+            lines = [
+                f'D ok=1 tg=1,1,1 edge=0,0,0 threads=0 | form=f opt=0 | k ok lib=data:{present}  |',
+                f'D ok=1 tg=1,1,1 edge=0,0,0 threads=0 | form=f opt=0 | k gone lib=data:{missing}  |',
+                f'D ok=1 tg=1,1,1 edge=0,0,0 threads=0 | form=f opt=0 | k fw lib={Lookups.FRAMEWORK}  |',
+            ]
+            kept, dropped = filter_staged_data(lines, str(data_dir), [])
+            self.assertEqual(kept, [lines[0], lines[2]])
+            self.assertEqual(dropped, 1)
+
+
+class ComputeCorpusExpansion(unittest.TestCase):
+    def test_archive_compute_facts_checks_required_constants_and_exclusions(self):
+        qc = compute_corpus.QUARTZCORE_LIB
+        fake_fns = [
+            metallib.Function(name='ok_no_const', type=2, constants=(), air='air 2.9'),
+            metallib.Function(
+                name='ok_req',
+                type=2,
+                constants=(metallib.Constant(name='fc_mode', index=0, type=53, required=True),),
+                air='air 2.9',
+            ),
+            metallib.Function(
+                name='missing_req',
+                type=2,
+                constants=(metallib.Constant(name='fc_mode', index=0, type=53, required=True),),
+                air='air 2.9',
+            ),
+        ]
+        head = 'compute\tQuartzCore.framework\t/x\tdevice\tC ok=1 form=d opt=0 max=0 tgm=0 label=-'
+        ci_lib = '/System/Library/Frameworks/CoreImage.framework/ci_ubershader.metallib'
+        ci_head = 'compute\tCoreImage.framework\t/x\tdevice\tC ok=1 form=d opt=0 max=0 tgm=0 label=-'
+        rows = '\n'.join(
+            [
+                f'{head} | k ok_no_const lib={qc}  | ',
+                f'{head} | k ok_req lib={qc} fc_mode:53:01 | ',
+                f'{head} | k missing_req lib={qc}  | ',
+                f'{ci_head} | k u lib={ci_lib}  | ',
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = root / qc.lstrip('/')
+            lib.parent.mkdir(parents=True)
+            lib.write_bytes(b'MTLB')
+            with mock.patch.object(metallib, 'functions', return_value=fake_fns):
+                lines = compute_corpus.archive_compute_facts_lines(rows, root)
+        prefix = 'D ok=1 tg=0,0,0 edge=0,0,0 threads=0 | form=d opt=0 max=0 tgm=0 label=-'
+        self.assertEqual(
+            lines,
+            [
+                f'{prefix} | k ok_no_const lib={qc}  |',
+                f'{prefix} | k ok_req lib={qc} fc_mode:53:01 |',
+            ],
+        )
+
+    def test_ui_compute_facts_skips_tile_and_required_constant_kernels(self):
+        qc = compute_corpus.QUARTZCORE_LIB
+        fake_fns = [
+            metallib.Function(name='compute_clear', type=2, constants=(), air='air 2.9'),
+            metallib.Function(name='tile_downsample_2', type=2, constants=(), air='air 2.9'),
+            metallib.Function(
+                name='needs_const',
+                type=2,
+                constants=(metallib.Constant(name='c', index=0, type=53, required=True),),
+                air='air 2.9',
+            ),
+            metallib.Function(name='vert_only', type=0, constants=(), air='air 2.9'),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = root / qc.lstrip('/')
+            lib.parent.mkdir(parents=True)
+            lib.write_bytes(b'MTLB')
+            with mock.patch.object(metallib, 'functions', return_value=fake_fns):
+                lines = compute_corpus.ui_compute_facts_lines(root)
+        self.assertEqual(
+            lines,
+            [f'D ok=1 tg=0,0,0 edge=0,0,0 threads=0 | form=f opt=0 | k compute_clear lib={qc}  |'],
+        )
+
+    def test_quartzcore_compute_dispatches_are_well_formed(self):
+        lines = compute_corpus.quartzcore_compute_dispatch_lines()
+        self.assertEqual(len(lines), 70)
+        self.assertTrue(all(line.startswith('D ok=1 ') for line in lines))
+        self.assertTrue(any('compute_clear' in line and 'ib=32,32' in line for line in lines))
+        self.assertTrue(any('variable_blur_downsample_compute' in line and 'ib=16,32' in line for line in lines))
+        self.assertTrue(any('compute_simd_blur_27' in line and 'edge=1,1,0' in line for line in lines))
 
 
 if __name__ == '__main__':

@@ -292,9 +292,13 @@ inline std::string libraryPath(const std::string &line)
     const bool resources =
         path.find(".bundle/") != std::string::npos || path.find(".framework/Resources/") != std::string::npos;
     const bool bundle = path.rfind("/System/Library/", 0) == 0 && endsWith(path, ".metallib") && resources;
+    const bool extension =
+        endsWith(path, ".appex/default.metallib") &&
+        (path.rfind("/System/Library/ExtensionKit/Extensions/", 0) == 0 ||
+         path.rfind("/private/var/staged_system_apps/", 0) == 0);
     const bool app = path.rfind("/Applications/Switch", 0) == 0 && endsWith(path, ".app/default.metallib") &&
                      path.find('/', 14) == path.size() - 17;
-    if ((!framework && !bundle && !app) || path.find("/QuartzCore.framework/") != std::string::npos)
+    if ((!framework && !bundle && !extension && !app) || path.find("/QuartzCore.framework/") != std::string::npos)
         return "";
     return path;
 }

@@ -107,7 +107,10 @@ PACK_TOOLS = ('directpack', 'native-seed', 'libmock_iokit.dylib', 'own.metallib'
 # tools/gpu/make_pack.py framework_line and app_line): the probe loads that library from the crawl's root
 FRAMEWORK = re.compile(
     r' lib=(?:/System/Library/(?:(?:Private)?Frameworks/\w+\.framework/default'
-    r'|\S+?\.(?:bundle|framework/Resources)/\S+)|/Applications/Switch\w*\.app/default)\.metallib '
+    r'|ExtensionKit/Extensions/[^/\s]+\.appex/default'
+    r'|\S+?\.(?:bundle|framework/Resources)/\S+)'
+    r'|/private/var/staged_system_apps/[^/\s]+\.app/Extensions/[^/\s]+\.appex/default'
+    r'|/Applications/Switch\w*\.app/default)\.metallib '
 )
 LIBRARY = re.compile(r' lib=(\S+)')
 # A function a state links (" | <vl|vp|fl|fp> <function> lib=<library> ..."): its library is not the state's
