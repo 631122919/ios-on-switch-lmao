@@ -155,7 +155,10 @@ host_test(
         "a64plan2_test.cpp",
     ],
     additional_compiler_inputs = ["//translate/arm64e:tools/a64plan2.c"],
-    deps = [":macho"],
+    deps = [
+        ":macho",
+        "//translate/arm64e/opt:a64opt",
+    ],
 )
 
 host_test(

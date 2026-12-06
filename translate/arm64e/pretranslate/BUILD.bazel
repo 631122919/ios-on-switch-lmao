@@ -55,6 +55,10 @@ py_test(
         "//ipsw:ios27": "edits_24B119.json",
         "//conditions:default": None,
     }) if role == "os" else None,
+    opt_kb = select({
+        "//ipsw:ios27": 8192,
+        "//conditions:default": 0,
+    }) if role == "system_cryptex" else 0,
     role = role,
     splices = select({
         "//ipsw:ios27": "//translate/arm64e/native:splices_24B119",

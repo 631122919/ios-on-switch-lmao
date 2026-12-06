@@ -59,7 +59,7 @@ if sys.argv[1] == 'pretranslate':
     Path(report).write_text(json.dumps(dict(slices=[slice])))
 elif sys.argv[1] == 'plan':
     args = sys.argv[2:]
-    out_plan, splices = None, None
+    out_plan, splices, opt_kb = None, None, None
     i = 0
     while i < len(args) and args[i].startswith('-'):
         if args[i] == '-o':
@@ -68,10 +68,15 @@ elif sys.argv[1] == 'plan':
         elif args[i] == '-p':
             splices = Path(args[i + 1])
             i += 2
+        elif args[i] == '-O':
+            opt_kb = args[i + 1]
+            i += 2
         else:
             sys.exit(2)
     cache_sha = hashlib.sha1(Path(args[i]).read_bytes()).hexdigest().encode()
     extra = b'+' + hashlib.sha1(splices.read_bytes()).hexdigest().encode() if splices else b''
+    if opt_kb:
+        extra += b'+opt=' + opt_kb.encode()
     out_plan.write_bytes(b'plan of ' + cache_sha + extra)
 elif sys.argv[1] == 'dsc-apply':
     pairs, plan, src, out = (Path(a) for a in sys.argv[3:7])
@@ -160,13 +165,21 @@ class CachesTest(unittest.TestCase):
         self.pairs.write_text('aa bb\n')
 
     def run_driver(
-        self, role: str, *, out_name: str | None = None, splices: Path | None = None, memo: Path | None = None
+        self,
+        role: str,
+        *,
+        out_name: str | None = None,
+        splices: Path | None = None,
+        opt_kb: int | None = None,
+        memo: Path | None = None,
     ) -> Path:
         out = self.dir / (out_name or role)
         command = [sys.executable, str(DRIVER), '--role', role, '--tool', str(self.tool), '--volume', str(self.volume)]
         command += ['--out', str(out), '--cdhash-pairs', str(self.pairs)]
         if splices is not None:
             command += ['--splices', str(splices)]
+        if opt_kb is not None:
+            command += ['--opt-kb', str(opt_kb)]
         if memo is not None:
             command += ['--memo', str(memo)]
         subprocess.run(command, check=True, capture_output=True)
@@ -215,6 +228,30 @@ class CachesTest(unittest.TestCase):
 
         splices.write_bytes(b'splices-v2')
         third = self.run_driver('system_cryptex', out_name='spliced-3', splices=splices, memo=memo)
+        self.assertEqual(len(self.plan_calls()), 3)
+        self.assertNotEqual(
+            (first / 'system_cryptex.a64xplan').read_bytes(),
+            (third / 'system_cryptex.a64xplan').read_bytes(),
+        )
+        self.assertEqual(
+            (first / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+            (third / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+        )
+
+    def test_opt_kb_applies_only_to_main_cache_and_busts_its_plan_memo(self):
+        memo = self.dir / 'memo-opt'
+
+        first = self.run_driver('system_cryptex', out_name='opt-1', opt_kb=8192, memo=memo)
+        calls = self.plan_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn('-O 8192', calls[0])
+        self.assertNotIn('-O', calls[1])
+
+        second = self.run_driver('system_cryptex', out_name='opt-2', opt_kb=8192, memo=memo)
+        self.assertEqual(len(self.plan_calls()), 2)
+        self.assertEqual(tree(first), tree(second))
+
+        third = self.run_driver('system_cryptex', out_name='opt-3', opt_kb=4096, memo=memo)
         self.assertEqual(len(self.plan_calls()), 3)
         self.assertNotEqual(
             (first / 'system_cryptex.a64xplan').read_bytes(),

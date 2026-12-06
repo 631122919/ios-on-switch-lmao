@@ -1,0 +1,40 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+COPTS = [
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+]
+
+cc_library(
+    name = "a64opt",
+    srcs = [
+        "a64opt_cfg.c",
+        "a64opt_dce.c",
+        "a64opt_emit.c",
+        "a64opt_fp16_decode.c",
+        "a64opt_fp16_decode.h",
+        "a64opt_fp16_loop.c",
+        "a64opt_internal.h",
+        "a64opt_live.c",
+    ],
+    hdrs = ["a64opt.h"],
+    copts = COPTS,
+    deps = ["//translate/arm64e:a64x"],
+)
+
+host_test(
+    name = "a64opt_test",
+    srcs = ["a64opt_test.cpp"],
+    deps = [
+        ":a64opt",
+        "//translate/arm64e:a64x",
+    ],
+)

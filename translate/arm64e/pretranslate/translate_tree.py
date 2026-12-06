@@ -252,6 +252,7 @@ def _arguments() -> argparse.Namespace:
     )
     ap.add_argument('--edits', type=Path, help='checked byte-edit table JSON applied before re-signing')
     ap.add_argument('--splices', type=Path, help='native arm64 DSC splice bundle for the main dyld cache')
+    ap.add_argument('--opt-kb', type=int, default=0, help='a64opt RX-gap clone budget in KiB for the main dyld cache')
     ap.add_argument('--progress', action='store_true', help='print how far it is (progress DONE/TOTAL files)')
     return ap.parse_args()
 
@@ -366,21 +367,24 @@ def _translate_caches(
         (args.out / 'a64x-cache-pretranslated.bin').write_bytes(b''.join(listed))
 
 
-def _translate_cache(
-    args: argparse.Namespace, cache: Path, pairs: list[tuple[str, str]], manifest: dict
-) -> list[tuple[bytes, str | None]]:
-    """Translate one cache directory's files: (new cdhash, the original's, None if unchanged) for each."""
-    out = args.out
-    memo, version = (Memo(args.memo) if args.memo else None), _tool_version(args.tool)
-    main_cache = cache / 'dyld_shared_cache_arm64e'
-    cache_suffix = CACHES[str(cache.relative_to(args.volume))]
-    plan = out / f'{args.role}{cache_suffix}.a64xplan'
-    splices = args.splices if cache_suffix == '' else None
+def _plan_cache(
+    args: argparse.Namespace,
+    main_cache: Path,
+    plan: Path,
+    memo: Memo | None,
+    version: str,
+    *,
+    is_main: bool,
+) -> None:
+    splices = args.splices if is_main else None
+    opt_kb = args.opt_kb if is_main else 0
 
     def make_plan() -> dict:
         plan_args = ['plan']
         if splices:
             plan_args += ['-p', str(splices)]
+        if opt_kb:
+            plan_args += ['-O', str(opt_kb)]
         plan_args += ['-o', str(plan), str(main_cache)]
         run_tool(args.tool, *plan_args)
         return {}
@@ -390,9 +394,23 @@ def _translate_cache(
         parts: list[str | None] = ['plan', key_sha256(main_cache), version]
         if splices:
             parts.append(key_sha256(splices))
+        if opt_kb:
+            parts.append(f'opt={opt_kb}')
         memo.run(parts, plan, make_plan)
     else:
         make_plan()
+
+
+def _translate_cache(
+    args: argparse.Namespace, cache: Path, pairs: list[tuple[str, str]], manifest: dict
+) -> list[tuple[bytes, str | None]]:
+    """Translate one cache directory's files: (new cdhash, the original's, None if unchanged) for each."""
+    out = args.out
+    memo, version = (Memo(args.memo) if args.memo else None), _tool_version(args.tool)
+    main_cache = cache / 'dyld_shared_cache_arm64e'
+    cache_suffix = CACHES[str(cache.relative_to(args.volume))]
+    plan = out / f'{args.role}{cache_suffix}.a64xplan'
+    _plan_cache(args, main_cache, plan, memo, version, is_main=cache_suffix == '')
     pairs_file = out / '.work' / 'cache_pairs.txt'
     pairs_file.write_text(''.join(f'{a} {b}\n' for a, b in pairs))
 

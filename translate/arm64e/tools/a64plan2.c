@@ -15,6 +15,7 @@
 #include "../a64x/a64x.h"
 #include "../macho/splice.h"
 #include "../macho/stub_split.h"
+#include "../opt/a64opt.h"
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -62,7 +63,8 @@ static struct fmap fm[4096];
 static int nfm;
 static const uint8_t *fb[512];
 static uint64_t fsz[512];
-static uint8_t *codebits[512], *hotbits[512], *chk_head[512], *chk_body[512], *inline_bits[512], *splice_bits[512];
+static uint8_t *codebits[512], *hotbits[512], *chk_head[512], *chk_body[512], *inline_bits[512], *splice_bits[512],
+    *extrefbits[512];
 
 struct vrange {
     uint64_t lo, hi;
@@ -1001,7 +1003,7 @@ static int cmp_xmap(const void *a, const void *b)
     return x->addr < y->addr ? -1 : x->addr > y->addr;
 }
 
-static void mark_ref(uint64_t va)
+static void mark_ref_ex(uint64_t va, bool is_ext, bool mark_all_refs)
 {
     int lo = 0, hi = nxmaps;
     while (lo < hi) {
@@ -1015,7 +1017,15 @@ static void mark_ref(uint64_t va)
         return;
     const struct fmap *q = &fm[xmaps[lo]];
     uint64_t x = (q->off + va - q->addr) / 4;
-    refbits[q->file][x >> 3] |= (uint8_t)(1 << (x & 7));
+    if (mark_all_refs)
+        refbits[q->file][x >> 3] |= (uint8_t)(1 << (x & 7));
+    if (is_ext && extrefbits[q->file])
+        extrefbits[q->file][x >> 3] |= (uint8_t)(1 << (x & 7));
+}
+
+static void mark_ref(uint64_t va)
+{
+    mark_ref_ex(va, true, true);
 }
 
 static void mark_jump_table(uint64_t va)
@@ -1082,8 +1092,10 @@ static bool map_dead_check_skip(const struct fmap *q, const uint32_t *w, uint32_
 static void mark_refs(void)
 {
     for (int f = 0; f < 512; f++)
-        if (fb[f])
+        if (fb[f]) {
             refbits[f] = calloc(fsz[f] / 32 + 1, 1);
+            extrefbits[f] = calloc(fsz[f] / 32 + 1, 1);
+        }
     nxmaps = 0;
     for (int q = 0; q < nfm; q++)
         if (fm[q].prot & 4)
@@ -1107,8 +1119,18 @@ static void mark_refs(void)
             if (map_dead_check_skip(q, w, n, k, &first))
                 continue;
             if (a64x_code_refs(w, n, k, q->addr, to)) {
-                mark_ref(to[0]);
+                uint64_t pc = q->addr + 4ull * k;
+                uint64_t fend = 0;
+                uint64_t flo = function_of(pc, &fend);
+                bool is_int_br = ((w[k] & 0xFC000000u) == 0x14000000u) || ((w[k] & 0xFF000010u) == 0x54000000u) ||
+                                 ((w[k] & 0x7E000000u) == 0x34000000u) || ((w[k] & 0x7E000000u) == 0x36000000u);
+                bool is_ext = !is_int_br || !flo || to[0] < flo || to[0] >= fend;
+                mark_ref_ex(to[0], is_ext, true);
                 n_ref_code++;
+            } else if ((w[k] & 0x3B000000u) == 0x18000000u) {
+                uint64_t pc = q->addr + 4ull * k;
+                int64_t imm19 = ((int64_t)(int32_t)((w[k] >> 5) << 13)) >> 13;
+                mark_ref_ex(pc + (uint64_t)(imm19 * 4), true, false);
             }
         }
     }
@@ -2617,10 +2639,10 @@ static void collect_splice_gaps(const uint8_t *m)
                     if (u64(p, k) != 0)
                         ok = false;
                 }
-                if (ok && refbits[f]) {
+                if (ok) {
                     uint64_t x0 = fo / 4;
                     for (uint32_t k = 0; k < 1024 && ok; k++)
-                        if (BITV(refbits[f], x0 + k))
+                        if (BITV(codebits[f], x0 + k) || (refbits[f] && BITV(refbits[f], x0 + k)))
                             ok = false;
                 }
             }
@@ -2904,12 +2926,431 @@ static void apply_splices(const uint8_t *m, const char *splice_path, const struc
            sb.nunits, gap_bytes_used / 1024.0, nsgaps, total_entries, total_imports, sb.ninplace, inplace_words);
 }
 
+struct opt_prof {
+    uint64_t va;
+    uint64_t weight;
+};
+
+static int cmp_opt_prof(const void *a, const void *b)
+{
+    const struct opt_prof *x = a, *y = b;
+    return x->va < y->va ? -1 : x->va > y->va;
+}
+
+static uint64_t lookup_opt_prof(const struct opt_prof *prof, size_t nprof, uint64_t va)
+{
+    size_t lo = 0, hi = nprof;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (prof[mid].va < va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < nprof && prof[lo].va == va ? prof[lo].weight : 0;
+}
+
+struct opt_cand {
+    uint64_t va;
+    uint32_t nwords;
+    uint64_t score;
+};
+
+static int cmp_opt_cand(const void *a, const void *b)
+{
+    const struct opt_cand *x = a, *y = b;
+    if (x->score != y->score)
+        return x->score > y->score ? -1 : 1;
+    return x->va < y->va ? -1 : x->va > y->va;
+}
+
+struct opt_clone {
+    uint64_t orig_va;
+    uint64_t clone_va;
+};
+
+static int cmp_opt_clone(const void *a, const void *b)
+{
+    const struct opt_clone *x = a, *y = b;
+    return x->orig_va < y->orig_va ? -1 : x->orig_va > y->orig_va;
+}
+
+static uint64_t lookup_opt_clone(const struct opt_clone *clones, size_t nclones, uint64_t orig_va)
+{
+    size_t lo = 0, hi = nclones;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (clones[mid].orig_va < orig_va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < nclones && clones[lo].orig_va == orig_va ? clones[lo].clone_va : 0;
+}
+
+static bool fast_opt_disallowed(uint32_t w)
+{
+    if ((w & 0xFC000000u) == 0x94000000u)
+        return true; /* BL */
+    if ((w & 0xFFFFFC1Fu) == 0xD63F0000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u)
+        return true; /* BLR / BR */
+    enum a64x_class c = a64x_classify(w);
+    return c == A64X_PAC_BLR || c == A64X_PAC_BR;
+}
+
+static const char *const opt_extra_hot_images[] = {
+    "/Accelerate.framework/",
+    "/vecLib.framework/",
+    "/vImage.framework/",
+    "/JavaScriptCore.framework/",
+    "/WebCore.framework/",
+    "/AudioToolbox.framework/",
+    "/AudioCodecs",
+    "/CoreAudio.framework/",
+    "/CoreMedia.framework/",
+    "/MediaToolbox.framework/",
+    "/VideoToolbox.framework/",
+    "/MetalPerformanceShaders",
+    "/AppleJPEG.framework/",
+    "/CoreVideo.framework/",
+    "/Espresso.framework/",
+    "/CoreML.framework/",
+    NULL,
+};
+
+static bool is_opt_extra_hot(const char *ipath)
+{
+    if (!ipath)
+        return false;
+    for (int i = 0; opt_extra_hot_images[i]; i++)
+        if (strstr(ipath, opt_extra_hot_images[i]))
+            return true;
+    return false;
+}
+
+static bool in_vranges(const struct vrange *r, size_t n, uint64_t va)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (r[mid].hi <= va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < n && va >= r[lo].lo && va < r[lo].hi;
+}
+
+static bool has_backward_branch(uint32_t w)
+{
+    if ((w & 0xFC000000u) == 0x14000000u)
+        return (int32_t)(w << 6) < 0;
+    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u)
+        return (int32_t)(((w >> 5) & 0x7FFFFu) << 13) < 0;
+    if ((w & 0x7E000000u) == 0x36000000u)
+        return (int32_t)(((w >> 5) & 0x3FFFu) << 18) < 0;
+    return false;
+}
+
+static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char *profile_path,
+                                const struct site *sites, size_t nsites, uint8_t *done, uint64_t *by_splice,
+                                uint64_t *hot_sites, uint64_t *hot_ok, uint64_t *lr_dead)
+{
+    if (!budget_kb)
+        return;
+    if (!nsgaps)
+        collect_splice_gaps(m);
+    if (!nsgaps)
+        return;
+
+    struct vrange *extra_hot = NULL;
+    size_t nextra = 0, capextra = 0;
+    {
+        uint32_t img_off = u32(m, 0x1C0), img_cnt = u32(m, 0x1C4);
+        for (uint32_t i = 0; i < img_cnt; i++) {
+            const char *ipath = (const char *)(m + u32(m + img_off + 32 * i, 24));
+            if (!is_opt_extra_hot(ipath))
+                continue;
+            uint64_t addr = u64(m + img_off + 32 * i, 0);
+            const uint8_t *mh = vmptr(addr, 32);
+            if (!mh)
+                continue;
+            uint32_t ncmds = u32(mh, 16);
+            const uint8_t *lc = mh + 32;
+            for (uint32_t c = 0; c < ncmds; c++) {
+                if (u32(lc, 0) == 0x19 && (u32(lc, 60) & 4)) {
+                    uint64_t vm = u64(lc, 24), vsz = u64(lc, 32);
+                    if (vsz) {
+                        if (nextra == capextra) {
+                            capextra = capextra ? capextra * 2 : 256;
+                            extra_hot = realloc(extra_hot, capextra * sizeof(*extra_hot));
+                        }
+                        extra_hot[nextra++] = (struct vrange){vm, vm + vsz};
+                    }
+                }
+                lc += u32(lc, 4);
+            }
+        }
+        if (nextra > 1)
+            qsort(extra_hot, nextra, sizeof(*extra_hot), cmp_vrange);
+    }
+
+    struct opt_prof *prof = NULL;
+    size_t nprof = 0, capprof = 0;
+    if (profile_path) {
+        FILE *pf = fopen(profile_path, "r");
+        if (!pf) {
+            fprintf(stderr, "a64plan2: cannot open profile %s\n", profile_path);
+            exit(1);
+        }
+        char line[256];
+        while (fgets(line, sizeof(line), pf)) {
+            unsigned long long va = 0, wt = 0;
+            if (sscanf(line, "%llx %llu", &va, &wt) == 2 && va && wt) {
+                if (nprof == capprof) {
+                    capprof = capprof ? capprof * 2 : 1024;
+                    prof = realloc(prof, capprof * sizeof(*prof));
+                }
+                prof[nprof++] = (struct opt_prof){va, wt};
+            }
+        }
+        fclose(pf);
+        if (nprof > 1)
+            qsort(prof, nprof, sizeof(*prof), cmp_opt_prof);
+    }
+
+    struct opt_cand *cands = NULL;
+    size_t ncands = 0, capcands = 0;
+    for (size_t i = 0; i < nfstarts; i++) {
+        uint64_t fn_va = fstarts[i];
+        int q = map_of(fn_va);
+        if (q < 0 || !(fm[q].prot & 4))
+            continue;
+        int f = fm[q].file;
+        uint64_t x0 = (fm[q].off + fn_va - fm[q].addr) / 4;
+        if (!BITV(codebits[f], x0) || !BITV(reachbits[f], x0) || BITV(splice_bits[f], x0))
+            continue;
+        uint64_t pwt = prof ? lookup_opt_prof(prof, nprof, fn_va) : 0;
+        bool is_hot = BITV(hotbits[f], x0) || in_vranges(extra_hot, nextra, fn_va);
+
+        uint64_t raw_end = (i + 1 < nfstarts) ? fstarts[i + 1] : fm[q].addr + fm[q].size;
+        if (raw_end > fm[q].addr + fm[q].size)
+            raw_end = fm[q].addr + fm[q].size;
+        if (raw_end <= fn_va + 4)
+            continue;
+        uint64_t max_words = (raw_end - fn_va) / 4;
+        if (max_words > 2048u)
+            continue;
+
+        uint32_t nwords = 0;
+        while (nwords < max_words && BITV(codebits[f], x0 + nwords))
+            nwords++;
+        while (nwords > 0 && !BITV(reachbits[f], x0 + nwords - 1))
+            nwords--;
+        if (nwords < 2)
+            continue;
+
+        bool safe = true;
+        bool has_loop = false;
+        uint32_t n_fp16 = 0, n_stubs = 0, n_pac = 0, n_chk = 0;
+        const uint32_t *wptr = (const uint32_t *)(fb[f] + 4 * x0);
+        for (uint32_t k = 0; k < nwords; k++) {
+            if (k > 0 && (BITV(extrefbits[f], x0 + k) || BITV(splice_bits[f], x0 + k))) {
+                safe = false;
+                break;
+            }
+            uint32_t w = wptr[k];
+            if (fast_opt_disallowed(w)) {
+                safe = false;
+                break;
+            }
+            if (has_backward_branch(w))
+                has_loop = true;
+            if (BITV(chk_head[f], x0 + k))
+                n_chk++;
+            enum a64x_class c = a64x_classify(w);
+            if (is_stub_class(c, w)) {
+                n_stubs++;
+                if (c == A64X_FP16)
+                    n_fp16++;
+            } else if (a64x_is_pac_nop(w)) {
+                n_pac++;
+            }
+        }
+        if (!safe)
+            continue;
+        if (!pwt && !is_hot && n_stubs == 0)
+            continue;
+        if (!pwt && n_stubs == 0 && n_chk == 0 && n_pac < 2)
+            continue;
+
+        uint64_t base_score = (uint64_t)n_fp16 * (has_loop ? 300ull : 100ull) +
+                              (uint64_t)n_stubs * (has_loop ? 120ull : 40ull) + (uint64_t)n_chk * 15ull +
+                              (uint64_t)n_pac * 3ull;
+        uint64_t score = pwt * 10000ull + (is_hot ? base_score * 4ull : base_score);
+        if (ncands == capcands) {
+            capcands = capcands ? capcands * 2 : 4096;
+            cands = realloc(cands, capcands * sizeof(*cands));
+        }
+        cands[ncands++] = (struct opt_cand){fn_va, nwords, score};
+    }
+    free(extra_hot);
+
+    if (ncands > 1)
+        qsort(cands, ncands, sizeof(*cands), cmp_opt_cand);
+
+    const uint64_t budget_bytes = budget_kb * 1024ull;
+    uint64_t used_bytes = 0;
+    struct opt_clone *clones = NULL;
+    size_t nclones = 0, capclones = 0;
+    uint64_t tot_inlined = 0, tot_fp16_loops = 0, tot_fp16_ops = 0;
+    uint64_t tot_pac_nops = 0, tot_dead_chk = 0, tot_disc = 0, tot_cold = 0;
+
+    for (size_t ci = 0; ci < ncands && used_bytes < budget_bytes; ci++) {
+        uint64_t fn_va = cands[ci].va;
+        uint32_t nwords = cands[ci].nwords;
+        int q = map_of(fn_va);
+        if (q < 0)
+            continue;
+        int f = fm[q].file;
+        uint64_t x0 = (fm[q].off + fn_va - fm[q].addr) / 4;
+        if (BITV(splice_bits[f], x0))
+            continue;
+
+        /* Pick closest RX zero gap within +-120 MiB with room for the optimized function. */
+        int64_t best = -1;
+        uint64_t best_dist = UINT64_MAX;
+        uint64_t best_va = 0;
+        for (size_t gi = 0; gi < nsgaps; gi++) {
+            uint64_t cand = (sgaps[gi].va + sgaps[gi].used + 63ull) & ~63ull;
+            if (cand >= sgaps[gi].va + sgaps[gi].size)
+                continue;
+            uint64_t avail = (sgaps[gi].va + sgaps[gi].size) - cand;
+            if (avail < (uint64_t)nwords * 4ull + 256ull)
+                continue;
+            if (abs_diff_u64(cand, fn_va) > (120ull << 20))
+                continue;
+            uint64_t d = abs_diff_u64(cand, fn_va);
+            if (d < best_dist) {
+                best_dist = d;
+                best = (int64_t)gi;
+                best_va = cand;
+            }
+        }
+        if (best < 0)
+            continue;
+
+        struct a64opt_fn_in in = {
+            .words = (const uint32_t *)(fb[f] + 4 * x0),
+            .nwords = nwords,
+            .orig_va = fn_va,
+            .clone_va = best_va,
+            .allow_calls = false,
+            .enable_fp16_loop = true,
+            .enable_cold_split = true,
+        };
+        struct a64opt_fn_out out;
+        if (a64opt_optimize_fn(&in, &out) != A64OPT_OK)
+            continue;
+
+        uint64_t out_bytes = (uint64_t)out.nwords * 4ull;
+        uint32_t entry_br = 0;
+        if (best_va + out_bytes > sgaps[best].va + sgaps[best].size ||
+            !a64x_splice_patch_branch26(fn_va, best_va, false, &entry_br)) {
+            a64opt_fn_out_free(&out);
+            continue;
+        }
+
+        for (uint32_t k = 0; k < out.nwords; k++)
+            add_patch(best_va + 4ull * k, out.words[k]);
+        sgaps[best].used = (best_va + out_bytes) - sgaps[best].va;
+        used_bytes += out_bytes;
+
+        add_patch(fn_va, entry_br);
+        mark_spliced_range(fn_va, 1);
+
+        if (nclones == capclones) {
+            capclones = capclones ? capclones * 2 : 1024;
+            clones = realloc(clones, capclones * sizeof(*clones));
+        }
+        clones[nclones++] = (struct opt_clone){fn_va, best_va};
+
+        tot_inlined += out.stats.inlined_sites;
+        tot_fp16_loops += out.stats.fp16_loops_lifted;
+        tot_fp16_ops += out.stats.fp16_loop_ops_lifted;
+        tot_pac_nops += out.stats.pac_nops_deleted;
+        tot_dead_chk += out.stats.dead_checks_deleted;
+        tot_disc += out.stats.pac_disc_deleted;
+        tot_cold += out.stats.cold_blocks_sunk;
+        a64opt_fn_out_free(&out);
+    }
+
+    /* Redirect direct BL / B callers across the DSC straight to the optimized clone (eliminating entry trampolines). */
+    uint64_t redirected = 0;
+    if (nclones > 0) {
+        qsort(clones, nclones, sizeof(*clones), cmp_opt_clone);
+        for (int xi = 0; xi < nxmaps; xi++) {
+            const struct fmap *q = &fm[xmaps[xi]];
+            int f = q->file;
+            const uint32_t *w = (const uint32_t *)(fb[f] + q->off);
+            uint64_t nw = q->size / 4;
+            for (uint64_t k = 0; k < nw; k++) {
+                uint64_t x = q->off / 4 + k;
+                if (!BITV(codebits[f], x) || BITV(splice_bits[f], x) || BITV(chk_head[f], x) || BITV(chk_body[f], x))
+                    continue;
+                uint32_t insn = w[k];
+                if ((insn & 0x7C000000u) != 0x14000000u)
+                    continue;
+                uint64_t va = q->addr + 4ull * k;
+                uint64_t tgt = va + (uint64_t)((int64_t)((int32_t)(insn << 6) >> 6) * 4);
+                uint64_t cva = lookup_opt_clone(clones, nclones, tgt);
+                if (!cva)
+                    continue;
+                uint32_t new_br = 0;
+                if (!a64x_splice_patch_branch26(va, cva, (insn >> 31) != 0, &new_br))
+                    continue;
+                add_patch(va, new_br);
+                mark_spliced_range(va, 1);
+                redirected++;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < nsites; i++) {
+        int q = map_of(sites[i].va);
+        if (q < 0)
+            continue;
+        int f = fm[q].file;
+        uint64_t x = (fm[q].off + sites[i].va - fm[q].addr) / 4;
+        if (BITV(splice_bits[f], x) && !done[i]) {
+            done[i] = 1;
+            (*by_splice)++;
+            if (sites[i].hot) {
+                (*hot_sites)++;
+                (*hot_ok)++;
+            }
+            *lr_dead += sites[i].lr_dead;
+        }
+    }
+
+    printf("a64opt: %zu clones (%.1f KB / %" PRIu64 " KB budget), %" PRIu64 " callers redirected, %" PRIu64
+           " sites inlined, %" PRIu64 " FP16 loops (%" PRIu64 " ops), %" PRIu64 " dead checks + %" PRIu64
+           " PAC nops + %" PRIu64 " disc words deleted, %" PRIu64 " cold blocks sunk\n",
+           nclones, used_bytes / 1024.0, budget_kb, redirected, tot_inlined, tot_fp16_loops, tot_fp16_ops, tot_dead_chk,
+           tot_pac_nops, tot_disc, tot_cold);
+
+    free(clones);
+    free(cands);
+    free(prof);
+}
+
 int a64x_cmd_plan2(int argc, char **argv)
 {
     int ch;
-    const char *outp = NULL, *dump = NULL, *unplaced_path = NULL, *splice_path = NULL;
+    const char *outp = NULL, *dump = NULL, *unplaced_path = NULL, *splice_path = NULL, *profile_path = NULL;
+    uint64_t opt_budget_kb = 0;
     int no_shared = 0, no_hops = 0;
-    while ((ch = getopt(argc, argv, "o:d:u:p:SH")) != -1) {
+    while ((ch = getopt(argc, argv, "o:d:u:p:O:P:SH")) != -1) {
         if (ch == 'u')
             unplaced_path = optarg;
         if (ch == 'o')
@@ -2918,6 +3359,10 @@ int a64x_cmd_plan2(int argc, char **argv)
             dump = optarg;
         if (ch == 'p')
             splice_path = optarg;
+        if (ch == 'O')
+            opt_budget_kb = strtoull(optarg, NULL, 10);
+        if (ch == 'P')
+            profile_path = optarg;
         if (ch == 'S')
             no_shared = 1;
         if (ch == 'H')
@@ -3277,6 +3722,9 @@ int a64x_cmd_plan2(int argc, char **argv)
     uint8_t *done = calloc(nsites, 1);
     if (splice_path)
         apply_splices(m, splice_path, sites, nsites, done, &by_splice, &hot_sites, &hot_ok, &lr_dead);
+    if (opt_budget_kb)
+        apply_a64opt_clones(m, opt_budget_kb, profile_path, sites, nsites, done, &by_splice, &hot_sites, &hot_ok,
+                            &lr_dead);
     struct pending_split *splits = NULL;
     size_t nsplits = 0, capsplits = 0;
 
@@ -3579,8 +4027,8 @@ int a64x_cmd_plan2(int argc, char **argv)
         write_plan(outp, m);
     else
         qsort(patches, npatch, sizeof(*patches), cmp_patch);
+    uint64_t dups = 0;
     {
-        uint64_t dups = 0;
         for (size_t i = 1; i < npatch; i++)
             if (patches[i].va == patches[i - 1].va) {
                 if (dups < 4)
@@ -3853,5 +4301,5 @@ int a64x_cmd_plan2(int argc, char **argv)
             printf(" %s %" PRIu64, a64x_class_name(c), vcls[c]);
     printf(" )\n");
     (void)word_at;
-    return bad ? 1 : 0;
+    return (bad || dups) ? 1 : 0;
 }

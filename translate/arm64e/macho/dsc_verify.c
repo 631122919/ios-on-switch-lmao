@@ -61,6 +61,9 @@ struct cache {
     uint64_t fips[MAX_FIPS]; /* the FIPS integrity MACs' addresses, each the one a64x_fips_rewrite leaves */
     int nfips, bad_fips;
     const uint8_t *orig, *out; /* the file a64x_dsc_fips_each is walking, before and after */
+    uint64_t *splice_ok_tab;   /* open-addressed memo set of verified splice/clone entry VAs */
+    size_t splice_ok_cap;
+    size_t splice_ok_len;
 };
 
 static void check_fips_mac(void *ctx, const struct a64x_fips *fips)
@@ -309,13 +312,84 @@ static bool map_is_code(const struct cache *c, const struct xmap *m, uint64_t va
     return m->all_code || a64x_plan_is_code(c->plan, va);
 }
 
-static bool follow_splice(const struct cache *c, uint64_t start)
+static bool splice_ext_target_ok(const struct cache *c, uint64_t t)
 {
-    uint32_t tmp;
-    if (!splice_gap_at(c, start, &tmp))
+    struct xmap *tm = map_of(c, t);
+    if (!tm)
         return false;
-    uint64_t work[256];
-    uint64_t *seen = malloc(4096 * sizeof(*seen));
+    if (map_is_code(c, tm, t))
+        return true;
+    /* Dyld shared objc_msgSend$ stub pools sit in RX mappings outside Mach-O sections; accept only original targets. */
+    uint64_t wi = (t - tm->addr) / 4;
+    uint32_t tw = 0;
+    return (tm->entered[wi >> 3] & (1u << (wi & 7))) != 0 && map_out_word(tm, t, &tw) && tw != 0 &&
+           !a64x_class_is_baseline(a64x_classify(tw));
+}
+
+static bool splice_memo_has(const struct cache *c, uint64_t va)
+{
+    if (!c->splice_ok_cap || va == 0)
+        return false;
+    size_t mask = c->splice_ok_cap - 1;
+    size_t idx = (size_t)((va >> 2) * 0x9E3779B97F4A7C15ull) & mask;
+    for (;;) {
+        uint64_t k = c->splice_ok_tab[idx];
+        if (k == 0)
+            return false;
+        if (k == va)
+            return true;
+        idx = (idx + 1) & mask;
+    }
+}
+
+static void splice_memo_put(struct cache *c, uint64_t va)
+{
+    if (va == 0)
+        return;
+    if ((c->splice_ok_len + 1) * 2 > c->splice_ok_cap) {
+        size_t nc = c->splice_ok_cap ? c->splice_ok_cap * 2 : 1024;
+        uint64_t *nt = calloc(nc, sizeof(*nt));
+        if (!nt)
+            return;
+        size_t mask = nc - 1;
+        for (size_t i = 0; i < c->splice_ok_cap; i++) {
+            uint64_t k = c->splice_ok_tab[i];
+            if (!k)
+                continue;
+            size_t idx = (size_t)((k >> 2) * 0x9E3779B97F4A7C15ull) & mask;
+            while (nt[idx])
+                idx = (idx + 1) & mask;
+            nt[idx] = k;
+        }
+        free(c->splice_ok_tab);
+        c->splice_ok_tab = nt;
+        c->splice_ok_cap = nc;
+    }
+    size_t mask = c->splice_ok_cap - 1;
+    size_t idx = (size_t)((va >> 2) * 0x9E3779B97F4A7C15ull) & mask;
+    while (c->splice_ok_tab[idx]) {
+        if (c->splice_ok_tab[idx] == va)
+            return;
+        idx = (idx + 1) & mask;
+    }
+    c->splice_ok_tab[idx] = va;
+    c->splice_ok_len++;
+}
+
+static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t whylen)
+{
+    if (why && whylen)
+        why[0] = '\0';
+    if (splice_memo_has(c, start))
+        return true;
+    uint32_t tmp;
+    if (!splice_gap_at(c, start, &tmp)) {
+        if (why && whylen)
+            snprintf(why, whylen, "start 0x%llx not in splice_gap", (unsigned long long)start);
+        return false;
+    }
+    uint64_t work[512];
+    uint64_t *seen = malloc(16384 * sizeof(*seen));
     if (!seen)
         return false;
     int nw = 0, ns = 0;
@@ -329,19 +403,25 @@ static bool follow_splice(const struct cache *c, uint64_t start)
                 dup = seen[i] == pc;
             if (dup)
                 break;
-            if (ns == 4096) {
+            if (ns == 16384) {
+                if (why && whylen)
+                    snprintf(why, whylen, "seen overflow at 0x%llx", (unsigned long long)pc);
                 ok = false;
                 break;
             }
             seen[ns++] = pc;
             uint32_t x;
             if (!splice_gap_at(c, pc, &x) || a64x_class_is_baseline(a64x_classify(x))) {
+                if (why && whylen)
+                    snprintf(why, whylen, "pc 0x%llx (%08x) outside gap or baseline", (unsigned long long)pc, x);
                 ok = false;
                 break;
             }
-            if (x == RET)
+            if (x == RET || (x & 0xFFE0001Fu) == 0xD4200000u)
                 break;
             if ((x & 0xFE000000u) == 0xD6000000u) {
+                if (why && whylen)
+                    snprintf(why, whylen, "pc 0x%llx (%08x) disallowed indirect", (unsigned long long)pc, x);
                 ok = false;
                 break;
             }
@@ -353,17 +433,17 @@ static bool follow_splice(const struct cache *c, uint64_t start)
             }
             if (k == 3) {
                 if (splice_gap_at(c, t, &tmp)) {
-                    if (nw == 256) {
+                    if (nw == 512) {
                         ok = false;
                         break;
                     }
                     work[nw++] = t;
-                } else {
-                    struct xmap *tm = map_of(c, t);
-                    if (!tm || !map_is_code(c, tm, t)) {
-                        ok = false;
-                        break;
-                    }
+                } else if (!splice_ext_target_ok(c, t)) {
+                    if (why && whylen)
+                        snprintf(why, whylen, "BL at 0x%llx -> bad target 0x%llx", (unsigned long long)pc,
+                                 (unsigned long long)t);
+                    ok = false;
+                    break;
                 }
                 pc += 4;
                 continue;
@@ -373,18 +453,24 @@ static bool follow_splice(const struct cache *c, uint64_t start)
                     pc = t;
                     continue;
                 }
-                struct xmap *tm = map_of(c, t);
-                if (!tm || !map_is_code(c, tm, t))
+                if (!splice_ext_target_ok(c, t)) {
+                    if (why && whylen)
+                        snprintf(why, whylen, "B at 0x%llx -> bad target 0x%llx", (unsigned long long)pc,
+                                 (unsigned long long)t);
                     ok = false;
+                }
                 break;
             }
             if (k == 2) {
-                if (nw == 256) {
+                if (nw == 512) {
                     ok = false;
                     break;
                 }
                 work[nw++] = pc + 4;
                 if (!splice_gap_at(c, t, &tmp)) {
+                    if (why && whylen)
+                        snprintf(why, whylen, "cond at 0x%llx (%08x) -> 0x%llx outside gap", (unsigned long long)pc, x,
+                                 (unsigned long long)t);
                     ok = false;
                     break;
                 }
@@ -393,6 +479,8 @@ static bool follow_splice(const struct cache *c, uint64_t start)
         }
     }
     free(seen);
+    if (ok)
+        splice_memo_put(c, start);
     return ok;
 }
 
@@ -791,7 +879,7 @@ static int check_inline_map(const struct cache *c, const struct xmap *m, struct 
     return 0;
 }
 
-static int check_code(const struct cache *c, const struct xmap *m, struct a64x_dsc_verify *v, char *err, size_t errlen)
+static int check_code(struct cache *c, const struct xmap *m, struct a64x_dsc_verify *v, char *err, size_t errlen)
 {
     for (uint64_t k = 0; k < m->size / 4; k++) {
         uint64_t va = m->addr + 4 * k;
@@ -827,6 +915,7 @@ static int check_code(const struct cache *c, const struct xmap *m, struct a64x_d
             continue;
         bool next_freed = k + 1 < m->size / 4 && (m->freed[(k + 1) >> 3] & (1u << ((k + 1) & 7)));
         bool hoisted = (m->hoisted_head[k >> 3] & (1u << (k & 7))) != 0;
+        char why[128] = {0};
         if (((now == 0x14000004u || now == 0x14000006u) || hoisted) && next_freed && !freed) {
             v->dead_checks++;
         } else if (a64x_rewrite1(was, &one) && one == now) {
@@ -835,12 +924,23 @@ static int check_code(const struct cache *c, const struct xmap *m, struct a64x_d
             v->stub_words++;
             v->entered_stub_words += (m->entered[k >> 3] >> (k & 7)) & 1;
         } else if ((now & 0xFC000000u) == 0x14000000u &&
-                   follow_splice(c, va + (uint64_t)((int64_t)((int32_t)(now << 6) >> 6) * 4))) {
+                   follow_splice(c, va + (uint64_t)((int64_t)((int32_t)(now << 6) >> 6) * 4), why, sizeof(why))) {
             v->spliced_entries++;
             if (is_stub_class(cw, was)) {
                 v->sites_ok++;
                 v->sites[cw]++;
             }
+        } else if ((was & 0xFC000000u) == 0x94000000u && (now & 0xFC000000u) == 0x94000000u) {
+            uint64_t orig_t = va + (uint64_t)((int64_t)((int32_t)(was << 6) >> 6) * 4);
+            uint64_t new_t = va + (uint64_t)((int64_t)((int32_t)(now << 6) >> 6) * 4);
+            uint32_t orig_now = 0;
+            struct xmap *om = map_of(c, orig_t);
+            if (!om || !map_out_word(om, orig_t, &orig_now) || (orig_now & 0xFC000000u) != 0x14000000u ||
+                orig_t + (uint64_t)((int64_t)((int32_t)(orig_now << 6) >> 6) * 4) != new_t ||
+                !follow_splice(c, new_t, why, sizeof(why)))
+                return fail(err, errlen, "redirected BL at 0x%llx (%08x -> %08x) failed verification (%s)",
+                            (unsigned long long)va, was, now, why);
+            v->spliced_entries++;
         } else if (is_stub_class(cw, was)) {
             if (a64x_bl_site_ok(was, now) && follow(c, va, now) && a64x_stub_ordered(was, va, now, stub_word, c)) {
                 v->sites_ok++;
@@ -849,8 +949,8 @@ static int check_code(const struct cache *c, const struct xmap *m, struct a64x_d
                 v->sites_bad++;
             }
         } else {
-            return fail(err, errlen, "code word at 0x%llx: %08x became %08x for no reason", (unsigned long long)va, was,
-                        now);
+            return fail(err, errlen, "code word at 0x%llx: %08x became %08x for no reason (%s)", (unsigned long long)va,
+                        was, now, why);
         }
     }
     return 0;
@@ -894,8 +994,17 @@ int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_
                             struct a64x_dsc_verify *v, char *err, size_t errlen)
 {
     memset(v, 0, sizeof(*v));
-    struct cache c = {
-        calloc((size_t)nfiles * A64X_DSC_MAX_MAPPINGS, sizeof(struct xmap)), 0, plan, {0}, 0, 0, NULL, NULL};
+    struct cache c = {calloc((size_t)nfiles * A64X_DSC_MAX_MAPPINGS, sizeof(struct xmap)),
+                      0,
+                      plan,
+                      {0},
+                      0,
+                      0,
+                      NULL,
+                      NULL,
+                      NULL,
+                      0,
+                      0};
     int rc = c.maps ? 0 : fail(err, errlen, "out of memory");
     for (int f = 0; f < nfiles && !rc; f++) {
         if (orig[f].size != out[f].size || orig[f].nmaps != out[f].nmaps)
@@ -1018,6 +1127,7 @@ int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_
         free(c.maps[i].spliced_inplace);
     }
     free(c.maps);
+    free(c.splice_ok_tab);
     if (!rc && v->entered_stub_words)
         rc = fail(err, errlen, "%llu stub words where the original code branches",
                   (unsigned long long)v->entered_stub_words);
