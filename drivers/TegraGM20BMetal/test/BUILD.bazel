@@ -4780,6 +4780,8 @@ host_test(
         "//drivers/TegraGM20BMetal:archive.h",
         "//drivers/TegraGM20BMetal:archive_keys.h",
         "//drivers/TegraGM20BMetal:compute_key.h",
+        "//drivers/TegraGM20BMetal:function_constants_key.h",
+        "//drivers/TegraGM20BMetal:function_tags.h",
         "//drivers/TegraGM20BMetal:metallib.h",
         "//drivers/TegraGM20BMetal:pack.cpp",
         "//drivers/TegraGM20BMetal:pack.h",

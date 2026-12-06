@@ -105,8 +105,10 @@ static SwitchMetalFunction *own(id<MTLFunction> function)
 {
     if (![(id)library isKindOfClass:[SwitchMetalLibrary class]])
         return failed(error, MTLBinaryArchiveErrorUnexpectedElement, @"a library of another device");
-    const std::string key = std::string("f ") + (((SwitchMetalLibrary *)library)->_framework) + " " +
-                            (d.name.UTF8String ?: "") + " " + gm20b::constantsText(d.constantValues);
+    SwitchMetalLibrary *lib = (SwitchMetalLibrary *)library;
+    const std::string name = d.name.UTF8String ?: "";
+    const std::string constants = [lib canonicalConstants:gm20b::constantsText(d.constantValues) forFunction:name];
+    const std::string key = std::string("f ") + lib->_framework + " " + name + " " + constants;
     return [self add:gm20bArchiveKey(key)];
 }
 

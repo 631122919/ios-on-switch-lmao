@@ -17,9 +17,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <unordered_map>
 #include <unordered_set>
 #include "SwitchFrameTimeline.h"
 #include "backdrop_memo.h"
+#include "function_tags.h"
 #include "gpu.h"
 #include "TegraGM20BMetalDescPod.h"
 #include "TegraGM20BMetalPredicates.h"
@@ -148,7 +150,10 @@ inline uint32_t gm20bPlanSlotOf(void *object)
     std::shared_ptr<gm20b::LibrarySource> _source;
     gm20b::MetallibFunctions _functions;
     std::map<std::string, gm20b::AirHash> _airHashes;  // each listed function's HASH tag, read with the library
+    gm20b::UnfairMutex _constantTagsLock;
+    std::unordered_map<std::string, std::optional<std::vector<gm20b::FunctionConstantTag>>> _constantTags;
 }
+- (std::string)canonicalConstants:(const std::string &)raw forFunction:(const std::string &)name;
 @end
 @interface SwitchMetalFunction : SwitchMetalObject {
 @public
