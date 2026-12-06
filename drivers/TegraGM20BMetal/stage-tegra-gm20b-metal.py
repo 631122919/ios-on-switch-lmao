@@ -44,12 +44,15 @@ The CDHashes must also be in the boot entry's static trust cache (//boot:package
 TegraGM20BMetal.trustcache), so stage and package from the same build.
 """
 
+import errno
+import fcntl
 import gzip
 import hashlib
 import json
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 from collections.abc import Callable
@@ -184,8 +187,57 @@ def _write_atomically(path: Path, write: Callable[[Path], object]) -> None:
     partial.replace(path)
 
 
-def _copy(source: Path, target: Path, mode: int) -> None:
-    shutil.copyfile(source, target)
+F_PREALLOCATE, F_ALLOCATECONTIG, F_ALLOCATEALL, F_PEOFPOSMODE = 42, 0x2, 0x4, 3
+FSTORE_STRUCT = struct.Struct('<Iiqqq')
+COPY_CHUNK = 1 << 20
+
+
+def _launch_order(path: str) -> tuple[int, str]:
+    if path.startswith(BUNDLE + '/'):
+        return 0, path
+    if path.startswith(RAW + '/'):
+        return 1, path
+    if path.startswith(SEED + '/'):
+        return (2 if path.endswith('/index') else 3), path
+    return 4, path
+
+
+def _preallocate(target: Path, size: int, mode: int) -> None:
+    target.unlink(missing_ok=True)
+    fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        if sys.platform == 'darwin' and size > 0:
+            aligned = ((size + 4095) // 4096) * 4096
+            for flags in (F_ALLOCATECONTIG | F_ALLOCATEALL, F_ALLOCATEALL):
+                try:
+                    fcntl.fcntl(fd, F_PREALLOCATE, FSTORE_STRUCT.pack(flags, F_PEOFPOSMODE, 0, aligned, 0))
+                    break
+                except OSError as error:
+                    if error.errno in (errno.ENOSPC, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                        continue
+                    break
+        os.ftruncate(fd, size)
+    finally:
+        os.close(fd)
+
+
+def _copy(source: Path, target: Path, size: int, mode: int) -> None:
+    fd = os.open(target, os.O_RDWR)
+    try:
+        with source.open('rb') as src:
+            written = 0
+            while chunk := src.read(COPY_CHUNK):
+                view = memoryview(chunk)
+                while view:
+                    n = os.write(fd, view)
+                    if n <= 0:
+                        raise OSError(f'short write to {target}')
+                    view = view[n:]
+                    written += n
+        if written != size:
+            os.ftruncate(fd, written)
+    finally:
+        os.close(fd)
     target.chmod(mode)
 
 
@@ -209,10 +261,13 @@ def _remove_renamed(data: Path) -> list[str]:
 
 
 def _copy_all(data: Path, wanted: Wanted, changed: list[str], report: Callable[[str], None]) -> None:
-    total, done = sum(wanted[p][2] for p in changed), 0
+    ordered = sorted(changed, key=_launch_order)
+    total, done = sum(wanted[p][2] for p in ordered), 0
     report(f'{done}/{total} bytes')
+    for path in ordered:
+        _preallocate(data / path, wanted[path][2], wanted[path][3])
     with ThreadPoolExecutor(8) as pool:
-        copies = {pool.submit(_copy, wanted[p][0], data / p, wanted[p][3]): p for p in changed}
+        copies = {pool.submit(_copy, wanted[p][0], data / p, wanted[p][2], wanted[p][3]): p for p in ordered}
         try:
             for copied in as_completed(copies):
                 copied.result()

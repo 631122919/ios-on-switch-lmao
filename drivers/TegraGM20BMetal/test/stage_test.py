@@ -104,6 +104,28 @@ class StageTest(Card, unittest.TestCase):
         self.assertEqual((self.data / stage.BUNDLE / 'TegraGM20BMetal').stat().st_mode & 0o777, 0o755)
         self.assertFalse((self.data / stage.PENDING).exists())
 
+    def test_preallocates_changed_files_in_launch_order(self):
+        order: list[str] = []
+        real_preallocate = stage._preallocate
+
+        def record(target: Path, size: int, mode: int) -> None:
+            order.append(target.relative_to(self.data).as_posix())
+            real_preallocate(target, size, mode)
+
+        with mock.patch.object(stage, '_preallocate', side_effect=record):
+            self.sync()
+        self.assertEqual(
+            order,
+            [
+                stage.BUNDLE + '/Info.plist',
+                stage.BUNDLE + '/TegraGM20BMetal',
+                stage.RAW + '/pack.bin',
+                SEED + '/index',
+                SEED + '/packs/000',
+                SEED + '/packs/001',
+            ],
+        )
+
     def test_the_folders_from_before_the_rename_go_where_the_new_ones_are_staged(self):
         for old in stage.RENAMED_FROM:
             (self.data / old / 'native/raw-0123456789abcdef').mkdir(parents=True)
