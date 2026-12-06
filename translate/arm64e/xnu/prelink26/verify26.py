@@ -73,6 +73,12 @@ sw = struct.unpack_from("<%dI" % nw, o, backed_offset(img["segments"], sa, 4 * n
 r2 = subprocess.run([paths.ARM64E, "class"], input="\n".join("%08x" % w for w in sw[:rep["stub_area"]["a64x_words"]]) + "\n",
                     capture_output=True, text=True)
 res["stub words not ARMv8.0"] = sum(1 for c in r2.stdout.split("\n") if c and c != "ok")
+for i, w in enumerate(sw):
+    if w & 0x7C000000 == 0x14000000:
+        imm = w & 0x3FFFFFF
+        if imm & (1 << 25): imm -= 1 << 26
+        t = sa + 4 * i + 4 * imm
+        res["stub branch to executable" if executable(t) else "stub branch to non-executable"] += 1
 # FIPS integrity MACs, from the output's own headers (slid) and text
 import tempfile
 with tempfile.TemporaryDirectory() as t:
@@ -97,5 +103,5 @@ print(json.dumps(dict(res), indent=1))
 print("kext words the classifier still flags (data islands left as they were, or untranslated):", dict(left))
 for (b, c), v in left_where.most_common(12): print("   ", b, c, v)
 print("prelink info entries:", len(md["_PrelinkInfoDictionary"]), "KASLR pointers:", n)
-if res["pointer NOT mapped"] or res["stub words not ARMv8.0"] or res["FIPS MAC NOT as the translation leaves it"]:
-    sys.exit("verify26: KASLR pointers outside the image, stub words above ARMv8.0 or a stale FIPS MAC")
+if res["pointer NOT mapped"] or res["stub words not ARMv8.0"] or res["FIPS MAC NOT as the translation leaves it"] or res["stub branch to non-executable"]:
+    sys.exit("verify26: KASLR pointers outside the image, stub words above ARMv8.0, bad stub branch or a stale FIPS MAC")

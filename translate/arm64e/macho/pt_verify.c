@@ -1,14 +1,17 @@
 #include "pretranslate.h"
 #include "pt_edits.h"
 #include "stub_split.h"
+#include "../opt/a64opt.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define PAGE A64X_XLATE_PAGE
-#define RET  0xD65F03C0u
+#define PAGE          A64X_XLATE_PAGE
+#define RET           0xD65F03C0u
+#define NOP           0xD503201Fu
+#define PT_OPT_MAX_FN 4096u
 
 static uint32_t rd32(const uint8_t *p)
 {
@@ -30,6 +33,11 @@ static int fail(char *err, size_t errlen, const char *fmt, ...)
     return -1;
 }
 
+struct vclone {
+    uint64_t orig_off;
+    uint64_t clone_off;
+};
+
 struct vctx {
     const struct a64x_macho *m;
     const uint8_t *data, *out, *entries;
@@ -37,10 +45,14 @@ struct vctx {
     uint8_t *dead_head;    /* 1 bit per word: first word of a dead PAC check */
     uint8_t *hoisted_head; /* 1 bit per word: dead check whose trailing terminator was hoisted into head */
     uint8_t *inlined;      /* 1 bit per word: validated inline window */
+    uint8_t *optimized;    /* 1 bit per word: validated a64opt function body or tail clone */
     uint64_t lo, hi;
+    uint64_t tlo, thi;
     uint64_t mac_lo, mac_hi; /* the FIPS integrity MAC, checked against the translated text */
     const struct a64x_pt_edit *edits;
     size_t nedits;
+    struct vclone *clones;
+    size_t nclones;
 };
 
 int a64x_pt_fips(const struct a64x_macho *m, const uint8_t *bytes, struct a64x_fips *fips)
@@ -387,9 +399,256 @@ static int check_inline_windows(struct vctx *c, struct a64x_pt_check *v, char *e
     return 0;
 }
 
+static int cmp_vclone(const void *a, const void *b)
+{
+    const struct vclone *x = a, *y = b;
+    return x->orig_off < y->orig_off ? -1 : x->orig_off > y->orig_off;
+}
+
+static uint64_t lookup_vclone(const struct vctx *c, uint64_t orig_off)
+{
+    size_t lo = 0, hi = c->nclones;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (c->clones[mid].orig_off < orig_off)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < c->nclones && c->clones[lo].orig_off == orig_off) ? c->clones[lo].clone_off : 0;
+}
+
+static bool opt_words_valid(const uint32_t *w, uint32_t n, bool no_pac)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        enum a64x_class cls = a64x_classify(w[i]);
+        if (a64x_class_is_baseline(cls))
+            return false;
+        if (no_pac && (a64x_class_is_pac(cls) || a64x_is_pac_hint(w[i])))
+            return false;
+    }
+    return true;
+}
+
+static void undo_inlined_in_range(struct vctx *c, uint64_t start, uint32_t nwords, struct a64x_pt_check *v)
+{
+    for (uint32_t k = 0; k < nwords; k++) {
+        uint64_t off = start + 4ull * k;
+        if (!bit_at(c, c->inlined, off))
+            continue;
+        uint32_t was = rd32(c->m->base + off);
+        if (stub_site(a64x_classify(was), was)) {
+            if (v->sites)
+                v->sites--;
+            if (v->inline_sites)
+                v->inline_sites--;
+        }
+        uint64_t bi = (off - c->lo) / 4;
+        c->inlined[bi >> 3] &= (uint8_t)~(1u << (bi & 7));
+    }
+}
+
+static int check_opt_functions(struct vctx *c, bool no_pac, struct a64x_pt_check *v, char *err, size_t errlen)
+{
+    const struct a64x_macho *m = c->m;
+    size_t nfs = 0;
+    uint64_t *fstarts = a64x_pt_load_fstarts(m, &nfs);
+    if (!fstarts || !nfs) {
+        free(fstarts);
+        return 0;
+    }
+    uint8_t *ext = a64x_pt_ext_entries(m, c->data, fstarts, nfs);
+    uint32_t *fn_words = malloc(PT_OPT_MAX_FN * sizeof(uint32_t));
+    if (!ext || !fn_words) {
+        free(fn_words);
+        free(ext);
+        free(fstarts);
+        return fail(err, errlen, "out of memory");
+    }
+
+    size_t capclones = 0;
+    for (size_t idx = 0; idx < nfs; idx++) {
+        uint32_t slot_words = 0;
+        uint32_t nwords = a64x_pt_fn_words(m, c->data, c->entries, fstarts, nfs, idx, &slot_words);
+        if (nwords < 2)
+            continue;
+        uint64_t fstart = fstarts[idx];
+        bool any_changed = false, blocked = false;
+        for (uint32_t k = 0; k < slot_words; k++) {
+            uint64_t off = fstart + 4ull * k;
+            uint32_t edited = 0;
+            if (off == 28 || (off >= c->mac_lo && off < c->mac_hi) ||
+                a64x_pt_edited_word(c->edits, c->nedits, off, &edited)) {
+                blocked = true;
+                break;
+            }
+            if (rd32(m->base + off) != rd32(c->out + off))
+                any_changed = true;
+            if (k < nwords) {
+                if (k > 0 && bit_at(c, ext, off)) {
+                    blocked = true;
+                    break;
+                }
+                if (no_pac) {
+                    uint32_t w = rd32(m->base + off);
+                    if (a64x_class_is_pac(a64x_classify(w)) || a64x_is_pac_hint(w)) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (blocked || !any_changed)
+            continue;
+
+        uint64_t fstart_va = m->exec_vmaddr + (fstart - m->exec_fileoff);
+        uint32_t w0 = rd32(c->out + fstart);
+        if ((w0 & 0xFC000000u) == 0x14000000u) {
+            uint64_t tgt = fstart + (uint64_t)((int64_t)((int32_t)(w0 << 6) >> 6) * 4);
+            if (tgt >= c->tlo && tgt < c->thi) {
+                bool body_nops = true;
+                for (uint32_t k = 1; k < nwords && body_nops; k++)
+                    body_nops = rd32(c->out + fstart + 4ull * k) == NOP;
+                if (body_nops) {
+                    memcpy(fn_words, m->base + fstart, 4ull * nwords);
+                    uint64_t tgt_va = m->exec_vmaddr + (tgt - m->exec_fileoff);
+                    struct a64opt_fn_in in = {
+                        .words = fn_words,
+                        .nwords = nwords,
+                        .orig_va = fstart_va,
+                        .clone_va = tgt_va,
+                        .allow_calls = false,
+                        .enable_fp16_loop = true,
+                        .enable_cold_split = true,
+                    };
+                    struct a64opt_fn_out opt;
+                    if (a64opt_optimize_fn(&in, &opt) == A64OPT_OK) {
+                        bool ok = tgt + 4ull * opt.nwords <= c->thi &&
+                                  memcmp(c->out + tgt, opt.words, 4ull * opt.nwords) == 0 &&
+                                  opt_words_valid(opt.words, opt.nwords, no_pac);
+                        for (uint32_t k = 0; k < opt.nwords && ok; k++) {
+                            uint64_t co = tgt + 4ull * k;
+                            if (bit_at(c, c->optimized, co) || a64x_pt_entered(m, c->entries, co))
+                                ok = false;
+                        }
+                        if (ok) {
+                            undo_inlined_in_range(c, fstart, nwords, v);
+                            for (uint32_t k = 0; k < nwords; k++) {
+                                uint64_t off = fstart + 4ull * k;
+                                bit_mark(c, c->optimized, off);
+                                clr_freed(c, off);
+                                uint32_t orig_w = rd32(m->base + off);
+                                if (stub_site(a64x_classify(orig_w), orig_w)) {
+                                    v->sites++;
+                                    v->inline_sites++;
+                                }
+                            }
+                            for (uint32_t k = 0; k < opt.nwords; k++)
+                                bit_mark(c, c->optimized, tgt + 4ull * k);
+                            if (c->nclones == capclones) {
+                                size_t nc = capclones ? capclones * 2 : 64;
+                                struct vclone *nb = realloc(c->clones, nc * sizeof(*nb));
+                                if (!nb) {
+                                    a64opt_fn_out_free(&opt);
+                                    free(fn_words);
+                                    free(ext);
+                                    free(fstarts);
+                                    return fail(err, errlen, "out of memory");
+                                }
+                                c->clones = nb;
+                                capclones = nc;
+                            }
+                            c->clones[c->nclones++] = (struct vclone){fstart, tgt};
+                            v->stub_words += opt.nwords;
+                            v->opt_fns++;
+                            a64opt_fn_out_free(&opt);
+                            continue;
+                        }
+                        a64opt_fn_out_free(&opt);
+                    }
+                }
+            }
+        }
+
+        bool unexplained = false;
+        for (uint32_t k = 0; k < slot_words && !unexplained; k++) {
+            uint64_t off = fstart + 4ull * k;
+            uint32_t was = rd32(m->base + off), now = rd32(c->out + off), one;
+            if (was == now || bit_at(c, c->inlined, off) || freed_at(c, off))
+                continue;
+            if (((now == 0x14000004u || now == 0x14000006u) || bit_at(c, c->hoisted_head, off)) && freed_at(c, off + 4))
+                continue;
+            if (a64x_rewrite1(was, &one) && one == now)
+                continue;
+            enum a64x_class cw = a64x_classify(was);
+            if (stub_site(cw, was) && a64x_bl_site_ok(was, now) && follow(c, off, now))
+                continue;
+            unexplained = true;
+        }
+        if (!unexplained)
+            continue;
+
+        memcpy(fn_words, m->base + fstart, 4ull * nwords);
+        struct a64opt_fn_in in = {
+            .words = fn_words,
+            .nwords = nwords,
+            .orig_va = fstart_va,
+            .clone_va = fstart_va,
+            .allow_calls = false,
+            .enable_fp16_loop = true,
+            .enable_cold_split = true,
+        };
+        struct a64opt_fn_out opt;
+        if (a64opt_optimize_fn(&in, &opt) == A64OPT_OK) {
+            bool ok = opt.nwords <= slot_words && memcmp(c->out + fstart, opt.words, 4ull * opt.nwords) == 0 &&
+                      opt_words_valid(opt.words, opt.nwords, no_pac);
+            for (uint32_t k = opt.nwords; k < slot_words && ok; k++)
+                ok = rd32(c->out + fstart + 4ull * k) == NOP;
+            if (ok) {
+                undo_inlined_in_range(c, fstart, slot_words, v);
+                for (uint32_t k = 0; k < slot_words; k++) {
+                    uint64_t off = fstart + 4ull * k;
+                    bit_mark(c, c->optimized, off);
+                    clr_freed(c, off);
+                    if (k < nwords) {
+                        uint32_t orig_w = rd32(m->base + off);
+                        if (stub_site(a64x_classify(orig_w), orig_w)) {
+                            v->sites++;
+                            v->inline_sites++;
+                        }
+                    }
+                }
+                v->opt_fns++;
+            }
+            a64opt_fn_out_free(&opt);
+        }
+    }
+
+    if (c->nclones > 1)
+        qsort(c->clones, c->nclones, sizeof(*c->clones), cmp_vclone);
+    free(fn_words);
+    free(ext);
+    free(fstarts);
+    return 0;
+}
+
+static bool is_clone_caller_redirect(const struct vctx *c, uint64_t off, uint32_t was, uint32_t now)
+{
+    if (!c->nclones || (was & 0x7C000000u) != 0x14000000u || (now & 0xFC000000u) != (was & 0xFC000000u))
+        return false;
+    uint64_t orig_tgt = off + (uint64_t)((int64_t)((int32_t)(was << 6) >> 6) * 4);
+    uint64_t want = lookup_vclone(c, orig_tgt);
+    if (!want)
+        return false;
+    uint64_t new_tgt = off + (uint64_t)((int64_t)((int32_t)(now << 6) >> 6) * 4);
+    return new_tgt == want;
+}
+
 static int check_words(struct vctx *c, bool no_pac, struct a64x_pt_check *v, char *err, size_t errlen)
 {
     if (!no_pac && check_inline_windows(c, v, err, errlen))
+        return -1;
+    if (check_opt_functions(c, no_pac, v, err, errlen))
         return -1;
     for (uint64_t off = c->lo; off + 4 <= c->hi; off += 4) {
         uint32_t was = rd32(c->m->base + off), now = rd32(c->out + off), one, edited;
@@ -401,7 +660,7 @@ static int check_words(struct vctx *c, bool no_pac, struct a64x_pt_check *v, cha
             if (a64x_class_is_baseline(cn) && counts)
                 v->left_baseline++;
         }
-        if (bit_at(c, c->inlined, off))
+        if (bit_at(c, c->inlined, off) || bit_at(c, c->optimized, off))
             continue;
         if (was == now || off == 28 || (off >= c->mac_lo && off < c->mac_hi))
             continue;
@@ -418,6 +677,8 @@ static int check_words(struct vctx *c, bool no_pac, struct a64x_pt_check *v, cha
             freed_at(c, off + 4)) {
             v->dead_checks++;
         } else if (code && a64x_rewrite1(was, &one) && one == now) {
+            v->rewritten++;
+        } else if (code && !freed && is_clone_caller_redirect(c, off, was, now)) {
             v->rewritten++;
         } else if (freed) {
             v->stub_words++;
@@ -477,13 +738,18 @@ static long verify_impl(const struct a64x_macho *m, const uint8_t *out, const st
                      calloc(bsz, 1),
                      calloc(bsz, 1),
                      calloc(bsz, 1),
+                     calloc(bsz, 1),
                      m->exec_fileoff,
                      m->exec_fileoff + m->exec_filesize,
+                     0,
+                     0,
                      mac_lo,
                      mac_hi,
                      edits,
-                     nedits};
-    int rc = c.freed && c.dead_head && c.hoisted_head && c.inlined && c.entries
+                     nedits,
+                     NULL,
+                     0};
+    int rc = c.freed && c.dead_head && c.hoisted_head && c.inlined && c.optimized && c.entries
                  ? 0
                  : fail(err, errlen, "out of memory or unreadable fixups");
     struct a64x_code_map cm = {&c, code_at, flags, NULL};
@@ -520,6 +786,8 @@ static long verify_impl(const struct a64x_macho *m, const uint8_t *out, const st
         }
     }
     a64x_pt_tail(m, &tlo, &thi);
+    c.tlo = tlo;
+    c.thi = thi;
     for (uint64_t off = tlo; off < thi && !rc; off += 4)
         set_freed(&c, off);
     if (!rc && nedits)
@@ -532,10 +800,12 @@ static long verify_impl(const struct a64x_macho *m, const uint8_t *out, const st
         rc = fail(err, errlen, "%llu A12-baseline words left", (unsigned long long)v->left_baseline);
     if (!rc && check_cs)
         rc = a64x_cs_check(out, m->size, sig_off, sig_size, v->cdhash, err, errlen);
+    free(c.clones);
     free(c.freed);
     free(c.dead_head);
     free(c.hoisted_head);
     free(c.inlined);
+    free(c.optimized);
     free((void *)c.entries);
     free(islands.data);
     return rc ? -1 : (long)v->sites;

@@ -2,21 +2,25 @@
  * a64kext: translate the kexts of a prelinked kernel (kernel mode, PAC as the identity, LSE/FP stubs, corecrypto's
  * MSR DIT/SSBS/PAN), each kext's stubs in its own block of one stub region after the kexts' text.
  *
- *   a64kext BLOB BLOB_VA JOBS STUBS_VA OUT_BLOB OUT_STUBS
+ *   a64kext [--opt] [--opt-budget-kb N] BLOB BLOB_VA JOBS STUBS_VA OUT_BLOB OUT_STUBS
  *
  * BLOB: the kexts' coalesced __TEXT_EXEC bytes as laid out at BLOB_VA (other bytes are not touched).
- * JOBS: per kext "K <id>", then "R <va> <size>" per instruction section, "F <va>" per function start, "E".
+ * JOBS: per kext "K <id>", then "R <va> <size>" per instruction section, "F <va>" per function start,
+ * optional "T <va>" per data-fixup code target, optional "P <va>" per protected SwitchABI site, "E".
  * Prints one line per kext: "S <id> <words> <changed> <stub_first_word> <stub_end_word> <class>=<rw>/<stub>/<left> ..."
  */
 #include "../a64x/a64x.h"
+#include "../opt/a64opt.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define KEXT_NOP      0xD503201Fu
-#define KEXT_SH_BUCKS 4096u
-#define KEXT_WIDE     2000
+#define KEXT_NOP        0xD503201Fu
+#define KEXT_SH_BUCKS   4096u
+#define KEXT_WIDE       2000
+#define KEXT_OPT_MAX_FN 4096u
+#define KEXT_BB_SCAN    32u
 
 struct job {
     char id[160];
@@ -24,6 +28,16 @@ struct job {
     int nr;
     uint64_t *f;
     size_t nf, capf;
+    uint64_t *t;
+    size_t nt, capt;
+    uint64_t *p;
+    size_t np, capp;
+};
+
+struct kclone {
+    uint64_t orig_va;
+    uint64_t clone_va;
+    uint32_t nwords;
 };
 
 struct khole {
@@ -200,20 +214,131 @@ static uint32_t chk_len_of(uint32_t head)
     return (head == 0xD50323FFu || head == 0xD50323BFu) ? 4u : 6u;
 }
 
-static bool find_kext_inline_window(uint64_t sidx, uint32_t need, uint32_t max_win, bool allow_checks,
+static bool is_kext_absorb_nop(uint32_t w, bool opt_mode)
+{
+    if (a64x_is_pac_nop(w))
+        return true;
+    if (!opt_mode)
+        return false;
+    if (w == KEXT_NOP || (w & 0xFFFFFF3Fu) == 0xD503241Fu)
+        return true;
+    uint32_t one = 0;
+    return a64x_rewrite1_kernel(w, &one) && one == KEXT_NOP;
+}
+
+static bool is_bb_movable(uint32_t w)
+{
+    if (w == 0 || a64x_unallocated(w))
+        return false;
+    uint32_t op0 = (w >> 25) & 0xFu;
+    if ((op0 & 0xEu) == 0xAu)
+        return false;
+    if ((w & 0x9F000000u) == 0x10000000u)
+        return false;
+    if ((w & 0x3B000000u) == 0x18000000u)
+        return false;
+    enum a64x_class c = a64x_classify(w);
+    if (c == A64X_OK)
+        return true;
+    uint32_t one = 0;
+    return a64x_rewrite1(w, &one) || a64x_rewrite1_kernel(w, &one);
+}
+
+static uint32_t rewrite_bb_word(uint32_t w)
+{
+    uint32_t one = 0;
+    if (a64x_rewrite1_kernel(w, &one) || a64x_rewrite1(w, &one))
+        return one;
+    return w;
+}
+
+static bool is_direct_noncall_branch(uint32_t w)
+{
+    return (w & 0xFC000000u) == 0x14000000u || (w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u ||
+           (w & 0x7E000000u) == 0x36000000u;
+}
+
+static bool is_kernel_ok_words(const uint32_t *w, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (a64x_classify(w[i]) != A64X_OK || a64x_unallocated(w[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool is_redzone_spill_word(uint32_t w)
+{
+    if (!a64x_stub_spills(&w, 1))
+        return false;
+    if ((w & 0xFFE003E0u) == 0xA9A003E0u) {
+        int32_t imm7 = (int32_t)(((w >> 15) & 0x7Fu) << 25) >> 25;
+        return imm7 * 8 <= -128;
+    }
+    if ((w & 0xFFE003E0u) == 0xADA003E0u) {
+        int32_t imm7 = (int32_t)(((w >> 15) & 0x7Fu) << 25) >> 25;
+        return imm7 * 16 <= -128;
+    }
+    if ((w & 0xFFF00FE0u) == 0xF8100FE0u || (w & 0xFFF00FE0u) == 0x3C900FE0u) {
+        int32_t imm9 = (int32_t)(((w >> 12) & 0x1FFu) << 23) >> 23;
+        return imm9 <= -128;
+    }
+    return false;
+}
+
+static bool has_added_redzone_spill(const uint32_t *orig, uint32_t norig, const uint32_t *out, uint32_t nout)
+{
+    for (uint32_t i = 0; i < nout; i++) {
+        if (!is_redzone_spill_word(out[i]))
+            continue;
+        bool in_orig = false;
+        for (uint32_t k = 0; k < norig; k++) {
+            if (orig[k] == out[i]) {
+                in_orig = true;
+                break;
+            }
+        }
+        if (!in_orig)
+            return true;
+    }
+    return false;
+}
+
+static int cmp_kclone(const void *a, const void *b)
+{
+    const struct kclone *x = a, *y = b;
+    return x->orig_va < y->orig_va ? -1 : x->orig_va > y->orig_va;
+}
+
+static uint64_t lookup_kclone(const struct kclone *clones, size_t nclones, uint64_t va)
+{
+    size_t lo = 0, hi = nclones;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (clones[mid].orig_va < va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < nclones && clones[lo].orig_va == va) ? clones[lo].clone_va : 0;
+}
+
+static bool find_kext_inline_window(uint64_t sidx, uint32_t need, uint32_t max_win, bool allow_checks, bool opt_mode,
                                     const uint32_t *inbuf, uint64_t nw, uint64_t lo, const uint8_t *refbits,
-                                    const uint8_t *chk_head, const uint8_t *chk_body, const uint8_t *inlined,
-                                    const struct khole *holes, size_t nholes, uint64_t *win_lo_out, uint32_t *win_w_out,
+                                    const uint8_t *protbits, const uint8_t *opt_done, const uint8_t *chk_head,
+                                    const uint8_t *chk_body, const uint8_t *inlined, const struct khole *holes,
+                                    size_t nholes, uint64_t *win_lo_out, uint32_t *win_w_out,
                                     int64_t hole_out[A64X_STUB_MAX], int *nhole_out)
 {
-    if (bit_get(inlined, sidx))
+    if (bit_get(inlined, sidx) || bit_get(protbits, sidx) || bit_get(opt_done, sidx))
         return false;
     struct kunit left[A64X_STUB_MAX], right[A64X_STUB_MAX];
     int nl = 0, nr = 0;
     uint32_t lw = 0, rw = 0;
     uint64_t cur_i = sidx + 1;
     while (rw < need - 1 && nr < A64X_STUB_MAX && cur_i < nw) {
-        if (bit_get(refbits, cur_i) || !is_code(NULL, lo + 4 * cur_i) || bit_get(inlined, cur_i))
+        if (bit_get(refbits, cur_i) || !is_code(NULL, lo + 4 * cur_i) || bit_get(inlined, cur_i) ||
+            bit_get(protbits, cur_i) || bit_get(opt_done, cur_i))
             break;
         if (bit_get(chk_head, cur_i)) {
             if (!allow_checks)
@@ -224,7 +349,8 @@ static bool find_kext_inline_window(uint64_t sidx, uint32_t need, uint32_t max_w
                 break;
             bool ok = true;
             for (uint32_t j = 0; j < clen && ok; j++)
-                if (!is_code(NULL, lo + 4 * (cur_i + j)) || bit_get(inlined, cur_i + j) || bit_get(refbits, cur_i + j))
+                if (!is_code(NULL, lo + 4 * (cur_i + j)) || bit_get(inlined, cur_i + j) ||
+                    bit_get(refbits, cur_i + j) || bit_get(protbits, cur_i + j) || bit_get(opt_done, cur_i + j))
                     ok = false;
             if (!ok)
                 break;
@@ -233,7 +359,7 @@ static bool find_kext_inline_window(uint64_t sidx, uint32_t need, uint32_t max_w
             cur_i += clen;
             continue;
         }
-        if (bit_get(chk_body, cur_i) || !a64x_is_pac_nop(inbuf[cur_i]))
+        if (bit_get(chk_body, cur_i) || !is_kext_absorb_nop(inbuf[cur_i], opt_mode))
             break;
         right[nr++] = (struct kunit){cur_i, 1, -1};
         rw++;
@@ -243,7 +369,8 @@ static bool find_kext_inline_window(uint64_t sidx, uint32_t need, uint32_t max_w
         cur_i = sidx;
         while (lw < need - 1 && nl < A64X_STUB_MAX && cur_i > 0) {
             uint64_t prev = cur_i - 1;
-            if (!is_code(NULL, lo + 4 * prev) || bit_get(inlined, prev))
+            if (!is_code(NULL, lo + 4 * prev) || bit_get(inlined, prev) || bit_get(protbits, prev) ||
+                bit_get(opt_done, prev))
                 break;
             if (bit_get(chk_body, prev)) {
                 if (!allow_checks)
@@ -264,7 +391,8 @@ static bool find_kext_inline_window(uint64_t sidx, uint32_t need, uint32_t max_w
                     break;
                 bool ok = true;
                 for (uint32_t j = 0; j < clen && ok; j++) {
-                    if (!is_code(NULL, lo + 4 * (head + j)) || bit_get(inlined, head + j))
+                    if (!is_code(NULL, lo + 4 * (head + j)) || bit_get(inlined, head + j) ||
+                        bit_get(protbits, head + j) || bit_get(opt_done, head + j))
                         ok = false;
                     if (j > 0 && bit_get(refbits, head + j))
                         ok = false;
@@ -278,7 +406,7 @@ static bool find_kext_inline_window(uint64_t sidx, uint32_t need, uint32_t max_w
                     break;
                 continue;
             }
-            if (!a64x_is_pac_nop(inbuf[prev]))
+            if (!is_kext_absorb_nop(inbuf[prev], opt_mode))
                 break;
             left[nl++] = (struct kunit){prev, 1, -1};
             lw++;
@@ -328,6 +456,187 @@ static bool find_kext_inline_window(uint64_t sidx, uint32_t need, uint32_t max_w
     *win_lo_out = best_li ? left[best_li - 1].idx : sidx;
     *win_w_out = best_w;
     *nhole_out = nh;
+    return true;
+}
+
+struct kbb_unit {
+    uint64_t idx;
+    uint32_t len;
+    uint32_t free_w;
+    int64_t hole_idx;
+    bool keep;
+};
+
+static bool try_kext_bb_compact(uint64_t sidx, const uint32_t *seq, uint32_t nb, const uint32_t *inbuf,
+                                uint32_t *outbuf, uint64_t nw, uint64_t lo, const uint8_t *refbits,
+                                const uint8_t *protbits, const uint8_t *opt_done, const uint8_t *chk_head,
+                                const uint8_t *chk_body, uint8_t *inlined, struct khole *holes, size_t nholes)
+{
+    if (nb <= 1 || bit_get(inlined, sidx) || bit_get(protbits, sidx) || bit_get(opt_done, sidx))
+        return false;
+    uint32_t extra = nb - 1u;
+    struct kbb_unit left[KEXT_BB_SCAN], right[KEXT_BB_SCAN];
+    int nl = 0, nr = 0;
+    uint32_t lfree = 0, rfree = 0;
+    uint64_t cur_i = sidx + 1;
+    while (nr < (int)KEXT_BB_SCAN && cur_i < nw && rfree < extra) {
+        if (bit_get(refbits, cur_i) || !is_code(NULL, lo + 4 * cur_i) || bit_get(inlined, cur_i) ||
+            bit_get(protbits, cur_i) || bit_get(opt_done, cur_i))
+            break;
+        if (bit_get(chk_head, cur_i)) {
+            uint32_t clen = chk_len_of(inbuf[cur_i]);
+            int64_t hi = find_hole_at(holes, nholes, cur_i + 1);
+            if (hi < 0 || cur_i + clen > nw)
+                break;
+            bool ok = true;
+            for (uint32_t j = 0; j < clen && ok; j++)
+                if (!is_code(NULL, lo + 4 * (cur_i + j)) || bit_get(inlined, cur_i + j) ||
+                    bit_get(refbits, cur_i + j) || bit_get(protbits, cur_i + j) || bit_get(opt_done, cur_i + j))
+                    ok = false;
+            if (!ok)
+                break;
+            right[nr++] = (struct kbb_unit){cur_i, clen, clen, hi, false};
+            rfree += clen;
+            cur_i += clen;
+            continue;
+        }
+        if (bit_get(chk_body, cur_i))
+            break;
+        if (is_kext_absorb_nop(inbuf[cur_i], true)) {
+            right[nr++] = (struct kbb_unit){cur_i, 1, 1, -1, false};
+            rfree++;
+            cur_i++;
+            continue;
+        }
+        if (!is_bb_movable(inbuf[cur_i]))
+            break;
+        right[nr++] = (struct kbb_unit){cur_i, 1, 0, -1, true};
+        cur_i++;
+    }
+    if (!bit_get(refbits, sidx)) {
+        cur_i = sidx;
+        while (nl < (int)KEXT_BB_SCAN && cur_i > 0 && lfree < extra) {
+            uint64_t prev = cur_i - 1;
+            if (!is_code(NULL, lo + 4 * prev) || bit_get(inlined, prev) || bit_get(protbits, prev) ||
+                bit_get(opt_done, prev))
+                break;
+            if (bit_get(chk_body, prev)) {
+                uint64_t head = 0;
+                uint32_t clen = 0;
+                if (prev >= 3 && bit_get(chk_head, prev - 3) && chk_len_of(inbuf[prev - 3]) == 4) {
+                    head = prev - 3;
+                    clen = 4;
+                } else if (prev >= 5 && bit_get(chk_head, prev - 5) && chk_len_of(inbuf[prev - 5]) == 6) {
+                    head = prev - 5;
+                    clen = 6;
+                } else {
+                    break;
+                }
+                int64_t hi = find_hole_at(holes, nholes, head + 1);
+                if (hi < 0)
+                    break;
+                bool ok = true;
+                for (uint32_t j = 0; j < clen && ok; j++) {
+                    if (!is_code(NULL, lo + 4 * (head + j)) || bit_get(inlined, head + j) ||
+                        bit_get(protbits, head + j) || bit_get(opt_done, head + j))
+                        ok = false;
+                    if (j > 0 && bit_get(refbits, head + j))
+                        ok = false;
+                }
+                if (!ok)
+                    break;
+                left[nl++] = (struct kbb_unit){head, clen, clen, hi, false};
+                lfree += clen;
+                cur_i = head;
+                if (bit_get(refbits, head))
+                    break;
+                continue;
+            }
+            if (is_kext_absorb_nop(inbuf[prev], true)) {
+                left[nl++] = (struct kbb_unit){prev, 1, 1, -1, false};
+                lfree++;
+                cur_i = prev;
+                if (bit_get(refbits, prev))
+                    break;
+                continue;
+            }
+            if (!is_bb_movable(inbuf[prev]))
+                break;
+            left[nl++] = (struct kbb_unit){prev, 1, 0, -1, true};
+            cur_i = prev;
+            if (bit_get(refbits, prev))
+                break;
+        }
+    }
+    if (lfree + rfree < extra)
+        return false;
+    int best_li = -1, best_ri = -1;
+    uint32_t best_chks = UINT32_MAX, best_span = UINT32_MAX;
+    uint32_t lf = 0, ls = 0, lc = 0;
+    for (int li = 0; li <= nl; li++) {
+        if (li > 0) {
+            lf += left[li - 1].free_w;
+            ls += left[li - 1].len;
+            lc += left[li - 1].hole_idx >= 0 ? 1u : 0u;
+        }
+        uint32_t rf = 0, rs = 0, rc = 0;
+        for (int ri = 0; ri <= nr; ri++) {
+            if (ri > 0) {
+                rf += right[ri - 1].free_w;
+                rs += right[ri - 1].len;
+                rc += right[ri - 1].hole_idx >= 0 ? 1u : 0u;
+            }
+            if (lf + rf < extra)
+                continue;
+            uint32_t chks = lc + rc;
+            uint32_t span = ls + 1u + rs;
+            if (chks < best_chks || (chks == best_chks && span < best_span)) {
+                best_chks = chks;
+                best_span = span;
+                best_li = li;
+                best_ri = ri;
+            }
+        }
+    }
+    if (best_li < 0 || best_span > 256u)
+        return false;
+    uint64_t span_lo = best_li ? left[best_li - 1].idx : sidx;
+    uint32_t emit[256];
+    uint32_t pos = 0;
+    for (int i = best_li - 1; i >= 0; i--) {
+        if (left[i].keep) {
+            uint32_t rw = rewrite_bb_word(inbuf[left[i].idx]);
+            if ((rw & 0x9F000000u) == 0x90000000u &&
+                ((lo + 4 * left[i].idx) & ~4095ull) != ((lo + 4 * (span_lo + pos)) & ~4095ull))
+                return false;
+            emit[pos++] = rw;
+        }
+    }
+    for (uint32_t m = 0; m < nb; m++)
+        emit[pos++] = seq[m];
+    for (int i = 0; i < best_ri; i++) {
+        if (right[i].keep) {
+            uint32_t rw = rewrite_bb_word(inbuf[right[i].idx]);
+            if ((rw & 0x9F000000u) == 0x90000000u &&
+                ((lo + 4 * right[i].idx) & ~4095ull) != ((lo + 4 * (span_lo + pos)) & ~4095ull))
+                return false;
+            emit[pos++] = rw;
+        }
+    }
+    if (pos > best_span || !is_kernel_ok_words(emit, pos))
+        return false;
+    while (pos < best_span)
+        emit[pos++] = KEXT_NOP;
+    for (int i = 0; i < best_li; i++)
+        if (left[i].hole_idx >= 0)
+            holes[left[i].hole_idx].used = 1;
+    for (int i = 0; i < best_ri; i++)
+        if (right[i].hole_idx >= 0)
+            holes[right[i].hole_idx].used = 1;
+    for (uint32_t m = 0; m < best_span; m++) {
+        bit_set(inlined, span_lo + m);
+        outbuf[span_lo + m] = emit[m];
+    }
     return true;
 }
 
@@ -402,23 +711,244 @@ static bool kext_append_stub(uint32_t *stubs, uint32_t cap, uint32_t *cursor, co
     return true;
 }
 
+struct kopt_stats {
+    uint64_t inplace_fns;
+    uint64_t clone_fns;
+    uint64_t clone_words;
+    uint64_t inlined_sites;
+    uint64_t pac_deleted;
+    uint64_t checks_deleted;
+    uint64_t fp16_loops;
+    uint64_t callers_redirected;
+    uint64_t bb_inlined;
+};
+
+static bool va_in_kext_code(const struct job *j, uint64_t va, uint64_t *sec_hi_out)
+{
+    for (int i = 0; i < j->nr; i++) {
+        if (va >= j->r[i][0] && va < j->r[i][0] + j->r[i][1]) {
+            if (sec_hi_out)
+                *sec_hi_out = j->r[i][0] + j->r[i][1];
+            return true;
+        }
+    }
+    return false;
+}
+
+static void apply_kext_a64opt(const struct job *j, uint64_t lo, uint64_t hi, uint64_t stubs_va, const uint32_t *inbuf,
+                              uint32_t *outbuf, uint64_t island_words, const uint8_t *refbits,
+                              const uint8_t *extrefbits, const uint8_t *protbits, const uint8_t *chk_body,
+                              uint8_t *opt_done, struct khole *holes, size_t nholes, const struct ksite *sites,
+                              size_t nsites, uint8_t *done, struct a64x_stats *st, uint32_t *stubs, uint32_t cap,
+                              uint32_t *cursor, uint64_t opt_budget_words, uint64_t *clone_words_total,
+                              struct kclone **clones_out, size_t *nclones_out, struct kopt_stats *ost)
+{
+    struct kclone *clones = NULL;
+    size_t nclones = 0, capclones = 0;
+    uint32_t *fn_words = malloc(KEXT_OPT_MAX_FN * sizeof(uint32_t));
+    if (!fn_words)
+        return;
+
+    for (size_t fi = 0; fi < j->nf; fi++) {
+        uint64_t fstart = j->f[fi];
+        uint64_t sec_hi = 0;
+        if (fstart < lo || fstart >= hi || !va_in_kext_code(j, fstart, &sec_hi))
+            continue;
+        uint64_t raw_end = (fi + 1 < j->nf && j->f[fi + 1] < sec_hi) ? j->f[fi + 1] : sec_hi;
+        if (raw_end > hi)
+            raw_end = hi;
+        if (raw_end <= fstart + 4)
+            continue;
+        uint64_t max_w = (raw_end - fstart) / 4;
+        if (max_w > KEXT_OPT_MAX_FN)
+            continue;
+        uint64_t x0 = (fstart - lo) / 4;
+        uint32_t nwords = 0;
+        while (nwords < max_w && x0 + nwords < island_words && is_code(NULL, fstart + 4ull * nwords)) {
+            uint32_t w = inbuf[x0 + nwords];
+            if (w == 0 || a64x_unallocated(w))
+                break;
+            nwords++;
+        }
+        uint32_t pad_words = nwords;
+        while (nwords > 1 && inbuf[x0 + nwords - 1] == KEXT_NOP && !bit_get(refbits, x0 + nwords - 1) &&
+               !bit_get(protbits, x0 + nwords - 1))
+            nwords--;
+        if (nwords < 2)
+            continue;
+
+        bool safe = true;
+        for (uint32_t k = 0; k < nwords; k++) {
+            if (bit_get(protbits, x0 + k) || (k > 0 && bit_get(extrefbits, x0 + k))) {
+                safe = false;
+                break;
+            }
+            uint32_t w = inbuf[x0 + k];
+            if ((w & 0xFC000000u) == 0x14000000u) {
+                uint64_t pc = fstart + 4ull * k;
+                uint64_t tgt = pc + (uint64_t)((int64_t)((int32_t)(w << 6) >> 6) * 4);
+                if (tgt >= stubs_va && tgt < stubs_va + 0x200000ull) {
+                    safe = false;
+                    break;
+                }
+            }
+            uint32_t one = 0;
+            fn_words[k] = a64x_rewrite1_kernel(w, &one) ? one : w;
+        }
+        if (!safe)
+            continue;
+
+        struct a64opt_fn_in in = {
+            .words = fn_words,
+            .nwords = nwords,
+            .orig_va = fstart,
+            .clone_va = fstart,
+            .allow_calls = false,
+            .enable_fp16_loop = true,
+            .enable_cold_split = true,
+        };
+        struct a64opt_fn_out out;
+        if (a64opt_optimize_fn(&in, &out) != A64OPT_OK)
+            continue;
+        if (!is_kernel_ok_words(out.words, out.nwords) ||
+            has_added_redzone_spill(fn_words, nwords, out.words, out.nwords)) {
+            a64opt_fn_out_free(&out);
+            continue;
+        }
+
+        uint32_t slot_words = nwords;
+        for (uint32_t k = nwords; k < pad_words; k++) {
+            if (bit_get(protbits, x0 + k) || bit_get(refbits, x0 + k))
+                break;
+            slot_words = k + 1;
+        }
+
+        bool applied = false;
+        if (out.nwords <= slot_words) {
+            for (uint32_t k = 0; k < slot_words; k++)
+                outbuf[x0 + k] = k < out.nwords ? out.words[k] : KEXT_NOP;
+            nwords = slot_words;
+            ost->inplace_fns++;
+            applied = true;
+        } else if ((out.stats.inlined_sites > 0 || out.stats.fp16_loops_lifted > 0) &&
+                   *clone_words_total + out.nwords <= opt_budget_words && *cursor + out.nwords <= cap) {
+            uint64_t clone_va = stubs_va + 4ull * (*cursor);
+            uint32_t entry_br = a64x_branch(fstart, clone_va);
+            a64opt_fn_out_free(&out);
+            if (!entry_br)
+                continue;
+            in.clone_va = clone_va;
+            if (a64opt_optimize_fn(&in, &out) != A64OPT_OK)
+                continue;
+            if (is_kernel_ok_words(out.words, out.nwords) &&
+                !has_added_redzone_spill(fn_words, nwords, out.words, out.nwords) &&
+                *clone_words_total + out.nwords <= opt_budget_words &&
+                kext_append_stub(stubs, cap, cursor, out.words, (int)out.nwords)) {
+                outbuf[x0] = entry_br;
+                for (uint32_t k = 1; k < nwords; k++)
+                    outbuf[x0 + k] = KEXT_NOP;
+                *clone_words_total += out.nwords;
+                ost->clone_fns++;
+                ost->clone_words += out.nwords;
+                if (nclones == capclones) {
+                    capclones = capclones ? capclones * 2 : 64;
+                    clones = realloc(clones, capclones * sizeof(*clones));
+                }
+                clones[nclones++] = (struct kclone){fstart, clone_va, out.nwords};
+                applied = true;
+            }
+        }
+
+        if (applied) {
+            for (uint32_t k = 0; k < nwords; k++)
+                bit_set(opt_done, x0 + k);
+            for (size_t hi_i = 0; hi_i < nholes; hi_i++) {
+                if (holes[hi_i].idx >= x0 && holes[hi_i].idx < x0 + nwords)
+                    holes[hi_i].used = 1;
+            }
+            for (size_t si = 0; si < nsites; si++) {
+                if (!done[si] && sites[si].idx >= x0 && sites[si].idx < x0 + nwords) {
+                    done[si] = 1;
+                    st->stubs[sites[si].cls]++;
+                    if (st->left[sites[si].cls])
+                        st->left[sites[si].cls]--;
+                }
+            }
+            ost->inlined_sites += out.stats.inlined_sites;
+            ost->pac_deleted += out.stats.pac_nops_deleted + out.stats.pac_disc_deleted;
+            ost->checks_deleted += out.stats.dead_checks_deleted;
+            ost->fp16_loops += out.stats.fp16_loops_lifted;
+        }
+        a64opt_fn_out_free(&out);
+    }
+
+    if (nclones > 0) {
+        if (nclones > 1)
+            qsort(clones, nclones, sizeof(*clones), cmp_kclone);
+        for (uint64_t k = 0; k < island_words; k++) {
+            if (!is_code(NULL, lo + 4 * k) || bit_get(opt_done, k) || bit_get(chk_body, k) || bit_get(protbits, k))
+                continue;
+            uint32_t w = inbuf[k];
+            if (outbuf[k] != w || (w & 0x7C000000u) != 0x14000000u)
+                continue;
+            uint64_t va = lo + 4 * k;
+            uint64_t tgt = va + (uint64_t)((int64_t)((int32_t)(w << 6) >> 6) * 4);
+            uint64_t cva = lookup_kclone(clones, nclones, tgt);
+            if (!cva)
+                continue;
+            uint32_t nb = (w >> 31) ? enc_bl(va, cva) : a64x_branch(va, cva);
+            if (!nb)
+                continue;
+            outbuf[k] = nb;
+            ost->callers_redirected++;
+        }
+    }
+
+    free(fn_words);
+    *clones_out = clones;
+    *nclones_out = nclones;
+}
+
 int a64x_cmd_kext(int argc, char **argv)
 {
-    if (argc != 7) {
-        fprintf(stderr, "usage: a64kext BLOB BLOB_VA JOBS STUBS_VA OUT_BLOB OUT_STUBS\n");
+    bool opt_mode = false;
+    uint64_t opt_budget_kb = 768;
+    int argi = 1;
+    while (argi < argc && argv[argi][0] == '-') {
+        if (!strcmp(argv[argi], "--opt")) {
+            opt_mode = true;
+            argi++;
+        } else if (!strcmp(argv[argi], "--no-opt")) {
+            opt_mode = false;
+            argi++;
+        } else if (!strcmp(argv[argi], "--opt-budget-kb") && argi + 1 < argc) {
+            opt_budget_kb = strtoull(argv[argi + 1], NULL, 0);
+            argi += 2;
+        } else {
+            fprintf(stderr,
+                    "usage: a64kext [--opt] [--opt-budget-kb N] BLOB BLOB_VA JOBS STUBS_VA OUT_BLOB OUT_STUBS\n");
+            return 2;
+        }
+    }
+    if (argc - argi != 6) {
+        fprintf(stderr, "usage: a64kext [--opt] [--opt-budget-kb N] BLOB BLOB_VA JOBS STUBS_VA OUT_BLOB OUT_STUBS\n");
         return 2;
     }
     size_t n;
-    uint8_t *blob = slurp(argv[1], &n);
-    uint64_t base = strtoull(argv[2], NULL, 0), stubs_va = strtoull(argv[4], NULL, 0);
+    uint8_t *blob = slurp(argv[argi], &n);
+    uint64_t base = strtoull(argv[argi + 1], NULL, 0), stubs_va = strtoull(argv[argi + 3], NULL, 0);
     uint8_t *orig = malloc(n);
     memcpy(orig, blob, n);
-    FILE *jf = fopen(argv[3], "r");
+    FILE *jf = fopen(argv[argi + 2], "r");
     if (!jf) {
-        perror(argv[3]);
+        perror(argv[argi + 2]);
+        free(orig);
+        free(blob);
         return 1;
     }
     uint32_t cap = 1u << 22, *stubs = calloc(cap, 4), cursor = 0;
+    uint64_t opt_budget_words = (opt_budget_kb * 1024ULL) / 4ULL;
+    uint64_t clone_words_total = 0;
     void *walk_buf = malloc(A64X_WALK_BYTES(65536));
     struct a64x_walk walk = a64x_walk_in(walk_buf, 65536);
     char line[512];
@@ -426,6 +956,9 @@ int a64x_cmd_kext(int argc, char **argv)
     memset(&j, 0, sizeof(j));
     while (fgets(line, sizeof(line), jf)) {
         if (line[0] == 'K') {
+            free(j.f);
+            free(j.t);
+            free(j.p);
             memset(&j, 0, sizeof(j));
             sscanf(line + 2, "%159s", j.id);
             continue;
@@ -441,6 +974,22 @@ int a64x_cmd_kext(int argc, char **argv)
                 j.f = realloc(j.f, j.capf * 8);
             }
             sscanf(line + 2, "%" SCNx64, &j.f[j.nf++]);
+            continue;
+        }
+        if (line[0] == 'T') {
+            if (j.nt == j.capt) {
+                j.capt = j.capt ? 2 * j.capt : 256;
+                j.t = realloc(j.t, j.capt * 8);
+            }
+            sscanf(line + 2, "%" SCNx64, &j.t[j.nt++]);
+            continue;
+        }
+        if (line[0] == 'P') {
+            if (j.np == j.capp) {
+                j.capp = j.capp ? 2 * j.capp : 64;
+                j.p = realloc(j.p, j.capp * 8);
+            }
+            sscanf(line + 2, "%" SCNx64, &j.p[j.np++]);
             continue;
         }
         if (line[0] != 'E')
@@ -467,11 +1016,22 @@ int a64x_cmd_kext(int argc, char **argv)
         island_lo = lo;
         island_words = (hi - lo) / 4;
         uint8_t *fsb = calloc(island_words / 8 + 1, 1);
+        uint8_t *protbits = calloc(island_words / 8 + 1, 1);
+        uint8_t *extrefbits = calloc(island_words / 8 + 1, 1);
+        uint8_t *opt_done = calloc(island_words / 8 + 1, 1);
         island = NULL;
         uint8_t *isl = calloc(island_words / 8 + 1, 1);
         for (size_t k = 0; k < j.nf; k++)
-            if (j.f[k] >= lo && j.f[k] < hi)
+            if (j.f[k] >= lo && j.f[k] < hi) {
                 bit_set(fsb, (j.f[k] - lo) / 4);
+                bit_set(extrefbits, (j.f[k] - lo) / 4);
+            }
+        for (size_t k = 0; k < j.nt; k++)
+            if (j.t[k] >= lo && j.t[k] < hi)
+                bit_set(extrefbits, (j.t[k] - lo) / 4);
+        for (size_t k = 0; k < j.np; k++)
+            if (j.p[k] >= lo && j.p[k] < hi)
+                bit_set(protbits, (j.p[k] - lo) / 4);
         for (int i = 0; i < j.nr; i++) {
             uint64_t rlo = j.r[i][0], rhi = rlo + j.r[i][1];
             for (uint64_t va = rlo; va + 4 <= rhi; va += 4) {
@@ -481,6 +1041,8 @@ int a64x_cmd_kext(int argc, char **argv)
                 memcpy(&insn, orig + (va - base), 4);
                 if (insn == 0xD503245Fu || insn == 0xD503249Fu || insn == 0xD50324DFu)
                     bit_set(fsb, (va - lo) / 4);
+                if (insn == 0xD503245Fu || insn == 0xD50324DFu)
+                    bit_set(extrefbits, (va - lo) / 4);
             }
         }
         uint32_t *inbuf = calloc(island_words + 1, 4);
@@ -499,6 +1061,9 @@ int a64x_cmd_kext(int argc, char **argv)
 
         uint8_t *refbits = calloc(island_words / 8 + 1, 1);
         memcpy(refbits, fsb, island_words / 8 + 1);
+        for (size_t k = 0; k < j.nt; k++)
+            if (j.t[k] >= lo && j.t[k] < hi)
+                bit_set(refbits, (j.t[k] - lo) / 4);
         for (uint64_t k = 0; k < island_words; k++) {
             if (!is_code(NULL, lo + 4 * k))
                 continue;
@@ -513,16 +1078,28 @@ int a64x_cmd_kext(int argc, char **argv)
                         int32_t rel;
                         memcpy(&rel, orig + (ea - base), 4);
                         uint64_t dst = jbase + (uint64_t)(int64_t)rel;
-                        if (dst >= lo && dst < hi)
+                        if (dst >= lo && dst < hi) {
                             bit_set(refbits, (dst - lo) / 4);
+                            bit_set(extrefbits, (dst - lo) / 4);
+                        }
                     }
                 }
             }
             if (dead_check_skip_ok(inbuf, island_words, k, lo, &first_skip))
                 continue;
             uint64_t to[1];
-            if (a64x_code_refs(inbuf, (uint32_t)island_words, (uint32_t)k, lo, to) && to[0] >= lo && to[0] < hi)
-                bit_set(refbits, (to[0] - lo) / 4);
+            if (a64x_code_refs(inbuf, (uint32_t)island_words, (uint32_t)k, lo, to) && to[0] >= lo && to[0] < hi) {
+                uint64_t dst_idx = (to[0] - lo) / 4;
+                bit_set(refbits, dst_idx);
+                if (is_direct_noncall_branch(inbuf[k])) {
+                    uint64_t s_lo = 0, s_hi = 0;
+                    fn_bounds(&j, lo + 4 * k, lo, hi, &s_lo, &s_hi);
+                    if (!s_lo || to[0] < s_lo || to[0] >= s_hi)
+                        bit_set(extrefbits, dst_idx);
+                } else {
+                    bit_set(extrefbits, dst_idx);
+                }
+            }
         }
         for (uint64_t k = 0; k < island_words; k++) {
             uint64_t first_skip = 0;
@@ -533,6 +1110,11 @@ int a64x_cmd_kext(int argc, char **argv)
                 entered = bit_get(refbits, q);
             if (entered && k + 2 < island_words)
                 bit_set(refbits, k + 2);
+            bool ext_entered = false;
+            for (uint64_t q = first_skip + 1; q <= k + 1 && !ext_entered; q++)
+                ext_entered = bit_get(extrefbits, q);
+            if (ext_entered && k + 2 < island_words)
+                bit_set(extrefbits, k + 2);
         }
 
         struct a64x_stats st;
@@ -554,8 +1136,12 @@ int a64x_cmd_kext(int argc, char **argv)
                 uint32_t clen = chk_tmp[q] & 0xFu;
                 uint64_t hx = pg + q;
                 bool entered = false;
-                for (uint32_t m = 1; m < clen && !entered; m++)
-                    entered = bit_get(refbits, hx + m);
+                for (uint32_t m = 0; m < clen && !entered; m++) {
+                    if (bit_get(protbits, hx + m))
+                        entered = true;
+                    if (m > 0 && bit_get(refbits, hx + m))
+                        entered = true;
+                }
                 if (entered)
                     continue;
                 outbuf[hx] = chk_tmp[q];
@@ -609,6 +1195,16 @@ int a64x_cmd_kext(int argc, char **argv)
 
         uint8_t *done = calloc(nsites + 1, 1);
         uint32_t first = cursor;
+        struct kclone *clones = NULL;
+        size_t nclones = 0;
+        struct kopt_stats ost;
+        memset(&ost, 0, sizeof(ost));
+
+        if (opt_mode) {
+            apply_kext_a64opt(&j, lo, hi, stubs_va, inbuf, outbuf, island_words, refbits, extrefbits, protbits,
+                              chk_body, opt_done, holes, nholes, sites, nsites, done, &st, stubs, cap, &cursor,
+                              opt_budget_words, &clone_words_total, &clones, &nclones, &ost);
+        }
 
         for (int allow_chk = 0; allow_chk < 2; allow_chk++) {
             for (size_t si = 0; si < nsites; si++) {
@@ -626,9 +1222,9 @@ int a64x_cmd_kext(int argc, char **argv)
                 uint32_t win_w = 0;
                 int64_t hlist[A64X_STUB_MAX];
                 int nh = 0;
-                if (!find_kext_inline_window(s->idx, (uint32_t)nb, max_win, allow_chk != 0, inbuf, island_words, lo,
-                                             refbits, chk_head, chk_body, inlined, holes, nholes, &win_lo, &win_w,
-                                             hlist, &nh))
+                if (!find_kext_inline_window(s->idx, (uint32_t)nb, max_win, allow_chk != 0, opt_mode, inbuf,
+                                             island_words, lo, refbits, protbits, opt_done, chk_head, chk_body, inlined,
+                                             holes, nholes, &win_lo, &win_w, hlist, &nh))
                     continue;
                 for (int h = 0; h < nh; h++)
                     holes[hlist[h]].used = 1;
@@ -637,6 +1233,28 @@ int a64x_cmd_kext(int argc, char **argv)
                     outbuf[win_lo + m] = m < (uint32_t)nb ? buf[m] : KEXT_NOP;
                 }
                 done[si] = 1;
+                st.stubs[s->cls]++;
+                if (st.left[s->cls])
+                    st.left[s->cls]--;
+            }
+        }
+
+        if (opt_mode) {
+            for (size_t si = 0; si < nsites; si++) {
+                if (done[si])
+                    continue;
+                const struct ksite *s = &sites[si];
+                uint32_t buf[A64X_STUB_MAX];
+                int nb = a64x_class_is_lse((enum a64x_class)s->cls)
+                             ? a64x_inline_lse(s->w, s->dead, buf, A64X_STUB_MAX)
+                             : a64x_inline_tiny(s->w, s->dead, s->vdead, buf, A64X_STUB_MAX);
+                if (nb <= 0 || nb > A64X_STUB_MAX)
+                    continue;
+                if (!try_kext_bb_compact(s->idx, buf, (uint32_t)nb, inbuf, outbuf, island_words, lo, refbits, protbits,
+                                         opt_done, chk_head, chk_body, inlined, holes, nholes))
+                    continue;
+                done[si] = 1;
+                ost.bb_inlined++;
                 st.stubs[s->cls]++;
                 if (st.left[s->cls])
                     st.left[s->cls]--;
@@ -657,9 +1275,9 @@ int a64x_cmd_kext(int argc, char **argv)
                 uint32_t win_w = 0;
                 int64_t hlist[A64X_STUB_MAX];
                 int nh = 0;
-                if (!find_kext_inline_window(s->idx, (uint32_t)fn, A64X_STUB_MAX, allow_chk != 0, inbuf, island_words,
-                                             lo, refbits, chk_head, chk_body, inlined, holes, nholes, &win_lo, &win_w,
-                                             hlist, &nh))
+                if (!find_kext_inline_window(s->idx, (uint32_t)fn, A64X_STUB_MAX, allow_chk != 0, opt_mode, inbuf,
+                                             island_words, lo, refbits, protbits, opt_done, chk_head, chk_body, inlined,
+                                             holes, nholes, &win_lo, &win_w, hlist, &nh))
                     continue;
                 for (int h = 0; h < nh; h++)
                     holes[hlist[h]].used = 1;
@@ -704,7 +1322,8 @@ int a64x_cmd_kext(int argc, char **argv)
             uint64_t hx = holes[i].idx - 1;
             uint64_t tx = holes[i].idx + holes[i].size;
             if (tx >= island_words || !is_code(NULL, lo + 4 * tx) || bit_get(refbits, tx) || bit_get(inlined, tx) ||
-                bit_get(chk_head, tx) || bit_get(chk_body, tx))
+                bit_get(chk_head, tx) || bit_get(chk_body, tx) || bit_get(opt_done, hx) || bit_get(opt_done, tx) ||
+                bit_get(protbits, hx) || bit_get(protbits, tx))
                 continue;
             uint32_t hoisted = 0;
             if (!a64x_hoist_terminator(inbuf[hx], inbuf[tx], lo + 4 * tx, lo + 4 * hx, &hoisted))
@@ -836,6 +1455,14 @@ int a64x_cmd_kext(int argc, char **argv)
             printf("I %" PRIx64 " %" PRIu64 "\n", lo + 4 * w, e - w + 1);
             w = e;
         }
+        if (opt_mode) {
+            for (size_t ci = 0; ci < nclones; ci++)
+                printf("C %" PRIx64 " %u\n", clones[ci].clone_va, clones[ci].nwords);
+            printf("O %s %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                   " %" PRIu64 "\n",
+                   j.id, ost.inplace_fns, ost.clone_fns, ost.clone_words, ost.inlined_sites, ost.pac_deleted,
+                   ost.checks_deleted, ost.fp16_loops, ost.callers_redirected, ost.bb_inlined);
+        }
         printf("S %s %" PRIu64 " %" PRIu64 " %u %u islands=%" PRIu64, j.id, words, changed, first, cursor, is.words);
         for (int c = 1; c < A64X_NCLASSES; c++)
             if (st.rewrite1[c] || st.stubs[c] || st.left[c])
@@ -843,6 +1470,7 @@ int a64x_cmd_kext(int argc, char **argv)
                        st.left[c]);
         printf("\n");
 
+        free(clones);
         free(done);
         free(sites);
         free(holes);
@@ -850,20 +1478,28 @@ int a64x_cmd_kext(int argc, char **argv)
         free(chk_body);
         free(chk_head);
         free(refbits);
+        free(opt_done);
+        free(extrefbits);
+        free(protbits);
         free(outbuf);
         free(inbuf);
         free(fsb);
         free(isl);
         island = NULL;
         free(j.f);
-        j.f = NULL;
+        free(j.t);
+        free(j.p);
+        j.f = j.t = j.p = NULL;
     }
+    free(j.f);
+    free(j.t);
+    free(j.p);
     free(walk_buf);
     fclose(jf);
-    FILE *o = fopen(argv[5], "wb");
+    FILE *o = fopen(argv[argi + 4], "wb");
     fwrite(blob, 1, n, o);
     fclose(o);
-    o = fopen(argv[6], "wb");
+    o = fopen(argv[argi + 5], "wb");
     fwrite(stubs, 4, cursor, o);
     fclose(o);
     free(stubs);

@@ -161,4 +161,123 @@ TEST(A64Kext, DeadCheckHoistingInlineSharedBlAndZeroRedzone)
     rmdir(dir);
 }
 
+TEST(A64Kext, OptInPlaceClonesCallerRedirectBbCompactAndGuards)
+{
+    char dir[] = "/tmp/a64kext_opt_XXXXXX";
+    ASSERT_NE(mkdtemp(dir), nullptr);
+    const std::string base_dir(dir);
+    const std::string in_blob = base_dir + "/blob.in";
+    const std::string jobs_path = base_dir + "/jobs.txt";
+    const std::string out_blob = base_dir + "/blob.out";
+    const std::string out_stubs = base_dir + "/stubs.out";
+
+    constexpr uint64_t kBlobVa = 0xFFFFFFF008000000ull;
+    constexpr uint64_t kStubVa = 0xFFFFFFF008010000ull;
+    constexpr uint32_t kPacibsp = 0xD503237Fu;
+    constexpr uint32_t kRetab = 0xD65F0FFFu;
+    constexpr uint32_t kLdaddal = 0xF8E20003u;  // ldaddal x2, x3, [x0]
+
+    std::vector<uint32_t> code(1024, kNop);
+    code[0] = kPacibsp;
+    code[1] = kMsrDit;
+    code[2] = kPacda;
+    code[3] = kAutda;
+    code[4] = kAdd;
+    code[5] = kRetab;
+
+    code[6] = kLdaddal;
+    code[7] = kAdd;
+    code[8] = kRet;
+
+    code[10] = kStpFp;
+    code[11] = 0x94000000u | (static_cast<uint32_t>(6 - 11) & 0x3FFFFFFu);  // bl f1
+    code[12] = kLdadd;
+    code[13] = kAdd;
+    code[14] = kAutibsp;
+    code[15] = 0xCA1E07D0u;
+    code[16] = 0xB6F00050u;
+    code[17] = 0xD4388E20u;
+    code[18] = kLdpFp;
+    code[19] = kRet;
+
+    code[20] = kPacibsp;
+    code[21] = kPacda;
+    code[22] = kAdd;
+    code[23] = kAutibsp;
+    code[24] = kRetab;
+
+    code[26] = kPacibsp;
+    code[27] = kPacda;
+    code[28] = kAdd;
+    code[29] = kAutibsp;
+    code[30] = kRetab;
+
+    {
+        std::ofstream f(in_blob, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(code.data()), static_cast<std::streamsize>(code.size() * 4));
+    }
+    {
+        std::ofstream f(jobs_path);
+        f << "K com.apple.test.optkext\n";
+        f << "R " << std::hex << kBlobVa << " " << (31 * 4) << "\n";
+        for (uint32_t fn : {0u, 6u, 10u, 20u, 26u})
+            f << "F " << std::hex << (kBlobVa + 4ull * fn) << "\n";
+        f << "P " << std::hex << (kBlobVa + 22ull * 4) << "\n";
+        f << "T " << std::hex << (kBlobVa + 28ull * 4) << "\n";
+        f << "E\n";
+    }
+
+    char va_s[32], st_s[32];
+    snprintf(va_s, sizeof(va_s), "0x%llx", static_cast<unsigned long long>(kBlobVa));
+    snprintf(st_s, sizeof(st_s), "0x%llx", static_cast<unsigned long long>(kStubVa));
+    char *argv[] = {
+        const_cast<char *>("kext"),
+        const_cast<char *>("--opt"),
+        const_cast<char *>(in_blob.c_str()),
+        va_s,
+        const_cast<char *>(jobs_path.c_str()),
+        st_s,
+        const_cast<char *>(out_blob.c_str()),
+        const_cast<char *>(out_stubs.c_str()),
+    };
+    ASSERT_EQ(a64x_cmd_kext(8, argv), 0);
+
+    const std::vector<uint32_t> out = readWords(out_blob);
+    const std::vector<uint32_t> stubs = readWords(out_stubs);
+    ASSERT_EQ(out.size(), code.size());
+    ASSERT_FALSE(stubs.empty());
+
+    for (uint32_t i = 0; i < 31; i++)
+        EXPECT_EQ(a64x_classify(out[i]), A64X_OK) << "word " << i;
+    for (size_t i = 0; i < stubs.size(); i++)
+        EXPECT_EQ(a64x_classify(stubs[i]), A64X_OK) << "stub " << i;
+
+    EXPECT_EQ(out[0], kNop);
+    EXPECT_EQ(out[1], kAdd);
+    EXPECT_EQ(out[2], kRet);
+
+    EXPECT_EQ(out[6] & 0xFC000000u, 0x14000000u);
+    EXPECT_EQ(out[7], kNop);
+    EXPECT_EQ(out[8], kNop);
+    const auto brTarget = [](uint32_t w, uint64_t pc) {
+        return pc + static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(w << 6) >> 6) * 4);
+    };
+    const uint64_t clone_va = brTarget(out[6], kBlobVa + 6 * 4);
+    EXPECT_GE(clone_va, kStubVa);
+    EXPECT_LT(clone_va, kStubVa + stubs.size() * 4);
+
+    EXPECT_EQ(out[11] & 0xFC000000u, 0x94000000u);
+    EXPECT_EQ(brTarget(out[11], kBlobVa + 11 * 4), clone_va);
+    EXPECT_EQ(out[12] & 0x3FFF7C00u, 0x085F7C00u) << "non-leaf LDADD compacted in place over dead check";
+
+    EXPECT_EQ(out[22], kAdd);
+    EXPECT_EQ(out[28], kAdd);
+
+    unlink(in_blob.c_str());
+    unlink(jobs_path.c_str());
+    unlink(out_blob.c_str());
+    unlink(out_stubs.c_str());
+    rmdir(dir);
+}
+
 }  // namespace

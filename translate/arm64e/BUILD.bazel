@@ -143,7 +143,10 @@ cc_library(
     srcs = MACHO_SRCS,
     hdrs = MACHO_HDRS,
     copts = COPTS,
-    deps = [":a64x"],
+    deps = [
+        ":a64x",
+        "//translate/arm64e/opt:a64opt",
+    ],
 )
 
 cc_binary(

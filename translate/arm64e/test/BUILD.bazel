@@ -59,7 +59,10 @@ host_library(
         "//translate/arm64e:macho/splice.h",
         "//translate/arm64e:macho/stub_split.h",
     ],
-    deps = [":a64x"],
+    deps = [
+        ":a64x",
+        "//translate/arm64e/opt:a64opt",
+    ],
 )
 
 host_test(
@@ -167,5 +170,8 @@ host_test(
         "a64kext_test.cpp",
         "//translate/arm64e:tools/a64kext.c",
     ],
-    deps = [":a64x"],
+    deps = [
+        ":a64x",
+        "//translate/arm64e/opt:a64opt",
+    ],
 )

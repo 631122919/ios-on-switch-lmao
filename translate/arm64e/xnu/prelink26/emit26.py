@@ -205,6 +205,21 @@ def main():
             blobs[n][o:o + s["filesize"]] = d[fo:fo + s["filesize"]]
             copied[n] += s["filesize"]
     # 2. code: translate every kext's instruction sections
+    declared = abi_sites.load_all([p for p in os.environ.get("PRELINK_SITES", "").split(os.pathsep) if p],
+                                  os.environ.get("PRELINK_KIND", ""))
+    declared_by_kext = collections.defaultdict(list)
+    for site in declared:
+        declared_by_kext[site.bundle].append(site.at)
+    fixup_code_targets = collections.defaultdict(set)
+    for site, raw, fmt in kc.fixups_all():
+        o = owner(site)
+        if not o or o[2] not in sel:
+            continue
+        tgt = kc.base + decode8(raw)["target"]
+        if text_lo <= tgt < text_hi:
+            t_own = owner(tgt)
+            if t_own and t_own[2] in sel:
+                fixup_code_targets[t_own[2]].add(tgt)
     with tempfile.TemporaryDirectory() as t:
         jobs = os.path.join(t, "jobs")
         with open(jobs, "w") as f:
@@ -227,27 +242,41 @@ def main():
                                 if not byte & 0x80: break
                             if not v: break
                             a += v; f.write("F %x\n" % a)
+                for tgt in sorted(fixup_code_targets[b]):
+                    f.write("T %x\n" % tgt)
+                for pva in sorted(declared_by_kext[b]):
+                    f.write("P %x\n" % pva)
                 f.write("E\n")
         open(os.path.join(t, "text"), "wb").write(blobs["__PLK_TEXT_EXEC"])
-        r = subprocess.run([paths.ARM64E, "kext", os.path.join(t, "text"), hex(text_lo), jobs, hex(stub_va),
+        r = subprocess.run([paths.ARM64E, "kext", "--opt", os.path.join(t, "text"), hex(text_lo), jobs, hex(stub_va),
                             os.path.join(t, "text.out"), os.path.join(t, "stubs")], capture_output=True, text=True)
         if r.returncode: raise SystemExit(r.stderr)
         blobs["__PLK_TEXT_EXEC"] = bytearray(open(os.path.join(t, "text.out"), "rb").read())
         stubs = bytearray(open(os.path.join(t, "stubs"), "rb").read())
     xlate = {}
     islands = []
+    clone_spans = []
+    opt_tot = collections.Counter()
     for l in r.stdout.splitlines():
         p = l.split()
         if p[0] == "I":
             islands.append((int(p[1], 16), int(p[1], 16) + 4 * int(p[2]))); continue
+        if p[0] == "C":
+            cva = int(p[1], 16)
+            clone_spans.append((cva, cva + 4 * int(p[2]))); continue
+        if p[0] == "O":
+            vals = list(map(int, p[2:11]))
+            keys = ("inplace_fns", "clone_fns", "clone_words", "inlined_sites", "pac_deleted",
+                    "checks_deleted", "fp16_loops", "callers_redirected", "bb_inlined")
+            for k, v in zip(keys, vals):
+                opt_tot[k] += v
+            continue
         xlate[p[1]] = {"words": int(p[2]), "changed": int(p[3]), "stub_words": int(p[5]) - int(p[4]),
                        "stub_va": stub_va + 4 * int(p[4]) + slide,
                        "classes": {k: v for k, v in (x.split("=") for x in p[6:])}}
     # 2b. the selected kind's declared sites (kits/SwitchABI/sites.py), in the translated text: every original word is
     # checked where it is written, so a word a64x rewrote fails the build by its site. Before the branches into the
     # kernel are re-aimed (no site is a branch) and before the FIPS MACs, which cover the final text.
-    declared = abi_sites.load_all([p for p in os.environ.get("PRELINK_SITES", "").split(os.pathsep) if p],
-                              os.environ.get("PRELINK_KIND", ""))
     text = blobs["__PLK_TEXT_EXEC"]
     for site in declared:
         if site.bundle not in sel:
@@ -300,6 +329,10 @@ def main():
     # 4. branches into the kernel
     br = collections.Counter()
     islands.sort(); isl_starts = [x[0] for x in islands]
+    clone_spans.sort(); clone_starts = [x[0] for x in clone_spans]
+    def in_clone(va):
+        j = bisect.bisect_right(clone_starts, va) - 1
+        return j >= 0 and va < clone_spans[j][1]
     text = blobs["__PLK_TEXT_EXEC"]
     # The stub area follows the kexts' text in the kernelcache's frame, where Apple's kernel text begins: a branch a64x
     # aimed at one of its stubs is the kext's own, not a kernel call to rebind.
@@ -316,7 +349,9 @@ def main():
                     j = bisect.bisect_right(isl_starts, pc) - 1
                     if j >= 0 and pc < islands[j][1]: br["in data island, left"] += 1; continue
                     tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
-                    if stub_va <= tgt < stubs_end: br["a64x stub"] += 1; continue
+                    if stub_va <= tgt < stubs_end:
+                        br["a64opt clone" if in_clone(tgt) else "a64x stub"] += 1
+                        continue
                     if not any(lo <= tgt < hi for lo, hi in kernel_text): continue
                     n = names.get(tgt)
                     if n and n in nsym and in_our_text(nsym[n]):
@@ -328,6 +363,25 @@ def main():
                     off = dest - (pc + slide)
                     if not -(1 << 27) <= off < (1 << 27): raise SystemExit("branch out of range at %x" % pc)
                     struct.pack_into("<I", text, o0 + 4 * i, (w & 0xFC000000) | ((off >> 2) & 0x3FFFFFF))
+    for c_lo, c_hi in clone_spans:
+        o0 = c_lo - stub_va
+        for i in range((c_hi - c_lo) // 4):
+            w = struct.unpack_from("<I", stubs, o0 + 4 * i)[0]
+            if w & 0x7C000000 != 0x14000000: continue
+            pc = c_lo + 4 * i
+            tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
+            if stub_va <= tgt < stubs_end: continue
+            if not any(lo <= tgt < hi for lo, hi in kernel_text): continue
+            n = names.get(tgt)
+            if n and n in nsym and in_our_text(nsym[n]):
+                dest = nsym[n]; br["kernel"] += 1
+            else:
+                unresolved_fn[tgt] += 1; br["kernel unresolved"] += 1
+                unresolved_by_component["a64opt-clone"]["functions"].add(tgt)
+                continue
+            off = dest - (pc + slide)
+            if not -(1 << 27) <= off < (1 << 27): raise SystemExit("clone branch out of range at %x" % pc)
+            struct.pack_into("<I", stubs, o0 + 4 * i, (w & 0xFC000000) | ((off >> 2) & 0x3FFFFFF))
     stub_area = stubs
     if len(stub_area) > stub_reserve: raise SystemExit("stub area overflow")
     text.extend(bytes(stub_va - text_lo - len(text)))
@@ -455,7 +509,8 @@ def main():
               "unresolved_kernel_data": {hex(a): c for a, c in sorted(unresolved_data.items())},
               "unresolved_by_component": {b: {k: [hex(a) for a in sorted(v)] for k, v in u.items()}
                                           for b, u in sorted(unresolved_by_component.items())},
-              "translation": xlate, "stub_area": {"va": hex(stub_va + slide), "a64x_words": len(stubs) // 4},
+              "translation": xlate, "a64opt": dict(opt_tot),
+              "stub_area": {"va": hex(stub_va + slide), "a64x_words": len(stubs) // 4},
               "kmod_info": kmods, "sparse_index": {"va": hex(index_va), "headers": len(headers)},
               "early_security_initializers": {}, "declared_sites": abi_sites.record(declared, slide),
               "runtime_qualified": False}
@@ -468,6 +523,7 @@ def main():
     for x in xlate.values():
         tot["words"] += x["words"]; tot["changed"] += x["changed"]; tot["stub_words"] += x["stub_words"]
     print("translation", dict(tot))
+    print("a64opt", dict(opt_tot))
     if unresolved_fn or unresolved_data:
         raise SystemExit("emit26.py: kernel targets the kexts use that nothing names (names.py, pinned_names.py, "
                          "shims.py):\n" + "\n".join("  %s: functions %s, data %s" % (b, sorted(map(hex, u["functions"])),

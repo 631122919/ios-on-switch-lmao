@@ -1193,4 +1193,170 @@ TEST(Pretranslate, SplitFailPathInlineCasAndTinyNonLseInlineAndSingleScratchShar
     }
 }
 
+TEST(Pretranslate, OptInPlaceTailCloneCallerRedirectAndVerifierRejection)
+{
+    Spec s;
+    s.code = {
+        kPacibsp,
+        kPacda,
+        kAutda,
+        kAdd,
+        kAutibsp,
+        kRetab,
+        kLdaddal,
+        kAdd,
+        kRet,
+        kStpFp,
+        0x94000000u | (static_cast<uint32_t>(6 - 10) & 0x3FFFFFFu),  // bl f1
+        kLdpFp,
+        kRet,
+    };
+    s.starts = {0, 6, 9};
+
+    std::vector<uint8_t> in = build(s);
+    a64x_macho m{};
+    char err[256] = {};
+    ASSERT_EQ(a64x_macho_parse(in.data(), in.size(), &m, err, sizeof(err)), 0) << err;
+
+    std::vector<uint8_t> out(in.size(), 0);
+    a64x_pt_opts opts{};
+    opts.optimize = true;
+    opts.require_adhoc_cs = true;
+    a64x_pt_result r{};
+    ASSERT_EQ(a64x_pretranslate_opts(&m, out.data(), &opts, &r, err, sizeof(err)), 0) << err;
+    ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
+    EXPECT_EQ(r.opt_fns, 2u);
+    EXPECT_EQ(r.opt_inplace_fns, 1u);
+    EXPECT_EQ(r.opt_clone_fns, 1u);
+    EXPECT_GT(r.opt_clone_words, 0u);
+    EXPECT_EQ(r.opt_inlined_sites, 1u);
+    EXPECT_EQ(r.opt_callers_redirected, 1u);
+
+    a64x_pt_check v{};
+    ASSERT_EQ(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 1) << err;
+    EXPECT_EQ(v.opt_fns, 2u);
+    EXPECT_EQ(v.left_baseline, 0u);
+    EXPECT_EQ(v.entered_stub_words, 0u);
+
+    EXPECT_EQ(get32(out.data() + kTextOff + 0), kAdd);
+    EXPECT_EQ(get32(out.data() + kTextOff + 4), kRet);
+    EXPECT_EQ(get32(out.data() + kTextOff + 8), kNop);
+
+    uint64_t tail_lo = 0, tail_hi = 0;
+    a64x_pt_tail(&m, &tail_lo, &tail_hi);
+    const uint32_t f1_br = get32(out.data() + kTextOff + 6 * 4);
+    ASSERT_EQ(f1_br & 0xFC000000u, 0x14000000u);
+    const uint64_t clone_off = target(f1_br, kTextOff + 6 * 4);
+    EXPECT_GE(clone_off, tail_lo);
+    EXPECT_LT(clone_off, tail_hi);
+    EXPECT_EQ(get32(out.data() + kTextOff + 7 * 4), kNop);
+    EXPECT_EQ(get32(out.data() + kTextOff + 8 * 4), kNop);
+    const uint32_t caller_bl = get32(out.data() + kTextOff + 10 * 4);
+    ASSERT_EQ(caller_bl & 0xFC000000u, 0x94000000u);
+    EXPECT_EQ(target(caller_bl, kTextOff + 10 * 4), clone_off);
+
+    uint64_t so = 0, ss = 0;
+    ASSERT_EQ(a64x_cs_find(out.data(), out.size(), &so, &ss), 0);
+    auto rehash_and_fail = [&](std::vector<uint8_t> bad) {
+        uint8_t h[A64X_CDHASH_SIZE];
+        ASSERT_EQ(a64x_cs_rehash(bad.data(), bad.size(), so, ss, h, err, sizeof(err)), 0);
+        a64x_pt_check bv{};
+        EXPECT_LT(a64x_pt_verify(&m, bad.data(), &bv, err, sizeof(err)), 0);
+    };
+
+    {
+        std::vector<uint8_t> bad = out;
+        put32(bad, clone_off, kNop);
+        rehash_and_fail(std::move(bad));
+    }
+    {
+        std::vector<uint8_t> bad = out;
+        put32(bad, kTextOff + 0, kNop);
+        rehash_and_fail(std::move(bad));
+    }
+    {
+        std::vector<uint8_t> bad = out;
+        put32(bad, kTextOff + 7 * 4, kAdd);
+        rehash_and_fail(std::move(bad));
+    }
+    {
+        std::vector<uint8_t> bad = out;
+        const int64_t diff = static_cast<int64_t>((clone_off + 4) - (kTextOff + 10 * 4));
+        put32(bad, kTextOff + 10 * 4, 0x94000000u | (static_cast<uint32_t>(diff >> 2) & 0x3FFFFFFu));
+        rehash_and_fail(std::move(bad));
+    }
+}
+
+TEST(Pretranslate, OptCloneBudgetCapAndExternalEntryGuardAndZeroTailRetry)
+{
+    {
+        Spec s;
+        s.code = {
+            kLdaddal, kAdd, kRet, kLdaddal, kAdd, kRet, kLdaddal, kAdd, kRet,
+        };
+        s.starts = {0, 3, 6};
+        std::vector<uint8_t> in = build(s);
+        a64x_macho m{};
+        char err[256] = {};
+        ASSERT_EQ(a64x_macho_parse(in.data(), in.size(), &m, err, sizeof(err)), 0) << err;
+        std::vector<uint8_t> out(in.size(), 0);
+        a64x_pt_opts opts{};
+        opts.optimize = true;
+        opts.require_adhoc_cs = true;
+        opts.clone_budget_bytes = 36;
+        a64x_pt_result r{};
+        ASSERT_EQ(a64x_pretranslate_opts(&m, out.data(), &opts, &r, err, sizeof(err)), 0) << err;
+        ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
+        EXPECT_EQ(r.opt_clone_fns, 1u);
+        EXPECT_LE(r.opt_clone_words * 4u, 36u);
+        a64x_pt_check v{};
+        ASSERT_EQ(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 3) << err;
+        EXPECT_EQ(v.opt_fns, 1u);
+        EXPECT_EQ(v.left_baseline, 0u);
+    }
+
+    {
+        Spec s;
+        s.code = {
+            kPacibsp,    kPacda, kAutda, kAdd, kAutibsp, kRetab,
+            0x17FFFFFDu,  // b f0+3
+            kRet,
+        };
+        s.starts = {0, 6};
+        std::vector<uint8_t> in = build(s);
+        a64x_macho m{};
+        char err[256] = {};
+        ASSERT_EQ(a64x_macho_parse(in.data(), in.size(), &m, err, sizeof(err)), 0) << err;
+        std::vector<uint8_t> out(in.size(), 0);
+        a64x_pt_opts opts{};
+        opts.optimize = true;
+        opts.require_adhoc_cs = true;
+        a64x_pt_result r{};
+        ASSERT_EQ(a64x_pretranslate_opts(&m, out.data(), &opts, &r, err, sizeof(err)), 0) << err;
+        ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
+        EXPECT_EQ(r.opt_fns, 0u) << "externally entered interior word must block a64opt";
+        EXPECT_EQ(get32(out.data() + kTextOff + 3 * 4), kAdd);
+        a64x_pt_check v{};
+        ASSERT_GE(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 0) << err;
+    }
+
+    {
+        Spec s = split_casal();
+        std::vector<uint8_t> in = build(s);
+        a64x_macho m{};
+        char err[256] = {};
+        ASSERT_EQ(a64x_macho_parse(in.data(), in.size(), &m, err, sizeof(err)), 0) << err;
+        std::vector<uint8_t> out(in.size(), 0);
+        a64x_pt_opts opts{};
+        opts.optimize = true;
+        opts.require_adhoc_cs = true;
+        a64x_pt_result r{};
+        ASSERT_EQ(a64x_pretranslate_opts(&m, out.data(), &opts, &r, err, sizeof(err)), 0) << err;
+        ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
+        a64x_pt_check v{};
+        ASSERT_EQ(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 1) << err;
+        EXPECT_EQ(v.left_baseline, 0u);
+    }
+}
+
 }  // namespace

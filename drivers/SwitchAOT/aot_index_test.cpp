@@ -143,4 +143,97 @@ TEST(SwitchAotPretranslate, TranslatesAndVerifiesWithoutAdHocSignature)
     EXPECT_EQ(chk.entered_stub_words, 0u);
 }
 
+TEST(SwitchAotPretranslate, AotOptimizesLeafFunctionsByDefault)
+{
+    constexpr size_t kSliceSize = 8192;
+    std::vector<uint8_t> img(kSliceSize, 0);
+
+    auto wr32 = [&](size_t off, uint32_t v) {
+        memcpy(img.data() + off, &v, 4);
+    };
+    auto wr64 = [&](size_t off, uint64_t v) {
+        memcpy(img.data() + off, &v, 8);
+    };
+
+    wr32(0, A64X_MH_MAGIC_64);
+    wr32(4, A64X_CPU_TYPE_ARM64);
+    wr32(8, A64X_CPU_SUBTYPE_ARM64E | A64X_CPU_SUBTYPE_PTRAUTH_ABI);
+    wr32(12, 2);
+    wr32(16, 3);
+    wr32(20, 152 + 72 + 16);
+
+    size_t lc = 32;
+    wr32(lc + 0, A64X_LC_SEGMENT_64);
+    wr32(lc + 4, 152);
+    memcpy(img.data() + lc + 8, "__TEXT", 6);
+    wr64(lc + 24, 0x100000000ull);
+    wr64(lc + 32, 0x1800);
+    wr64(lc + 40, 0);
+    wr64(lc + 48, 0x1800);
+    wr32(lc + 56, 5);
+    wr32(lc + 60, 5);
+    wr32(lc + 64, 1);
+
+    size_t sec = lc + 72;
+    memcpy(img.data() + sec + 0, "__text", 6);
+    memcpy(img.data() + sec + 16, "__TEXT", 6);
+    wr64(sec + 32, 0x100001000ull);
+    wr64(sec + 40, 9 * 4);
+    wr32(sec + 48, 0x1000);
+    wr32(sec + 64, A64X_S_ATTR_PURE_INSTRUCTIONS | A64X_S_ATTR_SOME_INSTRUCTIONS);
+
+    lc += 152;
+    wr32(lc + 0, A64X_LC_SEGMENT_64);
+    wr32(lc + 4, 72);
+    memcpy(img.data() + lc + 8, "__LINKEDIT", 10);
+    wr64(lc + 24, 0x100001800ull);
+    wr64(lc + 32, 0x800);
+    wr64(lc + 40, 0x1800);
+    wr64(lc + 48, 0x800);
+    wr32(lc + 56, 1);
+    wr32(lc + 60, 1);
+
+    // LC_FUNCTION_STARTS at 0x1800: f0 at 0x1000 (ULEB128 0x80 0x20), f1 at +24 bytes (0x18).
+    img[0x1800] = 0x80;
+    img[0x1801] = 0x20;
+    img[0x1802] = 0x18;
+    img[0x1803] = 0x00;
+    lc += 72;
+    wr32(lc + 0, A64X_LC_FUNCTION_STARTS);
+    wr32(lc + 4, 16);
+    wr32(lc + 8, 0x1800);
+    wr32(lc + 12, 4);
+
+    // f0 (0..5): leaf with PAC NOPs -> in-place a64opt
+    wr32(0x1000, 0xD503237Fu);  // pacibsp
+    wr32(0x1004, 0xDAC10820u);  // pacda
+    wr32(0x1008, 0xDAC11820u);  // autda
+    wr32(0x100C, 0x8B020020u);  // add x0, x1, x2
+    wr32(0x1010, 0xD50323FFu);  // autibsp
+    wr32(0x1014, 0xD65F0FFFu);  // retab
+    // f1 (6..8): short LSE leaf -> cloned to tail
+    wr32(0x1018, 0xF8E20003u);  // ldaddal x2, x3, [x0]
+    wr32(0x101C, 0x8B020020u);  // add x0, x1, x2
+    wr32(0x1020, 0xD65F03C0u);  // ret
+
+    struct a64x_macho m;
+    char err[256] = {};
+    ASSERT_EQ(a64x_macho_parse(img.data(), img.size(), &m, err, sizeof(err)), 0) << err;
+
+    std::vector<uint8_t> out_aot(kSliceSize, 0);
+    struct a64x_pt_result r_aot;
+    ASSERT_EQ(a64x_pretranslate_aot(&m, out_aot.data(), &r_aot, err, sizeof(err)), 0) << err;
+    ASSERT_EQ(r_aot.status, A64X_PT_TRANSLATED) << r_aot.why;
+    EXPECT_EQ(r_aot.opt_fns, 2u);
+    EXPECT_EQ(r_aot.opt_inplace_fns, 1u);
+    EXPECT_EQ(r_aot.opt_clone_fns, 1u);
+    EXPECT_EQ(r_aot.opt_inlined_sites, 1u);
+
+    struct a64x_pt_check chk;
+    ASSERT_EQ(a64x_pt_verify_aot(&m, out_aot.data(), &chk, err, sizeof(err)), 1) << err;
+    EXPECT_EQ(chk.opt_fns, 2u);
+    EXPECT_EQ(chk.left_baseline, 0u);
+    EXPECT_EQ(chk.entered_stub_words, 0u);
+}
+
 }  // namespace

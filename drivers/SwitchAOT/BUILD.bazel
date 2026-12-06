@@ -1,6 +1,8 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_test")
 load("//kernel/rules:package.bzl", "ios_binary")
+load(":filter_files.bzl", "filter_files")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -10,17 +12,32 @@ exports_files([
     "com.brunostjohn.switch.aotd.plist",
 ])
 
+filter_files(
+    name = "a64opt_c_srcs",
+    srcs = ["//translate/arm64e/opt:lint_files"],
+    exclude_suffixes = ["_test.c"],
+    extensions = ["c"],
+)
+
+filter_files(
+    name = "a64opt_hdrs",
+    srcs = ["//translate/arm64e/opt:lint_files"],
+    extensions = ["h"],
+)
+
 ios_binary(
     name = "switch-aotd",
     srcs = [
         "aot_index.c",
         "aotd.c",
+        ":a64opt_c_srcs",
         "//translate/arm64e:a64x_c_srcs",
         "//translate/arm64e:macho_aot_c_srcs",
     ],
     out = "switch-aotd",
     hdrs = [
         "aot_index.h",
+        ":a64opt_hdrs",
         "//kernel/switch:include/switch/a64x_aot.h",
         "//translate/arm64e:a64x_hdrs",
         "//translate/arm64e:macho_hdrs",
@@ -34,6 +51,7 @@ ios_binary(
         "-Ikernel/switch/include",
         "-Itranslate/arm64e/a64x",
         "-Itranslate/arm64e/macho",
+        "-Itranslate/arm64e/opt",
     ],
     pagesize = "4096",
     sign_identifier = "com.brunostjohn.switch.aotd",
@@ -66,4 +84,20 @@ host_test(
         ":aot_index",
         "//translate/arm64e:macho",
     ],
+)
+
+cc_binary(
+    name = "aot_opt_target",
+    srcs = ["aot_opt_target.c"],
+    copts = [
+        "-O2",
+        "-mcpu=apple-a12",
+    ],
+)
+
+host_test(
+    name = "aot_opt_exec_test",
+    srcs = ["aot_opt_exec_test.cpp"],
+    data = [":aot_opt_target"],
+    deps = ["//translate/arm64e:macho"],
 )
