@@ -45,6 +45,20 @@ enum tegra_se_mode {
 // operation's: CBC the last ciphertext block, CTR the next counter, OFB the next keystream input.
 int tegra_se_aes(enum tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBytes, uint8_t *iv,
                  const void *in, void *out, size_t len);
+// Minimum transfer size accepted for `mode` (0 when forced on the current thread; SIZE_MAX when unavailable).
+size_t tegra_se_aes_min_bytes(enum tegra_se_mode mode);
+
+struct tegra_se_sg_run {
+    const void *va;
+    uint64_t pa;
+    uint32_t len;
+};
+
+// Zero-copy AES over physically contiguous cacheable-RAM runs below 4 GiB (non-overlapping, 64-byte aligned output,
+// totalBytes a multiple of 16, up to 192 runs per side).
+int tegra_se_aes_sg(enum tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBytes, uint8_t *iv,
+                    const struct tegra_se_sg_run *inRuns, unsigned inCount, const struct tegra_se_sg_run *outRuns,
+                    unsigned outCount, size_t totalBytes);
 // AES-CMAC (RFC 4493 / NIST SP 800-38B) of len bytes.
 int tegra_se_cmac(const uint8_t *key, unsigned keyBytes, const void *in, size_t len, uint8_t mac[16]);
 // One-shot digest: which is 1 (SHA-1), 224, 256, 384 or 512.

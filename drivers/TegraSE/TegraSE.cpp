@@ -277,9 +277,12 @@ void setForced(unsigned slot, thread_t t)
 
 bool forced()
 {
+    const thread_t f0 = __atomic_load_n(&gForced[0], __ATOMIC_ACQUIRE);
+    const thread_t f1 = __atomic_load_n(&gForced[1], __ATOMIC_ACQUIRE);
+    if (!f0 && !f1)
+        return false;
     const auto *const self = current_thread();
-    return __atomic_load_n(&gForced[0], __ATOMIC_ACQUIRE) == self ||
-           __atomic_load_n(&gForced[1], __ATOMIC_ACQUIRE) == self;
+    return f0 == self || f1 == self;
 }
 
 bool gReady;          // bring-up done: other callers may use the engines
@@ -1264,7 +1267,13 @@ int aesLocked(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned key
                                                                     : ListBuild{ListKind::Failed, 0};
         const uint32_t *inList = reinterpret_cast<const uint32_t *>(e->list.va + kInList);
         const uint32_t *outList = reinterpret_cast<const uint32_t *>(e->list.va + kOutList);
-        if (inBuild.kind == ListKind::Direct && outBuild.kind == ListKind::Direct && listsOverlap(inList, outList)) {
+        const bool canSingleShot = (inBuild.kind == ListKind::Direct || whole <= kBounceBytes) &&
+                                   (outBuild.kind == ListKind::Direct || whole <= kBounceBytes);
+        if (inBuild.kind == ListKind::Failed || outBuild.kind == ListKind::Failed) {
+            tally(gUnreachable, whole);
+            result = -1;
+        } else if (inBuild.kind == ListKind::Direct && outBuild.kind == ListKind::Direct &&
+                   listsOverlap(inList, outList)) {
             const bool exactAlias = inList[0] == outList[0] &&
                                     memcmp(inList, outList, (1u + 2u * (inList[0] + 1u)) * sizeof(uint32_t)) == 0;
             if (!exactAlias && whole > kBounceBytes) {
@@ -1272,7 +1281,7 @@ int aesLocked(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned key
             } else {
                 result = aesStreamBounced(*e, mode, encrypt, slot, key, keyBytes, curIv, i8, o8, whole);
             }
-        } else if (prepareAesSide(*e, kInList, i8, whole, inBuild, false, &a) &&
+        } else if (canSingleShot && prepareAesSide(*e, kInList, i8, whole, inBuild, false, &a) &&
                    prepareAesSide(*e, kOutList, o8, whole, outBuild, true, &b)) {
             if (aesRun(*e, mode, encrypt, slot, keyBytes, curIv, whole / 16)) {
                 finishOutput(b);
@@ -1291,14 +1300,122 @@ int aesLocked(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned key
     giveBack(e);
     return result;
 }
+
+bool copySgTail16(const tegra_se_sg_run *runs, unsigned count, uint8_t out[16])
+{
+    size_t need = 16;
+    for (unsigned idx = count; idx > 0 && need > 0; --idx) {
+        const tegra_se_sg_run &r = runs[idx - 1];
+        const size_t take = r.len < need ? r.len : need;
+        need -= take;
+        memcpy(out + need, static_cast<const uint8_t *>(r.va) + r.len - take, take);
+    }
+    return need == 0;
+}
+
+bool validateAndWriteSgList(const Engine &e, uint32_t at, const tegra_se_sg_run *runs, unsigned count, bool output,
+                            size_t totalBytes)
+{
+    if (!runs || !count || count > kMaxEntries)
+        return false;
+    uint32_t *list = reinterpret_cast<uint32_t *>(e.list.va + at);
+    size_t sum = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const tegra_se_sg_run &r = runs[i];
+        if (!r.va || !r.pa || !r.len || r.len >= 0xfffff0u || r.pa + r.len > 0x100000000ULL)
+            return false;
+        if (output && (((reinterpret_cast<uintptr_t>(r.va) | r.len) & 63u) != 0u))
+            return false;
+        if (r.len > totalBytes - sum)
+            return false;
+        list[1 + 2 * i] = static_cast<uint32_t>(r.pa);
+        list[2 + 2 * i] = r.len;
+        sum += r.len;
+    }
+    if (sum != totalBytes)
+        return false;
+    list[0] = count - 1;
+    return true;
+}
 }  // namespace
+
+extern "C" size_t tegra_se_aes_min_bytes(tegra_se_mode mode)
+{
+    if (mode > TEGRA_SE_OFB)
+        return ~static_cast<size_t>(0);
+    const unsigned alg = ECB + static_cast<unsigned>(mode);
+    if (!algOn(alg))
+        return ~static_cast<size_t>(0);
+    if (forced())
+        return 0;
+    if (!isReady() || isSleeping())
+        return ~static_cast<size_t>(0);
+    return algCutover(alg);
+}
+
+extern "C" int tegra_se_aes_sg(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBytes, uint8_t *iv,
+                               const struct tegra_se_sg_run *inRuns, unsigned inCount,
+                               const struct tegra_se_sg_run *outRuns, unsigned outCount, size_t totalBytes)
+{
+    const unsigned alg = ECB + static_cast<unsigned>(mode);
+    if (mode > TEGRA_SE_OFB || (keyBytes != 16 && keyBytes != 24 && keyBytes != 32) || !totalBytes ||
+        (totalBytes & 15u) || (mode != TEGRA_SE_ECB && !iv) || !inRuns || !inCount || inCount > kMaxEntries ||
+        !outRuns || !outCount || outCount > kMaxEntries || (totalBytes < algCutover(alg) && !forced()) || !algOn(alg) ||
+        (!isReady() && !forced()) || !canSleep())
+        return -1;
+    Engine *e = acquire();
+    if (!e)
+        return -1;
+    int result = -1;
+    uint8_t savedLastIn[16] = {};
+    const unsigned slot = keySlot(*e, key, keyBytes);
+    if (slot && validateAndWriteSgList(*e, kInList, inRuns, inCount, false, totalBytes) &&
+        validateAndWriteSgList(*e, kOutList, outRuns, outCount, true, totalBytes) &&
+        copySgTail16(inRuns, inCount, savedLastIn)) {
+        const uint32_t *inList = reinterpret_cast<const uint32_t *>(e->list.va + kInList);
+        const uint32_t *outList = reinterpret_cast<const uint32_t *>(e->list.va + kOutList);
+        if (!listsOverlap(inList, outList)) {
+            for (unsigned i = 0; i < inCount; ++i)
+                switch_dcache_clean_lines(inRuns[i].va, inRuns[i].len);
+            switch_dcache_sync();
+            for (unsigned i = 0; i < outCount; ++i)
+                switch_dcache_invalidate_lines(outRuns[i].va, outRuns[i].len);
+            switch_dcache_clean_lines(inList, 4u + 8u * inCount);
+            switch_dcache_clean_lines(outList, 4u + 8u * outCount);
+            uint8_t curIv[16] = {};
+            if (mode != TEGRA_SE_ECB)
+                memcpy(curIv, iv, 16);
+            if (aesRun(*e, mode, encrypt, slot, keyBytes, curIv, totalBytes / 16)) {
+                for (unsigned i = 0; i < outCount; ++i)
+                    switch_dcache_invalidate_lines(outRuns[i].va, outRuns[i].len);
+                switch_dcache_sync();
+                uint8_t lastOut[16];
+                if (copySgTail16(outRuns, outCount, lastOut)) {
+                    advanceAesIv(mode, encrypt, curIv, savedLastIn, lastOut, totalBytes / 16);
+                    if (mode != TEGRA_SE_ECB)
+                        memcpy(iv, curIv, 16);
+                    const Side direct = {nullptr, totalBytes, nullptr};
+                    counted(alg, totalBytes, direct, direct);
+                    result = 0;
+                }
+                bzero(lastOut, sizeof lastOut);
+            } else {
+                runFailed(*e, alg);
+            }
+            bzero(curIv, sizeof curIv);
+        }
+    }
+    bzero(savedLastIn, sizeof savedLastIn);
+    giveBack(e);
+    return result;
+}
 
 extern "C" int tegra_se_aes(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBytes, uint8_t *iv,
                             const void *in, void *out, size_t len)
 {
     const unsigned alg = ECB + (unsigned)mode;
-    if (mode > TEGRA_SE_OFB || (keyBytes != 16 && keyBytes != 24 && keyBytes != 32) || !len || !algOn(alg) ||
-        (len < algCutover(alg) && !forced()) || (!isReady() && !forced()) || !canSleep())
+    if (mode > TEGRA_SE_OFB || (keyBytes != 16 && keyBytes != 24 && keyBytes != 32) || !len ||
+        (len < algCutover(alg) && !forced()) || !algOn(alg) || (!isReady() && !forced()) || !canSleep())
         return -1;
     const bool stream = mode == TEGRA_SE_CTR || mode == TEGRA_SE_OFB;
     if (!stream && (len & 15))
