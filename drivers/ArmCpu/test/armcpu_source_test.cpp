@@ -57,6 +57,7 @@ TEST(ArmCpuSource, UsesMmioHelpersEventWaitsAndAtomics)
     EXPECT_THAT(Body(cpu, "void ArmCpu::startThread("), HasSubstr("thread_wakeup("));
     EXPECT_THAT(Body(cpu, "static void gicV2IpiObserved("), HasSubstr("thread_wakeup("));
 }
+
 TEST(ArmCpuSource, TunesA57AndMselectAcrossBootSecondaryC7AndSc7WithoutHotPathLogs)
 {
     const std::string cpu = SourceText("../ArmCpu.cpp");
@@ -104,4 +105,17 @@ TEST(ArmCpuSource, Sc7EntryAbortAndXnu12377BootInvariantsHold)
 
     const std::string startCpu = Body(cpu, "kern_return_t ArmCpu::startCPU(");
     EXPECT_LT(startCpu.find("if (result != 0)"), startCpu.find("&armcpu_smp_step[logicalId]"));
+
+    const std::string complete = Body(cpu, "static void completeCpuInit()");
+    EXPECT_THAT(complete, HasSubstr("__atomic_exchange_n(&gCpuInitStarted, true, __ATOMIC_ACQ_REL)"));
+    EXPECT_THAT(complete, HasSubstr("ml_cpu_init_completed();"));
+    EXPECT_THAT(complete, HasSubstr("IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);"));
+    EXPECT_LT(complete.find("ml_cpu_init_completed();"), complete.find("gCpuInitCompleted"));
+
+    const std::string observeAll = Body(cpu, "void ArmCpu::observeAllThread(");
+    EXPECT_LT(observeAll.find("completeCpuInit();"), observeAll.find("armcpu_idle_start();"));
+    EXPECT_THAT(start, HasSubstr("completeCpuInit();"));
+
+    const std::string sleepEnable = Body(cpu, "extern \"C\" int armcpu_system_sleep_enable(");
+    EXPECT_THAT(sleepEnable, HasSubstr("gCpuInitCompleted"));
 }

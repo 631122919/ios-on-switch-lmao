@@ -24,6 +24,7 @@ public struct PowerSuspendStatus: Equatable, Sendable {
     public let wakeMs: UInt64
     public let steps: UInt64
     public let hasAppleLpm: Int
+    public let cpusInit: Bool
     public let idlePreventers: [String]
     public let sysPreventers: [String]
     public let prevMark: UInt32
@@ -59,6 +60,7 @@ public struct PowerSuspendStatus: Equatable, Sendable {
             wakeMs: UInt64(fields["wake_ms"] ?? "") ?? 0,
             steps: parseUInt64(fields["steps"]) ?? 0,
             hasAppleLpm: Int(fields["has_applelpm"] ?? "") ?? -1,
+            cpusInit: fields["cpus_init"] == "1",
             idlePreventers: parseList(fields["idle_preventers"]),
             sysPreventers: parseList(fields["sys_preventers"]),
             prevMark: UInt32(parseUInt64(fields["prev_mark"]) ?? 0),

@@ -263,6 +263,25 @@ static int gStartStatus[ARMCPU_SMP_SLOTS];
 static uint32_t gCpuOnAttempted[ARMCPU_SMP_SLOTS];
 static uint32_t gSmpEvent[ARMCPU_SMP_SLOTS];
 static uint32_t gAllObservedEvent = 0;
+static bool gCpuInitStarted = false;
+static bool gCpuInitCompleted = false;
+static uint32_t gCpuInitEvent = 0;
+
+static void completeCpuInit()
+{
+    if (__atomic_exchange_n(&gCpuInitStarted, true, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    ml_cpu_init_completed();
+    IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
+    __atomic_store_n(&gCpuInitCompleted, true, __ATOMIC_RELEASE);
+    thread_wakeup(&gCpuInitEvent);
+}
+
+extern "C" bool armcpu_cpu_init_completed(void)
+{
+    return __atomic_load_n(&gCpuInitCompleted, __ATOMIC_ACQUIRE);
+}
 // Secondary nubs never wait for the boot CPU (IOSleep needs the timer that only the boot nub enables): they queue here and
 // the boot nub, or a late secondary once the boot CPU is registered, finishes them.
 static class ArmCpu *volatile gPending[ARMCPU_SMP_SLOTS];
@@ -288,6 +307,9 @@ extern "C" void switch_smp_scheduler_online(unsigned int cpu)
         __atomic_store_n(&armcpu_smp_scheduler_ack[cpu], 1U, __ATOMIC_RELEASE);
         if (cpu != 0) {
             thread_wakeup(&gSmpEvent[cpu]);
+            if (!gSharedGicV2) {
+                thread_wakeup(&gAllObservedEvent);
+            }
         }
     }
 }
@@ -725,6 +747,9 @@ bool ArmCpu::start(IOService *provider)
     __atomic_store_n(&gBootRegistered, 1U, __ATOMIC_RELEASE);
     startAllObserver();
     drainPending();
+    if (!gNativeSmp) {
+        completeCpuInit();
+    }
     return true;
 }
 
@@ -920,7 +945,7 @@ static bool nativeSmpReady(uint32_t cpu, uint64_t stage)
 
 void ArmCpu::startAllObserver() const
 {
-    if (!gicV2 || !gNativeSmp) {
+    if (!gNativeSmp) {
         return;
     }
     thread_t observer = nullptr;
@@ -939,6 +964,19 @@ enum class ObserveStep : uint8_t {
 
 static bool allSecondariesReady()
 {
+    if (!gSharedGicV2) {
+        const uint32_t maxCpu = static_cast<uint32_t>(ml_get_max_cpu_number());
+        if (__atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE) != maxCpu) {
+            return false;
+        }
+        for (uint32_t cpu = 1; cpu <= maxCpu && cpu < ARMCPU_SMP_SLOTS; ++cpu) {
+            if (!__atomic_load_n(&armcpu_smp_scheduler_ack[cpu], __ATOMIC_ACQUIRE) ||
+                !__atomic_load_n(&gStartDone[cpu], __ATOMIC_ACQUIRE)) {
+                return false;
+            }
+        }
+        return true;
+    }
     if (__atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE) != SWITCH_SMP_CORE_COUNT - 1) {
         return false;
     }
@@ -979,8 +1017,12 @@ void ArmCpu::observeAllThread(void *, wait_result_t)
     clock_interval_to_deadline(20, NSEC_PER_SEC, &deadline);
     for (;;) {
         if (allSecondariesReady()) {
-            IOLog("ArmCpu: %u of %u secondary cores running\n", SWITCH_SMP_CORE_COUNT - 1, SWITCH_SMP_CORE_COUNT - 1);
-            armcpu_idle_start();
+            completeCpuInit();
+            if (gSharedGicV2) {
+                IOLog("ArmCpu: %u of %u secondary cores running\n", SWITCH_SMP_CORE_COUNT - 1,
+                      SWITCH_SMP_CORE_COUNT - 1);
+                armcpu_idle_start();
+            }
             thread_terminate(current_thread());
             return;
         }
@@ -1025,6 +1067,9 @@ void ArmCpu::startThread(void *argument, wait_result_t)
     gStartStatus[self->logicalId] = result;
     __atomic_store_n(&gStartDone[self->logicalId], 1U, __ATOMIC_RELEASE);
     thread_wakeup(&gSmpEvent[self->logicalId]);
+    if (!self->gicV2) {
+        thread_wakeup(&gAllObservedEvent);
+    }
     thread_terminate(current_thread());
 }
 
@@ -1135,7 +1180,7 @@ void ArmCpu::initCPU(bool boot)
         }
         __atomic_store_n(&armcpu_smp_step[logicalId], 7U, __ATOMIC_RELEASE);
         if (!gicV2) {
-            __atomic_fetch_add(&armcpu_smp_running, 1U, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&armcpu_smp_running, 1U, __ATOMIC_RELEASE);
         }
         // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
         // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
@@ -1511,6 +1556,20 @@ uintptr_t armcpu::gicDistributor()
 // sleep on, or -1 with the reason in `why`.
 extern "C" int armcpu_system_sleep_enable(char *why, size_t size)
 {
+    if (gNativeSmp && !__atomic_load_n(&gCpuInitCompleted, __ATOMIC_ACQUIRE)) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+        while (!__atomic_load_n(&gCpuInitCompleted, __ATOMIC_ACQUIRE) && mach_absolute_time() < deadline) {
+            assert_wait_deadline(&gCpuInitEvent, THREAD_UNINT, deadline);
+            if (__atomic_load_n(&gCpuInitCompleted, __ATOMIC_ACQUIRE)) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+                break;
+            }
+            if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+                break;
+            }
+        }
+    }
     const char *reason = nullptr;
     bool hvc = false;
     int64_t rc = 0;
@@ -1525,6 +1584,8 @@ extern "C" int armcpu_system_sleep_enable(char *why, size_t size)
     // A core parked after a failed start stays on at the firmware, and SYSTEM_SUSPEND would wait for it forever.
     else if (gNativeSmp && __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE) != SWITCH_SMP_CORE_COUNT - 1) {
         reason = "not every secondary core is running";
+    } else if (!__atomic_load_n(&gCpuInitCompleted, __ATOMIC_ACQUIRE)) {
+        reason = "CPU init not completed (ml_cpu_init_completed)";
     } else if (!psciConduit(&hvc) || hvc) {
         reason = "no PSCI SMC conduit in /psci";
     } else if ((static_cast<uint64_t>(psciCall(false, 0x84000000, 0, 0, 0)) >> 16) < 1) {

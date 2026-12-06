@@ -401,23 +401,24 @@ TEST(SwitchBluetoothSource, ShutdownGuardsPostSleepBtWakeAndBlueToolDeepsleep)
     EXPECT_TRUE(shutdown.has("setBtWake(false);"));
     EXPECT_TRUE(shutdown.has("power(false);"));
 
+    const auto shuttingDownHelper = switch_ios::test::Block(bt, "bool systemShuttingDown() const");
+    EXPECT_TRUE(shuttingDownHelper.has("shuttingDown"));
+    EXPECT_TRUE(shuttingDownHelper.has("get_system_inshutdown()"));
+    EXPECT_TRUE(shuttingDownHelper.has("IOPMRootDomainGetWillShutdown()"));
+
     const auto finishDisc = switch_ios::test::Block(bt, "void SwitchBluetooth::finishClientDisconnect()");
-    EXPECT_TRUE(finishDisc.has("get_system_inshutdown()"));
-    EXPECT_TRUE(finishDisc.has("shuttingDown"));
+    EXPECT_TRUE(finishDisc.has("systemShuttingDown()"));
     EXPECT_TRUE(finishDisc.has("if (inShutdown)"));
     EXPECT_TRUE(finishDisc.has("setBtWake(false);"));
 
     const auto disc = switch_ios::test::Block(bt, "errno_t SwitchBluetooth::ctlDisconnect(");
-    EXPECT_TRUE(disc.has("get_system_inshutdown()"));
-    EXPECT_TRUE(disc.has("shuttingDown"));
+    EXPECT_TRUE(disc.has("systemShuttingDown()"));
 
     const auto conn = switch_ios::test::Block(bt, "errno_t SwitchBluetooth::ctlConnect(");
-    EXPECT_TRUE(conn.has("get_system_inshutdown()"));
-    EXPECT_TRUE(conn.has("shuttingDown"));
+    EXPECT_TRUE(conn.has("systemShuttingDown()"));
 
     const auto bringUp = switch_ios::test::Block(bt, "void SwitchBluetooth::startBringUp(");
-    EXPECT_TRUE(bringUp.has("get_system_inshutdown()"));
-    EXPECT_TRUE(bringUp.has("shuttingDown"));
+    EXPECT_TRUE(bringUp.has("systemShuttingDown()"));
 
     const auto resumeRx = switch_ios::test::Block(bt, "bool SwitchBluetooth::resumeRx()");
     EXPECT_TRUE(resumeRx.has("asleep"));

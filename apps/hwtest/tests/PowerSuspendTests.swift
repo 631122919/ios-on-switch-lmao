@@ -48,6 +48,7 @@ struct PowerSC7ReadyTest: HWTest {
         metrics.set("sleeps", Int(status.sleeps))
         metrics.set("sc7_aborts", Int(status.sc7Aborts))
         metrics.set("has_applelpm", status.hasAppleLpm)
+        metrics.set("cpus_init", status.cpusInit ? 1 : 0)
         metrics.set("on_battery", onBattery ? 1 : 0)
         metrics.set(
             "idle_preventers",
@@ -64,6 +65,7 @@ struct PowerSC7ReadyTest: HWTest {
             ("Tegra AO RTC usable (soc_rtc=1)", status.socRtc),
             ("no BPMP SC7 entry aborts (sc7_aborts=0)", status.sc7Aborts == 0),
             ("ADT /product/has-applelpm is 0", status.hasAppleLpm == 0),
+            ("all CPUs registered for sleep (cpus_init=1)", status.cpusInit),
             ("no SystemSleepPreventers held at rest", status.sysPreventers.isEmpty),
             (
                 "no unexpected IdleSleepPreventers (\(badIdle.joined(separator: ",")))",

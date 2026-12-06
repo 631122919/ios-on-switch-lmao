@@ -114,6 +114,7 @@
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -828,6 +829,13 @@ class SwitchBluetooth : public IOService {
     void wakeOnLoop();
     void finishWakeOnLoop();
     void finishClientDisconnect();
+
+    bool systemShuttingDown() const
+    {
+        return __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0 ||
+               IOPMRootDomainGetWillShutdown() != 0;
+    }
+
     void setBtWake(bool assertWake);
     void scheduleBtWakeRelease();
     static void lpmTimerFired(OSObject *owner, IOTimerEventSource *sender);
@@ -4962,8 +4970,7 @@ void SwitchBluetooth::flushRomDump()
 
 void SwitchBluetooth::startBringUp(bool onlyReaddress, bool initialBoot)
 {
-    if (state == kBusy || client != 0 || asleep || __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) ||
-        get_system_inshutdown() != 0)
+    if (state == kBusy || client != 0 || asleep || systemShuttingDown())
         return;
     state = kBusy;
     buInitialBoot = initialBoot;
@@ -5601,8 +5608,8 @@ bool SwitchBluetooth::adoptStagedAddress()
 void SwitchBluetooth::kickReaddress()
 {
     onLoop([this] {
-        if (!asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) && get_system_inshutdown() == 0 &&
-            state == kReady && !client && !chipDirty && !__atomic_load_n(&rxFault, __ATOMIC_ACQUIRE)) {
+        if (!asleep && !systemShuttingDown() && state == kReady && !client && !chipDirty &&
+            !__atomic_load_n(&rxFault, __ATOMIC_ACQUIRE)) {
             stagedChecked = false;
             startBringUp(true, false);
         }
@@ -5612,7 +5619,7 @@ void SwitchBluetooth::kickReaddress()
 errno_t SwitchBluetooth::ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void **unitinfo)
 {
     SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
-    if (!self || __atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0)
+    if (!self || self->systemShuttingDown())
         return ENXIO;
     bool loadedStaged = false;
     const int stagedState = ensureStagedAddressLoaded(&loadedStaged);
@@ -5628,7 +5635,7 @@ errno_t SwitchBluetooth::ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void
     uint8_t addr[6] = {};
     bool copyAddr = false;
     self->onLoop([&] {
-        if (__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0) {
+        if (self->systemShuttingDown()) {
             error = ENXIO;
         } else if (self->asleep || self->state <= kBusy || self->uartStep != kUartIdle) {
             error = EAGAIN;
@@ -5679,7 +5686,7 @@ void SwitchBluetooth::finishClientDisconnect()
 {
     setMode(kIdle);
     switch_wake_bt_reset();
-    const bool inShutdown = __atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0;
+    const bool inShutdown = systemShuttingDown();
     if (chipDirty || inShutdown)
         power(false);
     if (inShutdown) {
@@ -5711,7 +5718,7 @@ errno_t SwitchBluetooth::ctlDisconnect(kern_ctl_ref, u_int32_t unit, void *)
             self->finishHostBaud();
         }
         wasStalled = __atomic_load_n(&self->rxStalled, __ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) || get_system_inshutdown() != 0) {
+        if (self->systemShuttingDown()) {
             self->disconnectPendingAfterSleep = false;
             self->finishClientDisconnect();
             self->describe(line, sizeof(line));

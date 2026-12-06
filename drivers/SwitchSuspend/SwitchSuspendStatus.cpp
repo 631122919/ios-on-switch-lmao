@@ -29,6 +29,14 @@ __attribute__((weak)) bool switch_wlan_wowl_snapshot(struct switch_wlan_wowl_sta
         memset(out, 0, sizeof(*out));
     return false;
 }
+
+__attribute__((weak)) bool armcpu_cpu_init_completed(void)
+{
+    return false;
+}
+#if XNU_12377_121_6
+extern bool sched_is_cpu_init_completed(void);
+#endif
 }
 
 using namespace switchsuspend;
@@ -185,18 +193,23 @@ void SwitchSuspend::formatStatus(char *line, size_t size) const
     const bool hasPrev = switch_power_trail_last_durable(&prevCode, &prevCount, &prevFlags, &prevNameRaw);
     char prevNameTok[64];
     sanitizeToken(hasPrev ? prevNameRaw : "none", prevNameTok, sizeof(prevNameTok));
+    const bool cpusInit = armcpu_cpu_init_completed()
+#if XNU_12377_121_6
+                          && sched_is_cpu_init_completed()
+#endif
+        ;
     snprintf(line, size,
              "sc7=%d blocker=%s sleeps=%u reason=%s wake_type=%s dark=%d asleep_ms=%llu avg_ma=%d gauge_ok=%d "
              "pmc_armed=%#llx soc_rtc=%d wowl_up=%d wowl_assoc=%d wowl_mb=%d wowl_eligible=%d wowl_armed=%d "
              "wowl_resumes=%u wowl_fallbacks=%u wowl_pci=%#x wowl_ucode=%#x awdl=%d sc7_aborts=%u smmu_lost=%d "
-             "sleep_ms=%u wake_ms=%u steps=%#llx has_applelpm=%d idle_preventers=%s sys_preventers=%s "
+             "sleep_ms=%u wake_ms=%u steps=%#llx has_applelpm=%d cpus_init=%d idle_preventers=%s sys_preventers=%s "
              "prev_mark=%#x prev_flags=%#x prev_count=%u prev_name=%s",
              hold == 0 ? 1 : 0, blockerTag, sleepCount, reason ? reason : "none", wakeTypeTok, dark ? 1 : 0,
              static_cast<unsigned long long>(asleepMs), avgMa, gaugeOk ? 1 : 0,
              static_cast<unsigned long long>(pmcArmed), rtcUsable ? 1 : 0, wowl.up ? 1 : 0, wowl.associated ? 1 : 0,
              wowl.has_d3_mailbox ? 1 : 0, wowl.eligible ? 1 : 0, wowl.armed ? 1 : 0, wowl.resumes, wowl.fallbacks,
              wowl.last_pci_wake, wowl.last_ucode_wake, wowl.awdl_active ? 1 : 0, aborts, smmuLost, sleepMs, wakeMs,
-             static_cast<unsigned long long>(steps), hasAppleLpm, idlePrev, sysPrev,
+             static_cast<unsigned long long>(steps), hasAppleLpm, cpusInit ? 1 : 0, idlePrev, sysPrev,
              hasPrev ? static_cast<unsigned>(prevCode) : 0u, hasPrev ? prevFlags : 0u, hasPrev ? prevCount : 0u,
              prevNameTok);
 }
