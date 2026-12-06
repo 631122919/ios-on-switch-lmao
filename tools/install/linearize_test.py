@@ -475,6 +475,25 @@ class LinearizeVolumeTest(unittest.TestCase):
         self.assertEqual(pinned_report.files_linearized, 0)
         self.assertEqual(pinned_report.skipped_flags, 2)
 
+    def test_preferred_paths_and_already_contiguous_skip(self):
+        ops = FakeFsOps()
+        sys_cx = make_file(self.root, 'Switch-Staging/141-10410-227.dmg', b'S' * 8192)
+        app_cx = make_file(self.root, 'Switch-Staging/141-08824-244.dmg', b'A' * 8192)
+        sys_ino, app_ino = os.lstat(sys_cx).st_ino, os.lstat(app_cx).st_ino
+        ops.extents_by_ino[sys_ino] = [linearize.Extent(0, 1 << 20, 8192)]
+        ops.extents_by_ino[app_ino] = [linearize.Extent(0, (1 << 20) + 12288, 8192)]
+        cfg = linearize.LinearizeConfig(
+            volume=linearize.VOL_SYSTEM_CRYPTEX,
+            decompress_zlib=False,
+            preferred_paths=('Switch-Staging/141-10410-227.dmg', 'Switch-Staging/141-08824-244.dmg'),
+        )
+        report = linearize.linearize_volume(self.root, config=cfg, ops=ops)
+        self.assertEqual(report.ordered_paths, ('Switch-Staging/141-10410-227.dmg', 'Switch-Staging/141-08824-244.dmg'))
+        self.assertEqual(report.skipped_reason, 'already contiguous in order')
+        self.assertEqual(report.files_linearized, 0)
+        self.assertEqual(os.lstat(sys_cx).st_ino, sys_ino)
+        self.assertEqual(os.lstat(app_cx).st_ino, app_ino)
+
     def test_dry_run_and_cli_entry_point(self):
         ops = FakeFsOps()
         target = make_file(self.root, 'Switch/overlay/usr/lib/dry.dylib', b'Z' * 4096)

@@ -110,6 +110,7 @@ class LinearizeConfig:
     max_decompress_bytes: int = DEFAULT_MAX_DECOMPRESS_BYTES
     hot_only: bool = True
     dry_run: bool = False
+    preferred_paths: tuple[str, ...] = ()
     timing: SdTimingModel = field(default_factory=SdTimingModel)
 
 
@@ -253,14 +254,17 @@ def plan_order(
             if data_ino in ino_to_rel:
                 extra_map.setdefault((VOL_ROOT, sys_ino), ino_to_rel[data_ino])
     traced = _trace_ranks(traces, config.volume, ino_to_rel, extra_map)
+    preferred = {p.lstrip('/'): idx for idx, p in enumerate(config.preferred_paths)}
     ranked: list[tuple[tuple[int, int, int, int, str], Path]] = []
     for path, rel, _ in entries:
         if rel in traced:
             ranked.append(((0, *traced[rel], rel), path))
+        elif rel in preferred:
+            ranked.append(((1, preferred[rel], 0, 0, rel), path))
         elif (hot := default_hot_rank(rel)) is not None:
-            ranked.append(((1, hot[0], hot[1], 0, rel), path))
+            ranked.append(((2, hot[0], hot[1], 0, rel), path))
         elif not config.hot_only:
-            ranked.append(((2, 0, 0, 0, rel), path))
+            ranked.append(((3, 0, 0, 0, rel), path))
     ranked.sort(key=lambda item: item[0])
     return [path for _, path in ranked]
 
@@ -325,6 +329,8 @@ def _atomic_replace(
             os.close(fd)
         for name, value in xattrs:
             ops.set_xattr(tmp, name, value)
+        if os.geteuid() == 0:
+            os.lchown(tmp, info.st_uid, info.st_gid)
         os.chmod(tmp, stat.S_IMODE(info.st_mode))
         os.utime(tmp, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
         if kept_flags := flags & ~lfs.UF_COMPRESSED:
@@ -443,6 +449,17 @@ def linearize_volume(
     if fs.is_read_only(root):
         return LinearizeReport(
             root, True, 'read-only or sealed volume', before, before, len(ordered), ordered_paths=rel_paths
+        )
+    if (
+        ordered
+        and before.files_measured == len(ordered)
+        and before.fragmented_files == 0
+        and before.discontinuities == 0
+        and before.backward_seeks == 0
+        and (not cfg.decompress_zlib or before.estimated_inflate_ms == 0.0)
+    ):
+        return LinearizeReport(
+            root, False, 'already contiguous in order', before, before, len(ordered), ordered_paths=rel_paths
         )
     state = _RunState(cfg, fs, _pinned_index_inodes(root, fs))
     for path in ordered:

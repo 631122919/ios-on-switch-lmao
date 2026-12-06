@@ -224,7 +224,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--inputs', action='append', help='a JSON file of the inputs below (//install:image_inputs)')
     parser.add_argument(
         '--linearize',
-        action='store_true',
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help='linearize hot-boot files on Data and Preboot in launch order and pre-decompress small zlib decmpfs',
     )
     parser.add_argument(

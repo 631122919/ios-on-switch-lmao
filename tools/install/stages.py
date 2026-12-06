@@ -95,10 +95,12 @@ def key_inputs(args: argparse.Namespace, spec: dict, pins: dict) -> dict:
         'deltas': {r: hashing.sha256_file(Path(d) / f'{r}.manifest.json') for r, d in deltas.items() if d},
         'translated': [Path(t + '.sha256').read_text().strip() if t else None for t in translated],
     }
-    if getattr(args, 'linearize', False):
+    if getattr(args, 'linearize', True):
         trace_paths = getattr(args, 'prefetch_trace', None) or ()
         populate_inputs['linearize'] = True
         populate_inputs['prefetch_traces'] = [hashing.sha256_file(Path(p)) for p in trace_paths]
+    else:
+        populate_inputs['linearize'] = False
     return {
         'compose': {'os': members['os']['content_sha256'], 'volumes': spec['volumes'], 'nominal': NOMINAL},
         'populate': populate_inputs,
@@ -219,7 +221,7 @@ class Stages:
             gpu_base=self.args.gpu_base,
             shader_seed=getattr(self.args, 'shader_seed', None),
             pins=self.pins,
-            linearize_layout=bool(getattr(self.args, 'linearize', False)),
+            linearize_layout=bool(getattr(self.args, 'linearize', True)),
             prefetch_traces=tuple(Path(p) for p in (getattr(self.args, 'prefetch_trace', None) or ())),
         )
         fill.fill(partial, self.state()['offset'], inputs, self.log)

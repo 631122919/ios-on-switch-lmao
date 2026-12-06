@@ -156,28 +156,38 @@ def merge_tree(source: str | Path, target: Path, owners: ownership.Owners | None
     log(f'{what}: {count} files')
 
 
+def _preboot_order(spec: dict | None) -> tuple[str, ...]:
+    if not spec:
+        return ()
+    return tuple(item['path'].removeprefix('/private/preboot/') for item in spec.get('cryptexes', ()))
+
+
 def optimize_layout(
-    data: Path,
+    data: Path | None,
     preboot: Path | None,
     log: host.Log,
     *,
     traces: Sequence[Path] = (),
-    decompress_zlib: bool = True,
+    spec: dict | None = None,
 ) -> dict[str, linearize.LinearizeReport]:
     """Linearize hot-boot files on mounted writable Data and Preboot volumes in launch order."""
-    reports = {
-        'data': linearize.linearize_volume(
+    reports: dict[str, linearize.LinearizeReport] = {}
+    if data is not None:
+        reports['data'] = linearize.linearize_volume(
             data,
             traces=traces,
-            config=linearize.LinearizeConfig(volume=linearize.VOL_DATA, decompress_zlib=decompress_zlib),
+            config=linearize.LinearizeConfig(volume=linearize.VOL_DATA, decompress_zlib=True),
         )
-    }
-    log(reports['data'].format_summary())
+        log(reports['data'].format_summary())
     if preboot is not None:
         reports['preboot'] = linearize.linearize_volume(
             preboot,
             traces=traces,
-            config=linearize.LinearizeConfig(volume=linearize.VOL_SYSTEM_CRYPTEX, decompress_zlib=False),
+            config=linearize.LinearizeConfig(
+                volume=linearize.VOL_SYSTEM_CRYPTEX,
+                decompress_zlib=False,
+                preferred_paths=_preboot_order(spec),
+            ),
         )
         log(reports['preboot'].format_summary())
     return reports

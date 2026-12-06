@@ -47,6 +47,8 @@ def prepare_args(args: argparse.Namespace, scratch: Path, log_path: Path) -> arg
     args.boot_only = False
     args.stop_after = None
     args.inputs = None
+    args.linearize = True
+    args.prefetch_trace = []
     return args
 
 
