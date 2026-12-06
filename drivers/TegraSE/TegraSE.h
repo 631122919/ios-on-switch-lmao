@@ -50,6 +50,15 @@ int tegra_se_cmac(const uint8_t *key, unsigned keyBytes, const void *in, size_t 
 // One-shot digest: which is 1 (SHA-1), 224, 256, 384 or 512.
 int tegra_se_digest(unsigned which, const void *in, size_t len, uint8_t *out);
 
+// RSA-512/1024/1536/2048 modular exponentiation: out = in^exp mod mod.
+// All operands are big-endian unsigned byte arrays; modBytes is 64, 128, 192 or 256,
+// expBytes and inBytes are in [1, modBytes], outBytes == modBytes, mod is odd (> 1), and in < mod.
+#define TEGRA_SE_RSA_WIPE_EXPONENT (1u << 0)
+int tegra_se_rsa_modexp(const uint8_t *mod, size_t modBytes, const uint8_t *exp, size_t expBytes, const uint8_t *in,
+                        size_t inBytes, uint8_t *out, size_t outBytes);
+int tegra_se_rsa_modexp_flags(const uint8_t *mod, size_t modBytes, const uint8_t *exp, size_t expBytes,
+                              const uint8_t *in, size_t inBytes, uint8_t *out, size_t outBytes, uint32_t flags);
+
 #ifdef __cplusplus
 }
 #endif
