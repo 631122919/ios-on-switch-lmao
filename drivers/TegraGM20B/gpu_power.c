@@ -595,7 +595,7 @@ void tgm_wake(void)
 		break;
 	}
 #if TGM_DEBUG_PROBES
-	tgm_sc7_waking = 1;
+	__atomic_store_n(&tgm_sc7_waking, 1, __ATOMIC_RELEASE);
 #endif
 	switch_sleep_mark(SWITCH_STEP_GPU_WAKE_POWER);
 	wake_power_up();
@@ -624,7 +624,7 @@ void tgm_wake(void)
 	tgm_stats_resume();
 #endif
 #if TGM_DEBUG_PROBES
-	tgm_sc7_waking = 0;
+	__atomic_store_n(&tgm_sc7_waking, 0, __ATOMIC_RELEASE);
 #endif
 }
 

@@ -409,10 +409,10 @@ void tgm_engine_state(char *buf, unsigned int len);
 void tgm_ramfc_write(u32 chid, u32 offset, u32 value);
 #if TGM_DEBUG_PROBES
 extern int tgm_sc7_waking;
-#define tgm_sc7_trail(...)                           \
-	do {                                         \
-		if (tgm_sc7_waking)                  \
-			tgm_trail_impl(__VA_ARGS__); \
+#define tgm_sc7_trail(...)                                              \
+	do {                                                            \
+		if (__atomic_load_n(&tgm_sc7_waking, __ATOMIC_ACQUIRE)) \
+			tgm_trail_impl(__VA_ARGS__);                    \
 	} while (0)
 u32 tgm_ramfc_read(u32 chid, u32 offset);
 /* gpu_rail_probe.c */

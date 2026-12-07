@@ -30,6 +30,7 @@
 #include "../../../kits/SwitchIdle/switch_idle.h"
 #include "../../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../ArmGIC/SwitchInterrupts.h"
+#include "../../SwitchSuspend/SwitchWake.h"
 #include "../../TegraDisplayFlip/SwitchFrameTimeline.h"
 
 extern "C" {
@@ -109,6 +110,23 @@ extern "C" int nvxnu_vsnprintf(char *buf, unsigned long size, const char *fmt, v
 	return vsnprintf(buf, size, fmt, ap);
 }
 
+#if TGM_DEBUG_PROBES
+extern "C" int tgm_sc7_waking;
+
+static void flushSc7WakePanic(const char *line)
+{
+	if (!__atomic_load_n(&tgm_sc7_waking, __ATOMIC_ACQUIRE) || !ml_get_interrupts_enabled())
+		return;
+	const size_t total = strnlen(line, 1024);
+	for (size_t at = 0; at < total; at += 140) {
+		const int chunk = static_cast<int>(total - at > 140 ? 140 : total - at);
+		switch_power_journal("%s%.*s", at ? "SC7 wake panic+: " : "SC7 wake panic: ", chunk,
+				     line + at);
+	}
+	switch_power_journal_flush(true);
+}
+#endif
+
 extern "C" void nvxnu_panic(const char *fmt, ...)
 {
 	char line[1024];
@@ -116,6 +134,9 @@ extern "C" void nvxnu_panic(const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
+#if TGM_DEBUG_PROBES
+	flushSc7WakePanic(line);
+#endif
 	panic("%s", line);
 }
 
@@ -248,22 +269,30 @@ bool pmcPending()
 {
 	char stall[192];
 	char nonstall[192];
+	char msg[768];
 	switch_interrupt_describe(kGpuIntids[0], stall, sizeof(stall));
 	switch_interrupt_describe(kGpuIntids[1], nonstall, sizeof(nonstall));
 	if (__atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE)) {
-		panic("tegra-gm20b: GPU interrupt %s (%s %u, INTID %u/%u) while the GPU is powered "
-		      "down for system sleep: %s | %s",
-		      why, what, value, kGpuIntids[0], kGpuIntids[1], stall, nonstall);
+		snprintf(msg, sizeof(msg),
+			 "tegra-gm20b: GPU interrupt %s (%s %u, INTID %u/%u) while the GPU is "
+			 "powered down for system sleep: %s | %s",
+			 why, what, value, kGpuIntids[0], kGpuIntids[1], stall, nonstall);
+	} else {
+		snprintf(msg, sizeof(msg),
+			 "tegra-gm20b: GPU interrupt %s (%s %u; job interrupts on the %s line, "
+			 "INTID %u; stall/nonstall INTID %u/%u): PMC INTR %#x/%#x EN %#x/%#x MASK "
+			 "%#x/%#x, PFIFO INTR %#x EN %#x/%#x, %s | %s",
+			 why, what, value, kLines[kJobLine], kGpuIntids[kJobLine], kGpuIntids[0],
+			 kGpuIntids[1], pmc(PMC_INTR_0), pmc(PMC_INTR_1), pmc(PMC_INTR_EN_0),
+			 pmc(PMC_INTR_EN_1), pmc(SWITCH_GPU_PMC_INTR_MASK_0),
+			 pmc(SWITCH_GPU_PMC_INTR_MASK_1), pmc(SWITCH_GPU_PFIFO_INTR_0),
+			 pmc(SWITCH_GPU_PFIFO_INTR_EN_0), pmc(SWITCH_GPU_PFIFO_INTR_EN_1), stall,
+			 nonstall);
 	}
-	panic("tegra-gm20b: GPU interrupt %s (%s %u; job interrupts on the %s line, INTID %u; "
-	      "stall/nonstall "
-	      "INTID %u/%u): PMC INTR %#x/%#x EN %#x/%#x MASK %#x/%#x, PFIFO INTR %#x EN %#x/%#x, "
-	      "%s | %s",
-	      why, what, value, kLines[kJobLine], kGpuIntids[kJobLine], kGpuIntids[0],
-	      kGpuIntids[1], pmc(PMC_INTR_0), pmc(PMC_INTR_1), pmc(PMC_INTR_EN_0),
-	      pmc(PMC_INTR_EN_1), pmc(SWITCH_GPU_PMC_INTR_MASK_0), pmc(SWITCH_GPU_PMC_INTR_MASK_1),
-	      pmc(SWITCH_GPU_PFIFO_INTR_0), pmc(SWITCH_GPU_PFIFO_INTR_EN_0),
-	      pmc(SWITCH_GPU_PFIFO_INTR_EN_1), stall, nonstall);
+#if TGM_DEBUG_PROBES
+	flushSc7WakePanic(msg);
+#endif
+	panic("%s", msg);
 }
 
 // Work loop action for either GPU line (level; the GIC masks it while this runs). On the stall line nvkm_intr unarms
@@ -298,8 +327,12 @@ void gpuInterrupt(OSObject *, IOInterruptEventSource *source, int)
 	if (!line)
 		__atomic_store_n(&gIrqThread, static_cast<thread_t>(nullptr), __ATOMIC_RELAXED);
 	if (!line && gIrqErrorsLen && __atomic_load_n(&gErrorsFatal, __ATOMIC_ACQUIRE) &&
-	    !(gErrorsContained && gErrorsContained(gIrqErrors)))
+	    !(gErrorsContained && gErrorsContained(gIrqErrors))) {
+#if TGM_DEBUG_PROBES
+		flushSc7WakePanic(gIrqErrors);
+#endif
 		panic("tegra-gm20b: GPU error: %s", gIrqErrors);
+	}
 	if (handled == 1) {
 		gUnhandled[line] = 0;
 	} else if (++gUnhandled[line] >= kStorm) {
