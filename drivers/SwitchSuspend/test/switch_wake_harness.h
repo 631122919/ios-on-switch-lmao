@@ -39,6 +39,7 @@ uint64_t pmc_armed_joycon(int usbWake, int joyconRail);
 uint64_t pmc_armed_all(void);
 const char *pmc_reason(uint32_t status0, uint32_t status1, uint64_t armed);
 int wake_is_dark(const char *reason, unsigned rtcKind);
+int wake_rtc_overrides(const char *pmcReason);
 const char *wake_type(const char *reason, unsigned rtcKind, int criticalBattery);
 int wake_full_in_lpw(const char *reason);
 int wake_clicks_home(const char *reason);

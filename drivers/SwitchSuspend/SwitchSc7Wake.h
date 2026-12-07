@@ -170,6 +170,13 @@ static inline bool switch_wake_usb_remote(const char *reason)
     return switch_wake_str_eq(reason, "usb") || switch_wake_str_eq(reason, "usb-ss");
 }
 
+// MAX77620 RTC ALARM1 shares PMC wake 51 (pwr_int_n) with the power button; distinct PMC wakes keep their own reason.
+static inline bool switch_wake_rtc_overrides(const char *pmc_reason)
+{
+    return switch_wake_str_eq(pmc_reason, "pwrbtn") || switch_wake_str_eq(pmc_reason, "soc-rtc") ||
+           switch_wake_str_eq(pmc_reason, "unknown");
+}
+
 // rtc_kind matches switch_rtc_wake_kind (0 none, 1 Alarm, 2 Maintenance, 3 SleepService).
 static inline bool switch_wake_is_dark(const char *reason, unsigned rtc_kind)
 {

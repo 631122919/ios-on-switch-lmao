@@ -100,9 +100,14 @@ enum : uint32_t {
 // The wake events (SwitchSc7Wake.h switch_wake_pmc_events): 51 pwr_int_n (MAX77620 nIRQ: power key, RTC alarm),
 // level low; 14 gpio_pk4 (BM92T36 USB-PD ALERT: plug, unplug, charger contract), level low (OLED DTB bm92t@18
 // nvidia,pmc-wakeup), armed whatever the line reads unless SwitchPD masked it as stuck (switch_pd_alert_wake).
-// DIV_ROUND_UP(13100 us * 8192 Hz), DIV_ROUND_UP(7800 us * 32768 Hz) & 0xff, DIV_ROUND_UP(44160 us * 32768 Hz).
-constexpr uint32_t kCoreOsc = (13100u * 8192u + 999999u) / 1000000u, kCorePmu = (7800u * 32768u + 999999u) / 1000000u;
-constexpr uint32_t kCorePowerGood = ((kCoreOsc << 8) & 0xff00u) | (kCorePmu & 0xffu);
+// DIV_ROUND_UP(13100 us * 8192 Hz), DIV_ROUND_UP(7800 us * 32768 Hz) clamped to 8-bit PMU_TIMER,
+// DIV_ROUND_UP(44160 us * 32768 Hz). TRM p. 469: PMC_COREPWRGOOD_TIMER[7:0] is 8 bits (256 would wrap to 0).
+constexpr uint32_t kCoreOscRaw = (13100u * 8192u + 999999u) / 1000000u;
+constexpr uint32_t kCorePmuRaw = (7800u * 32768u + 999999u) / 1000000u;
+constexpr uint32_t kCoreOsc = kCoreOscRaw > 0xffu ? 0xffu : kCoreOscRaw;
+constexpr uint32_t kCorePmu = kCorePmuRaw > 0xffu ? 0xffu : kCorePmuRaw;
+constexpr uint32_t kCorePowerGood = (kCoreOsc << 8) | kCorePmu;
+static_assert(kCorePmu == 0xffu, "kCorePmu must saturate to 0xff instead of wrapping to 0");
 constexpr uint32_t kCorePowerOff = (44160u * 32768u + 999999u) / 1000000u;
 // Platform action priorities (one service, so they only place it among other services' actions).
 constexpr uint32_t kActionPriority = 1000;
@@ -155,7 +160,8 @@ const char *SwitchSuspend::checkPmc(char *why, size_t size)
                  control);
         return why;
     }
-    wr(PMC_COREPWRGOOD_TIMER, kCorePowerGood);
+    // Preserve OSC_PREPWR [23:16] (TRM p. 469, reset 0x3f = 7.7 ms) when setting [15:0].
+    wr(PMC_COREPWRGOOD_TIMER, (rd(PMC_COREPWRGOOD_TIMER) & ~0xffffu) | kCorePowerGood);
     wr(PMC_COREPWROFF_TIMER, kCorePowerOff);
     (void)rd(PMC_COREPWROFF_TIMER);
     return nullptr;
@@ -340,13 +346,6 @@ void SwitchSuspend::sleepDevices()
         switch_power_journal("SwitchSuspend: sleep gauge: AvgCurrent %d mA, Current %d mA, QH %u", gaugeBefore.avg_ma,
                              gaugeBefore.now_ma, gaugeBefore.qh);
     }
-#if DEVELOPMENT || DEBUG
-    {
-        char pmic[160] = "";
-        switch_pmic_sleep_report(pmic, sizeof(pmic));
-        switch_power_journal("SwitchSuspend: sleep pmic: %s", pmic);
-    }
-#endif
     switch_sleep_mark(SWITCH_STEP_SLEEP_PMC_WAKE);
     switch_pd_wake_baseline();
     const switch_wake_arming arming = {
@@ -391,6 +390,13 @@ void SwitchSuspend::sleepDevices()
     switch_sleep_storage();
     switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);
     switch_pmic_suspend();
+#if DEVELOPMENT || DEBUG
+    {
+        char pmic[160] = "";
+        switch_pmic_sleep_report(pmic, sizeof(pmic));
+        switch_power_journal("SwitchSuspend: sleep pmic: %s", pmic);
+    }
+#endif
     const uint64_t us = switch_ns_since(start) / 1000;
 #if DEVELOPMENT || DEBUG
     __atomic_store_n(&lastSleepMs, static_cast<uint32_t>(us / 1000), __ATOMIC_RELEASE);
@@ -428,8 +434,8 @@ void SwitchSuspend::quiesce()
         uint32_t high[2];
         uint32_t low[2];
         switch_wake_pmc_registers(wakeArmed, mask, high, low);
-        // Tegra210 TRM / L4T pmc.c: disable wake detection before changing polarities, settle >2 32 kHz ticks,
-        // clear and latch wake statuses, unmask events, then enable wake detection and pulse wake latching.
+        // Tegra210 TRM pp. 440-441 / L4T pmc.c: keep WAKE_DET_EN clear so PMC auto-clears WakeStatus on LP0 entry
+        // and does not raise WakeInterrupt outside LP0; settle polarities >2 32 kHz ticks, latch, clear, unmask.
         wr(PMC_CNTRL2, rd(PMC_CNTRL2) & ~CNTRL2_WAKE_DET_EN);
         wr(PMC_WAKE_LVL, (rd(PMC_WAKE_LVL) | high[0]) & ~low[0]);
         wr(PMC_WAKE2_LVL, (rd(PMC_WAKE2_LVL) | high[1]) & ~low[1]);
@@ -444,7 +450,7 @@ void SwitchSuspend::quiesce()
         wr(PMC_WAKE2_STATUS, rd(PMC_WAKE2_STATUS));
         wr(PMC_WAKE_MASK, mask[0]);
         wr(PMC_WAKE2_MASK, mask[1]);
-        wr(PMC_CNTRL2, rd(PMC_CNTRL2) | CNTRL2_WAKE_DET_EN | CNTRL2_ALLOW_PULSE_WAKE);
+        wr(PMC_CNTRL2, (rd(PMC_CNTRL2) & ~CNTRL2_WAKE_DET_EN) | CNTRL2_ALLOW_PULSE_WAKE);
         (void)rd(PMC_CNTRL2);
     }
     quiesceNS = switch_ns_since(start);  // journaled at wake: nothing here may take a lock
@@ -550,7 +556,9 @@ void SwitchSuspend::wakeDevices()
                              smmuLost ? " (a swgroup was not restored)" : "");
     }
     const uint32_t status[2] = {wakeStatus, wake2Status};
-    const char *reason = rtcWake != SWITCH_RTC_WAKE_NONE ? "rtc" : switch_wake_pmc_reason(status, wakeArmed);
+    const char *reason = switch_wake_pmc_reason(status, wakeArmed);
+    if (rtcWake != SWITCH_RTC_WAKE_NONE && switch_wake_rtc_overrides(reason))
+        reason = "rtc";
     if (switch_wake_str_eq(reason, "usb-c"))
         reason = switch_pd_wake_reason();
     const bool lowBattery = switch_wake_str_eq(reason, "battery") && switch_battery_wake_critical();

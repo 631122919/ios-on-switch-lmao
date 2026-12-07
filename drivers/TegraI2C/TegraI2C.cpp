@@ -538,6 +538,18 @@ bool clockRunning(const BusInfo &info)
     return ((r32(gCar, info.enableState) & bit) != 0u) && ((r32(gCar, info.resetState) & bit) == 0u);
 }
 
+// TRM 35.4: CL-DVFS arbitrates PWR_I2C; if it is out of reset with its clock gated, I2C5 stalls.
+void ensureDvfsClockForPwrI2c()
+{
+    constexpr uint32_t kRstDevicesW = 0x35c, kClkOutEnbW = 0x364, kClkEnbWSet = 0x448;
+    constexpr uint32_t kWDvfs = 1u << 27;
+    if (!(r32(gCar, kRstDevicesW) & kWDvfs) && !(r32(gCar, kClkOutEnbW) & kWDvfs)) {
+        w32(gCar, kClkEnbWSet, kWDvfs);
+        (void)r32(gCar, kClkOutEnbW);
+        IODelay(2);
+    }
+}
+
 // Moves payload between the FIFOs and the packet: drains the RX FIFO for a read (discarding words past the end,
 // which is an overflow), tops up the TX FIFO for a write. Nothing while the APB DMA takes the read's words.
 void serviceFifo(Bus &b)
@@ -1645,11 +1657,12 @@ void takeBusFinal(Bus &b, bool canSleep)
 void ensureBusClockedForFinal(unsigned bus, Bus &b)
 {
     const BusInfo &info = kBus[bus - 1];
+    if (bus == 5)
+        ensureDvfsClockForPwrI2c();
     if (clockRunning(info))
         return;
     if (bus == 5 && !b.owned && b.savedClockValid) {
         restoreClockSource(info, b.savedClkSource);
-        padConfig(b, info);
         w32(b.regs, CNFG,
             CNFG_NEW_MASTER_FSM | CNFG_PACKET_MODE | CNFG_DEBOUNCE_4T | (b.multiMaster ? CNFG_MULTI_MASTER : 0));
         w32(b.regs, INT_MASK, 0);
@@ -1663,7 +1676,8 @@ void ensureBusClockedForFinal(unsigned bus, Bus &b)
         return;
     }
     clockEnable(info);
-    padConfig(b, info);
+    if (bus != 5 || b.owned)
+        padConfig(b, info);
     w32(b.regs, CNFG,
         CNFG_NEW_MASTER_FSM | CNFG_PACKET_MODE | CNFG_DEBOUNCE_4T | (b.multiMaster ? CNFG_MULTI_MASTER : 0));
     w32(b.regs, INT_MASK, 0);
@@ -1746,9 +1760,25 @@ int pollPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t len
 
 int resumeFirmwareBus(unsigned bus, Bus &b, const BusInfo &info)
 {
+    ensureDvfsClockForPwrI2c();
+    if (clockRunning(info)) {
+        const uint32_t cnfg = r32(b.regs, CNFG);
+        const uint32_t want = cnfg | CNFG_PACKET_MODE | CNFG_NEW_MASTER_FSM | (b.multiMaster ? CNFG_MULTI_MASTER : 0);
+        if (cnfg != want) {
+            w32(b.regs, CNFG, want);
+            if (!loadConfig(b))
+                return TEGRA_I2C_ETIMEDOUT;
+        }
+        w32(b.regs, INT_MASK, 0);
+        w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
+        (void)r32(b.regs, INT_STATUS);
+        b.fifoClean = false;
+        enableIrq(b);
+        return TEGRA_I2C_OK;
+    }
+    // Firmware owns PWR_I2C's open-drain/HV pinmux (restored by SwitchSuspend::activate); never strip it with padConfig.
     if (b.savedClockValid) {
         restoreClockSource(info, b.savedClkSource);
-        padConfig(b, info);
         w32(b.regs, CNFG,
             CNFG_NEW_MASTER_FSM | CNFG_PACKET_MODE | CNFG_DEBOUNCE_4T | (b.multiMaster ? CNFG_MULTI_MASTER : 0));
         w32(b.regs, INT_MASK, 0);
@@ -1765,23 +1795,7 @@ int resumeFirmwareBus(unsigned bus, Bus &b, const BusInfo &info)
         enableIrq(b);
         return TEGRA_I2C_OK;
     }
-    if (clockRunning(info)) {
-        const uint32_t cnfg = r32(b.regs, CNFG);
-        const uint32_t want = cnfg | CNFG_PACKET_MODE | CNFG_NEW_MASTER_FSM | (b.multiMaster ? CNFG_MULTI_MASTER : 0);
-        if (cnfg != want) {
-            w32(b.regs, CNFG, want);
-            if (!loadConfig(b))
-                return TEGRA_I2C_ETIMEDOUT;
-        }
-        w32(b.regs, INT_MASK, 0);
-        w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
-        (void)r32(b.regs, INT_STATUS);
-        b.fifoClean = false;
-        enableIrq(b);
-        return TEGRA_I2C_OK;
-    }
     clockEnable(info);
-    padConfig(b, info);
     b.hz = kClkM / info.divider / kBusDivide;
     enableIrq(b);
     b.fifoClean = false;
@@ -2055,10 +2069,14 @@ extern "C" int tegra_i2c_raw_write(unsigned bus, uint8_t addr, const uint8_t *da
         return TEGRA_I2C_ENOTREADY;
     const BusInfo &info = kBus[bus - 1];
     volatile uint8_t *const regs = i2cBase + info.regs;
+    if (bus == 5)
+        ensureDvfsClockForPwrI2c();
     if (!clockRunning(info)) {
         clockEnable(info);
-        w32(gPinmux, info.scl, kPinmuxI2C);
-        w32(gPinmux, info.sda, kPinmuxI2C);
+        if (bus != 5) {
+            w32(gPinmux, info.scl, kPinmuxI2C);
+            w32(gPinmux, info.sda, kPinmuxI2C);
+        }
         w32(regs, CNFG,
             CNFG_NEW_MASTER_FSM | CNFG_PACKET_MODE | CNFG_DEBOUNCE_4T | (multiMasterBus(bus) ? CNFG_MULTI_MASTER : 0));
         w32(regs, CLK_DIVISOR, (5u << 16) | 1u);

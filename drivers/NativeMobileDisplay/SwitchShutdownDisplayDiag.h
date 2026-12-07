@@ -111,7 +111,7 @@ struct SwitchShutdownDisplayDiag {
                 const uint32_t r = (px >> 16) & 0xffu;
                 if (r > 24u || g > 24u || b > 24u) {
                     ++out.lit;
-                    ++out.mod3[((x >> 4) + (y >> 4)) % 3u];
+                    ++out.mod3[((x >> 4) + 3u - ((y >> 4) % 3u)) % 3u];
                     if (x < out.minX)
                         out.minX = static_cast<uint16_t>(x);
                     if (x > out.maxX)
@@ -175,13 +175,20 @@ struct SwitchShutdownDisplayDiag {
 
         const int entry = display->surfaceIndex(winAStart);
         int slotTiled = -1, slotLayout = -1, gpuTiled = -1, gpuComp = -1;
-        uint32_t gpuYLog2 = 0;
+        uint32_t gpuYLog2 = 0, slotStride = 0;
         if (entry >= NativeLegacyDisplay::kSlot0 &&
             entry < NativeLegacyDisplay::kSlot0 + static_cast<int>(NativeLegacyDisplay::kSlots)) {
             const auto &slot = display->slots[entry - NativeLegacyDisplay::kSlot0];
             slotTiled = slot.tiled ? 1 : 0;
             slotLayout = slot.layout != nullptr ? 1 : 0;
-            if (slot.firstPa) {
+            slotStride = static_cast<uint32_t>(slot.stride);
+            if (slot.layout) {
+                tgm_layout gl = {};
+                int comp = 0;
+                gpuTiled = tegra_gm20b_surface_held_info(slot.layout, &gl, &comp);
+                gpuComp = comp;
+                gpuYLog2 = gl.y_log2;
+            } else if (slot.firstPa && strcmp(tag, "stalled") != 0) {
                 tgm_layout gl = {};
                 int comp = 0;
                 gpuTiled = tegra_gm20b_surface_query(slot.firstPa & ~0xfffULL, &gl, &comp);
@@ -196,7 +203,8 @@ struct SwitchShutdownDisplayDiag {
         const uint32_t rowBytes = winAStride & 0xffffu;
         const bool dcTiled = (winAKind & 3u) == 2u;
         const uint8_t dcYLog2 = static_cast<uint8_t>((winAKind >> 4) & 7u);
-        const uint32_t altRow = dcTiled ? rowBytes : ((rowBytes + 63u) & ~63u);
+        const uint32_t altRow =
+            dcTiled ? (slotStride >= 64u ? slotStride : ((bufW * 4u + 255u) & ~255u)) : ((rowBytes + 63u) & ~63u);
 
         gCleanedCount = 0;
         const auto dcPatch = sampleCenterPatch(display, entry, bufW, bufH, rowBytes, dcTiled, dcYLog2);

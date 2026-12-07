@@ -165,6 +165,8 @@ std::vector<std::vector<uint32_t>> capturedPushes;
 std::array<uint32_t, 64> lastQmd;
 bool gpuIdle = true;
 bool failNextFence = false;
+std::atomic<bool> blockUnmap{false};
+std::atomic<bool> unmapBlocked{false};
 unsigned chanCreates = 0, execCount = 0;
 void (*fenceCb)(void *) = nullptr;
 void *fenceArg = nullptr;
@@ -234,6 +236,8 @@ protected:
 		capturedPushes.clear();
 		gpuIdle = true;
 		failNextFence = false;
+		blockUnmap.store(false);
+		unmapBlocked.store(false);
 		execCount = 0;
 		mockChan.failed = false;
 	}
@@ -327,6 +331,12 @@ extern "C" int switch_gpu_vm_map_volatile(tgm_vm *, uint64_t va, uint64_t bytes,
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **mapping)
 {
 	if (*mapping) {
+		if (blockUnmap.load()) {
+			unmapBlocked.store(true);
+			unmapBlocked.notify_all();
+			while (blockUnmap.load())
+				blockUnmap.wait(true);
+		}
 		mappedVaPages.erase((*mapping)->address);
 		delete *mapping;
 		*mapping = nullptr;
@@ -658,4 +668,32 @@ TEST_F(VmCompressTest, BitExactRoundtripOver1024Pages4KAnd256Pages16K)
 
 	verifyWorkload(4096u, 1024u);
 	verifyWorkload(16384u, 256u);
+}
+
+TEST_F(VmCompressTest, SuspendDoesNotDeadlockWhileUnmapBlocksOnClosedGate)
+{
+	constexpr uint32_t kCount = 32;
+	std::vector<uint8_t> srcMem(kCount * 4096u, 0);
+	std::vector<uint64_t> srcPas(kCount);
+	void *dstRaw = nullptr;
+	ASSERT_EQ(posix_memalign(&dstRaw, 4096, kCount * 4096u), 0);
+	auto *dstBufs = static_cast<uint8_t *>(dstRaw);
+	std::vector<uint32_t> outSizes(kCount, 0);
+	for (uint32_t p = 0; p < kCount; ++p) {
+		const uint64_t pa = 0x60000000ULL + uint64_t(p) * 4096ULL;
+		srcPas[p] = pa;
+		physPageMap[pa] = srcMem.data() + p * 4096u;
+	}
+	blockUnmap.store(true);
+	auto worker = std::async(std::launch::async, [&] {
+		return switch_gpu_vm_compress_batch(srcPas.data(), dstBufs, outSizes.data(), kCount,
+						    4092);
+	});
+	while (!unmapBlocked.load())
+		unmapBlocked.wait(false);
+	switch_gpu_vm_compress_suspend();
+	blockUnmap.store(false);
+	blockUnmap.notify_all();
+	ASSERT_EQ(worker.get(), 0);
+	free(dstRaw);
 }

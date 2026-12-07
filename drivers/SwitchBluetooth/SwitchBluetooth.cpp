@@ -1793,9 +1793,14 @@ void SwitchBluetooth::cancelUartOps(bool restoreFifo)
         (void)switch_mmio_read32(uart, SPR);
         IOSimpleLockUnlockEnableInterrupt(hwLock, s);
     }
+    const UartDone wasDone = uartDone;
     uartStep = kUartIdle;
     uartDone = kUartDoneNone;
     uartFifoAfterDmaStop = false;
+    if (wasDone == kUartDoneWake && !wakeDone) {
+        wakeDone = true;
+        gate->commandWakeup(&wakeDone, true);
+    }
     if (!connectFlushDone) {
         client = 0;
         connectAborted = true;
@@ -6438,8 +6443,18 @@ void SwitchBluetooth::wake()
     gate->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
         auto *self = static_cast<SwitchBluetooth *>(owner);
         self->wakeOnLoop();
-        while (!self->wakeDone)
-            self->gate->commandSleep(&self->wakeDone, THREAD_UNINT);
+        if (!self->wakeDone) {
+            AbsoluteTime deadline = 0;
+            clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+            while (!self->wakeDone) {
+                if (self->gate->commandSleep(&self->wakeDone, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                    IOLog("SwitchBluetooth: wake timed out waiting for UART setup (step %u)\n", self->uartStep);
+                    self->cancelUartOps(false);
+                    self->wakeDone = true;
+                    break;
+                }
+            }
+        }
         return kIOReturnSuccess;
     });
 }

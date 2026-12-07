@@ -159,6 +159,11 @@ int wake_is_dark(const char *reason, unsigned rtcKind)
     return switch_wake_is_dark(reason, rtcKind) ? 1 : 0;
 }
 
+int wake_rtc_overrides(const char *pmcReason)
+{
+    return switch_wake_rtc_overrides(pmcReason) ? 1 : 0;
+}
+
 const char *wake_type(const char *reason, unsigned rtcKind, int criticalBattery)
 {
     return switch_wake_type(reason, rtcKind, criticalBattery != 0);

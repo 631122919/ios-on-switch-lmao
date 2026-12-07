@@ -603,8 +603,10 @@ TEST_F(Coherency, TheDisplaysHoldKeepsTheLayoutPastTheLastImport)
 	EXPECT_EQ(tegra_gm20b_surface_hold(p[0], &tiled), nullptr);
 	EXPECT_EQ(tiled, 0);
 	tgm_coh *c = add(p[0], 34, p.data(), 5, 1);
-	EXPECT_EQ(tegra_gm20b_surface_hold(p[0], &tiled),
-		  nullptr);  // undecided: nothing to hold yet
+	void *earlyHold = tegra_gm20b_surface_hold(p[0], &tiled);
+	ASSERT_NE(earlyHold, nullptr);
+	EXPECT_EQ(tiled, 0);
+	tegra_gm20b_surface_unhold(earlyHold);
 	ASSERT_EQ(tgm_coherency_layout(c, kW, kH, kBpp, kRow, 1), 1);
 	void *hold = tegra_gm20b_surface_hold(p[0], &tiled);
 	ASSERT_NE(hold, nullptr);
@@ -617,6 +619,21 @@ TEST_F(Coherency, TheDisplaysHoldKeepsTheLayoutPastTheLastImport)
 	ASSERT_EQ(gMoves.size(), moves + 1);
 	EXPECT_EQ(gMoves.back().op, TGM_RELAYOUT_UNTILE_IN_PLACE);
 	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+}
+
+TEST_F(Coherency, DisplaysHoldOnUndecidedSurfaceBlocksInPlaceTiling)
+{
+	const auto p = pages(0x85380000, 5);
+	int tiled = -1;
+	tgm_coh *c = add(p[0], 35, p.data(), 5, 1);
+	void *hold = tegra_gm20b_surface_hold(p[0], &tiled);
+	ASSERT_NE(hold, nullptr);
+	EXPECT_EQ(tiled, 0);
+	EXPECT_EQ(tgm_coherency_layout(c, kW, kH, kBpp, kRow, 1), 0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+	EXPECT_TRUE(gMoves.empty());
+	tegra_gm20b_surface_unhold(hold);
+	tgm_coherency_put(c);
 }
 
 TEST_F(Coherency, TilingFollowsTheSurfacesWritersOnTheGpu)
@@ -1000,8 +1017,9 @@ TEST_F(Coherency, ScannedOrNoSmmuSurfaceRefusesCompression)
 	gBackingScanned = 1;
 	EXPECT_EQ(tgm_coherency_layout_fitted(scanned, 128, 128, 4, 512,
 					      TGM_LAYOUT_ASK_WRITES | TGM_LAYOUT_ASK_COMPRESS),
-		  1);
-	EXPECT_EQ(tegra_gm20b_surface_kind(a[0]), TGM_LAYOUT_KIND);
+		  0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(a[0]));
+	EXPECT_EQ(tegra_gm20b_surface_kind(a[0]), 0u);
 	EXPECT_EQ(tegra_gm20b_surface_compressed(a[0]), 0);
 	gBackingScanned = 0;
 	tgm_coherency_put(scanned);

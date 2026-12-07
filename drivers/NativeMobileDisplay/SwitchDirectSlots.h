@@ -63,11 +63,12 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
             tookSnapshot = true;
         }
         const int entry = kSlot0 + static_cast<int>(k);
+        const bool pinned = directSlotPinned(k);
         const bool heldTiled = holdLayout(slot, tiled);
         const addr64_t firstPa = slot.firstPa ? slot.firstPa : preparedFirstPa(memory);
         slot.firstPa = firstPa;
-        if (surfaceHeldCompressed(slot.layout, firstPa)) {
-            if (!directSlotPinned(k))
+        if ((pinned && heldTiled != slot.tiled) || surfaceHeldUnscannable(slot.layout, firstPa, heldTiled)) {
+            if (!pinned)
                 dropSlot(k);
             else if (tookSnapshot && slot.read)
                 switch_native_scanout_release(slot.read);
@@ -155,6 +156,8 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
     __atomic_store_n(&slot.memory, memory, __ATOMIC_RELEASE);
     *slot.read = snapshot;
     holdScanoutBacking(static_cast<unsigned>(victim));
+    // Paired with TegraGM20BTiled decide()'s SEQ_CST fence before switch_gpu_backing_scanned().
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     slot.tiled = holdLayout(slot, tiled);
     lockDomain();
     if (hadPages)
@@ -163,7 +166,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         cleanDomainFresh();
     unlockDomain();
     releaseEvictedDirectSlot(evicted);
-    if (surfaceHeldCompressed(slot.layout, firstPa)) {
+    if (surfaceHeldUnscannable(slot.layout, firstPa, slot.tiled)) {
         dropSlot(static_cast<unsigned>(victim));
         return kNoBuffer;
     }
@@ -181,7 +184,13 @@ static bool holdLayout(DirectSlot &slot, bool tiled)
         if (slot.layout)
             return held != 0;
     }
-    return slot.layout ? slot.tiled : tiled;
+    if (slot.layout) {
+        const int live = tegra_gm20b_surface_held_info(slot.layout, nullptr, nullptr);
+        if (live >= 0)
+            return live != 0;
+        return slot.tiled;
+    }
+    return tiled;
 }
 
 static addr64_t preparedFirstPa(IOMemoryDescriptor *memory)
@@ -228,12 +237,14 @@ static bool surfaceCompressedPa(addr64_t pa)
     return (pa != 0u) && tegra_gm20b_surface_compressed(pa & ~0xfffULL) != 0;
 }
 
-static bool surfaceHeldCompressed(const void *hold, addr64_t pa)
+static bool surfaceHeldUnscannable(const void *hold, addr64_t pa, bool heldTiled)
 {
     if (hold) {
+        tgm_layout layout = {};
         int compressed = 0;
-        if (tegra_gm20b_surface_held_info(hold, nullptr, &compressed) >= 0)
-            return compressed != 0;
+        const int tiled = tegra_gm20b_surface_held_info(hold, &layout, &compressed);
+        if (tiled >= 0)
+            return compressed != 0 || ((tiled == 1) != heldTiled) || (tiled == 1 && layout.y_log2 != kScanBlockLog2);
     }
     return surfaceCompressedPa(pa);
 }

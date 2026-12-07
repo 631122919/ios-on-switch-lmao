@@ -866,7 +866,7 @@ void publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
 }  // namespace
 
 // L4T max77620_i2c_suspend: enable SLPEN so CORE_PWR_REQ powers FPS1 (VDD_CORE) off during SC7 while FPS0 keeps
-// VDD_DDR alive, and clear WK_EN0 (power key wakes the SoC through nIRQ -> PMC wake 51).
+// VDD_DDR alive, and clear WK_EN0 | WK_ALARM2 (power key and RTC wake the SoC through nIRQ -> PMC wake 51).
 extern "C" void switch_pmic_suspend(void)
 {
     if (!gPmc)
@@ -883,7 +883,7 @@ extern "C" void switch_pmic_suspend(void)
     gSavedOnOffCnfg1 = cnfg1;
     gSavedOnOffCnfg2 = cnfg2;
     const uint8_t next1 = static_cast<uint8_t>(cnfg1 | kSleepEnable);
-    const uint8_t next2 = static_cast<uint8_t>(cnfg2 & ~static_cast<unsigned>(kWakeEn0));
+    const uint8_t next2 = static_cast<uint8_t>(cnfg2 & ~(static_cast<unsigned>(kWakeEn0) | kWakeAlarm2));
     if (next1 != cnfg1)
         err = writeByte(kPmic, ONOFFCNFG1, next1);
     if (!err && next2 != cnfg2)

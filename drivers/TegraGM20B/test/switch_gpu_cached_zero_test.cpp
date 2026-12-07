@@ -47,6 +47,8 @@ bool early;
 // tgm_chan_killed landing at the fence read: the error first, then the fence over the abandoned scrub.
 bool killAtFenceRead;
 bool pushReadOnly, pushVolatile, destinationReadOnly, destinationVolatile;
+std::atomic<bool> blockUnmap{false};
+std::atomic<bool> unmapBlocked{false};
 switch_gpu_mapping pushWindow;
 void (*fenceCallback)(void *);
 void *fenceContext;
@@ -118,6 +120,8 @@ class CachedZero : public testing::Test
 		mapError = 0;
 		early = false;
 		killAtFenceRead = false;
+		blockUnmap.store(false);
+		unmapBlocked.store(false);
 	}
 
 	void TearDown() override
@@ -252,6 +256,12 @@ extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **mapping)
 		*mapping = nullptr;
 	}
 	if (*mapping) {
+		if (blockUnmap.load()) {
+			unmapBlocked.store(true);
+			unmapBlocked.notify_all();
+			while (blockUnmap.load())
+				blockUnmap.wait(true);
+		}
 		++unmaps;
 		memory.unmap((*mapping)->address, (*mapping)->bytes);
 		delete *mapping;
@@ -603,5 +613,24 @@ TEST_F(CachedZero, ZeroWaitsBehindCopyOnlyFaultedChannelInsteadOfReturningBusy)
 	finish();
 	EXPECT_EQ(spare.callbacks, 1u);
 	EXPECT_EQ(spare.result, 0);
+}
+
+TEST_F(CachedZero, SuspendDoesNotDeadlockWhileUnmapBlocksOnClosedGate)
+{
+	Allocation src(4), dst(4);
+	auto copy = std::async(std::launch::async, [&] {
+		return switch_gpu_cached_copy(src.pages.data(), dst.pages.data(),
+					      uint32_t(src.pages.size()));
+	});
+	while (switch_zero_sleepers.load() == 0)
+		switch_zero_sleepers.wait(0);
+	blockUnmap.store(true);
+	finish();
+	while (!unmapBlocked.load())
+		unmapBlocked.wait(false);
+	switch_gpu_cached_zero_suspend();
+	blockUnmap.store(false);
+	blockUnmap.notify_all();
+	ASSERT_EQ(copy.get(), 0);
 }
 }  // namespace

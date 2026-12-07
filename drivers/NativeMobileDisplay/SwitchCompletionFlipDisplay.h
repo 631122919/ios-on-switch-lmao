@@ -40,6 +40,7 @@ static inline void *completionFlipOwner = nullptr;  // the display the GPU's cal
 static constexpr uint32_t kWinbufABase = 0xbc0;
 static constexpr uint32_t kWinAStart = kWinbufABase, kWinAKind = kWinbufABase + (kWinbufSurfaceKind - kWinbufStartAddr),
                           kWinAHOffset = kWinbufABase + (kWinbufHOffset - kWinbufStartAddr),
+                          kWinAMemfetchControl = kWinbufABase + (kWinbufMemfetchControl - kWinbufStartAddr),
                           kWinAStride = kWinABase + (kWinLineStride - kWinOptions);
 
 struct CompletionUnverified {
@@ -131,7 +132,7 @@ int offerWithCompletionFlip(const TegraScanoutCopy &copy, int entry)
     return offered;
 }
 
-// The claimer, holding kClaimed with interrupts off: dsb, then six posted stores.
+// The claimer, holding kClaimed with interrupts off: dsb, then posted stores (including MEMFETCH_RESET, TRM 24.11.27).
 void writeCompletionFlipStores()
 {
     __asm__ volatile("dsb oshst" ::: "memory");
@@ -141,6 +142,7 @@ void writeCompletionFlipStores()
         dc[kWinAHOffset] = completionFlip.hOffset;
     }
     dc[kWinAStart] = completionFlip.start;
+    dc[kWinAMemfetchControl] = kWinbufMemfetchReset;
     dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate;
     dc[kDcStateControl] = kGeneralActReq | kWinAActReq;
     completionFlip.requestedAt = __atomic_load_n(&frameEnds, __ATOMIC_RELAXED);

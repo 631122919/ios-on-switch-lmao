@@ -71,6 +71,7 @@ struct State {
 	uint64_t srcHwPas[kMaxHwPages];
 	uint64_t dstHwPas[kMaxHwPages];
 	bool ctxInitialized;
+	uint32_t busy;
 	Waiter waiter;
 } state;
 
@@ -187,10 +188,16 @@ void discardSpace()
 
 int ensureChannel()
 {
+	tgm_chan *oldChannel = nullptr;
+	IOLockLock(state.sync->lock);
 	if (state.channel && tgm_chan_error(state.channel)) {
-		tgm_chan_del(&state.channel);
+		oldChannel = state.channel;
+		state.channel = nullptr;
 		state.ctxInitialized = false;
 	}
+	IOLockUnlock(state.sync->lock);
+	if (oldChannel)
+		tgm_chan_del(&oldChannel);
 	if (!state.vm) {
 		uint32_t fenceOffset = 0;
 		state.pushWords = static_cast<uint32_t *>(tgm_pool_alloc(kPage, 0, &state.pushPa));
@@ -228,18 +235,22 @@ int ensureChannel()
 		state.fenceGpu += fenceOffset;
 	}
 	if (!state.channel) {
+		tgm_chan *newChannel = nullptr;
 		const int err = tgm_chan_new(state.vm, &state, state.fenceCpu, state.fenceGpu,
-					     "vm-compress", 0, &state.channel);
+					     "vm-compress", 0, &newChannel);
 		if (err)
 			return err;
-		tgm_chan_on_fence(state.channel, fenced, nullptr);
+		tgm_chan_on_fence(newChannel, fenced, nullptr);
+		IOLockLock(state.sync->lock);
+		state.channel = newChannel;
 		state.ctxInitialized = false;
+		IOLockUnlock(state.sync->lock);
 	}
 	return 0;
 }
 
-int dispatchChunkLocked(const uint64_t *src_pas, uint8_t *dst_bufs, uint32_t *out_sizes,
-			uint32_t count, uint32_t page_bytes, uint32_t limit)
+int dispatchChunk(const uint64_t *src_pas, uint8_t *dst_bufs, uint32_t *out_sizes, uint32_t count,
+		  uint32_t page_bytes, uint32_t limit)
 {
 	const uint32_t hwPerPage = page_bytes >> 12;
 	const uint32_t nHw = count * hwPerPage;
@@ -288,13 +299,25 @@ int dispatchChunkLocked(const uint64_t *src_pas, uint8_t *dst_bufs, uint32_t *ou
 			err = tgm_chan_exec(state.channel, &push, 1, &sequence, nullptr);
 			if (!err) {
 				state.ctxInitialized = true;
-				uint64_t deadline = 0;
-				clock_interval_to_deadline(1, 1000000000u, &deadline);
-				state.waiter = {true, false, 0, sequence, deadline};
-				armWatchdog();
-				while (!state.waiter.done)
-					IOLockSleep(state.sync->lock, &state.waiter, THREAD_UNINT);
-				err = state.waiter.error;
+				IOLockLock(state.sync->lock);
+				int failed = 0;
+				const uint32_t settled = tgm_chan_settled(state.channel, &failed);
+				if (failed || int32_t(settled - sequence) >= 0) {
+					state.waiter = {false, true, failed ? -EIO : 0, sequence,
+							0};
+					armWatchdog();
+					err = state.waiter.error;
+				} else {
+					uint64_t deadline = 0;
+					clock_interval_to_deadline(1, 1000000000u, &deadline);
+					state.waiter = {true, false, 0, sequence, deadline};
+					armWatchdog();
+					while (!state.waiter.done)
+						IOLockSleep(state.sync->lock, &state.waiter,
+							    THREAD_UNINT);
+					err = state.waiter.error;
+				}
+				IOLockUnlock(state.sync->lock);
 			}
 		}
 	}
@@ -336,7 +359,7 @@ extern "C" int switch_gpu_vm_compress_batch_pages(const uint64_t *src_pas, uint8
 		return -EBUSY;
 	if (!initialize())
 		return -ENOMEM;
-	if (!IOLockTryLock(state.sync->lock))
+	if (__atomic_exchange_n(&state.busy, 1u, __ATOMIC_ACQ_REL))
 		return -EBUSY;
 
 	int err = ensureChannel();
@@ -352,12 +375,12 @@ extern "C" int switch_gpu_vm_compress_batch_pages(const uint64_t *src_pas, uint8
 			err = -EBUSY;
 			break;
 		}
-		err = dispatchChunkLocked(src_pas + done, dst_bufs + uint64_t(done) * page_bytes,
-					  out_sizes + done, chunk, page_bytes, limit);
+		err = dispatchChunk(src_pas + done, dst_bufs + uint64_t(done) * page_bytes,
+				    out_sizes + done, chunk, page_bytes, limit);
 		if (!err)
 			done += chunk;
 	}
-	IOLockUnlock(state.sync->lock);
+	__atomic_store_n(&state.busy, 0u, __ATOMIC_RELEASE);
 	return err;
 }
 
@@ -375,5 +398,10 @@ extern "C" void switch_gpu_vm_compress_suspend(void)
 		return;
 	if (thread_call_cancel_wait(sync->retirement))
 		retire(nullptr, nullptr);
+	thread_call_cancel_wait(sync->watchdog);
+	IOLockLock(sync->lock);
+	state.waiter.deadline = 0;
+	armWatchdog();
+	IOLockUnlock(sync->lock);
 	thread_call_cancel_wait(sync->watchdog);
 }

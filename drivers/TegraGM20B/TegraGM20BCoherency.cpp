@@ -841,8 +841,33 @@ extern "C" int tegra_gm20b_surface_tiled(uint64_t pa)
 	return static_cast<int>(tiled);
 }
 
-// The display's hold is one more reference on the entry: the last import's release no longer finds it alone, so nothing
-// moves its texels until the display lets go (tgm_coherency_put, which moves them then if the surface is still block-linear).
+static int readCohInfo(const tgm_coh *c, struct tgm_layout *layout, int *compressed)
+{
+	if (compressed)
+		*compressed = 0;
+	if (!c)
+		return 0;
+	const tgm_tiled *t = __atomic_load_n(&c->tiled, __ATOMIC_ACQUIRE);
+	const bool isTiled = t != nullptr && __atomic_load_n(&t->tiled, __ATOMIC_ACQUIRE) != 0;
+	if (isTiled) {
+		if (layout)
+			*layout = t->layout;
+		if (compressed) {
+			const uint32_t kind = t->kind ? t->kind : TGM_LAYOUT_KIND;
+			*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
+		}
+		return 1;
+	}
+	if (compressed) {
+		const uint32_t kind = __atomic_load_n(&c->pendingKind, __ATOMIC_SEQ_CST);
+		*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
+	}
+	return 0;
+}
+
+// The display's hold is one more reference on the entry: even before a layout is decided it prevents in-place tiling
+// (tgm_coh_unshared), synchronizes with any in-flight askLayout on c->lock, and keeps a tiled layout past the last
+// import until the display lets go (tgm_coherency_put).
 extern "C" void *tegra_gm20b_surface_hold(uint64_t pa, int *tiled)
 {
 	*tiled = 0;
@@ -851,12 +876,14 @@ extern "C" void *tegra_gm20b_surface_hold(uint64_t pa, int *tiled)
 	IOLock *lock = pageLock(pa);
 	IOLockLock(lock);
 	tgm_coh *c = *pageSlot(pa);
-	const tgm_tiled *t = c ? __atomic_load_n(&c->tiled, __ATOMIC_ACQUIRE) : nullptr;
-	if (t && tryRetain(c))
-		*tiled = __atomic_load_n(&t->tiled, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
-	else
+	if (!c || !tryRetain(c))
 		c = nullptr;
 	IOLockUnlock(lock);
+	if (!c)
+		return nullptr;
+	IOLockLock(c->lock);
+	*tiled = readCohInfo(c, nullptr, nullptr);
+	IOLockUnlock(c->lock);
 	return c;
 }
 
@@ -905,30 +932,6 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t pa)
 	return static_cast<int>(kind != 0u && kind != TGM_LAYOUT_KIND);
 }
 
-static int readCohInfo(const tgm_coh *c, struct tgm_layout *layout, int *compressed)
-{
-	if (compressed)
-		*compressed = 0;
-	if (!c)
-		return 0;
-	const tgm_tiled *t = __atomic_load_n(&c->tiled, __ATOMIC_ACQUIRE);
-	const bool isTiled = t != nullptr && __atomic_load_n(&t->tiled, __ATOMIC_ACQUIRE) != 0;
-	if (isTiled) {
-		if (layout)
-			*layout = t->layout;
-		if (compressed) {
-			const uint32_t kind = t->kind ? t->kind : TGM_LAYOUT_KIND;
-			*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
-		}
-		return 1;
-	}
-	if (compressed) {
-		const uint32_t kind = __atomic_load_n(&c->pendingKind, __ATOMIC_SEQ_CST);
-		*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
-	}
-	return 0;
-}
-
 extern "C" int tegra_gm20b_surface_query(uint64_t pa, struct tgm_layout *layout, int *compressed)
 {
 	if (compressed)
@@ -963,26 +966,16 @@ extern "C" void *tegra_gm20b_surface_hold_info(uint64_t pa, int *tiled, struct t
 	IOLock *lock = pageLock(pa);
 	IOLockLock(lock);
 	tgm_coh *c = *pageSlot(pa);
-	const tgm_tiled *t = c ? __atomic_load_n(&c->tiled, __ATOMIC_ACQUIRE) : nullptr;
-	if (t && tryRetain(c)) {
-		const bool isTiled = __atomic_load_n(&t->tiled, __ATOMIC_ACQUIRE) != 0;
-		if (tiled)
-			*tiled = isTiled ? 1 : 0;
-		if (isTiled) {
-			if (layout)
-				*layout = t->layout;
-			if (compressed) {
-				const uint32_t kind = t->kind ? t->kind : TGM_LAYOUT_KIND;
-				*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
-			}
-		} else if (compressed) {
-			const uint32_t kind = __atomic_load_n(&c->pendingKind, __ATOMIC_SEQ_CST);
-			*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
-		}
-	} else {
+	if (!c || !tryRetain(c))
 		c = nullptr;
-	}
 	IOLockUnlock(lock);
+	if (!c)
+		return nullptr;
+	IOLockLock(c->lock);
+	const int isTiled = readCohInfo(c, layout, compressed);
+	IOLockUnlock(c->lock);
+	if (tiled)
+		*tiled = isTiled;
 	return c;
 }
 

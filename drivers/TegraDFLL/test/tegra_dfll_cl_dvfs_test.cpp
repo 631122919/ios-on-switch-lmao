@@ -152,3 +152,50 @@ TEST(TegraDfllClDvfs, ItsClockGoesOnBeforePreparesFirstI2C5Transfer)
 		EXPECT_EQ(car(0x364) & kDvfs, kDvfs);
 	});
 }
+
+TEST(TegraDfllClDvfs, DisableToPllxParksOnGatedPllpOut4NotUnclockedPllp)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		constexpr uint32_t kClkOutEnbY = 0x298, kClkEnbYSet = 0x29c, kClkEnbYClr = 0x2a0;
+		constexpr uint32_t kCclkg = 0x368, kPllpOutCpu = 1u << 31;
+		constexpr uint32_t kOnPllpOut4 = (1u << 29) | 0x8858u;
+		constexpr uint32_t kOnPllx = (1u << 29) | 0x8888u;
+
+		tegra_dfll_fake_console();
+		char why[160] = "";
+		ASSERT_EQ(tegra_dfll_cpu_enable(1785000000UL, why, sizeof(why)), 0) << why;
+		tegra_dfll_fake_car_writes = 0;
+		ASSERT_EQ(tegra_dfll_cpu_disable_to_pllx(why, sizeof(why)), 0) << why;
+
+		const auto log = carLog();
+		const size_t gateOn = find(log, kClkEnbYSet, kPllpOutCpu);
+		const size_t park = find(log, kCclkg, kOnPllpOut4, gateOn);
+		const size_t backToPllx = find(log, kCclkg, kOnPllx, park);
+		const size_t gateOff = find(log, kClkEnbYClr, kPllpOutCpu, backToPllx);
+		EXPECT_LT(gateOn, park);
+		EXPECT_LT(park, backToPllx);
+		EXPECT_LT(backToPllx, gateOff);
+		EXPECT_LT(gateOff, log.size());
+		EXPECT_GE(delayBetween(log, gateOn, park), 2u);
+		EXPECT_GE(delayBetween(log, backToPllx, gateOff), 2u);
+		EXPECT_EQ(tegra_dfll_fake.cclk_stopped, 0u);
+		EXPECT_EQ(tegra_dfll_fake.car_direct_writes, 0u);
+		EXPECT_EQ(car(kClkOutEnbY) & kPllpOutCpu, 0u);
+		EXPECT_EQ(car(kCclkg), kOnPllx);
+	});
+}
+
+TEST(TegraDfllClDvfs, DisableToPllxRestoresPllpOut4AfterWarmbootReset)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		constexpr uint32_t kPllpOutB = 0x0a8, kCclkg = 0x368;
+		tegra_dfll_fake_console();
+		char why[160] = "";
+		ASSERT_EQ(tegra_dfll_cpu_enable(1785000000UL, why, sizeof(why)), 0) << why;
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, kPllpOutB) = 0x00020002u;
+		ASSERT_EQ(tegra_dfll_cpu_disable_to_pllx(why, sizeof(why)), 0) << why;
+		EXPECT_EQ(tegra_dfll_fake.cclk_stopped, 0u);
+		EXPECT_EQ(car(kPllpOutB), 0x00030002u);
+		EXPECT_EQ(car(kCclkg), (1u << 29) | 0x8888u);
+	});
+}

@@ -560,6 +560,15 @@ void SwitchButtons::suspend()
                 self->pmicRetryTimer->cancelTimeout();
             if (self->pmic)
                 self->pmic->disable();
+            // Clear latched PMIC edges after masking INTID 118 so nIRQ (PMC wake 51, active low) is not held low into SC7.
+            if (self->pmic && !self->pmicIrqDisabled) {
+                uint8_t top = 0;
+                uint8_t edges = 0;
+                self->pmicPendingEdges = 0;
+                (void)pmicRead(OnOffIrq, &edges);
+                if (!pmicRead(IrqTop, &top) && (top & kTopRtc))
+                    switch_rtc_interrupt();
+            }
 #if DEVELOPMENT || DEBUG
             if (self->watchdog)
                 self->watchdog->cancelTimeout();

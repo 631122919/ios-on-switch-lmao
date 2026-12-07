@@ -131,6 +131,9 @@ extern unsigned char iso_font[256 * 16];
 #define CAR_SCLK_BURST_POLICY  0x028u
 #define CAR_SUPER_SCLK_DIVIDER 0x030u
 #define CAR_SCLK_POR           0x10000000u
+#define CAR_RST_DEV_L_CLR      0x304u
+#define CAR_CLK_ENB_L_SET      0x320u
+#define CAR_L_TMR              (1u << 5)
 #define PSCI_SYSTEM_RESET      UINT64_C(0x84000009)
 
 struct switch_panic_record {
@@ -516,19 +519,6 @@ static void draw_screen(void)
 
 /* --- reset ------------------------------------------------------------------------------------------------- */
 
-static void arm_watchdog(unsigned seconds)
-{
-    if (!tmr || !seconds)
-        return;
-    if (seconds > 255)
-        seconds = 255;
-    tmr[TIMERUS_USEC_CFG / 4] = usec_cfg; /* restore 1 MHz base before TMR5 runs (POR after SC7 is 13 MHz) */
-    tmr[TMR5_PTV / 4] = (1u << 31) | (1u << 30) | 250000u; /* TMR5: enabled, periodic, 250 ms */
-    tmr[WDT0_CFG / 4] = 5u | (seconds << 4) | (1u << 15);  /* WDT0: source TMR5, period, PMC2CAR reset */
-    tmr[WDT0_CMD / 4] = 1u;                                /* START_COUNTER */
-    drain();
-}
-
 /* Linux tegra_wdt_stop: the unlock pattern, DISABLE_COUNTER, TMR5 off. */
 static void disarm_watchdog(void)
 {
@@ -540,13 +530,33 @@ static void disarm_watchdog(void)
     drain();
 }
 
+static void arm_watchdog(unsigned seconds)
+{
+    if (!tmr)
+        return;
+    if (car) {
+        car[CAR_CLK_ENB_L_SET / 4] = CAR_L_TMR;
+        car[CAR_RST_DEV_L_CLR / 4] = CAR_L_TMR;
+        drain();
+    }
+    /* TRM p. 223: WDT0_CFG ignores writes while WDT0_STATUS.Enabled is set. */
+    disarm_watchdog();
+    if (!seconds)
+        return;
+    if (seconds > 255)
+        seconds = 255;
+    tmr[TIMERUS_USEC_CFG / 4] = usec_cfg; /* restore 1 MHz base before TMR5 runs (POR after SC7 is 13 MHz) */
+    tmr[TMR5_PTV / 4] = (1u << 31) | (1u << 30) | 250000u; /* TMR5: enabled, periodic, 250 ms */
+    tmr[WDT0_CFG / 4] = 5u | (seconds << 4) | (1u << 15);  /* WDT0: source TMR5, period, PMC2CAR reset */
+    tmr[WDT0_CMD / 4] = 1u;                                /* START_COUNTER */
+    drain();
+}
+
 void switch_panic_save_watchdog(unsigned seconds)
 {
     const boolean_t previous = ml_set_interrupts_enabled(FALSE);
-    if (!__atomic_load_n(&begun, __ATOMIC_ACQUIRE)) {
-        disarm_watchdog();
+    if (!__atomic_load_n(&begun, __ATOMIC_ACQUIRE))
         arm_watchdog(seconds);
-    }
     (void)ml_set_interrupts_enabled(previous);
 }
 

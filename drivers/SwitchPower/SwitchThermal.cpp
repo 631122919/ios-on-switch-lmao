@@ -225,7 +225,6 @@ enum : uint32_t {
     CCLKG_BURST_POLICY = 0x368,
     SUPER_CCLKG_DIVIDER = 0x36c,
     PLLP_BASE = 0x0a0,
-    PLLP_OUTB = 0x0a8,
     CLK_OUT_ENB_Y = 0x298,
     CLK_ENB_Y_SET = 0x29c,
     CLK_ENB_Y_CLR = 0x2a0,
@@ -236,7 +235,6 @@ enum : uint32_t {
 constexpr uint32_t kPwmClock = 1u << 17;
 constexpr uint32_t kPllpOutCpu = 1u << 31;   // bank Y bit 31: the PLLP branch to the CPU (hekate CLK_Y_PLLP_OUT_CPU)
 constexpr uint32_t kOut4Running = 3u << 16;  // PLLP_OUTB OUT4 RSTN (16) and CLKEN (17), divider 31:24
-constexpr unsigned kSourcePllpOut4 = 5;      // CCLK_G source pll_p_out4 (clk-tegra-super-gen4.c cclk_g_parents_gen5)
 constexpr uint32_t kPwmSource = (6u << 29) | 4u;  // CLK_M, 7.1 divider 4 (/3): 6.4 MHz (hekate _clock_pwm)
 
 // Power management controller (hekate bdk/soc/pmc_t210.h): GPIO pads powered and at 1.8 V.
@@ -683,7 +681,8 @@ void SwitchThermal::fanPowerOn()
 {
     // The PWM block must be clocked and out of reset before its registers are touched. Left alone
     // if something already runs it (hekate's Nyx enables it and keeps it on after its fan stops).
-    if (!(switch_mmio_read32(car, CLK_OUT_ENB_L) & kPwmClock) || (switch_mmio_read32(car, RST_DEVICES_L) & kPwmClock)) {
+    if (!(switch_mmio_read32(car, CLK_OUT_ENB_L) & kPwmClock) || (switch_mmio_read32(car, RST_DEVICES_L) & kPwmClock) ||
+        switch_mmio_read32(car, CLK_SOURCE_PWM) != kPwmSource) {
         switch_mmio_write32(car, RST_DEV_L_SET, kPwmClock);
         switch_mmio_write32(car, CLK_ENB_L_CLR, kPwmClock);
         switch_mmio_write32(car, CLK_SOURCE_PWM, kPwmSource);
@@ -1161,8 +1160,9 @@ bool SwitchThermal::raiseCpu(int soc)
         const unsigned found = readCpu(car).kHz;
         pllxLost = false;
         // Every relock parks the cluster on PLLP_OUT4, which preparePerf found running at boot.
-        if ((switch_mmio_read32(car, PLLP_OUTB) & kOut4Running) != kOut4Running) {
-            switch_mmio_write32(car, PLLP_OUTB, keptOutb);
+        const uint32_t outb = switch_mmio_read32(car, PLLP_OUTB);
+        if ((outb & kOut4Running) != kOut4Running) {
+            switch_mmio_write32(car, PLLP_OUTB, (outb & 0xffffu) | (keptOutb & 0xffff0000u));
             (void)switch_mmio_read32(car, PLLP_OUTB);
             IODelay(2);
         }
@@ -1689,6 +1689,20 @@ void SwitchThermal::shutdown()
         },
         this);
     drainTmpI2c();
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchThermal *>(owner);
+            self->tmpOp = TmpOp::Idle;
+            self->setDrive(0);
+            if (g5vLock) {
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(g5vLock);
+                g5vSuspended = true;
+                IOSimpleLockUnlockEnableInterrupt(g5vLock, s);
+            }
+            self->gpioMasked(kPortA, MSK_OUT, kPinPA5, false);
+            return kIOReturnSuccess;
+        },
+        this);
     if (perfCall)
         thread_call_cancel_wait(perfCall);
     if (perfLock) {
@@ -1704,20 +1718,6 @@ void SwitchThermal::shutdown()
             restoreCpu("shutting down", CpuDown::ForGood);
         IOLockUnlock(perfLock);
     }
-    loop->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            auto *self = static_cast<SwitchThermal *>(owner);
-            self->tmpOp = TmpOp::Idle;
-            self->setDrive(0);
-            if (g5vLock) {
-                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(g5vLock);
-                g5vSuspended = true;
-                IOSimpleLockUnlockEnableInterrupt(g5vLock, s);
-            }
-            self->gpioMasked(kPortA, MSK_OUT, kPinPA5, false);
-            return kIOReturnSuccess;
-        },
-        this);
 }
 
 void SwitchThermal::suspend()
@@ -1744,20 +1744,6 @@ void SwitchThermal::suspend()
         },
         this);
     drainTmpI2c();
-    if (perfCall)
-        thread_call_cancel_wait(perfCall);
-    if (perfLock) {
-        IOLockLock(perfLock);
-        if (evalLock) {
-            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(evalLock);
-            perfRaiseQueued = false;
-            perfRestoreQueued = false;
-            perfDfllThermalQueued = false;
-            IOSimpleLockUnlockEnableInterrupt(evalLock, s);
-        }
-        restoreCpu("system sleep", CpuDown::Hold);
-        IOLockUnlock(perfLock);
-    }
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchThermal *>(owner);
@@ -1772,6 +1758,20 @@ void SwitchThermal::suspend()
             return kIOReturnSuccess;
         },
         this);
+    if (perfCall)
+        thread_call_cancel_wait(perfCall);
+    if (perfLock) {
+        IOLockLock(perfLock);
+        if (evalLock) {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(evalLock);
+            perfRaiseQueued = false;
+            perfRestoreQueued = false;
+            perfDfllThermalQueued = false;
+            IOSimpleLockUnlockEnableInterrupt(evalLock, s);
+        }
+        restoreCpu("system sleep", CpuDown::Hold);
+        IOLockUnlock(perfLock);
+    }
 }
 
 void SwitchThermal::resume()

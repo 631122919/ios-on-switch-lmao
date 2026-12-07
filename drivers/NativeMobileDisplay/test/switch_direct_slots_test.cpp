@@ -74,6 +74,9 @@ namespace {
 void *nextHoldPtr;
 unsigned surfaceHoldCalls, surfaceUnholdCalls;
 bool surfaceIsCompressed, compressDuringHold;
+int heldInfoTiled = -1;
+uint32_t heldInfoYLog2 = 4;
+int heldInfoCompressed = 0;
 }
 
 void *tegra_gm20b_surface_hold(uint64_t, int *tiled)
@@ -107,9 +110,17 @@ extern "C" int tegra_gm20b_surface_query(uint64_t, tgm_layout *, int *)
     return -1;
 }
 
-extern "C" int tegra_gm20b_surface_held_info(const void *, tgm_layout *, int *)
+extern "C" int tegra_gm20b_surface_held_info(const void *, tgm_layout *layout, int *compressed)
 {
-    return -1;
+    if (heldInfoTiled < 0)
+        return -1;
+    if (layout) {
+        *layout = {};
+        layout->y_log2 = heldInfoYLog2;
+    }
+    if (compressed)
+        *compressed = heldInfoCompressed;
+    return heldInfoTiled;
 }
 
 namespace {
@@ -197,6 +208,7 @@ struct Display {
     }
 
     // SwitchDirectVisibleDisplay.h's: the slot's backing held scanned from its mapping to its drop.
+    static constexpr uint32_t kScanBlockLog2 = 4;
     switch_gpu_backing *scanoutHeld[kSlots] = {};
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     switch_gpu_scanout_look directLook = {};
@@ -298,6 +310,9 @@ protected:
         nextHoldPtr = nullptr;
         surfaceHoldCalls = surfaceUnholdCalls = 0;
         surfaceIsCompressed = compressDuringHold = false;
+        heldInfoTiled = -1;
+        heldInfoYLog2 = 4;
+        heldInfoCompressed = 0;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
         nextLook = {};
 #endif
@@ -695,4 +710,20 @@ TEST_F(DirectSlots, ThePresentWorkerAndTheGateNeverRunTheSlotCodeAtOnce)
     EXPECT_TRUE(owner.gateOwns());
     EXPECT_EQ(leases, display->slots[0].read && display->slots[0].read->lease ? 1u : 0u)
         << "a lease leaked or was released twice";
+}
+
+TEST_F(DirectSlots, ReusedSlotRefreshesLiveLayoutWhenSurfaceUntiles)
+{
+    nextHoldPtr = reinterpret_cast<void *>(0x4200);
+    heldInfoTiled = 1;
+    heldInfoYLog2 = 4;
+    ASSERT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, true), 3);
+    EXPECT_TRUE(display->slots[0].tiled);
+
+    heldInfoTiled = 0;
+    ASSERT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, false), 3);
+    EXPECT_FALSE(display->slots[0].tiled);
+
+    EXPECT_TRUE(Display::surfaceHeldUnscannable(nextHoldPtr, pages[0], true));
+    EXPECT_FALSE(Display::surfaceHeldUnscannable(nextHoldPtr, pages[0], false));
 }

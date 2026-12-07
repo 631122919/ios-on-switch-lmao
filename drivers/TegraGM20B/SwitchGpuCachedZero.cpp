@@ -51,7 +51,60 @@ struct Queue {
 	uint64_t mappedBytes, slots, armed, uses;
 	switch_gpu_cached_mapping *owners[64];  // by slot: what each mapped window holds
 	Job jobs[kJobs];
+	bool opBusy;
 } queue;
+
+// Serializes GPU-touching mutators without holding queue.sync->lock across tgm_sc7_gate calls,
+// so retirement, watchdogs, and switch_gpu_cached_zero_suspend never AB-BA deadlock with sleep/rail-down.
+struct OpTurn {
+	bool held = false;
+
+	void acquire()
+	{
+		while (queue.opBusy)
+			IOLockSleep(queue.sync->lock, &queue.opBusy, THREAD_UNINT);
+		queue.opBusy = true;
+		held = true;
+	}
+
+	bool tryAcquire()
+	{
+		if (queue.opBusy)
+			return false;
+		queue.opBusy = true;
+		held = true;
+		return true;
+	}
+
+	void release()
+	{
+		if (!held)
+			return;
+		queue.opBusy = false;
+		held = false;
+		IOLockWakeup(queue.sync->lock, &queue.opBusy, false);
+	}
+
+	template <typename Fn> auto unlocked(Fn &&fn)
+	{
+		IOLockUnlock(queue.sync->lock);
+		if constexpr (sizeof(int) > 0) {
+			struct Relock {
+				~Relock()
+				{
+					IOLockLock(queue.sync->lock);
+				}
+			} relock;
+
+			return fn();
+		}
+	}
+
+	~OpTurn()
+	{
+		release();
+	}
+};
 
 uint64_t earliest()
 {
@@ -172,45 +225,64 @@ bool initialize()
 	return true;
 }
 
-int channel()
+int channel(OpTurn &turn)
 {
+	tgm_chan *oldChannel = nullptr;
 	if (queue.space.channel && tgm_chan_error(queue.space.channel)) {
 		for (const auto &job : queue.jobs)
 			if (job.mapping)
 				return -16;
-		tgm_chan_del(&queue.space.channel);
+		oldChannel = queue.space.channel;
+		queue.space.channel = nullptr;
 	}
-	if (!queue.space.vm && !queue.space.openSpace(kShape, &queue)) {
-		queue.space.discardSpace(kShape);
-		queue.space.fenceCpu = nullptr;
-		queue.space.fenceGpu = queue.space.fencePage = queue.space.pushPa = 0;
-		return -12;
-	}
-	return queue.space.openChannel(kShape, &queue, fenced);
+	if (!oldChannel && queue.space.vm && queue.space.channel)
+		return 0;
+	tgm_chan *newChannel = nullptr;
+	const int err = turn.unlocked([&] {
+		if (oldChannel)
+			tgm_chan_del(&oldChannel);
+		if (!queue.space.vm && !queue.space.openSpace(kShape, &queue)) {
+			queue.space.discardSpace(kShape);
+			queue.space.fenceCpu = nullptr;
+			queue.space.fenceGpu = queue.space.fencePage = queue.space.pushPa = 0;
+			return -12;
+		}
+		return queue.space.openChannel(kShape, &queue, fenced, &newChannel);
+	});
+	if (!err && newChannel)
+		queue.space.channel = newChannel;
+	return err;
 }
 
-void unmapWindow(switch_gpu_cached_mapping *mapping)
+void unmapWindow(switch_gpu_cached_mapping *mapping, OpTurn &turn)
 {
 	if (!mapping->mapped)
 		return;
-	switch_gpu_vm_unmap(queue.space.vm, &mapping->mapping);
-	tgm_mem_del(&mapping->memory);
+	tgm_vm *vm = queue.space.vm;
+	switch_gpu_mapping *map = mapping->mapping;
+	tgm_mem *mem = mapping->memory;
+	mapping->mapping = nullptr;
+	mapping->memory = nullptr;
 	queue.mappedBytes -= mapping->bytes;
 	queue.slots &= ~(1ULL << mapping->slot);
 	queue.owners[mapping->slot] = nullptr;
 	mapping->mapped = false;
+	turn.unlocked([&] {
+		switch_gpu_vm_unmap(vm, &map);
+		tgm_mem_del(&mem);
+	});
 }
 
-void drop(switch_gpu_cached_mapping *mapping)
+void drop(switch_gpu_cached_mapping *mapping, OpTurn &turn)
 {
-	unmapWindow(mapping);
+	unmapWindow(mapping, turn);
 	IODelete(mapping->pages, uint64_t, mapping->count);
 	IODelete(mapping, switch_gpu_cached_mapping, 1);
 }
 
 // Spares keep their window between scrubs; a window nothing is scrubbing goes, least recently used first, when a scrub
 // needs its room. Its owner maps again at its next scrub.
-bool evictIdle(const switch_gpu_cached_mapping *keep)
+bool evictIdle(const switch_gpu_cached_mapping *keep, OpTurn &turn)
 {
 	switch_gpu_cached_mapping *oldest = nullptr;
 	for (auto *owner : queue.owners)
@@ -218,14 +290,14 @@ bool evictIdle(const switch_gpu_cached_mapping *keep)
 		    (!oldest || owner->used < oldest->used))
 			oldest = owner;
 	if (oldest)
-		unmapWindow(oldest);
+		unmapWindow(oldest, turn);
 	return oldest != nullptr;
 }
 
-int mapWindow(switch_gpu_cached_mapping *mapping, int readOnly = 0, int vol = 1)
+int mapWindow(switch_gpu_cached_mapping *mapping, OpTurn &turn, int readOnly = 0, int vol = 1)
 {
 	while (queue.slots == UINT64_MAX || mapping->bytes > kMappedLimit - queue.mappedBytes)
-		if (!evictIdle(mapping))
+		if (!evictIdle(mapping, turn))
 			return -28;
 	mapping->slot = uint32_t(__builtin_ctzll(~queue.slots));
 	mapping->address = (1ULL << 32) + uint64_t(mapping->slot) * kWindow;
@@ -233,13 +305,33 @@ int mapWindow(switch_gpu_cached_mapping *mapping, int readOnly = 0, int vol = 1)
 	queue.owners[mapping->slot] = mapping;
 	queue.mappedBytes += mapping->bytes;
 	mapping->mapped = true;
-	int result = tgm_mem_new(queue.space.vm, mapping->pages, mapping->count, &mapping->memory);
-	if (!result)
-		result = switch_gpu_vm_map_volatile(queue.space.vm, mapping->address,
-						    mapping->bytes, mapping->memory, 0, 0, readOnly,
-						    vol, &mapping->mapping);
-	if (result)
-		unmapWindow(mapping);
+	tgm_vm *vm = queue.space.vm;
+	const uint64_t *pages = mapping->pages;
+	const uint32_t count = mapping->count;
+	const uint64_t address = mapping->address;
+	const uint64_t bytes = mapping->bytes;
+	tgm_mem *mem = nullptr;
+	switch_gpu_mapping *map = nullptr;
+	const int result = turn.unlocked([&] {
+		int err = tgm_mem_new(vm, pages, count, &mem);
+		if (!err)
+			err = switch_gpu_vm_map_volatile(vm, address, bytes, mem, 0, 0, readOnly,
+							 vol, &map);
+		if (err) {
+			switch_gpu_vm_unmap(vm, &map);
+			tgm_mem_del(&mem);
+		}
+		return err;
+	});
+	if (!result) {
+		mapping->memory = mem;
+		mapping->mapping = map;
+	} else {
+		queue.mappedBytes -= mapping->bytes;
+		queue.slots &= ~(1ULL << mapping->slot);
+		queue.owners[mapping->slot] = nullptr;
+		mapping->mapped = false;
+	}
 	return result;
 }
 
@@ -259,7 +351,7 @@ bool hasActiveZeroJob()
 	return false;
 }
 
-int prepare(const uint64_t *pages, uint32_t count, switch_gpu_cached_mapping **out)
+int prepare(const uint64_t *pages, uint32_t count, switch_gpu_cached_mapping **out, OpTurn &turn)
 {
 	const uint64_t bytes = uint64_t(count) << 12;
 	if (*out) {
@@ -267,7 +359,7 @@ int prepare(const uint64_t *pages, uint32_t count, switch_gpu_cached_mapping **o
 		    memcmp((*out)->pages, pages, size_t(count) * sizeof(*pages)))
 			return -22;
 		(*out)->used = ++queue.uses;
-		return (*out)->mapped ? 0 : mapWindow(*out);
+		return (*out)->mapped ? 0 : mapWindow(*out, turn);
 	}
 	if (bytes > kMappedLimit)
 		return -28;
@@ -284,13 +376,23 @@ int prepare(const uint64_t *pages, uint32_t count, switch_gpu_cached_mapping **o
 	mapping->bytes = bytes;
 	mapping->count = count;
 	mapping->used = ++queue.uses;
-	const int result = mapWindow(mapping);
+	const int result = mapWindow(mapping, turn);
 	if (result) {
-		drop(mapping);
+		drop(mapping, turn);
 		return result;
 	}
 	*out = mapping;
 	return 0;
+}
+
+void wakeIfSettledLocked(tgm_chan *chan, uint32_t sequence)
+{
+	if (!chan)
+		return;
+	int failed = 0;
+	const uint32_t done = tgm_chan_settled(chan, &failed);
+	if (failed || int32_t(done - sequence) >= 0)
+		thread_call_enter(queue.sync->retirement);
 }
 }  // namespace
 
@@ -304,58 +406,68 @@ int switch_gpu_cached_zero(const uint64_t *pages, uint32_t count, void *cpu,
 		return -12;
 	IOLockLock(queue.sync->lock);
 	int result = 0;
-	unsigned slot = 0;
-	for (;;) {
-		result = channel();
-		if (result == -16 && hasActiveJob() && !hasActiveZeroJob()) {
-			IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
-			continue;
-		}
-		if (result)
-			break;
-		slot = 0;
-		while (slot < kJobs && queue.jobs[slot].mapping)
-			++slot;
-		if (slot == kJobs) {
-			if (!hasActiveZeroJob()) {
+	{
+		OpTurn turn;
+		unsigned slot = 0;
+		for (;;) {
+			turn.acquire();
+			result = channel(turn);
+			if (result == -16 && hasActiveJob() && !hasActiveZeroJob()) {
+				turn.release();
 				IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
 				continue;
 			}
-			result = -16;
+			if (result)
+				break;
+			slot = 0;
+			while (slot < kJobs && queue.jobs[slot].mapping)
+				++slot;
+			if (slot == kJobs) {
+				if (!hasActiveZeroJob()) {
+					turn.release();
+					IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
+					continue;
+				}
+				result = -16;
+			}
+			break;
 		}
-		break;
-	}
-	if (!result)
-		result = prepare(pages, count, mapping);
-	if (!result && (*mapping)->pending)
-		result = -16;
-	if (!result) {
-		// No task or producer can access this allocation. Discard old cached CPU bytes before CE overwrites it.
-		if (cpu)
-			switch_dcache_invalidate(cpu, size_t(count) * kPage);
-		uint32_t *words = queue.space.words + slot * 32;
-		const tgm_push push = {
-			kPushVa + slot * 128,
-			tgm_relayout_clear(words, (*mapping)->address, uint64_t(count) * kPage),
-			0,
-			0,
-			0,
-			0};
-		uint32_t sequence = 0;
-		result = tgm_chan_exec(queue.space.channel, &push, 1, &sequence, nullptr);
+		if (!result)
+			result = prepare(pages, count, mapping, turn);
+		if (!result && (*mapping)->pending)
+			result = -16;
 		if (!result) {
-			uint64_t deadline = 0;
-			clock_interval_to_deadline(1, 1000000000, &deadline);
-			(*mapping)->pending = true;
-			queue.jobs[slot] = {};
-			queue.jobs[slot].mapping = *mapping;
-			queue.jobs[slot].completed = completed;
-			queue.jobs[slot].context = context;
-			queue.jobs[slot].cpu = cpu;
-			queue.jobs[slot].bytes = uint64_t(count) * kPage;
-			queue.jobs[slot].deadline = deadline;
-			queue.jobs[slot].sequence = sequence;
-			arm();
+			// No task or producer can access this allocation. Discard old cached CPU bytes before CE overwrites it.
+			if (cpu)
+				switch_dcache_invalidate(cpu, size_t(count) * kPage);
+			uint32_t *words = queue.space.words + slot * 32;
+			const tgm_push push = {kPushVa + slot * 128,
+					       tgm_relayout_clear(words, (*mapping)->address,
+								  uint64_t(count) * kPage),
+					       0,
+					       0,
+					       0,
+					       0};
+			tgm_chan *chan = queue.space.channel;
+			uint32_t sequence = 0;
+			result = turn.unlocked([&] {
+				return tgm_chan_exec(chan, &push, 1, &sequence, nullptr);
+			});
+			if (!result) {
+				uint64_t deadline = 0;
+				clock_interval_to_deadline(1, 1000000000, &deadline);
+				(*mapping)->pending = true;
+				queue.jobs[slot] = {};
+				queue.jobs[slot].mapping = *mapping;
+				queue.jobs[slot].completed = completed;
+				queue.jobs[slot].context = context;
+				queue.jobs[slot].cpu = cpu;
+				queue.jobs[slot].bytes = uint64_t(count) * kPage;
+				queue.jobs[slot].deadline = deadline;
+				queue.jobs[slot].sequence = sequence;
+				arm();
+				wakeIfSettledLocked(chan, sequence);
+			}
 		}
 	}
 	IOLockUnlock(queue.sync->lock);
@@ -367,10 +479,14 @@ void switch_gpu_cached_mapping_drop(switch_gpu_cached_mapping **mapping)
 	if (!mapping || !*mapping)
 		return;
 	IOLockLock(queue.sync->lock);
-	if ((*mapping)->pending)
-		panic("SwitchGpu: cached scrub mapping released before retirement");
-	drop(*mapping);
-	*mapping = nullptr;
+	{
+		OpTurn turn;
+		turn.acquire();
+		if ((*mapping)->pending)
+			panic("SwitchGpu: cached scrub mapping released before retirement");
+		drop(*mapping, turn);
+		*mapping = nullptr;
+	}
 	IOLockUnlock(queue.sync->lock);
 }
 
@@ -392,89 +508,103 @@ int switch_gpu_cached_copy(const uint64_t *srcPages, const uint64_t *dstPages, u
 
 	IOLockLock(queue.sync->lock);
 	int result = 0;
-	unsigned slot = kJobs;
-	for (;;) {
-		result = channel();
-		if (result == -16 && hasActiveJob()) {
-			IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
-			continue;
-		}
-		if (result)
+	{
+		OpTurn turn;
+		unsigned slot = kJobs;
+		for (;;) {
+			turn.acquire();
+			result = channel(turn);
+			if (result == -16 && hasActiveJob()) {
+				turn.release();
+				IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
+				continue;
+			}
+			if (result)
+				break;
+			slot = 0;
+			while (slot < kJobs && queue.jobs[slot].mapping)
+				++slot;
+			if (slot == kJobs) {
+				turn.release();
+				IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
+				continue;
+			}
+			srcMap.used = ++queue.uses;
+			result = mapWindow(&srcMap, turn, 1, 1);
+			if (result == -28 && hasActiveJob()) {
+				turn.release();
+				IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
+				continue;
+			}
+			if (result)
+				break;
+			// Hold srcMap non-evictable while mapping dstMap so evictIdle cannot drop srcMap.
+			srcMap.pending = true;
+			dstMap.used = ++queue.uses;
+			result = mapWindow(&dstMap, turn, 0, 0);
+			if (result == -28 && hasActiveJob()) {
+				srcMap.pending = false;
+				unmapWindow(&srcMap, turn);
+				turn.release();
+				IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
+				continue;
+			}
 			break;
-		slot = 0;
-		while (slot < kJobs && queue.jobs[slot].mapping)
-			++slot;
-		if (slot == kJobs) {
-			IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
-			continue;
 		}
-		srcMap.used = ++queue.uses;
-		result = mapWindow(&srcMap, 1, 1);
-		if (result == -28 && hasActiveJob()) {
-			IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
-			continue;
-		}
-		if (result)
-			break;
-		// Hold srcMap non-evictable while mapping dstMap so evictIdle cannot drop srcMap.
-		srcMap.pending = true;
-		dstMap.used = ++queue.uses;
-		result = mapWindow(&dstMap, 0, 0);
-		if (result == -28 && hasActiveJob()) {
-			srcMap.pending = false;
-			unmapWindow(&srcMap);
-			IOLockSleep(queue.sync->lock, &queue.jobs, THREAD_UNINT);
-			continue;
-		}
-		break;
-	}
-	if (!result) {
-		uint32_t *words = queue.space.words + slot * 32;
-		const uint32_t pushed =
-			tgm_copy_rows(words, srcMap.address, uint32_t(kPage), dstMap.address,
-				      uint32_t(kPage), uint32_t(kPage), count);
-		const tgm_push push = {kPushVa + slot * 128, pushed, 0, 0, 0, 0};
-		uint32_t sequence = 0;
-		result = tgm_chan_exec(queue.space.channel, &push, 1, &sequence, nullptr);
 		if (!result) {
-			struct CopyWait {
-				bool done;
-				int error;
-			};
+			uint32_t *words = queue.space.words + slot * 32;
+			const uint32_t pushed = tgm_copy_rows(
+				words, srcMap.address, uint32_t(kPage), dstMap.address,
+				uint32_t(kPage), uint32_t(kPage), count);
+			const tgm_push push = {kPushVa + slot * 128, pushed, 0, 0, 0, 0};
+			tgm_chan *chan = queue.space.channel;
+			uint32_t sequence = 0;
+			result = turn.unlocked([&] {
+				return tgm_chan_exec(chan, &push, 1, &sequence, nullptr);
+			});
+			if (!result) {
+				struct CopyWait {
+					bool done;
+					int error;
+				};
 
-			CopyWait wait = {false, 0};
-			const auto completed = [](void *ctx, int err) {
-				auto *w = static_cast<CopyWait *>(ctx);
-				IOLockLock(queue.sync->lock);
-				w->error = err;
-				w->done = true;
-				IOLockWakeup(queue.sync->lock, w, false);
-				IOLockUnlock(queue.sync->lock);
-			};
-			uint64_t deadline = 0;
-			clock_interval_to_deadline(1, 1000000000, &deadline);
-			dstMap.pending = true;
-			queue.jobs[slot] = {};
-			queue.jobs[slot].mapping = &dstMap;
-			queue.jobs[slot].completed = completed;
-			queue.jobs[slot].context = &wait;
-			queue.jobs[slot].bytes = bytes;
-			queue.jobs[slot].deadline = deadline;
-			queue.jobs[slot].sequence = sequence;
-			queue.jobs[slot].srcMapping = &srcMap;
-			arm();
-			while (!wait.done)
-				IOLockSleep(queue.sync->lock, &wait, THREAD_UNINT);
-			result = wait.error;
+				CopyWait wait = {false, 0};
+				const auto completed = [](void *ctx, int err) {
+					auto *w = static_cast<CopyWait *>(ctx);
+					IOLockLock(queue.sync->lock);
+					w->error = err;
+					w->done = true;
+					IOLockWakeup(queue.sync->lock, w, false);
+					IOLockUnlock(queue.sync->lock);
+				};
+				uint64_t deadline = 0;
+				clock_interval_to_deadline(1, 1000000000, &deadline);
+				dstMap.pending = true;
+				queue.jobs[slot] = {};
+				queue.jobs[slot].mapping = &dstMap;
+				queue.jobs[slot].completed = completed;
+				queue.jobs[slot].context = &wait;
+				queue.jobs[slot].bytes = bytes;
+				queue.jobs[slot].deadline = deadline;
+				queue.jobs[slot].sequence = sequence;
+				queue.jobs[slot].srcMapping = &srcMap;
+				arm();
+				wakeIfSettledLocked(chan, sequence);
+				turn.release();
+				while (!wait.done)
+					IOLockSleep(queue.sync->lock, &wait, THREAD_UNINT);
+				turn.acquire();
+				result = wait.error;
+			}
 		}
+		srcMap.pending = false;
+		dstMap.pending = false;
+		if (!result)
+			switch_gpu_mapping_mark_l2_flushed(dstMap.mapping);
+		unmapWindow(&dstMap, turn);
+		unmapWindow(&srcMap, turn);
+		IOLockWakeup(queue.sync->lock, &queue.jobs, false);
 	}
-	srcMap.pending = false;
-	dstMap.pending = false;
-	if (!result)
-		switch_gpu_mapping_mark_l2_flushed(dstMap.mapping);
-	unmapWindow(&dstMap);
-	unmapWindow(&srcMap);
-	IOLockWakeup(queue.sync->lock, &queue.jobs, false);
 	IOLockUnlock(queue.sync->lock);
 	return result;
 }
@@ -488,65 +618,77 @@ int switch_gpu_cached_zero_phys(const uint64_t *pages, uint32_t count)
 		return -12;
 	if (!IOLockTryLock(queue.sync->lock))
 		return -16;
-	if (hasActiveJob()) {
-		IOLockUnlock(queue.sync->lock);
-		return -16;
-	}
-	int result = channel();
-	if (result) {
-		IOLockUnlock(queue.sync->lock);
-		return result;
-	}
-	switch_gpu_cached_mapping dstMap = {};
-	dstMap.pages = const_cast<uint64_t *>(pages);
-	dstMap.bytes = bytes;
-	dstMap.count = count;
-	dstMap.used = ++queue.uses;
-	result = mapWindow(&dstMap, 0, 1);
-	if (result) {
-		IOLockUnlock(queue.sync->lock);
-		return result == -28 ? -16 : result;
-	}
-	// Discard dirty CPU cache lines before CE writes zeros so a late writeback cannot clobber DRAM.
-	tgm_cpu_inval_pages(pages, count);
-	uint32_t *words = queue.space.words;
-	const tgm_push push = {kPushVa, tgm_relayout_clear(words, dstMap.address, bytes), 0, 0, 0,
-			       0};
-	uint32_t sequence = 0;
-	result = tgm_chan_exec(queue.space.channel, &push, 1, &sequence, nullptr);
-	if (!result) {
-		struct ZeroWait {
-			bool done;
-			int error;
-		};
-
-		ZeroWait wait = {false, 0};
-		const auto completed = [](void *ctx, int err) {
-			auto *w = static_cast<ZeroWait *>(ctx);
-			IOLockLock(queue.sync->lock);
-			w->error = err;
-			w->done = true;
-			IOLockWakeup(queue.sync->lock, w, false);
+	int result = 0;
+	{
+		OpTurn turn;
+		if (!turn.tryAcquire() || hasActiveJob()) {
 			IOLockUnlock(queue.sync->lock);
-		};
-		uint64_t deadline = 0;
-		clock_interval_to_deadline(1, 1000000000, &deadline);
-		dstMap.pending = true;
-		queue.jobs[0] = {};
-		queue.jobs[0].mapping = &dstMap;
-		queue.jobs[0].completed = completed;
-		queue.jobs[0].context = &wait;
-		queue.jobs[0].bytes = bytes;
-		queue.jobs[0].deadline = deadline;
-		queue.jobs[0].sequence = sequence;
-		arm();
-		while (!wait.done)
-			IOLockSleep(queue.sync->lock, &wait, THREAD_UNINT);
-		result = wait.error;
+			return -16;
+		}
+		result = channel(turn);
+		if (result) {
+			turn.release();
+			IOLockUnlock(queue.sync->lock);
+			return result;
+		}
+		switch_gpu_cached_mapping dstMap = {};
+		dstMap.pages = const_cast<uint64_t *>(pages);
+		dstMap.bytes = bytes;
+		dstMap.count = count;
+		dstMap.used = ++queue.uses;
+		result = mapWindow(&dstMap, turn, 0, 1);
+		if (result) {
+			turn.release();
+			IOLockUnlock(queue.sync->lock);
+			return result == -28 ? -16 : result;
+		}
+		// Discard dirty CPU cache lines before CE writes zeros so a late writeback cannot clobber DRAM.
+		tgm_cpu_inval_pages(pages, count);
+		uint32_t *words = queue.space.words;
+		const tgm_push push = {
+			kPushVa, tgm_relayout_clear(words, dstMap.address, bytes), 0, 0, 0, 0};
+		tgm_chan *chan = queue.space.channel;
+		uint32_t sequence = 0;
+		result = turn.unlocked([&] {
+			return tgm_chan_exec(chan, &push, 1, &sequence, nullptr);
+		});
+		if (!result) {
+			struct ZeroWait {
+				bool done;
+				int error;
+			};
+
+			ZeroWait wait = {false, 0};
+			const auto completed = [](void *ctx, int err) {
+				auto *w = static_cast<ZeroWait *>(ctx);
+				IOLockLock(queue.sync->lock);
+				w->error = err;
+				w->done = true;
+				IOLockWakeup(queue.sync->lock, w, false);
+				IOLockUnlock(queue.sync->lock);
+			};
+			uint64_t deadline = 0;
+			clock_interval_to_deadline(1, 1000000000, &deadline);
+			dstMap.pending = true;
+			queue.jobs[0] = {};
+			queue.jobs[0].mapping = &dstMap;
+			queue.jobs[0].completed = completed;
+			queue.jobs[0].context = &wait;
+			queue.jobs[0].bytes = bytes;
+			queue.jobs[0].deadline = deadline;
+			queue.jobs[0].sequence = sequence;
+			arm();
+			wakeIfSettledLocked(chan, sequence);
+			turn.release();
+			while (!wait.done)
+				IOLockSleep(queue.sync->lock, &wait, THREAD_UNINT);
+			turn.acquire();
+			result = wait.error;
+		}
+		dstMap.pending = false;
+		unmapWindow(&dstMap, turn);
+		IOLockWakeup(queue.sync->lock, &queue.jobs, false);
 	}
-	dstMap.pending = false;
-	unmapWindow(&dstMap);
-	IOLockWakeup(queue.sync->lock, &queue.jobs, false);
 	IOLockUnlock(queue.sync->lock);
 	if (!result)
 		tgm_cpu_inval_pages(pages, count);

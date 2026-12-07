@@ -901,6 +901,7 @@ TEST(SwitchPrefetchSource, ShutdownCannotHangSilentlyOnTheReplay)
     ASSERT_FALSE(begin.empty());
     const size_t wait = begin.find("switch_prefetch_shutdown();");
     ASSERT_NE(wait, std::string::npos);
+    EXPECT_LT(begin.find("switch_idle_set_c7_paused(true);"), begin.find("switch_power_trail_watch(WATCHDOG_S"));
     EXPECT_LT(begin.find("switch_power_trail_watch(WATCHDOG_S"), wait);
     EXPECT_LT(begin.find("switch_shutdown_arm_deadline();"), wait);
     EXPECT_LT(begin.find("switch_gpu_pack_shutdown_request();"), wait);

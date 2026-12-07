@@ -460,6 +460,14 @@ TEST(SwitchBluetoothSource, ShutdownGuardsPostSleepBtWakeAndBlueToolDeepsleep)
     const auto schedCoex = switch_ios::test::Block(bt, "void SwitchBluetooth::scheduleCoex(");
     EXPECT_TRUE(schedCoex.has("asleep || __atomic_load_n(&shuttingDown"));
 
+    const auto wake = switch_ios::test::Block(bt, "void SwitchBluetooth::wake()");
+    EXPECT_TRUE(wake.has("clock_interval_to_deadline("));
+    EXPECT_TRUE(wake.has("commandSleep(&self->wakeDone, deadline, THREAD_UNINT)"));
+
+    const auto cancelUart = switch_ios::test::Block(bt, "void SwitchBluetooth::cancelUartOps(");
+    EXPECT_TRUE(cancelUart.has("wasDone == kUartDoneWake"));
+    EXPECT_TRUE(cancelUart.has("gate->commandWakeup(&wakeDone, true);"));
+
     const std::string blueTool = SourceText("../BlueTool/BlueTool.c");
     const auto answerFn = switch_ios::test::Block(blueTool, "static void answer(");
     EXPECT_TRUE(answerFn.has("\"kMsgArgs\""));

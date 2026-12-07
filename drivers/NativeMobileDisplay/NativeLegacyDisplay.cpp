@@ -564,20 +564,25 @@ void restorePitchOnPanic(const char *message)
     if (!__atomic_load_n(&gPanicRestore.hwClocked, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gPanicRestore.hwSuspended, __ATOMIC_ACQUIRE) || !gPanicRestore.dc)
         return;
+    const SwitchMMIOWords dc = gPanicRestore.dc;
+    const uint32_t dispCmd = dc[kDcDisplayCommand];
+    const bool stopped = (dispCmd & kDcModeMask) != kDcModeContinuous;
     if (gPanicRestore.armed || (gPanicRestore.tape && !vc_tape_panic())) {
         if (first) {
             volatile uint64_t *pixels = gPanicRestore.pixels;
             for (uint64_t i = 0; i < gPanicRestore.bytes / 8; ++i)
                 pixels[i] = 0xff000000ff000000ULL;
         }
-        const SwitchMMIOWords dc = gPanicRestore.dc;
         dc[kDcStateAccess] = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
+        if (stopped)
+            dc[kDcDisplayCommand] = (dispCmd & ~kDcModeMask) | kDcModeContinuous;
         dc[kDcWindowHeader] = kWindowASelect;
         dc[kWinLineStride] = gPanicRestore.stride;
         dc[kWinbufSurfaceKind] = gPanicRestore.kind;
         dc[kWinbufHOffset] = gPanicRestore.hOffset;
         dc[kWinbufStartAddr] = gPanicRestore.start;
         dc[kWinbufStartAddrHi] = 0;
+        dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;
 #if SWITCH_DISPLAY_PROBES
         const bool geometry = gPanicRestore.columnScan || gPanicRestore.landscape;
         const uint32_t depth = gPanicRestore.columnScan ? gPanicRestore.columnScanDepth : gPanicRestore.uiDepth;
@@ -612,13 +617,19 @@ void restorePitchOnPanic(const char *message)
         dc[kDcStateControl] = request;
     } else if (gPanicRestore
                    .planes) {  // the plane probe covers the screen before the first frame: off, the console shows
-        const SwitchMMIOWords dc = gPanicRestore.dc;
+        if (stopped)
+            dc[kDcDisplayCommand] = (dispCmd & ~kDcModeMask) | kDcModeContinuous;
         dc[kWinBBase + native_planes::kOptions] = 0;
         dc[kWinCBase + native_planes::kOptions] = 0;
         TegraDisplayColor::bypassForPanic(dc);
         __asm__ volatile("dsb oshst" ::: "memory");
         dc[kDcStateControl] = kGeneralUpdate | kWinBUpdate | kWinCUpdate;
         dc[kDcStateControl] = kGeneralActReq | kWinBActReq | kWinCActReq;
+    } else if (stopped) {
+        dc[kDcDisplayCommand] = (dispCmd & ~kDcModeMask) | kDcModeContinuous;
+        __asm__ volatile("dsb oshst" ::: "memory");
+        dc[kDcStateControl] = kGeneralUpdate;
+        dc[kDcStateControl] = kGeneralActReq;
     }
     (void)message;
 }
@@ -5768,11 +5779,12 @@ public:
         copy.source = memory;
         copy.sourceStride = stride;
         copy.sourceBytes = allocation;
+        const bool slotTiled = slots[entry - kSlot0].tiled;
         // A tiled slot is the GPU's block-linear surface window A scans in 16-GOB blocks: the present maps it under the
         // block-linear kind it was written with, and the debug read-back copies it out of those blocks.
         copy.flags =
-            TEGRA_SCANOUT_COPY_FENCE_ONLY | producerWatch(entry) | (tiled ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u);
-        copy.sourceBlockHeightLog2 = tiled ? kScanBlockLog2 : 0u;
+            TEGRA_SCANOUT_COPY_FENCE_ONLY | producerWatch(entry) | (slotTiled ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u);
+        copy.sourceBlockHeightLog2 = slotTiled ? kScanBlockLog2 : 0u;
         copy.alsoWritten = planeNextAlsoWritten();
         switch_gpu_backing_token planeTokens[kPlaneDependencies] = {};
         planeNextDependencies(copy, planeTokens);

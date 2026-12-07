@@ -15,7 +15,7 @@ void AGXDeviceUserClient::ensurePitchRowsLocked(const TegraGM20BAbiVmBind *in, u
 		if ((op.op != TegraGM20BBindMap && op.op != TegraGM20BBindMapVolatile) || op.kind)
 			continue;
 		Bo *bo = findBo(op.handle);
-		if (!bo || !bo->coh || bo->layoutAsked || !tgm_coh_is_block_linear(bo->coh))
+		if (!bo || !bo->coh || !tgm_coh_is_block_linear(bo->coh))
 			continue;
 		tgm_coh *coh = bo->coh;
 		OSObject *object = bo->surface;
@@ -26,7 +26,10 @@ void AGXDeviceUserClient::ensurePitchRowsLocked(const TegraGM20BAbiVmBind *in, u
 		IOLockUnlock(lock_);
 		const bool exclusive =
 			object && switch_gpu_surface_layout_exclusive(object, true) == 0;
-		(void)tgm_coherency_layout(coh, 0, 0, 0, 0, 0);
+		if (tgm_tiled_untile_for_pitch(coh, 2) == 0) {
+			tgm_coh_undefer(coh);
+			tgm_coh_unpark(coh);
+		}
 		if (exclusive)
 			switch_gpu_surface_layout_exclusive(object, false);
 		tgm_coh_put_asker(coh);
@@ -88,6 +91,14 @@ IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &change
 			       op.va, op.range, op.handle, op.bo_offset,
 			       !bo ? "no such BO" : "past the BO's end");
 		return kIOReturnBadArgument;
+	}
+	if (!unmap && !sparse && !op.kind && bo->coh && tgm_coh_is_block_linear(bo->coh)) {
+		noteBind(TGM_BIND_REFUSED, op.va, op.range, bo, op.bo_offset, uint8_t(op.kind));
+		switch_refusal(
+			"vm-bind", "tiled-as-pitch",
+			"a pitch map of VA %#llx+%#llx from block-linear BO %llu (IOSurface %u)",
+			op.va, op.range, op.handle, tgm_coh_surface_id(bo->coh));
+		return kIOReturnNotReady;
 	}
 	const Binding *same = switch_gpu_binding_find(binds_, nbinds_, op.va, op.range);
 	if (same && bindingIs(*same, op, bo))

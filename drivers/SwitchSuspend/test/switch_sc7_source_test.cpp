@@ -197,6 +197,9 @@ TEST(SwitchSc7Source, WatchdogRestoresTimerUsecCfgBeforeArming)
     const CodeText panicSave(src);
     const CodeText arm(Block(src, "static void arm_watchdog("));
     EXPECT_TRUE(panicSave.has("TIMERUS_USEC_CFG"));
+    EXPECT_TRUE(arm.before("car[CAR_CLK_ENB_L_SET / 4] = CAR_L_TMR;", "disarm_watchdog();"));
+    EXPECT_TRUE(arm.before("car[CAR_RST_DEV_L_CLR / 4] = CAR_L_TMR;", "disarm_watchdog();"));
+    EXPECT_TRUE(arm.before("disarm_watchdog();", "tmr[WDT0_CFG / 4]"));
     EXPECT_TRUE(arm.before("tmr[TIMERUS_USEC_CFG / 4] = usec_cfg;", "tmr[TMR5_PTV / 4]"));
 }
 
@@ -206,6 +209,7 @@ TEST(SwitchSc7Source, PmicProgramsSlpenAndClearWakeEn0ForSc7)
     const CodeText suspend(Block(pmic, "extern \"C\" void switch_pmic_suspend(void)"));
     EXPECT_TRUE(suspend.has("kSleepEnable"));
     EXPECT_TRUE(suspend.has("kWakeEn0"));
+    EXPECT_TRUE(suspend.has("kWakeAlarm2"));
     const CodeText resume(Block(pmic, "extern \"C\" void switch_pmic_resume(void)"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg1"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg2"));
@@ -224,6 +228,8 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
                              "__atomic_store_n(&sc7Aborted, true, __ATOMIC_RELEASE);"));
     const std::string thermal = SourceText("../../SwitchPower/SwitchThermal.cpp");
     EXPECT_TRUE(Block(thermal, "extern \"C\" void switch_thermal_suspend(void)").startsWith("switch_emc_suspend();"));
+    EXPECT_TRUE(Block(thermal, "void SwitchThermal::suspend()").before("setDrive(0);", "restoreCpu("));
+    EXPECT_TRUE(Block(thermal, "void SwitchThermal::shutdown()").before("setDrive(0);", "restoreCpu("));
 
     const CodeText sleepCode(Block(stripComments(suspendSrc), "void SwitchSuspend::sleepDevices()"));
     EXPECT_EQ(sleepCode.count("tegra_bpmp_sc7_suspend("), 1u);
@@ -245,14 +251,20 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_EQ(sleepCode.count("PMC_WAKE_MASK"), 0u);
     EXPECT_TRUE(sleep.before("switch_sleep_storage();", "switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);"));
     EXPECT_TRUE(sleep.before("switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);", "switch_pmic_suspend();"));
-    EXPECT_TRUE(sleep.before("switch_pmic_suspend();", "tegra_i2c_suspend();"));
+    EXPECT_TRUE(sleep.before("switch_pmic_suspend();", "switch_pmic_sleep_report("));
+    EXPECT_TRUE(sleep.before("switch_pmic_sleep_report(", "tegra_i2c_suspend();"));
     EXPECT_TRUE(sleep.before("tegra_i2c_suspend();", "tegra_apbdma_suspend();"));
+
+    const CodeText checkPmc(Block(suspendSrc, "const char *SwitchSuspend::checkPmc("));
+    EXPECT_TRUE(checkPmc.has("(rd(PMC_COREPWRGOOD_TIMER) & ~0xffffu) | kCorePowerGood"));
+    EXPECT_TRUE(CodeText(suspendSrc).has("static_assert(kCorePmu == 0xffu"));
 
     const CodeText quiesce(Block(suspendSrc, "void SwitchSuspend::quiesce()"));
     EXPECT_TRUE(quiesce.before("PMC_CNTRL2", "PMC_WAKE_LVL"));
     EXPECT_TRUE(quiesce.before("PMC_WAKE_LVL", "CNTRL_LATCH_WAKEUPS"));
     EXPECT_TRUE(quiesce.before("CNTRL_LATCH_WAKEUPS", "PMC_WAKE_MASK"));
-    EXPECT_TRUE(quiesce.before("PMC_WAKE_MASK", "CNTRL2_WAKE_DET_EN | CNTRL2_ALLOW_PULSE_WAKE"));
+    EXPECT_TRUE(quiesce.before("PMC_WAKE_MASK", "(rd(PMC_CNTRL2) & ~CNTRL2_WAKE_DET_EN) | CNTRL2_ALLOW_PULSE_WAKE"));
+    EXPECT_FALSE(quiesce.has("| CNTRL2_WAKE_DET_EN"));
 
     const std::string timersSrc = SourceText("../SwitchSuspendTimers.cpp");
     EXPECT_TRUE(Block(timersSrc, "bool SwitchSuspend::rtcWrite(").has("switch_can_sleep_context()"));
@@ -264,6 +276,8 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_TRUE(wake.before("tegra_apbdma_resume();", "tegra_i2c_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume();", "switch_pmic_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume()", "switch_pd_wake_reason()"));
+    EXPECT_TRUE(
+        wake.has("if (rtcWake != SWITCH_RTC_WAKE_NONE && switch_wake_rtc_overrides(reason)) reason = \"rtc\";"));
     EXPECT_TRUE(wake.has("if (switch_wake_str_eq(reason, \"usb-c\")) reason = switch_pd_wake_reason();"));
     EXPECT_EQ(wake.count("switch_pd_wake_reason()"), 1u);
     for (const char *read :

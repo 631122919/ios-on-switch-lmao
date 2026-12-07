@@ -33,6 +33,7 @@ extern void switch_gpu_pack_shutdown(void) __attribute__((weak));
 
 #if DEVELOPMENT || DEBUG
 #include <machine/machine_routines.h>
+#include <switch/idle.h>
 
 extern int get_preemption_level(void);
 extern void switch_display_shutdown_snapshot(const char *stage, char *summary, size_t size) __attribute__((weak));
@@ -124,6 +125,8 @@ void switch_shutdown_begin(int howto)
     shutdown_howto = howto;
     switch_power_trail("reboot(%#x) began", howto);
     switch_shutdown_mark_sync(SWITCH_MARK_HALT_BEGAN);
+    /* TRM 8.4/8.6: CPU0 C7 resets CPU0 and clears WDT0 while WDT4 is held off. */
+    switch_idle_set_c7_paused(true);
     switch_power_trail_watch(WATCHDOG_S, "shutdown");
     switch_shutdown_arm_deadline();
     if (switch_display_shutdown_snapshot != NULL)
@@ -204,6 +207,7 @@ static int switch_watchdog_bench SYSCTL_HANDLER_ARGS
     switch_power_trail("watchdog bench: %d s, never petted", seconds);
     switch_power_trail_mark(SWITCH_MARK_WATCHDOG_BENCH);
     switch_power_trail_mark_flush();
+    switch_idle_set_c7_paused(true);
     switch_power_trail_watch((unsigned)seconds, "bench");
     return 0;
 }

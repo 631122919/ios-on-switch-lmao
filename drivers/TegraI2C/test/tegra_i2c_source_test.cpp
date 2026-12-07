@@ -154,8 +154,10 @@ TEST(TegraI2CSource, Sc7SuspendAvoidsHoldingIOLocksAndPreservesI2C5Clock)
     EXPECT_TRUE(resume.has("enterThreadCall(b.completeCall);"));
 
     const CodeText fwResume = Block(source, "int resumeFirmwareBus(");
-    EXPECT_TRUE(fwResume.before("if (b.savedClockValid)", "if (clockRunning(info))"));
+    EXPECT_TRUE(fwResume.before("ensureDvfsClockForPwrI2c();", "if (clockRunning(info))"));
+    EXPECT_TRUE(fwResume.before("if (clockRunning(info))", "if (b.savedClockValid)"));
     EXPECT_TRUE(fwResume.has("restoreClockSource(info, b.savedClkSource);"));
+    EXPECT_FALSE(fwResume.has("padConfig("));
 
     const CodeText finishOk = Block(source, "void finishSuccessLocked(");
     EXPECT_TRUE(finishOk.has("failStartActive(b, err, true);"));

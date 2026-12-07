@@ -100,5 +100,9 @@ TEST(SwitchPowerAuditSource, DfllLandingVirtualTempsCltmAndPmicHardening)
     EXPECT_THAT(Body(thermal, "bool SwitchThermal::setCurrentLimit()"),
                 HasSubstr("tegra_i2c_read(kPmicBus, cpuRail, kMax77812M4Cfg"));
     EXPECT_THAT(Body(thermal, "void SwitchThermal::restoreCpu("), HasSubstr("kSourceDfll"));
+    EXPECT_THAT(Body(thermal, "void SwitchThermal::fanPowerOn()"),
+                HasSubstr("switch_mmio_read32(car, CLK_SOURCE_PWM) != kPwmSource"));
+    EXPECT_THAT(Body(thermal, "bool SwitchThermal::raiseCpu("),
+                HasSubstr("(outb & 0xffffu) | (keptOutb & 0xffff0000u)"));
 }
 }  // namespace

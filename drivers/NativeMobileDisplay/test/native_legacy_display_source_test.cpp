@@ -623,6 +623,8 @@ TEST(AuditRemediationSource, PanicRestoreGatesOnClockedAndUnhooksOnTeardown)
     const CodeText restore = method("void restorePitchOnPanic(const char *message)");
     EXPECT_TRUE(restore.before("__atomic_load_n(&gPanicRestore.hwClocked, __ATOMIC_ACQUIRE)", "dc["));
     EXPECT_TRUE(restore.before("__atomic_load_n(&gPanicRestore.hwSuspended, __ATOMIC_ACQUIRE)", "dc["));
+    EXPECT_TRUE(restore.has("dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;"));
+    EXPECT_TRUE(restore.has("kDcModeContinuous"));
     EXPECT_TRUE(method("void unchainPanicHook()").has("switch_display_panic_hook = nullptr;"));
     EXPECT_TRUE(method("void stopVblank(bool retired)").has("unchainPanicHook();"));
     EXPECT_TRUE(method("void stop(IOService *provider) override").has("unchainPanicHook();"));
@@ -773,9 +775,16 @@ TEST(DisplayPowerSource, ShutdownQuiescesUnconditionallyAndPowerDownFlushesMcAnd
     EXPECT_TRUE(flush.has("tegra_smmu_read(kMcHotResetStatus)"));
 
     const CodeText up = Block(powerSrc, "extern \"C\" void tegra_display_power_up(void)");
+    EXPECT_TRUE(up.before("switch_pmc_partition_is_on(kPartitionDis)", "switch_pmc_partition_on(kPartitionDis)"));
+    EXPECT_TRUE(up.before("switch_pmc_partition_on(kPartitionDis)", "switch_pmc_unclamp(kPartitionDis)"));
+    EXPECT_TRUE(up.before("switch_car_clock_enable(kClkDisp1);", "switch_pmc_unclamp(kPartitionDis)"));
+    EXPECT_TRUE(up.before("switch_pmc_unclamp(kPartitionDis)", "switch_car_reset_deassert(kClkDisp1);"));
+    EXPECT_TRUE(up.before("switch_car_clock_enable(kClkMipiCal);", "switch_car_reset_deassert(kClkMipiCal);"));
+    EXPECT_TRUE(up.before("switch_car_clock_enable(kClkDsi);", "switch_car_reset_deassert(kClkDsi);"));
     EXPECT_TRUE(up.before("switch_car_clock_enable(kClkDisp1);",
                           "tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, false);"));
-    EXPECT_TRUE(up.has("switch_car_clock_enable(kClkUartFstMipiCal);"));
-    EXPECT_TRUE(up.has("switch_car_clock_enable(kClkDsiaLp);"));
+    EXPECT_TRUE(up.before("switch_car_write(CLK_SOURCE_UART_FST_MIPI_CAL, kDiv6);",
+                          "switch_car_clock_enable(kClkUartFstMipiCal);"));
+    EXPECT_TRUE(up.before("switch_car_write(CLK_SOURCE_DSIA_LP, kDiv6);", "switch_car_clock_enable(kClkDsiaLp);"));
     EXPECT_TRUE(up.has("setPlld("));
 }

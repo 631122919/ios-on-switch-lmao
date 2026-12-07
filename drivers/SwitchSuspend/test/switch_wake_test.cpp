@@ -493,6 +493,10 @@ TEST_F(Wake, UsbCWakeReasons)
             full.emplace_back(reason);
     }
     EXPECT_EQ(full, (std::vector<std::string>{"pwrbtn", "usb-c", "usb-c-display"}));
+    for (const char *reason : {"pwrbtn", "soc-rtc", "unknown"})
+        EXPECT_EQ(wake_rtc_overrides(reason), 1) << reason;
+    for (const char *reason : {"usb-c", "usb", "usb-ss", "joycon-rail", "bt", "wifi", "battery", "sd-cd"})
+        EXPECT_EQ(wake_rtc_overrides(reason), 0) << reason;
 }
 
 TEST_F(Wake, PdWakeReasonFromTheControllersState)

@@ -645,3 +645,13 @@ int tgm_waiter_idle(uint32_t waiter, uint32_t seq, uint64_t deadline_ns)
 void tgm_waiter_unwoken(uint32_t waiter, uint32_t seq, uint32_t seqno)
 {
 }
+
+int nvxnu_irq_is_off(void)
+{
+	return 0;
+}
+
+void tgm_chan_abort_offline(struct tgm_chan *chan)
+{
+	(void)chan;
+}

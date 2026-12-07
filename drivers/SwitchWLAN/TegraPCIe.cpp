@@ -56,6 +56,7 @@ enum : uint32_t {
     CLK_ENB_U_CLR = 0x334,
     RST_DEV_W = 0x35C,
     RST_DEV_W_CLR = 0x43C,
+    CLK_ENB_W_SET = 0x448,
     RST_DEV_Y = 0x2A4,
     RST_DEV_Y_SET = 0x2A8,
     RST_DEV_Y_CLR = 0x2AC,
@@ -68,7 +69,7 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kUPcie = 1u << 6, kUAfi = 1u << 8, kUPcieX = 1u << 10;  // bank U
-constexpr uint32_t kWPadctl = 1u << 14;                                    // bank W, reset only
+constexpr uint32_t kWPadctl = 1u << 14, kWXusb = 1u << 15;                 // bank W: padctl reset + shared APB clock
 constexpr uint32_t kYPexUphy = 1u << 13;                                   // bank Y, reset only (Linux reset 205)
 // PLLE (CTCaer clk-pll.c clk_plle_tegra210_enable; B01 table m 2, n 125, cml 14 from 38.4 MHz -> 100 MHz).
 constexpr uint32_t kPlleEnable = 1u << 31, kPlleLockOverride = 1u << 30;
@@ -380,7 +381,9 @@ bool TegraPcie::powerUp(char *why, size_t whyLength)
         }
     }
     // The pad control block is shared with XUSB (drivers/SwitchUSB): released, never put back in reset.
-    switch_car_write(RST_DEV_W_CLR, kWPadctl);
+    switch_car_write(CLK_ENB_W_SET, kWXusb);
+    switch_car_write(RST_DEV_W_CLR, kWPadctl | kWXusb);
+    IODelay(2);
     switch_car_write(RST_DEV_U_CLR, kUAfi | kUPcie);
     (void)switch_car_read(RST_DEV_U);
     controllerUp_ = true;

@@ -337,6 +337,12 @@ TEST(SwitchWlanSource, ShutdownEarlySleepNonWowAndWowResumeInvariants)
     EXPECT_THAT(disableBme, HasSubstr("AFI_PEX1_CTRL, kPexRst, 0"));
     const std::string desc = functionBody(pcie, "void TegraPcie::describe(");
     EXPECT_THAT(desc, HasSubstr("!controllerUp_"));
+    const std::string pcieUp = functionBody(pcie, "bool TegraPcie::powerUp(");
+    ASSERT_FALSE(pcieUp.empty());
+    EXPECT_THAT(pcieUp, HasSubstr("switch_car_write(CLK_ENB_W_SET, kWXusb);"));
+    EXPECT_THAT(pcieUp, HasSubstr("switch_car_write(RST_DEV_W_CLR, kWPadctl | kWXusb);"));
+    EXPECT_LT(pcieUp.find("switch_car_write(CLK_ENB_W_SET, kWXusb);"),
+              pcieUp.find("switch_car_write(RST_DEV_W_CLR, kWPadctl | kWXusb);"));
 }
 
 }  // namespace

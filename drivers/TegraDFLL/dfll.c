@@ -140,7 +140,7 @@ static int probe_locked(void)
 	st.dfll = clk_get(NULL, "dfllCPU_out");
 	st.cclk_g = clk_get(NULL, "cclk_g");
 	st.pllx = clk_get(NULL, "pll_x");
-	st.pllp = clk_get(NULL, "pll_p");
+	st.pllp = clk_get(NULL, "pll_p_out4");
 	if (!st.td || IS_ERR(st.dfll) || IS_ERR(st.cclk_g) || IS_ERR(st.pllx) || IS_ERR(st.pllp)) {
 		return fail(st.prepare_why, sizeof(st.prepare_why), -ENODEV,
 			    "the DFLL probe left no clock");

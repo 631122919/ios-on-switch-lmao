@@ -132,6 +132,12 @@ TEST(GM20BMemSource, VmBindPublishesSnapshotsWithoutClosingSubmitGate)
 	EXPECT_TRUE(bind.before("BindingTable::prepare(nbinds_ + 2 * count)",
 				"bindOp(in->ops[i], changed)"));
 	EXPECT_TRUE(bind.before("bindOp(in->ops[i], changed)", "publishBindings(snapshot);"));
+	const CodeText ensure = Block(channel, "void AGXDeviceUserClient::ensurePitchRowsLocked(");
+	EXPECT_TRUE(ensure.has("tgm_tiled_untile_for_pitch(coh, 2)"));
+	EXPECT_FALSE(ensure.has("tgm_coherency_layout("));
+	EXPECT_FALSE(ensure.has("bo->layoutAsked ||"));
+	const CodeText op = Block(channel, "IOReturn AGXDeviceUserClient::bindOp(");
+	EXPECT_TRUE(op.has("switch_refusal(\"vm-bind\", \"tiled-as-pitch\""));
 	EXPECT_TRUE(Block(channel, "const uint32_t *AGXDeviceUserClient::pushView(")
 			    .has("hit = bindTable_.find(va, bytes);"));
 }

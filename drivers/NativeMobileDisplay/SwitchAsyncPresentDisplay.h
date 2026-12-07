@@ -379,6 +379,7 @@ void presentWorkerRun()
                 res.snapError = snapError;
                 if (res.directEntry != kNoBuffer) {
                     const unsigned k = static_cast<unsigned>(res.directEntry - kSlot0);
+                    res.blockLog2 = slots[k].tiled ? static_cast<int>(kScanBlockLog2) : -1;
                     res.directVisible = directSlotVisible(res.directEntry);
                     res.slotWatchReady = scanoutHeld[k] && slots[k].used != scanoutHeldUse[k];
                 }

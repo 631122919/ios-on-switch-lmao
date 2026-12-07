@@ -265,7 +265,7 @@ struct UISpinnerTest: HWTest {
     let subsystem = Subsystem.compositor
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let checks = await UISceneTests.staged(context) { stage, screen -> [UIView] in
+        let checks = await UISceneTests.staged(context) { stage, screen -> (UIView, UIView, UIView) in
             let half = screen.height / 2
             let indicatorPanel = UIView(frame: Snapshots.aligned(CGRect(x: 0, y: 0, width: screen.width, height: half)))
             indicatorPanel.backgroundColor = .black
@@ -273,8 +273,6 @@ struct UISpinnerTest: HWTest {
             small.color = .white
             small.hidesWhenStopped = false
             small.center = CGPoint(x: indicatorPanel.bounds.midX - 70, y: indicatorPanel.bounds.midY)
-            small.startAnimating()
-            small.stopAnimating()
             indicatorPanel.addSubview(small)
 
             let large = UIActivityIndicatorView(style: .large)
@@ -282,23 +280,28 @@ struct UISpinnerTest: HWTest {
             large.hidesWhenStopped = false
             large.transform = CGAffineTransform(scaleX: 2.5, y: 2.5)
             large.center = CGPoint(x: indicatorPanel.bounds.midX + 60, y: indicatorPanel.bounds.midY)
-            large.startAnimating()
-            large.stopAnimating()
             indicatorPanel.addSubview(large)
             stage.addSubview(indicatorPanel)
+            indicatorPanel.layoutIfNeeded()
+            small.startAnimating()
+            small.stopAnimating()
+            large.startAnimating()
+            large.stopAnimating()
 
-            let replicatorPanel = UIView(
-                frame: Snapshots.aligned(CGRect(x: 0, y: half, width: screen.width, height: screen.height - half))
+            let replicatorFrame = Snapshots.aligned(
+                CGRect(x: 0, y: half, width: screen.width, height: screen.height - half)
             )
+            let replicatorPanel = UIView(frame: replicatorFrame)
             replicatorPanel.backgroundColor = .black
-            let rep = CAReplicatorLayer()
             let box: CGFloat = 104
-            rep.frame = Snapshots.aligned(
+            let repFrame = Snapshots.aligned(
                 CGRect(
                     x: replicatorPanel.bounds.midX - box / 2, y: replicatorPanel.bounds.midY - box / 2,
                     width: box, height: box
                 )
             )
+            let rep = CAReplicatorLayer()
+            rep.frame = repFrame
             rep.instanceCount = 12
             rep.instanceTransform = CATransform3DMakeRotation(2 * .pi / 12, 0, 0, 1)
             rep.instanceAlphaOffset = -0.075
@@ -309,11 +312,38 @@ struct UISpinnerTest: HWTest {
             rep.addSublayer(spoke)
             replicatorPanel.layer.addSublayer(rep)
             stage.addSubview(replicatorPanel)
-            return [indicatorPanel, replicatorPanel]
-        } _: { panels in
-            zip(["indicator", "replicator"], panels).map { name, panel in
-                (name, CompositeCheck(label: name, composited: Snapshots.composited(panel), cpu: Snapshots.cpu(panel)))
+
+            // CALayer.render(in:) does not replicate CAReplicatorLayer instances, so build an explicit 12-spoke CPU reference.
+            let replicatorRef = UIView(frame: replicatorFrame)
+            replicatorRef.backgroundColor = .black
+            let refGroup = CALayer()
+            refGroup.frame = repFrame
+            for i in 0 ..< 12 {
+                let slot = CALayer()
+                slot.frame = CGRect(x: 0, y: 0, width: box, height: box)
+                slot.transform = CATransform3DMakeRotation(CGFloat(i) * 2 * .pi / 12, 0, 0, 1)
+                slot.opacity = max(0, 1 - Float(i) * 0.075)
+                let refSpoke = CALayer()
+                refSpoke.backgroundColor = UIColor.white.cgColor
+                refSpoke.frame = CGRect(x: box / 2 - 4, y: 4, width: 8, height: 28)
+                refSpoke.cornerRadius = 4
+                slot.addSublayer(refSpoke)
+                refGroup.addSublayer(slot)
             }
+            replicatorRef.layer.addSublayer(refGroup)
+            return (indicatorPanel, replicatorPanel, replicatorRef)
+        } _: { panels in
+            let (indicatorPanel, replicatorPanel, replicatorRef) = panels
+            return [
+                ("indicator", CompositeCheck(
+                    label: "indicator", composited: Snapshots.composited(indicatorPanel),
+                    cpu: Snapshots.cpu(indicatorPanel)
+                )),
+                ("replicator", CompositeCheck(
+                    label: "replicator", composited: Snapshots.composited(replicatorPanel),
+                    cpu: Snapshots.cpu(replicatorRef)
+                )),
+            ]
         }
 
         var metrics = Metrics()
@@ -334,13 +364,14 @@ struct UISpinnerTest: HWTest {
             spinner.color = .white
             spinner.transform = CGAffineTransform(scaleX: 2.5, y: 2.5)
             spinner.center = CGPoint(x: root.bounds.midX, y: root.bounds.midY)
-            spinner.startAnimating()
             root.addSubview(spinner)
             let tick = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
             tick.backgroundColor = UIColor(white: 0.05, alpha: 1)
             tick.tag = 1
             root.addSubview(tick)
             stage.addSubview(root)
+            root.layoutIfNeeded()
+            spinner.startAnimating()
             return root
         }
         await Snapshots.settle()

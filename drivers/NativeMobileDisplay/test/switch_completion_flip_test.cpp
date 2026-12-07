@@ -22,7 +22,8 @@ using switch_ios::test::CodeText;
 using switch_ios::test::SourceText;
 
 constexpr int kSlot = Display::kSlot0;
-constexpr uint32_t kWinAStart = 0xbc0, kWinAKind = 0xbcb, kWinAHOffset = 0xbc6, kWinAStride = 0xb8a;
+constexpr uint32_t kWinAStart = 0xbc0, kWinAKind = 0xbcb, kWinAHOffset = 0xbc6, kWinAMemfetchControl = 0xbeb,
+                   kWinAStride = 0xb8a;
 
 class CompletionFlip : public testing::Test {
 protected:
@@ -53,8 +54,13 @@ TEST_F(CompletionFlip, TheCompletionWritesWindowAThroughItsOwnApertureOnly)
     const unsigned selectors = d.model.selectorWrites;
     d.model.written.clear();
     d.complete(0);
-    const std::vector<uint32_t> want = {
-        kWinAKind, kWinAStride, kWinAHOffset, kWinAStart, Display::kDcStateControl, Display::kDcStateControl};
+    const std::vector<uint32_t> want = {kWinAKind,
+                                        kWinAStride,
+                                        kWinAHOffset,
+                                        kWinAStart,
+                                        kWinAMemfetchControl,
+                                        Display::kDcStateControl,
+                                        Display::kDcStateControl};
     EXPECT_EQ(d.model.written, want);
     EXPECT_EQ(d.model.selectorWrites, selectors);
     EXPECT_EQ(d.model.assembly[Display::kWinbufStartAddr], d.surfaceAddress(kSlot));

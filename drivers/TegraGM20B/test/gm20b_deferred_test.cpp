@@ -426,4 +426,62 @@ TEST_F(Deferred, UnlockedFaultOnDeferred382x176SurfaceUntilesInPlaceAndCleansCac
 			  0)
 			<< "row " << y;
 }
+
+TEST_F(Deferred, UntileForPitchConvertsSoleHolderAndForbidsRetile)
+{
+	const auto p = pages(0xd2800000);
+	tgm_record record{nullptr, 318};
+	tgm_coh *c = import(p, 318, record, 0);
+	ASSERT_EQ(ask(c), 1);
+	tgm_coherency_put(c);
+	ASSERT_EQ(record.deferred, c);
+	gMoves.clear();
+
+	int covered = 0;
+	tgm_coh *again = tgm_coherency_add(p[0], 318, p.data(), kPages, 1, 1, &covered);
+	ASSERT_EQ(again, c);
+	EXPECT_EQ(tgm_coherency_pin(again, reinterpret_cast<switch_gpu_backing *>(1), &gSurface,
+				    releaseSurface),
+		  0);
+	tgm_coherency_import(again, &record, 0);
+	ASSERT_TRUE(tgm_coh_is_block_linear(again));
+
+	tgm_coh_hold_asker(again);
+	EXPECT_EQ(tgm_tiled_untile_for_pitch(again, 2), 0);
+	tgm_coh_undefer(again);
+	tgm_coh_unpark(again);
+	tgm_coh_put_asker(again);
+	EXPECT_EQ(movesOf(TGM_RELAYOUT_UNTILE_IN_PLACE), 1);
+	EXPECT_FALSE(tgm_coh_is_block_linear(again));
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+
+	tgm_coherency_put(again);
+	EXPECT_TRUE(gone(p[0]));
+}
+
+TEST_F(Deferred, UntileForPitchDefersWhileDisplayHoldsThenUntilesOnRelease)
+{
+	const auto p = pages(0xd2900000);
+	tgm_record record{nullptr, 319};
+	tgm_coh *c = import(p, 319, record, 1);
+	ASSERT_EQ(ask(c), 1);
+	int tiled = 0;
+	void *hold = tegra_gm20b_surface_hold(p[0], &tiled);
+	ASSERT_NE(hold, nullptr);
+	ASSERT_EQ(tiled, 1);
+	gMoves.clear();
+
+	tgm_coh_hold_asker(c);
+	EXPECT_EQ(tgm_tiled_untile_for_pitch(c, 2), -16);
+	tgm_coh_put_asker(c);
+	EXPECT_TRUE(gMoves.empty());
+	EXPECT_TRUE(tgm_coh_is_block_linear(c));
+
+	tgm_coherency_put(c);
+	EXPECT_TRUE(gMoves.empty());
+	tegra_gm20b_surface_unhold(hold);
+	EXPECT_EQ(movesOf(TGM_RELAYOUT_UNTILE_IN_PLACE), 1);
+	EXPECT_EQ(record.deferred, nullptr);
+	EXPECT_TRUE(gone(p[0]));
+}
 }  // namespace
