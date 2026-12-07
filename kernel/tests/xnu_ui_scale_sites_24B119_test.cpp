@@ -80,6 +80,11 @@ const std::vector<TextMapping> kMappings = {
      0x1d8400000,
      0x7c9c000,
      0},
+    {".38",
+     {0x60, 0xba, 0x66, 0x23, 0x8b, 0x06, 0x35, 0xd7, 0xaa, 0xcd, 0x27, 0x8d, 0x99, 0x5b, 0xdd, 0xb0},
+     0x228400000,
+     0x7cc4000,
+     0},
 };
 
 const switch_us_cache &kCache = switch_us_cache_24B119;
@@ -495,7 +500,7 @@ bool ApplyTodayViewUpdate(TodayViewCellState *state, RowRange requested)
     }
     const uint64_t grid_cols = state->grid_size & 0xffffu;
     const uint64_t grid_rows = (state->grid_size >> 16) & 0xffffu;
-    constexpr uint64_t kLookaheadRows = 4;
+    constexpr uint64_t kLookaheadRows = 1;
 
     const uint64_t pre_end_cell = state->prefetched.empty() ? 0 : (*state->prefetched.rbegin() + 1);
     const uint64_t pre_end_row = grid_cols == 0 ? 0 : ((pre_end_cell + grid_cols - 1) / grid_cols);
@@ -623,7 +628,7 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     ASSERT_EQ(ranges->edit[0].size, 32u);
     ASSERT_EQ(ranges->edit[1].size, 32u);
     EXPECT_EQ(Word(ranges->edit[0].patched), 0x53107c8au);       // lsr w10, w4, #16
-    EXPECT_EQ(Word(ranges->edit[0].patched + 4), 0x91001289u);   // add x9, x20, #4
+    EXPECT_EQ(Word(ranges->edit[0].patched + 4), 0x91000689u);   // add x9, x20, #1
     EXPECT_EQ(Word(ranges->edit[0].patched + 8), 0xab130129u);   // adds x9, x9, x19
     EXPECT_EQ(Word(ranges->edit[0].patched + 12), 0xda9f3129u);  // csinv x9, x9, xzr, lo
     EXPECT_EQ(Word(ranges->edit[0].patched + 16), 0xeb01013fu);  // cmp x9, x1
@@ -661,12 +666,13 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     EXPECT_EQ(BranchTarget(AddressOf(*apply, apply->edit[1], 16), Word(apply->edit[1].stock + 16)),
               0x1c80e8620u);  // setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:
 
-    // Behavioral model: bounded initial open, non-evicting scroll down/up/repeat, grid shrink clamp, clean reset.
+    // Behavioral model: single-row ahead prefetch on initial open, non-evicting scroll down/up/repeat, grid shrink
+    // clamp, clean reset.
     TodayViewCellState state;
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
     EXPECT_EQ(state.cell_visibility, 1u);
     EXPECT_EQ(state.visible, RowCells(0, 4, 4));
-    EXPECT_EQ(state.prefetched, RowCells(4, 8, 4));
+    EXPECT_EQ(state.prefetched, RowCells(4, 5, 4));
     EXPECT_EQ(state.VisibleRowRange(), (RowRange{0, 4}));
     EXPECT_FALSE(ApplyTodayViewUpdate(&state, {0, 4}));
 
@@ -674,31 +680,31 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {3, 4}));
     EXPECT_EQ(state.visible, RowCells(3, 7, 4));
     std::set<uint64_t> expected_prefetch = RowCells(0, 3, 4);
-    const std::set<uint64_t> below = RowCells(7, 11, 4);
+    const std::set<uint64_t> below = RowCells(7, 8, 4);
     expected_prefetch.insert(below.begin(), below.end());
     EXPECT_EQ(state.prefetched, expected_prefetch);
     for (uint64_t cell : state.visible) {
         EXPECT_EQ(state.prefetched.count(cell), 0u);
     }
 
-    // Scrolling deep down retains all rows [0, 20) \ visible without evicting rows 0..7.
+    // Scrolling deep down retains all visited rows [0, 17) \ visible without evicting rows 0..7.
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {12, 4}));
     EXPECT_EQ(state.visible, RowCells(12, 16, 4));
     std::set<uint64_t> deep_prefetch = RowCells(0, 12, 4);
-    const std::set<uint64_t> deep_below = RowCells(16, 20, 4);
+    const std::set<uint64_t> deep_below = RowCells(16, 17, 4);
     deep_prefetch.insert(deep_below.begin(), deep_below.end());
     EXPECT_EQ(state.prefetched, deep_prefetch);
 
-    // Reversing all the way back up retains rows 4..19 in prefetched (zero eviction on scroll reversal).
+    // Reversing all the way back up retains rows 4..16 in prefetched (zero eviction on scroll reversal).
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
     EXPECT_EQ(state.visible, RowCells(0, 4, 4));
-    EXPECT_EQ(state.prefetched, RowCells(4, 20, 4));
+    EXPECT_EQ(state.prefetched, RowCells(4, 17, 4));
 
     // Scrolling down to the bottom and stepping back up preserves all rows through gridRows.
     TodayViewCellState full_scroll;
     full_scroll.grid_size = (18u << 16) | 4u;
     ASSERT_TRUE(ApplyTodayViewUpdate(&full_scroll, {0, 5}));
-    EXPECT_EQ(full_scroll.prefetched, RowCells(5, 9, 4));
+    EXPECT_EQ(full_scroll.prefetched, RowCells(5, 6, 4));
     ASSERT_TRUE(ApplyTodayViewUpdate(&full_scroll, {13, 5}));
     EXPECT_EQ(full_scroll.visible, RowCells(13, 18, 4));
     EXPECT_EQ(full_scroll.prefetched, RowCells(0, 13, 4));
@@ -735,11 +741,11 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     EXPECT_TRUE(state.visible.empty());
     EXPECT_TRUE(state.prefetched.empty());
 
-    // Reopening after cleanupViews/hideAllIcons starts fresh with bounded ahead prefetch only.
+    // Reopening after cleanupViews/hideAllIcons starts fresh with single-row ahead prefetch only.
     state.HideAllIcons();
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
     EXPECT_EQ(state.visible, RowCells(0, 4, 4));
-    EXPECT_EQ(state.prefetched, RowCells(4, 8, 4));
+    EXPECT_EQ(state.prefetched, RowCells(4, 5, 4));
 
     // Finite gridRows upper clamping and overflow/OOB guards.
     TodayViewCellState small_grid;
@@ -1109,7 +1115,7 @@ TEST(XnuUiScaleSites24B119, TableReloadUsesEffectiveFocusAndKeepsItsResetAndDrag
     EXPECT_TRUE(site->every_scale);
     ASSERT_EQ(site->edits, 2u);
     EXPECT_EQ(site->slot, 3u);
-    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 8u);
+    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 9u);
     EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-10063.141.1/osfmk/vm/vm_shared_region.c"), 5u);
     const switch_us_edit &first = site->edit[0], &second = site->edit[1];
     EXPECT_EQ(AddressOf(*site, first, 0), 0x184c56508u);
@@ -1235,7 +1241,10 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "CoreMotion motion capabilities of J181 without its motion coprocessor" ||
                                  name == "QuartzCore imageblock compute for the blur chain" ||
                                  name == "QuartzCore variable blur mips as compute" ||
-                                 name == "NewsCore US storefront fallback for unsupported regions";
+                                 name == "NewsCore US storefront fallback for unsupported regions" ||
+                                 name == "UIKitCore defer focus system until focus movement action" ||
+                                 name == "ControlCenterUIKit 6-row largeExtraTall Control Center pages" ||
+                                 name == "MediaControls flush Now Playing session card height";
         EXPECT_EQ(kCache.sites[i].every_scale, every_scale) << name;
     }
 }
@@ -1445,4 +1454,72 @@ TEST(XnuUiScaleSites24B119, CoreAnimationTakesItsImageblockComputePathsUnderItsO
             EXPECT_EQ(a64x_classify(Word(edit.stock + at)), A64X_OK) << site->applied << " + " << at;
         EXPECT_EQ(a64x_classify(Word(edit.patched)), A64X_OK) << site->applied;
     }
+}
+
+TEST(XnuUiScaleSites24B119, FocusSystemWaitsForFocusMovementAction)
+{
+    const switch_us_site *site = Named("UIKitCore defer focus system until focus movement action");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    EXPECT_EQ(site->slot, 8u);
+    ASSERT_EQ(site->edits, 1u);
+
+    const switch_us_edit &edit = site->edit[0];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 16), 0x185cc2838u);
+    ASSERT_EQ(edit.length, 28u);
+    ASSERT_EQ(edit.at, 16u);
+    ASSERT_EQ(edit.size, 4u);
+    EXPECT_EQ(Word(edit.stock + 16), switch_a64_movz_w(0, 0));
+    EXPECT_EQ(Word(edit.stock + 20), 0xd65f03c0u);  // ret
+    EXPECT_EQ(Word(edit.patched), switch_a64_movz_w(0, 1));
+    for (unsigned at = 0; at < edit.length; at += 4)
+        EXPECT_EQ(a64x_classify(Word(edit.stock + at)), A64X_OK) << at;
+    EXPECT_EQ(a64x_classify(Word(edit.patched)), A64X_OK);
+}
+
+TEST(XnuUiScaleSites24B119, ControlCenterNowPlayingFitsSixRowsFlushWithPageOne)
+{
+    const switch_us_site *rows = Named("ControlCenterUIKit 6-row largeExtraTall Control Center pages");
+    const switch_us_site *session = Named("MediaControls flush Now Playing session card height");
+    ASSERT_NE(rows, nullptr);
+    ASSERT_NE(session, nullptr);
+    EXPECT_TRUE(rows->every_scale);
+    EXPECT_TRUE(session->every_scale);
+    EXPECT_EQ(rows->slot, 0u);
+    EXPECT_EQ(session->slot, 5u);
+
+    ASSERT_EQ(rows->edits, 1u);
+    const switch_us_edit &table = rows->edit[0];
+    EXPECT_EQ(table.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*rows, table, 16), 0x228457632u);
+    ASSERT_EQ(table.length, 20u);
+    ASSERT_EQ(table.at, 16u);
+    ASSERT_EQ(table.size, 2u);
+    uint16_t stock_rows = 0, patched_rows = 0;
+    std::memcpy(&stock_rows, table.stock + 16, sizeof(stock_rows));
+    std::memcpy(&patched_rows, table.patched, sizeof(patched_rows));
+    EXPECT_EQ(stock_rows, 8u);
+    EXPECT_EQ(patched_rows, 6u);
+
+    ASSERT_EQ(session->edits, 1u);
+    const switch_us_edit &delta = session->edit[0];
+    EXPECT_EQ(delta.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*session, delta, 16), 0x1be07a1a0u);
+    ASSERT_EQ(delta.length, 28u);
+    ASSERT_EQ(delta.at, 16u);
+    ASSERT_EQ(delta.size, 4u);
+    EXPECT_EQ(Word(delta.stock + 16), switch_a64_movz_w(1, 1));
+    EXPECT_EQ(Word(delta.stock + 20), switch_a64_movz_w(3, 6));
+    EXPECT_EQ(Word(delta.patched), switch_a64_movz_w(1, 0));
+    for (unsigned at = 0; at < delta.length; at += 4)
+        EXPECT_EQ(a64x_classify(Word(delta.stock + at)), A64X_OK) << at;
+    EXPECT_EQ(a64x_classify(Word(delta.patched)), A64X_OK);
+
+    // 6 rows at iPad's 66 pt tile + 10 pt spacing = 446 pt; rowDelta = 0 keeps session height equal to module height
+    // so MediaControlsModuleView's vertical-centering inset stays 0 instead of shifting the card down by 38 pt.
+    const double module_height = patched_rows * 66.0 + (patched_rows - 1) * 10.0;
+    const double session_height = (patched_rows - 0) * 66.0 + (patched_rows - 1) * 10.0;
+    EXPECT_DOUBLE_EQ(module_height, 446.0);
+    EXPECT_DOUBLE_EQ((module_height - session_height) * 0.5, 0.0);
 }

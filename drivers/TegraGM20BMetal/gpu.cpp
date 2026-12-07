@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -516,15 +517,14 @@ void Device::waitOpenWork() const
     });
 }
 
-// User-initiated so SFI boot wait windows do not park pack CPU wiring or server state placement behind boot storm
-// while Core Animation begins rendering.
+// Utility so render server state placement and background pack CPU wiring do not starve backboardd's StartWindowServer
+// critical path (CoreAnimation aborts clients refused display queries for 5 s). Place states before wiring pack CPU
+// ranges so Core Animation's first frames warm immediately while the 15 MiB read runs throttled behind boot page-ins.
 void Device::startServerStates()
 {
     serverStatesDone_.store(false, std::memory_order_release);
-    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this, [](void *ctx) {
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), this, [](void *ctx) {
         Device *d = static_cast<Device *>(ctx);
-        if (d->deferPackCpuWire_ && d->packWindowBytes_ && !d->serverStatesStop_.load(std::memory_order_acquire))
-            d->wirePackCpuRanges();
 #if SWITCH_METAL_DIAGNOSTICS
         const uint64_t began = mach_absolute_time();
 #endif
@@ -537,6 +537,8 @@ void Device::startServerStates()
 #else
         (void)placed;
 #endif
+        if (d->deferPackCpuWire_ && d->packWindowBytes_ && !d->serverStatesStop_.load(std::memory_order_acquire))
+            d->wirePackCpuRanges();
         d->endOpenWork(d->serverStatesDone_);
     });
 }
@@ -927,6 +929,9 @@ void Device::wirePackCpuRanges()
     const uint32_t cpuRangeCount = packWindowCollectCpuRanges(pack_, uint64_t(vm_page_size), cpuRanges);
     if (!cpuRangeCount)
         return;
+    const int prevIoPolicy = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD);
+    const bool throttled = prevIoPolicy >= 0 && prevIoPolicy != IOPOL_THROTTLE &&
+                           setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE) == 0;
     for (uint32_t i = 0; i < cpuRangeCount; ++i)
         madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes), MADV_SEQUENTIAL);
 #if SWITCH_METAL_DIAGNOSTICS
@@ -936,6 +941,8 @@ void Device::wirePackCpuRanges()
     const int kr = k_.packImageWireCpu(cpuRanges, cpuRangeCount, reply);
     for (uint32_t i = 0; i < cpuRangeCount; ++i)
         madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes), MADV_NORMAL);
+    if (throttled)
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, prevIoPolicy);
     if (kr != KERN_SUCCESS) {
         const char *proc = getprogname();
         os_log_error(gm20b::log(), "SwitchMetal: %{public}s: pack CPU range wire failed (0x%x)",

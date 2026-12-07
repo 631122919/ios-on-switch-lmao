@@ -4068,6 +4068,13 @@ public:
 
     bool startDisplay(IOService *provider)
     {
+        if (provider && !provider->getProperty("external")) {
+            const uint32_t external = 0;
+            if (OSData *data = OSData::withBytes(&external, sizeof(external))) {
+                provider->setProperty("external", data);
+                data->release();
+            }
+        }
         if (!IOMobileFramebufferLegacy::start(provider))
             return false;
         if (primary && bootMapping)
@@ -6346,6 +6353,10 @@ public:
     {
         setInternalDisplay(true);
         setProperty("IOMFBDisplayExternal", kOSBooleanFalse);
+        setProperty("underrun", 0ULL, 64);
+        setProperty("vblank_duration_us", 16667ULL, 64);
+        setProperty("decomp_fail", 0ULL, 64);
+        setProperty("downscale_fail", 0ULL, 64);
         IOWorkLoop *loop = getWorkLoop();
         if (!loop || loop->runAction(&publishRefreshGated, this) != kIOReturnSuccess) {
             IOLog("SwitchDisplay: IOMobileFramebufferLegacy::setDisplayRefreshProperties failed: no "

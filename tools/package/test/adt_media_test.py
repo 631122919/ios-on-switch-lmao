@@ -122,6 +122,9 @@ class Identity(unittest.TestCase):
         self.assertEqual(port['port-number'], struct.pack('<I', 1))
         self.assertEqual(port['transports-supported'], struct.pack('<II', 2, 3), 'USB 2.0 and USB 3')
         self.assertNotIn('transports-provisioned', port)
+        external = properties(find(self.tree, 'arm-io', 'display-external'))
+        self.assertEqual(external['device_type'], b'ext-display-subsystem\0')
+        self.assertEqual(external['external'], struct.pack('<I', 1))
 
     def test_audio_is_apples_acoustic_design(self):
         audio, apple = properties(find(self.tree, 'product', 'audio')), properties(find(self.apple, 'product', 'audio'))
@@ -188,6 +191,7 @@ class Capabilities(unittest.TestCase):
         buttons = properties(find(tree, 'buttons'))
         self.assertIn('function-button_volup', buttons)
         self.assertNotIn('function-button_halleffect', buttons)
+        self.assertEqual(properties(find(tree, 'product'))['display-corner-radius'], struct.pack('<I', 0))
         self.assertEqual(properties(find(tree, 'product', 'maps'))['3d-maps'], struct.pack('<I', 0))
 
     def test_syscfg_is_there_and_empty(self):

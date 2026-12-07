@@ -339,6 +339,7 @@ def _usb(tree: list) -> None:
             put(port, key, value)
         external = child(child(tree, 'arm-io'), 'display-external')
         put(external, 'device_type', b'ext-display-subsystem\0')
+        put(external, 'external', u32(1))
 
 
 def _media_accel(tree: list) -> None:
@@ -363,6 +364,7 @@ def _capabilities(tree: list) -> None:
     """Set the Switch's answers to what MobileGestalt reads before iOS offers a feature (libMobileGestalt)."""
     put(child(tree, 'chosen'), 'display-corner-radius', u32(0))
     product = child(tree, 'product')
+    put(product, 'display-corner-radius', u32(0))
     # MobileGestalt's volume-buttons answer is whether /buttons has function-button_volup; nothing here resolves the
     # function (SwitchButtons owns the buttons; AppleM68Buttons, which would, is not prelinked). J120's GPIO bytes under
     # every identity: only their presence is read (J181's resolve through its AOP's 'btnR').
