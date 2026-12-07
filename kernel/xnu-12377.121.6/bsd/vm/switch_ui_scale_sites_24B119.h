@@ -69,6 +69,11 @@
  *   wider-than-tall container the scale is the scale's grid_num / grid_den; portrait keeps 0.3. The width is fabs'd
  *   as CGRectGetWidth did, and BSFloatIsZero(width) becomes fminnm: a zero width makes 0 / 0, which fminnm drops for
  *   the width, 0.
+ * - SpringBoard (.36), -[SBSCFUserNotificationGraphicIconDefinition(SBUserNotificationImageResolving) sb_resolvedImage]
+ *   (slot 6): passes [[UIScreen mainScreen] scale] to both ISImageDescriptor and +[UIImage imageWithCGImage:scale:
+ *   orientation:]. IconServices renders the 60x60 pt icon at sanitizedScale 2.0 (120x120 px), while UIImage interprets
+ *   those pixels at raw 1.25 (96x96 pt). Replacing mov v8.16b, v0.16b with frintp d8, d0 rounds the scale up to 2.0
+ *   for both calls. Applied at fractional scales only.
  * - WidgetKit (.03), chronod's widget operation deadlines: 21H461's SwitchWidgets (vm_unix.c), at every scale. Both
  *   copies of the cases, WidgetExtensionSessionOperation.defaultTimeout's getter and the function
  *   DefaultWatchdogTimeoutProvider returns (the one the watchdog arms), give getPlaceholders(n) max(n + 10, 20) s and
@@ -626,6 +631,19 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x08, 0x11, 0x8a, 0x9a, 0x00, 0x21, 0x60, 0x1e, 0x1b, 0xc1, 0x89, 0x9a } },
 		},
 		"SpringBoard", "launch image 2x preference table at fractional scale", false,
+	},
+	{   /* .36: -[SBSCFUserNotificationGraphicIconDefinition(SBUserNotificationImageResolving) sb_resolvedImage] */
+		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
+		0x2273e0000ULL, 0x6fe0000ULL, 0x1000ULL, 6, 1,
+		{
+			/* 0x2273e17e4: bl mainScreen; bl objc_claimAutoreleasedReturnValue; mov x20, x0; bl scale;
+			 * mov v8.16b, v0.16b -> frintp d8, d0; bl objc_release_x20; adrp x8 */
+			{ 0x6fe17e4ULL, 28, 16, 4, SWITCH_US_FIXED,
+			  { 0x27, 0x83, 0x30, 0x94, 0xb6, 0x48, 0x35, 0x94, 0xf4, 0x03, 0x00, 0xaa, 0xc4, 0x84, 0x30, 0x94,
+			    0x08, 0x1c, 0xa0, 0x4e, 0xd2, 0x48, 0x35, 0x94, 0x68, 0x6d, 0x20, 0xf0 },
+			  { 0x08, 0xc0, 0x64, 0x1e } },
+		},
+		"SpringBoard", "user notification graphic icon scale ceiling", false,
 	},
 	{   /* .11 */
 		{ 0x13, 0xd1, 0x27, 0xbc, 0x9e, 0xd2, 0x36, 0x63, 0xa6, 0x80, 0xfd, 0x90, 0x2f, 0xbb, 0xd2, 0x51 },

@@ -7,6 +7,7 @@ SystemOS cryptex's run translates DriverKit's dyld cache beside the main one.
 import hashlib
 import importlib.util
 import json
+import math
 import struct
 import subprocess
 import sys
@@ -496,6 +497,49 @@ class Locationd24B119EditTest(unittest.TestCase):
             cleared |= 1 << bit
         self.assertEqual(0x0000001314618BF2 & ~x21_patched, cleared)
         self.assertEqual(x21_patched, (1 << 4) | (1 << 8) | (1 << 21) | (1 << 28) | (1 << 32))
+
+
+class Tccd24B119EditTest(unittest.TestCase):
+    def test_24b119_tccd_edits_ceil_icon_filename_and_overlay_canvas_scale(self):
+        edits = translate_tree.load_edits(EDITS_24B119)
+        path = '/System/Library/PrivateFrameworks/TCC.framework/Support/tccd'
+        self.assertIn(path, edits)
+        entries = edits[path]
+        expected = [
+            ('0x4e6c0', 8, 0x1E780009, 0x1E680009),
+            ('0x4f858', 8, 0x1E780108, 0x1E680108),
+        ]
+        self.assertEqual(len(entries), len(expected))
+        for entry, (fileoff, at, stock_word, patched_word) in zip(entries, expected, strict=True):
+            self.assertEqual(entry['fileoff'], fileoff)
+            self.assertEqual(entry['at'], at)
+            stock_bytes = bytes.fromhex(entry['stock'])
+            patched_bytes = bytes.fromhex(entry['patched'])
+            self.assertEqual(len(patched_bytes), 4)
+            got_stock = struct.unpack_from('<I', stock_bytes, at)[0]
+            got_patched = struct.unpack_from('<I', patched_bytes, 0)[0]
+            self.assertEqual(got_stock, stock_word)
+            self.assertEqual(got_patched, patched_word)
+            # fcvtzs (rmode=3) -> fcvtps (rmode=1) changes only bits 20..16, keeping width and registers intact.
+            self.assertEqual(got_stock & 0xFFE0FFFF, got_patched & 0xFFE0FFFF)
+            self.assertEqual((got_stock >> 16) & 0x1F, 0x18)
+            self.assertEqual((got_patched >> 16) & 0x1F, 0x08)
+
+        # _createCGImageRefByOverlay:ontoImage: follows the conversion with mov w9, #0xf; orr w8, w9, w8, lsl #6.
+        overlay_stock = bytes.fromhex(entries[1]['stock'])
+        self.assertEqual(struct.unpack_from('<I', overlay_stock, 12)[0], 0x528001E9)
+        self.assertEqual(struct.unpack_from('<I', overlay_stock, 16)[0], 0x2A081928)
+
+        for scale, expected_int, expected_canvas in (
+            (1.0, 1, 79),
+            (1.25, 2, 143),
+            (1.6, 2, 143),
+            (2.0, 2, 143),
+            (3.0, 3, 207),
+        ):
+            ceiled = math.ceil(scale)
+            self.assertEqual(ceiled, expected_int)
+            self.assertEqual((ceiled << 6) | 15, expected_canvas)
 
 
 if __name__ == '__main__':

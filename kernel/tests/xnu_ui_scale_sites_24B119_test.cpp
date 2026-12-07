@@ -1342,6 +1342,41 @@ TEST(XnuUiScaleSites24B119, SpringBoardLaunchImagePrefers2xTableAtFractionalScal
     }
 }
 
+TEST(XnuUiScaleSites24B119, SpringBoardUserNotificationGraphicIconRoundsScaleUp)
+{
+    const switch_us_site *site = Named("SpringBoard user notification graphic icon scale ceiling");
+    ASSERT_NE(site, nullptr);
+    EXPECT_FALSE(site->every_scale);
+    EXPECT_EQ(site->slot, 6u);
+    ASSERT_EQ(site->edits, 1u);
+
+    const switch_us_edit &edit = site->edit[0];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 0), 0x2273e17e4u);
+    ASSERT_EQ(edit.length, 28u);
+    ASSERT_EQ(edit.at, 16u);
+    ASSERT_EQ(edit.size, 4u);
+    EXPECT_EQ(Word(edit.stock) >> 26, 0x25u);
+    EXPECT_EQ(Word(edit.stock + 4) >> 26, 0x25u);
+    EXPECT_EQ(Word(edit.stock + 8), 0xaa0003f4u);
+    EXPECT_EQ(Word(edit.stock + 12) >> 26, 0x25u);
+    EXPECT_EQ(Word(edit.stock + 16), 0x4ea01c08u);
+    EXPECT_EQ(Word(edit.stock + 20) >> 26, 0x25u);
+    EXPECT_EQ(Word(edit.stock + 24), 0xf0206d68u);
+    EXPECT_EQ(Word(edit.patched), 0x1e64c008u);
+
+    for (unsigned at = 0; at < edit.length; at += 4) {
+        EXPECT_EQ(a64x_classify(Word(edit.stock + at)), A64X_OK) << at;
+    }
+    EXPECT_EQ(a64x_classify(Word(edit.patched)), A64X_OK);
+
+    EXPECT_DOUBLE_EQ(std::ceil(1.0), 1.0);
+    EXPECT_DOUBLE_EQ(std::ceil(1.25), 2.0);
+    EXPECT_DOUBLE_EQ(std::ceil(1.6), 2.0);
+    EXPECT_DOUBLE_EQ(std::ceil(2.0), 2.0);
+    EXPECT_DOUBLE_EQ(std::ceil(3.0), 3.0);
+}
+
 // Core Animation's compute paths over imageblocks. Its Metal context answers ContextProperty 0x29 from bit 3 of its
 // feature word (-supportsFamily: MTLGPUFamilyApple4; the case at 0x1843438b4 is that property's alone in 24B119's jump
 // table at 0x1843438ec), and the variable blur's mip levels test the bit themselves beside their own switch.
