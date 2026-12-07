@@ -44,8 +44,8 @@ struct switch_us_edit {
 
 #define SWITCH_US_CHUNK_SIZE      0x1000ULL
 #define SWITCH_US_PAGE_SIZE       0x4000ULL
-#define SWITCH_US_MAX_EDITS       3u
-#define SWITCH_US_MAX_SITES       40u
+#define SWITCH_US_MAX_EDITS       6u
+#define SWITCH_US_MAX_SITES       64u
 
 struct switch_us_site {
 	uint8_t uuid[16];
