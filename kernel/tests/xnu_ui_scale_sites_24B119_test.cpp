@@ -1244,7 +1244,9 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "NewsCore US storefront fallback for unsupported regions" ||
                                  name == "UIKitCore defer focus system until focus movement action" ||
                                  name == "ControlCenterUIKit 6-row largeExtraTall Control Center pages" ||
-                                 name == "MediaControls flush Now Playing session card height";
+                                 name == "MediaControls flush Now Playing session card height" ||
+                                 name == "MediaControls centered Now Playing artwork for 6-row card" ||
+                                 name == "ControlCenterUI skip per-frame paging velocity stretch and spread";
         EXPECT_EQ(kCache.sites[i].every_scale, every_scale) << name;
     }
 }
@@ -1522,4 +1524,100 @@ TEST(XnuUiScaleSites24B119, ControlCenterNowPlayingFitsSixRowsFlushWithPageOne)
     const double session_height = (patched_rows - 0) * 66.0 + (patched_rows - 1) * 10.0;
     EXPECT_DOUBLE_EQ(module_height, 446.0);
     EXPECT_DOUBLE_EQ((module_height - session_height) * 0.5, 0.0);
+}
+
+TEST(XnuUiScaleSites24B119, ControlCenterNowPlayingArtworkCentersWithinSixRowCard)
+{
+    const switch_us_site *site = Named("MediaControls centered Now Playing artwork for 6-row card");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    EXPECT_EQ(site->slot, 6u);
+    ASSERT_EQ(site->edits, 3u);
+
+    const switch_us_edit &size = site->edit[0];
+    const switch_us_edit &load = site->edit[1];
+    const switch_us_edit &frame = site->edit[2];
+
+    EXPECT_EQ(AddressOf(*site, size, 0), 0x1bdf7aba0u);
+    ASSERT_EQ(size.length, 24u);
+    ASSERT_EQ(size.at, 0u);
+    ASSERT_EQ(size.size, 24u);
+    EXPECT_EQ(Word(size.stock + 12) >> 26, 0x25u);  // bl artworkSizeForLayout:availableSize:
+    EXPECT_EQ(BranchTarget(AddressOf(*site, size, 12), Word(size.stock + 12)), 0x1be117ee4u);
+    EXPECT_EQ(Word(size.patched), 0x1e659000u);       // fmov d0, #14.0
+    EXPECT_EQ(Word(size.patched + 4), 0x1e600800u);   // fmul d0, d0, d0 (196.0)
+    EXPECT_EQ(Word(size.patched + 8), 0x1e603961u);   // fsub d1, d11, d0
+    EXPECT_EQ(Word(size.patched + 12), 0x2f00e400u);  // movi d0, #0
+    EXPECT_EQ(Word(size.patched + 16), 0x1e606821u);  // fmaxnm d1, d1, d0
+    EXPECT_EQ(Word(size.patched + 20), 0x1e61794cu);  // fminnm d12, d10, d1
+
+    EXPECT_EQ(AddressOf(*site, load, 0), 0x1bdf7abc0u);
+    ASSERT_EQ(load.length, 32u);
+    ASSERT_EQ(load.at, 0u);
+    ASSERT_EQ(load.size, 32u);
+    EXPECT_EQ(Word(load.patched), 0x4eac1d82u);  // mov v2.16b, v12.16b
+    EXPECT_EQ(Word(load.patched + 4), Word(load.stock + 4));
+    EXPECT_EQ(Word(load.patched + 8), 0x4ea01c02u);   // mov v2.16b, v0.16b
+    EXPECT_EQ(Word(load.patched + 12), 0x4ea11c23u);  // mov v3.16b, v1.16b
+    for (unsigned off : {16u, 20u, 24u}) {
+        EXPECT_EQ(Word(load.patched + off), Word(load.stock + off)) << off;
+    }
+    EXPECT_EQ(Word(load.patched + 28), 0x1e623940u);  // fsub d0, d10, d2
+
+    EXPECT_EQ(AddressOf(*site, frame, 0), 0x1bdf7abe0u);
+    ASSERT_EQ(frame.length, 28u);
+    ASSERT_EQ(frame.at, 0u);
+    ASSERT_EQ(frame.size, 24u);
+    const uint64_t stock_set_frame = BranchTarget(AddressOf(*site, frame, 12), Word(frame.stock + 12));
+    const uint64_t patched_set_frame = BranchTarget(AddressOf(*site, frame, 16), Word(frame.patched + 16));
+    EXPECT_EQ(stock_set_frame, 0x1c0050b60u);
+    EXPECT_EQ(patched_set_frame, stock_set_frame);
+    EXPECT_EQ(Word(frame.patched), 0x1e6c1001u);       // fmov d1, #0.5
+    EXPECT_EQ(Word(frame.patched + 4), 0x1f412000u);   // fmadd d0, d0, d1, d8
+    EXPECT_EQ(Word(frame.patched + 8), 0x4ea91d21u);   // mov v1.16b, v9.16b
+    EXPECT_EQ(Word(frame.patched + 12), 0x1e60c06cu);  // fabs d12, d3
+    EXPECT_EQ(Word(frame.patched + 20) >> 26, 0x05u);  // b
+    EXPECT_EQ(BranchTarget(AddressOf(*site, frame, 20), Word(frame.patched + 20)), 0x1bdf7ac08u);
+
+    for (unsigned i = 0; i < site->edits; ++i) {
+        const switch_us_edit &e = site->edit[i];
+        EXPECT_EQ(e.kind, SWITCH_US_FIXED) << i;
+        for (unsigned at = 0; at < e.length; at += 4)
+            EXPECT_EQ(a64x_classify(Word(e.stock + at)), A64X_OK) << i << " stock+" << at;
+        for (unsigned at = 0; at < e.size; at += 4)
+            EXPECT_EQ(a64x_classify(Word(e.patched + at)), A64X_OK) << i << " patched+" << at;
+    }
+
+    auto layout = [](double x, double w, double h) {
+        const double side = std::min(w, std::max(h - 196.0, 0.0));
+        return std::pair<double, double>{x + (w - side) * 0.5, side};
+    };
+    const auto [art_x, art_side] = layout(24.0, 246.0, 362.0);
+    EXPECT_DOUBLE_EQ(art_side, 166.0);
+    EXPECT_DOUBLE_EQ(art_x, 64.0);
+    EXPECT_DOUBLE_EQ(layout(0.0, 0.0, 0.0).second, 0.0);
+    EXPECT_DOUBLE_EQ(layout(24.0, 246.0, 120.0).second, 0.0);
+}
+
+TEST(XnuUiScaleSites24B119, ControlCenterFluidPagingSkipsPerFrameVelocityStretchAndSpread)
+{
+    const switch_us_site *site = Named("ControlCenterUI skip per-frame paging velocity stretch and spread");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    EXPECT_EQ(site->slot, 7u);
+    ASSERT_EQ(site->edits, 1u);
+
+    const switch_us_edit &edit = site->edit[0];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 12), 0x226cc0ba8u);
+    ASSERT_EQ(edit.length, 24u);
+    ASSERT_EQ(edit.at, 12u);
+    ASSERT_EQ(edit.size, 4u);
+    EXPECT_EQ(Word(edit.stock + 12) & 0xff00001fu, 0xb4000015u);  // cbz x21
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 12), Word(edit.stock + 12)), 0x226cc0d14u);
+    EXPECT_EQ(Word(edit.patched) >> 26, 0x05u);  // b
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 12), Word(edit.patched)), 0x226cc0eccu);
+    for (unsigned at = 0; at < edit.length; at += 4)
+        EXPECT_EQ(a64x_classify(Word(edit.stock + at)), A64X_OK) << at;
+    EXPECT_EQ(a64x_classify(Word(edit.patched)), A64X_OK);
 }

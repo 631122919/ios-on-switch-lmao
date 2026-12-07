@@ -370,31 +370,31 @@ TEST(SwitchPmapL2BlockTest, BudgetBoundsAndFallback)
     switch_pmap_l2_budget_t b{};
     const uint64_t min_free = 256ULL << 20;
     switch_pmap_l2_budget_init(&b, SWITCH_PMAP_L2_DSC_DEFAULT_CAP_BYTES, min_free, SWITCH_PMAP_L2_DSC_MAX_CHUNKS);
-    EXPECT_EQ(b.cap_bytes, 64ULL << 20);
-    EXPECT_EQ(b.rx_soft_cap_bytes, 48ULL << 20);
+    EXPECT_EQ(b.cap_bytes, 128ULL << 20);
+    EXPECT_EQ(b.rx_soft_cap_bytes, 96ULL << 20);
 
     uint64_t free_ram = 1024ULL << 20;
-    for (uint32_t i = 0; i < 24u; ++i) {
+    for (uint32_t i = 0; i < 48u; ++i) {
         ASSERT_TRUE(switch_pmap_l2_budget_can_wire(&b, SWITCH_PMAP_L2_BLOCK_SIZE, true, false, free_ram));
         switch_pmap_l2_budget_commit(&b, SWITCH_PMAP_L2_BLOCK_SIZE, true);
         free_ram -= SWITCH_PMAP_L2_BLOCK_SIZE;
     }
     EXPECT_FALSE(switch_pmap_l2_budget_can_wire(&b, SWITCH_PMAP_L2_BLOCK_SIZE, true, false, free_ram));
 
-    for (uint32_t i = 0; i < 4u; ++i) {
+    for (uint32_t i = 0; i < 8u; ++i) {
         ASSERT_TRUE(switch_pmap_l2_budget_can_wire(&b, SWITCH_PMAP_L2_BLOCK_SIZE, false, true, free_ram));
         switch_pmap_l2_budget_commit(&b, SWITCH_PMAP_L2_BLOCK_SIZE, false);
         free_ram -= SWITCH_PMAP_L2_BLOCK_SIZE;
     }
-    EXPECT_EQ(b.ro_wired_bytes, 8ULL << 20);
+    EXPECT_EQ(b.ro_wired_bytes, 16ULL << 20);
 
-    for (uint32_t i = 0; i < 4u; ++i) {
+    for (uint32_t i = 0; i < 8u; ++i) {
         ASSERT_TRUE(switch_pmap_l2_budget_can_wire(&b, SWITCH_PMAP_L2_BLOCK_SIZE, true, true, free_ram));
         switch_pmap_l2_budget_commit(&b, SWITCH_PMAP_L2_BLOCK_SIZE, true);
         free_ram -= SWITCH_PMAP_L2_BLOCK_SIZE;
     }
-    EXPECT_EQ(b.wired_bytes, 64ULL << 20);
-    EXPECT_EQ(b.chunk_count, 32u);
+    EXPECT_EQ(b.wired_bytes, 128ULL << 20);
+    EXPECT_EQ(b.chunk_count, 64u);
     EXPECT_FALSE(switch_pmap_l2_budget_can_wire(&b, SWITCH_PMAP_L2_BLOCK_SIZE, true, true, free_ram));
 
     switch_pmap_l2_budget_t low{};
@@ -483,12 +483,17 @@ TEST(SwitchPmapL2BlockTest, DualXnuSourceGuards)
         EXPECT_NE(queryInfo.find("switch_pmap_l2_block_is_internal("), std::string::npos);
 
         EXPECT_NE(vmSr.find("#include <switch/pmap_l2_block.h>"), std::string::npos);
+        const std::string populateWired =
+            Between(vmSr, "switch_shared_region_populate_wired_object(", "\nstatic bool\n");
+        EXPECT_FALSE(populateWired.empty());
+        EXPECT_NE(populateWired.find("VMP_CS_ALL_TRUE"), std::string::npos);
+        EXPECT_NE(populateWired.find("m->vmp_busy = FALSE"), std::string::npos);
         const std::string dscBlock =
             Between(vmSr, "struct switch_dsc_l2_chunk {", "\n/*\n * Establish some mappings of a file");
         EXPECT_FALSE(dscBlock.empty());
         EXPECT_NE(dscBlock.find("switch-dsc-l2block-cap-mb"), std::string::npos);
         EXPECT_NE(dscBlock.find("cpm_allocate("), std::string::npos);
-        EXPECT_NE(dscBlock.find("VMP_CS_ALL_TRUE"), std::string::npos);
+        EXPECT_NE(dscBlock.find("switch_shared_region_populate_wired_object("), std::string::npos);
         EXPECT_NE(dscBlock.find("switch_pmap_enter_l2_block_nested("), std::string::npos);
         EXPECT_NE(dscBlock.find("#if DEVELOPMENT || DEBUG"), std::string::npos);
         EXPECT_EQ(dscBlock.find("Z_NOFAIL"), std::string::npos);
