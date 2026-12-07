@@ -72,6 +72,7 @@ enum {
 enum {
     SWITCH_MARK_FLAG_DEADLINE = 1u << 0,     // the shutdown deadline passed
     SWITCH_MARK_FLAG_PANIC_RESET = 1u << 1,  // a panic's warm reset (SwitchPanicSave.c), set just before it
+    SWITCH_MARK_FLAG_MC_ERROR = 1u << 2,     // panic text was a fatal TegraSMMU MC error
 };
 
 #if DEVELOPMENT || DEBUG

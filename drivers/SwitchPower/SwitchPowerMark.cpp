@@ -128,7 +128,7 @@ uint8_t fieldValue(unsigned field, uint32_t code, uint8_t count)
     case YEAR:
         return kMagic;
     case DATE:
-        return static_cast<uint8_t>(1u + (__atomic_load_n(&gFlags, __ATOMIC_ACQUIRE) & 0x3u));
+        return static_cast<uint8_t>(1u + (__atomic_load_n(&gFlags, __ATOMIC_ACQUIRE) & 0x7u));
     default:
         return 1;  // weekday (one-hot), month
     }
@@ -195,7 +195,7 @@ int lastMark(unsigned *count, unsigned *flags)
         if (field & kAlarmCompare)
             return -1;
     }
-    if (err || alarm[YEAR] != kMagic || alarm[SEC] > 0x1fu || alarm[HOUR] > 0x3u || alarm[DATE] < 1 || alarm[DATE] > 4)
+    if (err || alarm[YEAR] != kMagic || alarm[SEC] > 0x1fu || alarm[HOUR] > 0x3u || alarm[DATE] < 1 || alarm[DATE] > 8)
         return -1;
     *count = alarm[MIN];
     *flags = alarm[DATE] - 1u;
@@ -303,13 +303,13 @@ extern "C" void switch_pmic_flag_now(uint8_t flag)
 {
     if (!gCall || __atomic_load_n(&gThermalHeld, __ATOMIC_ACQUIRE))
         return;
-    const uint8_t mask = static_cast<uint8_t>(flag & 0x3u);
-    const uint8_t flags = static_cast<uint8_t>((__atomic_fetch_or(&gFlags, mask, __ATOMIC_ACQ_REL) | mask) & 0x3u);
+    const uint8_t mask = static_cast<uint8_t>(flag & 0x7u);
+    const uint8_t flags = static_cast<uint8_t>((__atomic_fetch_or(&gFlags, mask, __ATOMIC_ACQ_REL) | mask) & 0x7u);
     if (switch_can_sleep_context() && !__atomic_load_n(&gMarkSuspended, __ATOMIC_ACQUIRE)) {
         IOLockLock(gLock);
         const bool suspended = __atomic_load_n(&gMarkSuspended, __ATOMIC_ACQUIRE);
         if (!suspended && !__atomic_load_n(&gThermalHeld, __ATOMIC_ACQUIRE)) {
-            const uint8_t cur = static_cast<uint8_t>(__atomic_load_n(&gFlags, __ATOMIC_ACQUIRE) & 0x3u);
+            const uint8_t cur = static_cast<uint8_t>(__atomic_load_n(&gFlags, __ATOMIC_ACQUIRE) & 0x7u);
             rtcQuiet(true);
             int err = threadWrite(alarm2(DATE), static_cast<uint8_t>(1u + cur));
             if (!err)

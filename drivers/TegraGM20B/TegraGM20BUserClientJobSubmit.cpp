@@ -251,8 +251,6 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 		}
 		if (job.roomRetry) {
 			job.roomRetry = false;
-			if (record.promises && record.promises->count)
-				reholdPromises(record.promises);
 			const int prepared = job.events->prepare(events_, record.events,
 								 record.releases, head.channel);
 			if (prepared)
@@ -261,8 +259,6 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 							 switch_gpu_refusal_errno(prepared));
 			continue;
 		}
-		if (result != kIOReturnSuccess && record.promises && record.promises->count)
-			reholdPromises(record.promises);
 		return result;
 	}
 }
@@ -559,19 +555,16 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	const uint32_t keptCount = record.promises ? record.promises->count : 0;
 	// the job's fence releases them: a job with no pushes and no events has none
 	const bool fenced = count || (head.flags & TegraGM20BJobHasEvents);
-	const IOReturn kept =
-		keptCount && fenced ? keepPromises(record.promises, releases) : kIOReturnSuccess;
-	if (keptCount && (!fenced || kept))
-		return refuseWrites(switch_gpu_refuse(
-			why, SwitchGpuRefusal::Promises,
-			kept == kIOReturnTimeout ? kIOReturnTimeout : kIOReturnBadArgument,
-			keptCount, count));
+	if (keptCount && !fenced)
+		return refuseWrites(switch_gpu_refuse(why, SwitchGpuRefusal::Promises,
+						      kIOReturnBadArgument, keptCount, count));
 	switch_gpu_backing_transaction transaction = {};
 	switch_gpu_backing_token completion = {};
 	uint32_t seqno = 0, dependencies = 0, jobVisibility = 0, leaseCount = 0;
 	const uint64_t prevAdmissionCookie = lastAdmissionCookies_[slot];
 	bool ownershipBusy = false, ownershipFailed = false, semanticBound = false,
 	     channelGone = false;
+	IOReturn kept = kIOReturnSuccess;
 	SwitchGpuRefusal stage = SwitchGpuRefusal::Refresh;
 refresh:
 	stage = SwitchGpuRefusal::Refresh;
@@ -603,6 +596,17 @@ refresh:
 	ownershipFailed = error == -5;
 	switch_gpu_chan_submit_enter(chan);
 	job.phases.end(TGM_SUBMIT_ENTER);
+	// Promise unhold runs inside the sleep gate and reholds before leaving on failure so a writer blocked at a
+	// closed gate never disables give-up for a GPU reader that sleep_fences() must drain.
+	bool promisesHeld = false;
+	kept = kIOReturnSuccess;
+	if (!error && keptCount) {
+		stage = SwitchGpuRefusal::Promises;
+		promisesHeld = true;
+		kept = keepPromises(record.promises, releases);
+		if (kept != kIOReturnSuccess)
+			error = kept == kIOReturnTimeout ? -60 : -22;
+	}
 	for (; !error;) {
 		dependencies = 0;
 		const bool runs = count || (head.flags & TegraGM20BJobHasEvents);
@@ -757,6 +761,8 @@ refresh:
 		switch_gpu_backing_abort(&transaction);
 	if (keptCount && !error)
 		keptPromises(record.promises, slot, completion);
+	else if (promisesHeld)
+		reholdPromises(record.promises);
 	if (!error) {
 		events->commit();
 		if (set && (count || (head.flags & TegraGM20BJobHasEvents)))
@@ -795,6 +801,11 @@ refresh:
 	if (!ownershipFailed && ownershipBusy)
 		return switch_gpu_refuse(why, SwitchGpuRefusal::Busy, kIOReturnCannotLock);
 	if (ownershipFailed || error) {
+		if (stage == SwitchGpuRefusal::Promises)
+			return refuseWrites(switch_gpu_refuse(
+				why, SwitchGpuRefusal::Promises,
+				kept == kIOReturnTimeout ? kIOReturnTimeout : kIOReturnBadArgument,
+				keptCount, count));
 		const IOReturn ret = ownershipFailed ? kIOReturnAborted : ioreturn(error);
 		if (stage == SwitchGpuRefusal::DependencyRoom)
 			return refuseWrites(switch_gpu_refuse(

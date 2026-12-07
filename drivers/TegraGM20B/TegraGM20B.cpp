@@ -353,6 +353,11 @@ extern "C" void tgm_journal_impl(const char *fmt, ...)
 	switch_power_journal("%s", line);
 }
 
+extern "C" void tgm_journal_flush_impl(void)
+{
+	switch_power_journal_flush(true);
+}
+
 extern "C" void tgm_trail_impl(const char *fmt, ...)
 {
 	char line[64];

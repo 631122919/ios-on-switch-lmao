@@ -713,6 +713,7 @@ void tgm_promise_kept_first(uint32_t offset, uint32_t value);
 extern const struct switch_gpu_promise_fence tgm_promise_fence;
 int tgm_promise_giveup_open(void);
 void tgm_promise_pass(void);
+void tgm_promise_sleep_drain(void);
 void tgm_promise_quiesce(void);
 void tgm_promise_unquiesce(void);
 /* tgm_live_lock held: tgm_chan_check_progress for a waiter whose only hold on the channel is that lock */

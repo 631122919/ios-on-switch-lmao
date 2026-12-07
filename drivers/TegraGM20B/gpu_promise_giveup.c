@@ -256,6 +256,12 @@ static void giveup_arm(void)
 	spin_unlock_irqrestore(&giveup_lock, flags);
 }
 
+/* giveup_table_lock held */
+static void run_table_locked(void)
+{
+	switch_gpu_giveup_run(&giveups, &giveup_ops, nvxnu_nanotime());
+}
+
 /* The call: thread context, under giveup_table_lock alone */
 static void giveup_run(void *unused)
 {
@@ -267,7 +273,22 @@ static void giveup_run(void *unused)
 	spin_unlock_irqrestore(&giveup_lock, flags);
 	mutex_lock(&giveup_table_lock);
 	if (!giveup_quiesced) {
-		switch_gpu_giveup_run(&giveups, &giveup_ops, nvxnu_nanotime());
+		run_table_locked();
+		giveup_arm();
+	}
+	mutex_unlock(&giveup_table_lock);
+}
+
+/* After sleep_gate() shuts and drains tgm_sc7_gate, no writer can submit to keep an unkept promise until
+ * sleep_fences() finishes. Give up unkept promises that still have parked GPU readers so sleep_fences() does not stall
+ * or panic while leaving CPU-only waiters on their original bounds. */
+void tgm_promise_sleep_drain(void)
+{
+	mutex_lock(&giveup_table_lock);
+	if (!giveup_quiesced) {
+		giveups.drain_gpu = 1;
+		run_table_locked();
+		giveups.drain_gpu = 0;
 		giveup_arm();
 	}
 	mutex_unlock(&giveup_table_lock);

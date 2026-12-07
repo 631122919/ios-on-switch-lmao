@@ -302,6 +302,14 @@ int tgm_m2_device_init(struct nvkm_device *device, const char **at)
 		}
 		m2_step(device, "init ", subdev->name);
 		tgm_sc7_trail("gpu wake: init %s", subdev->name);
+#if TGM_DEBUG_PROBES
+		if (__atomic_load_n(&tgm_sc7_waking, __ATOMIC_ACQUIRE)) {
+			if (device->acr && subdev == &device->acr->subdev)
+				switch_sleep_mark(SWITCH_STEP_GPU_WAKE_ACR);
+			else if (device->gr && subdev == &device->gr->engine.subdev)
+				switch_sleep_mark(SWITCH_STEP_GPU_WAKE_GR);
+		}
+#endif
 		ret = nvkm_subdev_init(subdev);
 		if (ret)
 			return ret;

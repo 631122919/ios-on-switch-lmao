@@ -27,6 +27,8 @@ TEST(SwitchSleepSteps, EachStepHasItsOwnName)
         {SWITCH_STEP_GPU_GATE, "gpu gate"},
         {SWITCH_STEP_GPU_DOWN, "gpu down"},
         {SWITCH_STEP_GPU_WAKE_OPEN, "gpu wake open"},
+        {SWITCH_STEP_GPU_WAKE_ACR, "gpu wake acr"},
+        {SWITCH_STEP_GPU_WAKE_GR, "gpu wake gr"},
         {SWITCH_STEP_SLEEP, "sleep"},
         {SWITCH_STEP_SLEEP_RTC, "sleep rtc"},
         {SWITCH_STEP_SLEEP_BATTERY, "sleep battery"},
@@ -69,6 +71,8 @@ TEST(SwitchSleepSteps, PhasesMatchThePowerTrail)
     EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_POWER), 0x4au);
     EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_FENCE), 0x4fu);
     EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_OPEN), 0x0cu);
+    EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_ACR), 0x0du);
+    EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_GR), 0x0eu);
     EXPECT_EQ(code(SWITCH_STEP_WAKE_BATTERY), 0x50u);
     EXPECT_LT(code(SWITCH_STEP_WAKE_ALS), code(SWITCH_STEP_WAKE_MEDIA));
     EXPECT_EQ(code(SWITCH_STEP_WAKE_MEDIA), 0x5eu);
@@ -87,14 +91,14 @@ TEST(SwitchSleepSteps, NamesAreUniqueAndOnlyForSteps)
         EXPECT_TRUE(seen.insert(name).second) << name;
         EXPECT_TRUE((value >= 0x01u && value <= 0x0fu) || (value >= 0x20u && value <= 0x5fu)) << value;
     }
-    const unsigned steps = (code(SWITCH_STEP_GPU_WAKE_OPEN) - code(SWITCH_STEP_SLEEP_WATCHDOG) + 1) +
+    const unsigned steps = (code(SWITCH_STEP_GPU_WAKE_GR) - code(SWITCH_STEP_SLEEP_WATCHDOG) + 1) +
                            (code(SWITCH_STEP_SLEEP_RTC) - code(SWITCH_STEP_SLEEP) + 1) +
                            (code(SWITCH_STEP_SYSTEM_SUSPEND) - code(SWITCH_STEP_SLEEP_BATTERY) + 1) +
                            (code(SWITCH_STEP_GPU_WAKE_FENCE) - code(SWITCH_STEP_RESUME) + 1) +
                            (code(SWITCH_STEP_WAKE_MEDIA) - code(SWITCH_STEP_WAKE_BATTERY) + 1) + 1;
     EXPECT_EQ(named, steps);
     EXPECT_EQ(switch_sleep_step_name(0x00), nullptr);
-    EXPECT_EQ(switch_sleep_step_name(0x0d), nullptr);
+    EXPECT_EQ(switch_sleep_step_name(0x0f), nullptr);
     EXPECT_EQ(switch_sleep_step_name(0x3d), nullptr);
 }
 

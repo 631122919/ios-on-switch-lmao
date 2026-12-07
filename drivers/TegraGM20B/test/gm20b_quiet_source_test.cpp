@@ -171,8 +171,14 @@ TEST(GM20BPromiseSource, PresentsAndJobsOrderBehindWriterPromises)
 		Block(unit("SwitchGpuScanoutSnapshot.h"), "int add(switch_gpu_backing *backing)")
 			.before("switch_gpu_backing_snapshot_read_promises(", "tokens + count,"));
 	const CodeText job(unit("TegraGM20BUserClientJobSubmit.cpp"));
-	EXPECT_TRUE(job.before("keepPromises(record.promises, releases)",
-			       "switch_gpu_chan_submit_enter(chan);"));
+	// keepPromises runs inside the sleep gate and reholds before leaving on failure, so a writer blocked at a
+	// closed gate never disables give-up for a GPU reader sleep_fences() is draining.
+	EXPECT_TRUE(job.before("switch_gpu_chan_submit_enter(chan);",
+			       "keepPromises(record.promises, releases)"));
+	EXPECT_TRUE(
+		job.before("reholdPromises(record.promises);", "switch_gpu_chan_submit_leave();"));
+	EXPECT_TRUE(Block(unit("gpu_power.c"), "static void sleep_fences(void)")
+			    .before("tgm_promise_sleep_drain();", "for (;;) {"));
 	EXPECT_TRUE(job.before(
 		"events->captureDependencies(job.dependencies, dependencies);",
 		"switch_gpu_backing_promise_dependencies(&transaction, job.dependencies,"));

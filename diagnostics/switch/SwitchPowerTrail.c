@@ -326,10 +326,11 @@ static void log_durable(const char *when)
     const unsigned count_val = __atomic_load_n(&durable_count, __ATOMIC_RELAXED);
     const unsigned flags_val = __atomic_load_n(&durable_flags, __ATOMIC_RELAXED);
     const unsigned code = (unsigned)code_val;
-    os_log(OS_LOG_DEFAULT, "SwitchPowerTrail: durable mark: %#04x %s%s%s (mark %u of the last boot)%s", code,
+    os_log(OS_LOG_DEFAULT, "SwitchPowerTrail: durable mark: %#04x %s%s%s%s (mark %u of the last boot)%s", code,
            mark_name(code),
            (flags_val & (unsigned)SWITCH_MARK_FLAG_DEADLINE) ? ", then the shutdown deadline passed" : "",
-           (flags_val & (unsigned)SWITCH_MARK_FLAG_PANIC_RESET) ? ", then a panic's warm reset" : "", count_val, when);
+           (flags_val & (unsigned)SWITCH_MARK_FLAG_PANIC_RESET) ? ", then a panic's warm reset" : "",
+           (flags_val & (unsigned)SWITCH_MARK_FLAG_MC_ERROR) ? " (fatal MC error)" : "", count_val, when);
 }
 
 /* Logged at once and again before launchd: the unified log may not keep what the kernel logs this early. */

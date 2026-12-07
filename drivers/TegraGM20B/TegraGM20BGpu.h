@@ -59,6 +59,12 @@ void tgm_journal_impl(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 		if (TGM_DEBUG_PROBES)                  \
 			tgm_journal_impl(__VA_ARGS__); \
 	} while (0)
+void tgm_journal_flush_impl(void);
+#define tgm_journal_flush()                       \
+	do {                                      \
+		if (TGM_DEBUG_PROBES)             \
+			tgm_journal_flush_impl(); \
+	} while (0)
 void tgm_trail_impl(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define tgm_trail(...)                               \
 	do {                                         \

@@ -29,6 +29,8 @@ enum {
     SWITCH_STEP_GPU_POWER_DOWN,
     SWITCH_STEP_GPU_DOWN,
     SWITCH_STEP_GPU_WAKE_OPEN,
+    SWITCH_STEP_GPU_WAKE_ACR,
+    SWITCH_STEP_GPU_WAKE_GR,
 };
 
 // Sleep action (SwitchSuspend::sleepDevices): thread context, every core up.
@@ -198,6 +200,7 @@ static inline const char *switch_sleep_step_name(unsigned step)
         "display DSI off",      "display clocks off", "gpu gate",
         "gpu fences",           "gpu idle off",       "gpu nvkm",
         "gpu power down",       "gpu down",           "gpu wake open",
+        "gpu wake acr",         "gpu wake gr",
     };
     if (step >= SWITCH_STEP_SLEEP_WATCHDOG && step < SWITCH_STEP_SLEEP_WATCHDOG + sizeof(inner) / sizeof(inner[0])) {
         // NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): the test above keeps step inside inner

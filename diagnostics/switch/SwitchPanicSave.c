@@ -824,7 +824,16 @@ void switch_panic_logged(void)
     deadline += panic_at;
     while (mach_absolute_time() < deadline)
         __asm__ volatile("isb" ::: "memory");
-    switch_power_trail_flag_now(SWITCH_MARK_FLAG_PANIC_RESET);
+#if DEVELOPMENT || DEBUG
+    unsigned flags = SWITCH_MARK_FLAG_PANIC_RESET;
+    static const char mc_prefix[] = "TegraSMMU: MC error ";
+    size_t mc_match = 0;
+    while (mc_prefix[mc_match] && panic_line[mc_match] == mc_prefix[mc_match])
+        ++mc_match;
+    if (!mc_prefix[mc_match])
+        flags |= SWITCH_MARK_FLAG_MC_ERROR;
+    switch_power_trail_flag_now(flags);
+#endif
     pmc_reset();
 }
 

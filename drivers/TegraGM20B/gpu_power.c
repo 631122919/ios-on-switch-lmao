@@ -96,6 +96,7 @@ static void sleep_fences(void)
 	u32 recoveries = 0;
 	int busy = 0;
 
+	tgm_promise_sleep_drain();
 	for (;;) {
 		u32 seq = nvxnu_wake_seq();
 
@@ -417,7 +418,23 @@ static void wake_device(void)
 	u64 hi = 0;
 	const char *at = "";
 	u32 mc[5];
-	int ret = tgm_m2_device_init(device, &at);
+	int ret = 0;
+
+#if TGM_DEBUG_PROBES
+	if (__atomic_load_n(&tgm_sc7_waking, __ATOMIC_ACQUIRE)) {
+		nvkm_wr32(device, 0x100cd4, 2);
+		lo = (u64)(nvkm_rd32(device, 0x100cd4) & 0xffffff00) << 8;
+		nvkm_wr32(device, 0x100cd4, 3);
+		hi = ((u64)(nvkm_rd32(device, 0x100cd4) & 0xffffff00) << 8) + 0x20000;
+		tegra_gm20b_mc_gpu_wpr(mc);
+		tgm_journal("tegra-gm20b: wake: pre-m2 WPR %llx-%llx (acr %llx-%llx) MC2 "
+			    "CFG0 %08x BOM %08x SZ %u CA2 %08x CA4 %08x",
+			    lo, hi, acr ? acr->wpr_start : 0, acr ? acr->wpr_end : 0, mc[0], mc[1],
+			    mc[2], mc[3], mc[4]);
+		tgm_journal_flush();
+	}
+#endif
+	ret = tgm_m2_device_init(device, &at);
 
 	if (ret || !acr || !acr->done) {
 		/* gm200_acr_wpr_check(): the WPR the GPU reports now; ACR built its image for acr->wpr_start/_end */
