@@ -182,6 +182,7 @@ host_test(
         ":SwitchAppleID_source",
         ":SwitchGrandSlam_header",
         ":SwitchITunesCloud_header",
+        ":SwitchImageRebind_header",
         ":SwitchMescal_header",
         ":SwitchObjCABI_header",
         ":SwitchPushToken_header",

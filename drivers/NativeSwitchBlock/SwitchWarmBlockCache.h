@@ -12,7 +12,7 @@
 
 constexpr uint32_t kSwitchWarmArenaBytes = 256u << 10;
 constexpr uint32_t kSwitchWarmMaxArenas = 128u;
-constexpr uint32_t kSwitchWarmDefaultMb = 24u;
+constexpr uint32_t kSwitchWarmDefaultMb = 8u;
 constexpr uint32_t kSwitchWarmHashBuckets = 32768u;
 constexpr uint32_t kSwitchWarmMaxEntries = 32768u;
 constexpr uint32_t kSwitchWarmNoEntry = ~0u;

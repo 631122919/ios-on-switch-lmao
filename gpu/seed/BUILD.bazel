@@ -71,7 +71,10 @@ shader_crawl(
             "//apps/hwtest:SwitchHWTest27e",
         ],
     }),
-    embedded = [GM20B_METAL + ":plugin/TwoPlaneStandIn.h"],
+    embedded = [GM20B_METAL + ":plugin/TwoPlaneStandIn.h"] + select({
+        "//ipsw:ios27": [GM20B_METAL + "/compute_offload:kernels_ios_header"],
+        "//conditions:default": [],
+    }),
     inventory = "@ipsw//:crawl_inventory",
     qc = "@ipsw//:crawl_qc",
     tags = ["manual"],

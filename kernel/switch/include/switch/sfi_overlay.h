@@ -209,7 +209,7 @@ static inline uint32_t switch_sfi_class(const struct switch_sfi_thread *t, uint3
  * (utility), 38% (background, maintenance, App Nap, runaway).
  */
 #define SWITCH_SFI_REFRESH_USECS         16666ULL
-#define SWITCH_SFI_WINDOW_USECS          26000ULL
+#define SWITCH_SFI_WINDOW_USECS          52000ULL
 #define SWITCH_SFI_OFFTIME_BG_USECS      16000ULL
 #define SWITCH_SFI_OFFTIME_UTILITY_USECS 13000ULL
 #define SWITCH_SFI_OFFTIME_DEFAULT_USECS 10000ULL

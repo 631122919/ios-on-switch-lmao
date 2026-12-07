@@ -22,7 +22,7 @@ bool mulOverflowsU64(uint64_t a, uint64_t b, uint64_t &out)
     return false;
 }
 
-bool gemmWorkMeetsGpu(uint64_t M, uint64_t N, uint64_t K)
+bool gemmBatchedWorkMeetsGpu(uint64_t batch, uint64_t M, uint64_t N, uint64_t K)
 {
     uint64_t mn = 0;
     if (mulOverflowsU64(M, N, mn))
@@ -30,7 +30,47 @@ bool gemmWorkMeetsGpu(uint64_t M, uint64_t N, uint64_t K)
     uint64_t mnk = 0;
     if (mulOverflowsU64(mn, K, mnk))
         return true;
-    return mnk >= SWITCH_AMX_GEMM_GPU_THRESHOLD;
+    uint64_t total = 0;
+    if (mulOverflowsU64(batch, mnk, total))
+        return true;
+    return total >= SWITCH_AMX_GEMM_GPU_THRESHOLD;
+}
+
+bool gemmWorkMeetsGpu(uint64_t M, uint64_t N, uint64_t K)
+{
+    return gemmBatchedWorkMeetsGpu(1u, M, N, K);
+}
+
+bool encodeActivationFlag(uint32_t act, uint32_t &flagOut)
+{
+    switch (act) {
+    case SWITCH_BNNS_ACT_IDENTITY:
+        flagOut = 0u;
+        return true;
+    case SWITCH_BNNS_ACT_RELU:
+        flagOut = SWITCH_AMX_GEMM_RELU;
+        return true;
+    case SWITCH_BNNS_ACT_SIGMOID:
+        flagOut = SWITCH_AMX_GEMM_ACT_SIGMOID;
+        return true;
+    case SWITCH_BNNS_ACT_TANH:
+        flagOut = SWITCH_AMX_GEMM_ACT_TANH;
+        return true;
+    case SWITCH_BNNS_ACT_SILU:
+        flagOut = SWITCH_AMX_GEMM_ACT_SILU;
+        return true;
+    case SWITCH_BNNS_ACT_RELU6:
+        flagOut = SWITCH_AMX_GEMM_ACT_RELU6;
+        return true;
+    case SWITCH_BNNS_ACT_HARD_SWISH:
+        flagOut = SWITCH_AMX_GEMM_ACT_HARD_SWISH;
+        return true;
+    case SWITCH_BNNS_ACT_GELU_APPROX_SIGMOID:
+        flagOut = SWITCH_AMX_GEMM_ACT_GELU_APPROX_SIGMOID;
+        return true;
+    default:
+        return false;
+    }
 }
 
 void zeroMatrixRows(void *dst, uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes)
@@ -95,6 +135,59 @@ bool decodeMatrix2D(const SwitchBnnsNDArray &desc, uint32_t &rows, uint32_t &col
     cols = static_cast<uint32_t>(c);
     ld = static_cast<uint32_t>(sOuter);
     return true;
+}
+
+bool decodeMatrixBatched(const SwitchBnnsNDArray &desc, uint32_t &batch, uint32_t &batchStride, uint32_t &rows,
+                         uint32_t &cols, uint32_t &ld, bool &colMajor)
+{
+    if (desc.layout == SWITCH_BNNS_LAYOUT_3D_FIRST_MAJOR) {
+        if (!desc.data || desc.flags != 0 || desc.table_data != nullptr)
+            return false;
+        if ((desc.data_scale != 0.0f && desc.data_scale != 1.0f) || desc.data_bias != 0.0f)
+            return false;
+        const size_t b = desc.size[0];
+        const size_t r = desc.size[1];
+        const size_t c = desc.size[2];
+        const size_t s0 = desc.stride[0] ? desc.stride[0] : 1;
+        const size_t s1 = desc.stride[1] ? desc.stride[1] : c;
+        uint64_t minBatchStride = 0;
+        if (b == 0 || r == 0 || c == 0 || s0 != 1 || s1 < c || mulOverflowsU64(r, s1, minBatchStride))
+            return false;
+        const size_t s2 = desc.stride[2] ? desc.stride[2] : static_cast<size_t>(minBatchStride);
+        if (b > 1 && s2 < minBatchStride)
+            return false;
+        if (b > UINT32_MAX || r > UINT32_MAX || c > UINT32_MAX || s1 > UINT32_MAX || s2 > UINT32_MAX)
+            return false;
+        batch = static_cast<uint32_t>(b);
+        batchStride = (b > 1) ? static_cast<uint32_t>(s2) : 0u;
+        rows = static_cast<uint32_t>(r);
+        cols = static_cast<uint32_t>(c);
+        ld = static_cast<uint32_t>(s1);
+        colMajor = false;
+        return true;
+    }
+    if (desc.layout == SWITCH_BNNS_LAYOUT_3D_LAST_MAJOR) {
+        if (!desc.data || desc.flags != 0 || desc.table_data != nullptr || desc.size[0] != 1)
+            return false;
+        if ((desc.data_scale != 0.0f && desc.data_scale != 1.0f) || desc.data_bias != 0.0f)
+            return false;
+        const size_t r = desc.size[1];
+        const size_t c = desc.size[2];
+        const size_t s1 = desc.stride[1] ? desc.stride[1] : 1;
+        const size_t s2 = desc.stride[2] ? desc.stride[2] : r;
+        if (r == 0 || c == 0 || s1 != 1 || s2 < r || r > UINT32_MAX || c > UINT32_MAX || s2 > UINT32_MAX)
+            return false;
+        batch = 1u;
+        batchStride = 0u;
+        rows = static_cast<uint32_t>(r);
+        cols = static_cast<uint32_t>(c);
+        ld = static_cast<uint32_t>(s2);
+        colMajor = true;
+        return true;
+    }
+    batch = 1u;
+    batchStride = 0u;
+    return decodeMatrix2D(desc, rows, cols, ld, colMajor);
 }
 
 bool decodeBlurArgs(const SwitchVImageBuffer *src, const SwitchVImageBuffer *dest, size_t offX, size_t offY,
@@ -278,13 +371,20 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_matmul(bool transA, bool transB, float alp
     if (!isAllF32 && !isAllF16 && !isF16ToF32)
         return 0;
 
-    uint32_t aR = 0, aC = 0, lda = 0;
-    uint32_t bR = 0, bC = 0, ldb = 0;
-    uint32_t cR = 0, cC = 0, ldc = 0;
+    uint32_t aBatch = 1, aBatchStride = 0, aR = 0, aC = 0, lda = 0;
+    uint32_t bBatch = 1, bBatchStride = 0, bR = 0, bC = 0, ldb = 0;
+    uint32_t cBatch = 1, cBatchStride = 0, cR = 0, cC = 0, ldc = 0;
     bool aCol = false, bCol = false, cCol = false;
-    if (!decodeMatrix2D(*inputA, aR, aC, lda, aCol) || !decodeMatrix2D(*inputB, bR, bC, ldb, bCol) ||
-        !decodeMatrix2D(*output, cR, cC, ldc, cCol))
+    if (!decodeMatrixBatched(*inputA, aBatch, aBatchStride, aR, aC, lda, aCol) ||
+        !decodeMatrixBatched(*inputB, bBatch, bBatchStride, bR, bC, ldb, bCol) ||
+        !decodeMatrixBatched(*output, cBatch, cBatchStride, cR, cC, ldc, cCol))
         return 0;
+
+    if ((aBatch != cBatch && aBatch != 1u) || (bBatch != cBatch && bBatch != 1u))
+        return 0;
+    const uint32_t effStrideA = (aBatch > 1u) ? aBatchStride : 0u;
+    const uint32_t effStrideB = (bBatch > 1u) ? bBatchStride : 0u;
+    const uint32_t effStrideC = (cBatch > 1u) ? cBatchStride : 0u;
 
     const uint32_t opARows = transA ? aC : aR;
     const uint32_t opACols = transA ? aR : aC;
@@ -304,6 +404,8 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_matmul(bool transA, bool transB, float alp
     uint32_t rLda = lda;
     uint32_t rLdb = ldb;
     uint32_t rLdc = ldc;
+    uint32_t rStrideA = effStrideA;
+    uint32_t rStrideB = effStrideB;
     bool effTransA = transA ^ aCol;
     bool effTransB = transB ^ bCol;
 
@@ -311,20 +413,21 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_matmul(bool transA, bool transB, float alp
         std::swap(rM, rN);
         std::swap(rA, rB);
         std::swap(rLda, rLdb);
+        std::swap(rStrideA, rStrideB);
         const bool oldTA = effTransA;
         effTransA = !effTransB;
         effTransB = !oldTA;
     }
 
     const uint32_t flags = (effTransA ? SWITCH_AMX_GEMM_TRANS_A : 0u) | (effTransB ? SWITCH_AMX_GEMM_TRANS_B : 0u);
-    const bool useGpu = gemmWorkMeetsGpu(rM, rN, rK);
+    const bool useGpu = gemmBatchedWorkMeetsGpu(cBatch, rM, rN, rK);
 
     if (isAllF32) {
         if (alpha == 0.0f || !useGpu)
             return 0;
-        if (switch_amx_metal_sgemm(rM, rN, rK, alpha, static_cast<const float *>(rA), rLda,
-                                   static_cast<const float *>(rB), rLdb, 0.0f, static_cast<float *>(output->data), rLdc,
-                                   nullptr, flags)) {
+        if (switch_amx_metal_sgemm_batched(cBatch, rM, rN, rK, alpha, static_cast<const float *>(rA), rLda, rStrideA,
+                                           static_cast<const float *>(rB), rLdb, rStrideB, 0.0f,
+                                           static_cast<float *>(output->data), rLdc, effStrideC, nullptr, flags)) {
             if (ret_out)
                 *ret_out = 0;
             return 1;
@@ -334,41 +437,56 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_matmul(bool transA, bool transB, float alp
     }
 
     if (alpha == 0.0f) {
-        zeroMatrixRows(output->data, rM, rN, rLdc, isAllF16 ? sizeof(uint16_t) : sizeof(float));
+        const size_t elemBytes = isAllF16 ? sizeof(uint16_t) : sizeof(float);
+        auto *outBytes = static_cast<uint8_t *>(output->data);
+        for (uint32_t b = 0; b < cBatch; ++b)
+            zeroMatrixRows(outBytes + static_cast<size_t>(b) * effStrideC * elemBytes, rM, rN, rLdc, elemBytes);
         if (ret_out)
             *ret_out = 0;
         return 1;
     }
 
     if (isAllF16) {
-        if (useGpu && switch_amx_metal_hgemm(rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
-                                             static_cast<const uint16_t *>(rB), rLdb, 0.0f,
-                                             static_cast<uint16_t *>(output->data), rLdc, nullptr, flags)) {
+        if (useGpu &&
+            switch_amx_metal_hgemm_batched(cBatch, rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda, rStrideA,
+                                           static_cast<const uint16_t *>(rB), rLdb, rStrideB, 0.0f,
+                                           static_cast<uint16_t *>(output->data), rLdc, effStrideC, nullptr, flags)) {
             if (ret_out)
                 *ret_out = 0;
             return 1;
         }
         // Always handle FP16 in pure ARMv8.0 NEON FP32 when GPU is bypassed/unavailable to avoid libBNNS FP16 traps.
         switch_amx_metal_record_cpu_fallback();
-        switch_amx_neon_hgemm(rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
-                              static_cast<const uint16_t *>(rB), rLdb, 0.0f, static_cast<uint16_t *>(output->data),
-                              rLdc, nullptr, flags);
+        const auto *aPtr = static_cast<const uint16_t *>(rA);
+        const auto *bPtr = static_cast<const uint16_t *>(rB);
+        auto *cPtr = static_cast<uint16_t *>(output->data);
+        for (uint32_t b = 0; b < cBatch; ++b) {
+            switch_amx_neon_hgemm(rM, rN, rK, alpha, aPtr + static_cast<size_t>(b) * rStrideA, rLda,
+                                  bPtr + static_cast<size_t>(b) * rStrideB, rLdb, 0.0f,
+                                  cPtr + static_cast<size_t>(b) * effStrideC, rLdc, nullptr, flags);
+        }
         if (ret_out)
             *ret_out = 0;
         return 1;
     }
 
-    if (useGpu && switch_amx_metal_hgemm_f32out(rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
-                                                static_cast<const uint16_t *>(rB), rLdb, 0.0f,
-                                                static_cast<float *>(output->data), rLdc, nullptr, flags)) {
+    if (useGpu &&
+        switch_amx_metal_hgemm_f32out_batched(cBatch, rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
+                                              rStrideA, static_cast<const uint16_t *>(rB), rLdb, rStrideB, 0.0f,
+                                              static_cast<float *>(output->data), rLdc, effStrideC, nullptr, flags)) {
         if (ret_out)
             *ret_out = 0;
         return 1;
     }
     switch_amx_metal_record_cpu_fallback();
-    switch_amx_neon_hgemm_f32out(rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
-                                 static_cast<const uint16_t *>(rB), rLdb, 0.0f, static_cast<float *>(output->data),
-                                 rLdc, nullptr, flags);
+    const auto *aPtr = static_cast<const uint16_t *>(rA);
+    const auto *bPtr = static_cast<const uint16_t *>(rB);
+    auto *cPtr = static_cast<float *>(output->data);
+    for (uint32_t b = 0; b < cBatch; ++b) {
+        switch_amx_neon_hgemm_f32out(rM, rN, rK, alpha, aPtr + static_cast<size_t>(b) * rStrideA, rLda,
+                                     bPtr + static_cast<size_t>(b) * rStrideB, rLdb, 0.0f,
+                                     cPtr + static_cast<size_t>(b) * effStrideC, rLdc, nullptr, flags);
+    }
     if (ret_out)
         *ret_out = 0;
     return 1;
@@ -387,8 +505,8 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_fc(const SwitchBnnsFCParams *layer_params,
 
     if (!inDesc.data || !wDesc.data || !outDesc.data)
         return 0;
-    const uint32_t act = layer_params->activation.function;
-    if (act != SWITCH_BNNS_ACT_IDENTITY && act != SWITCH_BNNS_ACT_RELU)
+    uint32_t actFlag = 0u;
+    if (!encodeActivationFlag(layer_params->activation.function, actFlag))
         return 0;
 
     const bool isAllF32 =
@@ -397,7 +515,10 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_fc(const SwitchBnnsFCParams *layer_params,
     const bool isAllF16 =
         (inDesc.data_type == SWITCH_BNNS_DTYPE_FLOAT16 && wDesc.data_type == SWITCH_BNNS_DTYPE_FLOAT16 &&
          outDesc.data_type == SWITCH_BNNS_DTYPE_FLOAT16);
-    if (!isAllF32 && !isAllF16)
+    const bool isF16ToF32 =
+        (inDesc.data_type == SWITCH_BNNS_DTYPE_FLOAT16 && wDesc.data_type == SWITCH_BNNS_DTYPE_FLOAT16 &&
+         outDesc.data_type == SWITCH_BNNS_DTYPE_FLOAT32);
+    if (!isAllF32 && !isAllF16 && !isF16ToF32)
         return 0;
 
     const bool hasBias = (biasDesc.data != nullptr);
@@ -437,10 +558,9 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_fc(const SwitchBnnsFCParams *layer_params,
     if (batch != outBatch)
         return 0;
 
-    // FullyConnected weight layout: RowMajorMatrix(size[0]=in_size, size[1]=out_size) stores W(o, i) at i + o * ldw.
     uint32_t wRows = 0, wCols = 0, wLd = 0;
     bool wCol = false;
-    if (!decodeMatrix2D(wDesc, wRows, wCols, wLd, wCol) || wCol)
+    if (!decodeMatrix2D(wDesc, wRows, wCols, wLd, wCol))
         return 0;
     if (wRows != outSize || wCols != inSize)
         return 0;
@@ -449,12 +569,10 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_fc(const SwitchBnnsFCParams *layer_params,
     if (outDesc.data == inDesc.data || outDesc.data == wDesc.data)
         return 0;
 
-    // Output(b, o) = sum_i Input(b, i) * W(o, i) -> row-major GEMM with transB = true.
-    uint32_t flags = SWITCH_AMX_GEMM_TRANS_B;
+    // Row-major W(o, i) at i + o * wLd uses transB = true; column-major W(o, i) at o + i * wLd uses transB = false.
+    uint32_t flags = (wCol ? 0u : SWITCH_AMX_GEMM_TRANS_B) | actFlag;
     if (hasBias)
         flags |= SWITCH_AMX_GEMM_HAS_BIAS;
-    if (act == SWITCH_BNNS_ACT_RELU)
-        flags |= SWITCH_AMX_GEMM_RELU;
 
     const bool useGpu = gemmWorkMeetsGpu(batch, outSize, inSize);
     if (isAllF32) {
@@ -472,18 +590,38 @@ SWITCH_AMX_EXPORT int switch_amx_bnns_fc(const SwitchBnnsFCParams *layer_params,
         return 0;
     }
 
-    if (useGpu && switch_amx_metal_hgemm(batch, outSize, inSize, 1.0f, static_cast<const uint16_t *>(inDesc.data), inLd,
-                                         static_cast<const uint16_t *>(wDesc.data), wLd, 0.0f,
-                                         static_cast<uint16_t *>(outDesc.data), outLd,
-                                         hasBias ? static_cast<const uint16_t *>(biasDesc.data) : nullptr, flags)) {
+    if (isAllF16) {
+        if (useGpu && switch_amx_metal_hgemm(batch, outSize, inSize, 1.0f, static_cast<const uint16_t *>(inDesc.data),
+                                             inLd, static_cast<const uint16_t *>(wDesc.data), wLd, 0.0f,
+                                             static_cast<uint16_t *>(outDesc.data), outLd,
+                                             hasBias ? static_cast<const uint16_t *>(biasDesc.data) : nullptr, flags)) {
+            if (ret_out)
+                *ret_out = 0;
+            return 1;
+        }
+        switch_amx_metal_record_cpu_fallback();
+        switch_amx_neon_hgemm(batch, outSize, inSize, 1.0f, static_cast<const uint16_t *>(inDesc.data), inLd,
+                              static_cast<const uint16_t *>(wDesc.data), wLd, 0.0f,
+                              static_cast<uint16_t *>(outDesc.data), outLd,
+                              hasBias ? static_cast<const uint16_t *>(biasDesc.data) : nullptr, flags);
+        if (ret_out)
+            *ret_out = 0;
+        return 1;
+    }
+
+    if (useGpu && switch_amx_metal_hgemm_f32out(
+                      batch, outSize, inSize, 1.0f, static_cast<const uint16_t *>(inDesc.data), inLd,
+                      static_cast<const uint16_t *>(wDesc.data), wLd, 0.0f, static_cast<float *>(outDesc.data), outLd,
+                      hasBias ? static_cast<const float *>(biasDesc.data) : nullptr, flags)) {
         if (ret_out)
             *ret_out = 0;
         return 1;
     }
     switch_amx_metal_record_cpu_fallback();
-    switch_amx_neon_hgemm(batch, outSize, inSize, 1.0f, static_cast<const uint16_t *>(inDesc.data), inLd,
-                          static_cast<const uint16_t *>(wDesc.data), wLd, 0.0f, static_cast<uint16_t *>(outDesc.data),
-                          outLd, hasBias ? static_cast<const uint16_t *>(biasDesc.data) : nullptr, flags);
+    switch_amx_neon_hgemm_f32out(batch, outSize, inSize, 1.0f, static_cast<const uint16_t *>(inDesc.data), inLd,
+                                 static_cast<const uint16_t *>(wDesc.data), wLd, 0.0f,
+                                 static_cast<float *>(outDesc.data), outLd,
+                                 hasBias ? static_cast<const float *>(biasDesc.data) : nullptr, flags);
     if (ret_out)
         *ret_out = 0;
     return 1;

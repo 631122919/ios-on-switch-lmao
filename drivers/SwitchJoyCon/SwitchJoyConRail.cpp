@@ -734,6 +734,7 @@ public:
     void resume();
     void displayPower(bool on);
     void bluetoothAddress(const uint8_t address[6]);
+    void noteTouch(uint64_t nowMs);
 #if SWITCH_JOYCON_STATS
     void statsLine(char *buffer, size_t size) const;
 #endif
@@ -2448,6 +2449,7 @@ void SwitchJoyConRail::handleWake(Side &s)
     if (loadPhase(s) != kRunning || probing(s) || s.deliveryAction != kDeliveryNone)
         return;
     const uint64_t now = switch_now_ms();
+    (void)gamepadsLive(s, now);
     if (switch_joycon_rumble_slot_poll(&s.rumbleSlot, s.hidGeneration))
         updateBusyHold(s);
     const bool hasCmd = !switch_joycon_cmd_ring_empty(&s.cmdRing);
@@ -3552,9 +3554,28 @@ static void registerStats()
 }
 #endif
 
+void SwitchJoyConRail::noteTouch(uint64_t nowMs)
+{
+#if XNU_12377_121_6
+    if (!__atomic_load_n(&gamepads, __ATOMIC_ACQUIRE))
+        return;
+    const uint64_t used = __atomic_load_n(&lastUse, __ATOMIC_RELAXED);
+    if (!switch_joycon_use_touch_preempt(used, nowMs, anyBusyHold(), nowMs))
+        return;
+    for (Side &s : sides) {
+        if (s.wake)
+            s.wake->interruptOccurred(nullptr, nullptr, 0);
+    }
+#else
+    (void)nowMs;
+#endif
+}
+
 extern "C" void switch_joycon_note_touch_ms(uint64_t now_ms)
 {
-    __atomic_store_n(&gLastTouchMs, now_ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&gLastTouchMs, now_ms, __ATOMIC_RELEASE);
+    if (SwitchJoyConRail *rail = __atomic_load_n(&gRail, __ATOMIC_ACQUIRE))
+        rail->noteTouch(now_ms);
 }
 
 extern "C" int switch_joycon_start(void)

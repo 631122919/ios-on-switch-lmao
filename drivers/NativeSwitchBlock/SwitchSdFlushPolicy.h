@@ -10,7 +10,7 @@ constexpr uint64_t kSwitchSdFlushWindowNs = 250000000ULL;
 constexpr uint32_t kSwitchSdUrgentWatermarkPct = 75u;
 constexpr uint64_t kSwitchSdMaintMinIntervalNs = 10000000000ULL;
 constexpr uint32_t kSwitchSdLowBatteryMv = 3500u;
-constexpr uint32_t kSwitchSdCacheDefaultMb = 64u;
+constexpr uint32_t kSwitchSdCacheDefaultMb = 32u;
 
 enum class SwitchSdFlushMode : uint8_t {
     kFlushCoalesced = 0,

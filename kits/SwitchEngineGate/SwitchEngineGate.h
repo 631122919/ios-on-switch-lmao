@@ -49,7 +49,7 @@ struct SwitchEngineGateStats {
 
 template <class Platform> class SwitchEngineGate {
 public:
-    static constexpr uint32_t kIdleMs = 500;
+    static constexpr uint32_t kIdleMs = 3000;
 
     // The engine is up, idle and powered. False: no lock or timer, and the engine must not publish.
     template <class... Args> bool start(const SwitchEngineGateOps &ops, Args... args)

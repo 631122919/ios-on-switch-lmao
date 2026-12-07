@@ -263,8 +263,8 @@ TEST(SpliceHelpers, PatchersAndExportTrie)
 TEST_F(BundleFixture, PureArmv80AndExpectedCounts)
 {
     EXPECT_EQ(b.nunits, 42u);
-    EXPECT_EQ(b.nentries, 653u);
-    EXPECT_EQ(b.nimports, 598u);
+    EXPECT_EQ(b.nentries, 657u);
+    EXPECT_EQ(b.nimports, 617u);
     EXPECT_EQ(b.ninplace, 732u);
 
     for (uint32_t ui = 0; ui < b.nunits; ui++) {

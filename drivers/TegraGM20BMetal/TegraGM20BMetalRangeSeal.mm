@@ -491,6 +491,22 @@ bool SwitchMetalRangeEncode::seal(size_t to)
         for (const PendingBackdropMemo &p : pendingBackdropMemos_) {
             if (!p.dst || ownerWrittenLater(to, p.at, p.dst))
                 continue;
+            bool sourceOverwritten = false;
+            gm20b::BackdropMemoKey key = p.key;
+            for (uint8_t i = 0; i < p.sourceCount && i < gm20b::kBackdropMemoMaxSources; ++i) {
+                __unsafe_unretained SwitchMetalTexture *src = p.sources[i];
+                if (!src || ownerWrittenLater(to, p.at, src)) {
+                    sourceOverwritten = true;
+                    break;
+                }
+                const uint64_t ownerGen = __atomic_load_n(&src->_ownerWriteGen, __ATOMIC_ACQUIRE);
+                const uint32_t seed = src->_surface ? IOSurfaceGetSeed(src->_surface) : 0u;
+                const gm20b::Texture *srcRead = rc->readTexture(&src->_raw);
+                const uint64_t natGen = srcRead ? srcRead->nativeGeneration : src->_raw.nativeGeneration;
+                key.sources[i] = gm20b::makeBackdropSourceStamp(src->_raw, src->_identity, ownerGen, seed, natGen);
+            }
+            if (sourceOverwritten)
+                continue;
             const gm20b::Texture &raw = p.dst->_raw;
             gm20b::BackdropMemoResult res;
             res.textureId = p.dst->_identity;
@@ -514,7 +530,7 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                                     bytes <= kMaxMemoCopyBytes;
             uint32_t slot = 0;
             uint64_t evictedId = 0;
-            if (cb->_queue->_backdropMemo.store(p.key, res, &slot, &evictedId)) {
+            if (cb->_queue->_backdropMemo.store(key, res, &slot, &evictedId)) {
                 p.dst->_inBackdropMemo.store(true, std::memory_order_release);
                 for (uint8_t i = 0; i < p.sourceCount && i < gm20b::kBackdropMemoMaxSources; ++i)
                     if (p.sources[i])

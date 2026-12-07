@@ -199,11 +199,14 @@ func runGrandSlam(ctx context.Context, statePath string) (map[string]string, err
 
 func idleDuration() time.Duration {
 	if raw := os.Getenv("SWITCH_MODERN_ADI_IDLE_SECS"); raw != "" {
-		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		if secs, err := strconv.Atoi(raw); err == nil {
+			if secs <= 0 {
+				return 0
+			}
 			return time.Duration(secs) * time.Second
 		}
 	}
-	return 0
+	return 120 * time.Second
 }
 
 func serve(statePath string) int {

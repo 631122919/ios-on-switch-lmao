@@ -173,6 +173,7 @@ private:
     bool tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
                                     const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, bool own);
     void ensureOwnerWrites(size_t to);
+    bool ownerWrittenEarlier(size_t to, size_t beforeAt, __unsafe_unretained SwitchMetalTexture *owner);
     bool ownerWrittenElsewhere(size_t to, size_t excludeOp, __unsafe_unretained SwitchMetalTexture *owner);
     bool ownerWrittenLater(size_t to, size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner);
     bool beginPass(size_t at);

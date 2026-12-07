@@ -259,6 +259,19 @@ def library_files(sources: list[Path]) -> Iterable[tuple[str, bytes]]:
                         yield path.stem, tar.extractfile(member).read()
 
 
+def _texture_supported(item: str) -> bool:
+    parts = item.split(':')
+    if len(parts) < 5:
+        return False
+    tex_type, levels, array = parts[2], parts[3], parts[4]
+    if not (tex_type.isdigit() and levels.isdigit() and array.isdigit()):
+        return False
+    t, l, a = int(tex_type), int(levels), int(array)
+    if not 1 <= l <= 15:
+        return False
+    return (t == 2 and a == 1) or (t == 3 and 1 <= a <= 2048)
+
+
 def corpus_line(kernel: Kernel, found: Libraries, build: str) -> tuple[str | None, str]:
     """Give the D line of `kernel`, or None and why there is none."""
     if kernel.region:
@@ -268,8 +281,8 @@ def corpus_line(kernel: Kernel, found: Libraries, build: str) -> tuple[str | Non
         return None, 'a kernel that links functions'
     if any(not s.startswith('in ') for s in segments):
         return None, 'an unknown segment of its constants'
-    if any(t.split(':')[2:5] != ['2', '1', '1'] for t in kernel.tex.split(',') if t):
-        return None, 'a texture of another type than a one-level 2D one (kernel_shapes.h parseTextures)'
+    if any(not _texture_supported(t) for t in kernel.tex.split(',') if t):
+        return None, 'a texture of another type than a 2D or 2D array one (kernel_shapes.h parseTextures)'
     library, why = found.of(kernel)
     if not library:
         return None, why

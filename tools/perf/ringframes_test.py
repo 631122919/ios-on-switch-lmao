@@ -62,6 +62,24 @@ class RingFramesTest(unittest.TestCase):
         got = {f.swap_id: [s.last for s in f.jobs] for f in ringframes.frames(events)}
         self.assertEqual(got, {99: [10], 100: [11]})
 
+    def test_flip_before_present_done_is_kept_for_its_own_frame(self):
+        events = [
+            ev(0, ktrace.VSYNC, (40,)),
+            ev(4, ktrace.SWAP, (7, 99, 0, 41)),
+            ev(4.1, ktrace.PRESENT, (3, 7, 99, 1)),
+            ev(6.0, ktrace.FLIP, (0x1000,)),
+            ev(6.1, ktrace.PRESENT_DONE, (3, 0)),
+            ev(16.7, ktrace.LATCH, (0x1000, 1)),
+            ev(16.8, ktrace.FRAME_TICKET, (7, 99, 1, 3)),
+            ev(20.7, ktrace.SWAP, (8, 100, 0, 42)),
+            ev(20.8, ktrace.PRESENT, (4, 8, 100, 1)),
+            ev(22.5, ktrace.FLIP, (0x2000,)),
+            ev(22.6, ktrace.PRESENT_DONE, (4, 0)),
+        ]
+        got = ringframes.frames(events)
+        self.assertEqual([f.flip for f in got], [tick(6.0), tick(22.5)])
+        self.assertEqual(got[0].latch, tick(16.7))
+
     def test_a_ring_without_the_tracepoints_says_its_kernel_had_none(self):
         ring = ktrace.Ring(0, [ev(1, ktrace.MACH_SCHED, (0, 1))])
         self.assertIn('no frame timeline or GPU job tracepoints', ringframes.lines(ring, 0, tick(5), tick(5))[0])

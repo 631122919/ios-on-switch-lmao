@@ -6528,7 +6528,7 @@ vm_map_protect(
 		struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(original_map);
 		if (lrw != NULL) {
 			lck_mtx_lock(&lrw->op_lock);
-			if (!set_max && new_prot == VM_PROT_READ) {
+			if (new_prot == VM_PROT_READ) {
 				lck_spin_lock(&lrw->table_lock);
 				bool overflow = switch_vm_lazy_rw_table_subtract_would_overflow(&lrw->table, start, end);
 				lck_spin_unlock(&lrw->table_lock);

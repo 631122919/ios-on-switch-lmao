@@ -124,4 +124,27 @@ TEST(KernelShapes, AFactsOnlyLineParsesWithZeroThreadsAndRefusesDispatchResource
         "D ok=1 tg=0,0,0 edge=0,0,0 threads=1 | form=d opt=0 max=0 tgm=0 | k cam_isp lib=/a.metallib | ", bad, why));
 }
 
+TEST(KernelShapes, Mipmapped2DAnd2DArrayTexturesParseAndBuildDescriptors)
+{
+    const std::string line = "D ok=1 tg=16,16,1 edge=0,0,0 threads=0 tex=0:80:2:5:1:02030405,1:115:3:1:16:02030405 | "
+                             "form=d opt=0 max=0 tgm=0 | k kernel_main lib=/a.metallib | ";
+    probe::Shape s;
+    std::string why;
+    ASSERT_TRUE(probe::parse(line, s, why)) << why;
+    ASSERT_EQ(s.textures.size(), 2u);
+    NSArray<MTLTextureDescriptor *> *bound = probe::textures(s.textures);
+    ASSERT_EQ(bound.count, 2u);
+    EXPECT_EQ(bound[0].textureType, MTLTextureType2D);
+    EXPECT_EQ(bound[0].mipmapLevelCount, 5u);
+    EXPECT_EQ(bound[0].arrayLength, 1u);
+    EXPECT_EQ(bound[1].textureType, MTLTextureType2DArray);
+    EXPECT_EQ(bound[1].mipmapLevelCount, 1u);
+    EXPECT_EQ(bound[1].arrayLength, 16u);
+    probe::Shape bad;
+    EXPECT_FALSE(
+        probe::parse("D ok=1 tg=16,16,1 edge=0,0,0 threads=0 tex=0:80:7:1:1:02030405 | form=d opt=0 max=0 tgm=0 | "
+                     "k kernel_main lib=/a.metallib | ",
+                     bad, why));
+}
+
 }  // namespace

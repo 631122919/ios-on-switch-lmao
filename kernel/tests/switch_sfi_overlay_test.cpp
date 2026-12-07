@@ -288,9 +288,9 @@ TEST(SwitchSfiOverlay, NoClassIsOffForAWholeRefreshPeriodAndEachKeepsItsShare)
     const auto keptPermille = [](uint64_t off) {
         return (SWITCH_SFI_WINDOW_USECS - off) * 1000 / SWITCH_SFI_WINDOW_USECS;
     };
-    EXPECT_EQ(keptPermille(SWITCH_SFI_OFFTIME_DEFAULT_USECS), 615u);
-    EXPECT_EQ(keptPermille(SWITCH_SFI_OFFTIME_UTILITY_USECS), 500u);
-    EXPECT_EQ(keptPermille(SWITCH_SFI_OFFTIME_BG_USECS), 384u);
+    EXPECT_EQ(keptPermille(SWITCH_SFI_OFFTIME_DEFAULT_USECS), 807u);
+    EXPECT_EQ(keptPermille(SWITCH_SFI_OFFTIME_UTILITY_USECS), 750u);
+    EXPECT_EQ(keptPermille(SWITCH_SFI_OFFTIME_BG_USECS), 692u);
 }
 
 TEST(SwitchSfiOverlay, DiskTiersDropInTheLaunchAndTouchWindowsOnlyAndNeverForDefaultWork)

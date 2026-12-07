@@ -8,6 +8,7 @@
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <string.h>
+#include "../SwitchJoyCon/SwitchJoyConTouch.h"
 #include "../SwitchPower/SwitchPower.h"
 #include "../SwitchSuspend/SwitchWakeSources.h"
 #include "SwitchHID.h"
@@ -17,6 +18,12 @@ extern "C" __attribute__((weak)) bool switch_display_is_on(void)
 {
     return true;
 }
+
+extern "C" __attribute__((weak)) void switch_joycon_note_touch_ms(uint64_t)
+{}
+
+extern "C" __attribute__((weak)) void switch_display_note_touch(void)
+{}
 
 extern "C" __attribute__((weak)) void switch_wake_event(unsigned)
 {}
@@ -99,7 +106,7 @@ IOService *acquireKeyboardDevice()
         IOService *created = switch_hid_create(kSwitchHIDKeyboard);
         if (created) {
             IOLockLock(lock);
-            gKeyboardDevice = created;
+            __atomic_store_n(&gKeyboardDevice, created, __ATOMIC_RELEASE);
             dev = created;
             dev->retain();
             IOLockUnlock(lock);
@@ -109,6 +116,31 @@ IOService *acquireKeyboardDevice()
     }
     IOLockUnlock(createLock);
     return dev;
+}
+
+void retireKeyboardDevice()
+{
+    if (!__atomic_load_n(&gKeyboardDevice, __ATOMIC_ACQUIRE))
+        return;
+    IOLock *createLock = ensureLockSlot(&gKeyboardCreateLock);
+    IOLock *lock = ensureLock();
+    if (!createLock || !lock)
+        return;
+    IOLockLock(createLock);
+    IOLockLock(lock);
+    IOService *kbd = gKeyboardDevice;
+    if (kbd && gKeyState.empty()) {
+        __atomic_store_n(&gKeyboardDevice, static_cast<IOService *>(nullptr), __ATOMIC_RELEASE);
+        kbd->retain();
+    } else {
+        kbd = nullptr;
+    }
+    IOLockUnlock(lock);
+    if (kbd) {
+        kbd->terminate();
+        kbd->release();
+    }
+    IOLockUnlock(createLock);
 }
 
 void buildTouchReport(const SwitchHIDInjectTouchTracker &tracker, uint32_t changedMask, uint64_t stamp,
@@ -152,11 +184,20 @@ IOReturn dispatchTouchLocked(IOLock *lock, uint32_t changedMask)
     const bool anyDown = gTouchTracker.anyDown();
     IOLockUnlock(lock);
 
-    if (anyDown && switch_display_is_on())
+    if (anyDown && switch_display_is_on()) {
         switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+        switch_display_note_touch();
+    }
     switch_hid_set_edge_contacts(dev, edges);
     const IOReturn status = switch_hid_post_at(dev, &report, sizeof(report), stamp);
+    if (report.contactCount) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(stamp, &ns);
+        switch_joycon_note_touch_ms(ns / 1000000ULL);
+    }
     dev->release();
+    if (anyDown)
+        retireKeyboardDevice();
     return status;
 }
 
@@ -400,6 +441,7 @@ class SwitchHIDInjectClient : public IOUserClient {
                 kbdDev->release();
             }
         }
+        retireKeyboardDevice();
     }
 
 public:
@@ -454,7 +496,7 @@ OSDefineMetaClassAndStructors(SwitchHIDInjectClient, IOUserClient)
     } else if (kind == kSwitchHIDButtons) {
         gButtonsDevice = device;
     } else if (kind == kSwitchHIDKeyboard) {
-        gKeyboardDevice = device;
+        __atomic_store_n(&gKeyboardDevice, device, __ATOMIC_RELEASE);
     }
     IOLockUnlock(lock);
 }
@@ -470,7 +512,7 @@ void switch_hid_inject_unregister_device(const IOService *device)
     if (gButtonsDevice == device)
         gButtonsDevice = nullptr;
     if (gKeyboardDevice == device)
-        gKeyboardDevice = nullptr;
+        __atomic_store_n(&gKeyboardDevice, static_cast<IOService *>(nullptr), __ATOMIC_RELEASE);
     IOLockUnlock(lock);
 }
 

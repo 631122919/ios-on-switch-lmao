@@ -516,12 +516,12 @@ void Device::waitOpenWork() const
     });
 }
 
-// Utility, not the committers' priority: it takes no lock a committer waits for, and it must not take a core from a
-// frame. Core Animation's first creations come seconds after the window (boot 5860740C: 3.8 s, the home screen's 43 s).
+// User-initiated so SFI boot wait windows do not park pack CPU wiring or server state placement behind boot storm
+// while Core Animation begins rendering.
 void Device::startServerStates()
 {
     serverStatesDone_.store(false, std::memory_order_release);
-    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), this, [](void *ctx) {
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this, [](void *ctx) {
         Device *d = static_cast<Device *>(ctx);
         if (d->deferPackCpuWire_ && d->packWindowBytes_ && !d->serverStatesStop_.load(std::memory_order_acquire))
             d->wirePackCpuRanges();

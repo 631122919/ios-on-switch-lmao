@@ -140,7 +140,7 @@ struct Fixture {
 TEST(SwitchEngineGate, AnIdleEngineIsPoweredOffWhenTheArmedTimerFires)
 {
     Fixture f;
-    EXPECT_EQ(f.model().armedMs, 500u);
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
     f.model().fire();
     EXPECT_EQ(f.engine.offs, 1u);
     EXPECT_FALSE(f.gate.powered());
@@ -160,7 +160,7 @@ TEST(SwitchEngineGate, TheNextUsePowersItOnAndItsLeavingArmsTheTimer)
     EXPECT_EQ(f.gate.stats().lastResumeUs, 250u);
     EXPECT_EQ(f.model().armedMs, 0u);
     f.gate.done();
-    EXPECT_EQ(f.model().armedMs, 500u);
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
     f.model().fire();
     EXPECT_EQ(f.model().lines.back(), "TegraTest: idle power off: gates=2 ungates=1 resume=250us max=250us");
 }
@@ -172,7 +172,7 @@ TEST(SwitchEngineGate, APoweredEngineIsNotPoweredOnAgain)
     ASSERT_EQ(f.gate.use(), 0);
     EXPECT_EQ(f.engine.ons, 0u);
     f.gate.done();
-    EXPECT_EQ(f.model().armedMs, 500u);
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
     f.model().fire();
     EXPECT_EQ(f.engine.offs, 0u) << "a user still holds it";
     f.gate.done();
@@ -189,7 +189,7 @@ TEST(SwitchEngineGate, QueuedWorkKeepsItOnUntilTheQueueDrains)
     EXPECT_TRUE(f.model().lines.empty());
     EXPECT_EQ(f.model().armedMs, 0u) << "a busy engine is not polled";
     f.gate.idle();
-    EXPECT_EQ(f.model().armedMs, 500u);
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
     f.engine.offResult = SWITCH_ENGINE_GATE_OFF;
     f.model().fire();
     EXPECT_FALSE(f.gate.powered());
@@ -358,7 +358,8 @@ TEST(SwitchEngineGate, PoweredHotPathTakesNoLockAndDoesNotRearmTimer)
 TEST(SwitchEngineGate, IdleTimerChecksLastActivityLazilyAndRearmsForRemainingTime)
 {
     Fixture f;
-    EXPECT_EQ(f.model().armedMs, 500u);
+    constexpr uint32_t kIdle = SwitchEngineGate<Model>::kIdleMs;
+    EXPECT_EQ(f.model().armedMs, kIdle);
     const uint32_t armsAtStart = f.model().arms;
 
     f.model().advanceUs(300000);
@@ -366,7 +367,7 @@ TEST(SwitchEngineGate, IdleTimerChecksLastActivityLazilyAndRearmsForRemainingTim
     f.gate.done();
     EXPECT_EQ(f.model().arms, armsAtStart);
 
-    f.model().advanceUs(200000);
+    f.model().advanceUs(static_cast<uint64_t>(kIdle - 300) * 1000);
     f.model().armedMs = 0;
     f.gate.expire();
     EXPECT_TRUE(f.gate.powered());

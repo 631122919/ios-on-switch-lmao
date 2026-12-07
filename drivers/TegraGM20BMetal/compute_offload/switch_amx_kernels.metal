@@ -12,9 +12,9 @@ struct SwitchGemmParams {
     float alpha;
     float beta;
     uint flags;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint strideA;
+    uint strideB;
+    uint strideC;
 };
 
 struct SwitchBlurParams {
@@ -40,6 +40,54 @@ constant uint kGemmTransA = 1u;
 constant uint kGemmTransB = 2u;
 constant uint kGemmHasBias = 4u;
 constant uint kGemmRelu = 8u;
+constant uint kGemmActMask = 0xF0u;
+constant uint kGemmActSigmoid = 1u << 4;
+constant uint kGemmActTanh = 2u << 4;
+constant uint kGemmActSilu = 3u << 4;
+constant uint kGemmActRelu6 = 4u << 4;
+constant uint kGemmActHardSwish = 5u << 4;
+constant uint kGemmActGeluApproxSigmoid = 6u << 4;
+
+static inline float safe_sigmoid(float x)
+{
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + exp(-x));
+    }
+    const float e = exp(x);
+    return e / (1.0f + e);
+}
+
+static inline float safe_tanh(float x)
+{
+    const float a = fabs(x);
+    if (a >= 10.0f)
+        return x < 0.0f ? -1.0f : 1.0f;
+    if (a < 1e-3f)
+        return x * (1.0f - (1.0f / 3.0f) * x * x);
+    const float e = exp(-2.0f * a);
+    const float t = (1.0f - e) / (1.0f + e);
+    return x < 0.0f ? -t : t;
+}
+
+static inline float apply_gemm_activation(float v, uint flags)
+{
+    const uint act = flags & kGemmActMask;
+    if (act == 0u)
+        return (flags & kGemmRelu) != 0u ? max(v, 0.0f) : v;
+    if (act == kGemmActSigmoid)
+        return safe_sigmoid(v);
+    if (act == kGemmActTanh)
+        return safe_tanh(v);
+    if (act == kGemmActSilu)
+        return v * safe_sigmoid(v);
+    if (act == kGemmActRelu6)
+        return clamp(v, 0.0f, 6.0f);
+    if (act == kGemmActHardSwish)
+        return v * (clamp(v + 3.0f, 0.0f, 6.0f) * (1.0f / 6.0f));
+    if (act == kGemmActGeluApproxSigmoid)
+        return v * safe_sigmoid(1.702f * v);
+    return v;
+}
 
 constant uint kEdgeExtend = 0u;
 constant uint kEdgeTruncate = 2u;
@@ -61,8 +109,13 @@ static inline uint pack_argb8888(float4 v)
 template <typename TInA, typename TInB, typename TOut, typename TBias>
 static inline void gemm_tiled_impl(const device TInA *A, const device TInB *B, device TOut *C,
                                    constant SwitchGemmParams &p, const device TBias *bias,
-                                   threadgroup float As[32][17], threadgroup float Bs[16][33], uint2 gid, uint2 lid)
+                                   threadgroup float As[32][17], threadgroup float Bs[16][33], uint3 gid, uint3 lid)
 {
+    const uint batch = gid.z;
+    A += batch * p.strideA;
+    B += batch * p.strideB;
+    C += batch * p.strideC;
+
     const uint tx = lid.x;
     const uint ty = lid.y;
     const uint r0 = gid.y * 32u + ty;
@@ -107,7 +160,6 @@ static inline void gemm_tiled_impl(const device TInA *A, const device TInB *B, d
 
     const bool useBeta = (p.beta != 0.0f);
     const bool hasBias = (p.flags & kGemmHasBias) != 0u;
-    const bool doRelu = (p.flags & kGemmRelu) != 0u;
 
     const uint rows[2] = {r0, r1};
     const uint cols[2] = {c0, c1};
@@ -124,8 +176,7 @@ static inline void gemm_tiled_impl(const device TInA *A, const device TInB *B, d
                 v = fma(p.beta, float(C[idx]), v);
             if (hasBias)
                 v += float(bias[cols[ci]]);
-            if (doRelu)
-                v = max(v, 0.0f);
+            v = apply_gemm_activation(v, p.flags);
             C[idx] = TOut(v);
         }
     }
@@ -136,8 +187,8 @@ kernel void switch_sgemm_tiled(const device float *A [[buffer(0)]],
                                device float *C [[buffer(2)]],
                                constant SwitchGemmParams &p [[buffer(3)]],
                                const device float *bias [[buffer(4)]],
-                               uint2 gid [[threadgroup_position_in_grid]],
-                               uint2 lid [[thread_position_in_threadgroup]])
+                               uint3 gid [[threadgroup_position_in_grid]],
+                               uint3 lid [[thread_position_in_threadgroup]])
 {
     threadgroup float As[32][17];
     threadgroup float Bs[16][33];
@@ -149,8 +200,8 @@ kernel void switch_hgemm_tiled(const device half *A [[buffer(0)]],
                                device half *C [[buffer(2)]],
                                constant SwitchGemmParams &p [[buffer(3)]],
                                const device half *bias [[buffer(4)]],
-                               uint2 gid [[threadgroup_position_in_grid]],
-                               uint2 lid [[thread_position_in_threadgroup]])
+                               uint3 gid [[threadgroup_position_in_grid]],
+                               uint3 lid [[thread_position_in_threadgroup]])
 {
     threadgroup float As[32][17];
     threadgroup float Bs[16][33];
@@ -162,8 +213,8 @@ kernel void switch_hgemm_f32out_tiled(const device half *A [[buffer(0)]],
                                       device float *C [[buffer(2)]],
                                       constant SwitchGemmParams &p [[buffer(3)]],
                                       const device float *bias [[buffer(4)]],
-                                      uint2 gid [[threadgroup_position_in_grid]],
-                                      uint2 lid [[thread_position_in_threadgroup]])
+                                      uint3 gid [[threadgroup_position_in_grid]],
+                                      uint3 lid [[thread_position_in_threadgroup]])
 {
     threadgroup float As[32][17];
     threadgroup float Bs[16][33];

@@ -125,8 +125,10 @@ inline bool parseTextures(const std::string &text, std::vector<gm20b::BoundTextu
             why = "a tex= field it cannot read";
             return false;
         }
-        if (t.textureType != MTLTextureType2D || t.arrayLength != 1) {
-            why = "a texture of another type than a 2D one of one layer";
+        const bool ok2D = t.textureType == MTLTextureType2D && t.arrayLength == 1;
+        const bool ok2DArray = t.textureType == MTLTextureType2DArray && t.arrayLength >= 1 && t.arrayLength <= 2048;
+        if (!ok2D && !ok2DArray) {
+            why = "a texture of another type than a 2D or 2D array one";
             return false;
         }
         if (t.levels < 1 || t.levels > kChainLevels) {
@@ -371,7 +373,9 @@ inline NSArray<MTLTextureDescriptor *> *textures(const std::vector<gm20b::BoundT
                                                                width:std::max(16 + b.slot, 1u << (b.levels - 1))
                                                               height:8 + b.slot
                                                            mipmapped:b.levels > 1];
+        d.textureType = MTLTextureType(b.textureType);
         d.mipmapLevelCount = b.levels;
+        d.arrayLength = b.arrayLength;
         d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzle(b.swizzle[0]), MTLTextureSwizzle(b.swizzle[1]),
                                                   MTLTextureSwizzle(b.swizzle[2]), MTLTextureSwizzle(b.swizzle[3]));
         const bool swizzled = b.swizzle[0] != MTLTextureSwizzleRed || b.swizzle[1] != MTLTextureSwizzleGreen ||

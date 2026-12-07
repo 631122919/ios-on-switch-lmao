@@ -226,6 +226,10 @@ void *mockDlsym(void *handle, const char *sym)
         return reinterpret_cast<void *>(&switch_amx_bnns_matmul);
     if (std::strcmp(sym, "switch_amx_bnns_fc") == 0)
         return reinterpret_cast<void *>(&switch_amx_bnns_fc);
+    if (std::strcmp(sym, "switch_amx_bnns_internal_gemm_rm") == 0)
+        return reinterpret_cast<void *>(&switch_amx_bnns_internal_gemm_rm);
+    if (std::strcmp(sym, "switch_amx_bnns_internal_gemm_cm") == 0)
+        return reinterpret_cast<void *>(&switch_amx_bnns_internal_gemm_cm);
     return nullptr;
 }
 
@@ -238,6 +242,8 @@ struct FallbackLog {
     int tent_calls = 0;
     int bnns_mm_calls = 0;
     int bnns_fc_calls = 0;
+    int bnns_graph_gemm_calls = 0;
+    int bnns_tier0_gemm_calls = 0;
 
     int last_order = 0;
     int last_ta = 0;
@@ -250,6 +256,7 @@ struct FallbackLog {
     const void *last_A = nullptr;
     const void *last_B = nullptr;
     void *last_C = nullptr;
+    const void *last_ws_out = nullptr;
     int64_t last_lda = 0;
     int64_t last_ldb = 0;
     int64_t last_ldc = 0;
@@ -388,6 +395,108 @@ int mockOrigBnnsFc(const SwitchBnnsFCParams *lp, const void *fp)
     return 88;
 }
 
+// Exact Darwin ARM64 register + stack ABI for libBNNS 0x248c99140 (unused x7 puts A_ptr at [sp, #0x00]).
+using BnnsGraphGemmFn = int (*)(uint32_t target, uint32_t transA, uint32_t transB, size_t M, size_t N, size_t K,
+                                const SwitchBnnsInternalMatrixLayout *A_layout, uint64_t unused_x7, const void *A_ptr,
+                                size_t A_bytes, uint64_t A_is_packed, const SwitchBnnsInternalMatrixLayout *B_layout,
+                                const void *B_ptr, size_t B_bytes, uint32_t B_is_packed, uint32_t C_dtype, void *C_ptr,
+                                size_t C_bytes, size_t ldc, uint64_t bias_dtype, const void *bias_ptr,
+                                size_t bias_bytes, uint32_t min_compute_dtype, uint32_t single_threaded,
+                                size_t *workspace_size_out, void *workspace_ptr, size_t workspace_bytes);
+
+// Exact Darwin ARM64 register + stack ABI for libBNNS 0x248b71c40 (alpha/beta in s0/s1).
+using BnnsTier0GemmFn = int (*)(uint32_t target, uint32_t transA, uint32_t transB, size_t M, size_t N, size_t K,
+                                float alpha, float beta, const SwitchBnnsInternalMatrixLayout *A_layout,
+                                uint64_t unused_x7, const void *A_ptr, size_t A_bytes, uint64_t A_is_packed,
+                                const SwitchBnnsInternalMatrixLayout *B_layout, const void *B_ptr, size_t B_bytes,
+                                uint32_t B_is_packed, uint32_t C_dtype, void *C_ptr, size_t C_bytes, size_t ldc,
+                                uint64_t bias_dtype, const void *bias_ptr, size_t bias_bytes, uint32_t compute_flags,
+                                uint32_t pad, size_t *workspace_size_out, void *workspace_ptr, size_t workspace_bytes);
+
+int mockOrigBnnsGraphGemm(uint32_t target, uint32_t transA, uint32_t transB, size_t M, size_t N, size_t K,
+                          const SwitchBnnsInternalMatrixLayout *A_layout, uint64_t unused_x7, const void *A_ptr,
+                          size_t A_bytes, uint64_t A_is_packed, const SwitchBnnsInternalMatrixLayout *B_layout,
+                          const void *B_ptr, size_t B_bytes, uint32_t B_is_packed, uint32_t C_dtype, void *C_ptr,
+                          size_t C_bytes, size_t ldc, uint64_t bias_dtype, const void *bias_ptr, size_t bias_bytes,
+                          uint32_t min_compute_dtype, uint32_t single_threaded, size_t *workspace_size_out,
+                          void *workspace_ptr, size_t workspace_bytes)
+{
+    ++g_fb.bnns_graph_gemm_calls;
+    g_fb.last_order = static_cast<int>(target);
+    g_fb.last_ta = static_cast<int>(transA);
+    g_fb.last_tb = static_cast<int>(transB);
+    g_fb.last_M = static_cast<int64_t>(M);
+    g_fb.last_N = static_cast<int64_t>(N);
+    g_fb.last_K = static_cast<int64_t>(K);
+    g_fb.last_A = A_ptr;
+    g_fb.last_B = B_ptr;
+    g_fb.last_C = C_ptr;
+    g_fb.last_ldc = static_cast<int64_t>(ldc);
+    g_fb.last_ws_out = workspace_size_out;
+    g_fb.last_flags = C_dtype;
+    if (workspace_size_out)
+        *workspace_size_out = 4096u;
+    (void)A_layout;
+    (void)unused_x7;
+    (void)A_bytes;
+    (void)A_is_packed;
+    (void)B_layout;
+    (void)B_bytes;
+    (void)B_is_packed;
+    (void)C_bytes;
+    (void)bias_dtype;
+    (void)bias_ptr;
+    (void)bias_bytes;
+    (void)min_compute_dtype;
+    (void)single_threaded;
+    (void)workspace_ptr;
+    (void)workspace_bytes;
+    return 91;
+}
+
+int mockOrigBnnsTier0Gemm(uint32_t target, uint32_t transA, uint32_t transB, size_t M, size_t N, size_t K, float alpha,
+                          float beta, const SwitchBnnsInternalMatrixLayout *A_layout, uint64_t unused_x7,
+                          const void *A_ptr, size_t A_bytes, uint64_t A_is_packed,
+                          const SwitchBnnsInternalMatrixLayout *B_layout, const void *B_ptr, size_t B_bytes,
+                          uint32_t B_is_packed, uint32_t C_dtype, void *C_ptr, size_t C_bytes, size_t ldc,
+                          uint64_t bias_dtype, const void *bias_ptr, size_t bias_bytes, uint32_t compute_flags,
+                          uint32_t pad, size_t *workspace_size_out, void *workspace_ptr, size_t workspace_bytes)
+{
+    ++g_fb.bnns_tier0_gemm_calls;
+    g_fb.last_order = static_cast<int>(target);
+    g_fb.last_ta = static_cast<int>(transA);
+    g_fb.last_tb = static_cast<int>(transB);
+    g_fb.last_M = static_cast<int64_t>(M);
+    g_fb.last_N = static_cast<int64_t>(N);
+    g_fb.last_K = static_cast<int64_t>(K);
+    g_fb.last_alpha = alpha;
+    g_fb.last_beta = beta;
+    g_fb.last_A = A_ptr;
+    g_fb.last_B = B_ptr;
+    g_fb.last_C = C_ptr;
+    g_fb.last_ldc = static_cast<int64_t>(ldc);
+    g_fb.last_ws_out = workspace_size_out;
+    g_fb.last_flags = C_dtype;
+    if (workspace_size_out)
+        *workspace_size_out = 8192u;
+    (void)A_layout;
+    (void)unused_x7;
+    (void)A_bytes;
+    (void)A_is_packed;
+    (void)B_layout;
+    (void)B_bytes;
+    (void)B_is_packed;
+    (void)C_bytes;
+    (void)bias_dtype;
+    (void)bias_ptr;
+    (void)bias_bytes;
+    (void)compute_flags;
+    (void)pad;
+    (void)workspace_ptr;
+    (void)workspace_bytes;
+    return 92;
+}
+
 std::vector<float> makeRandomFloats(size_t n, uint32_t seed)
 {
     std::mt19937 rng(seed);
@@ -407,7 +516,7 @@ TEST(AmxSpliceBundle, OpensCleanlyIsPureArmv80AndFitsReal24B119DscAdrpRange)
     char err[256] = {};
     ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
     EXPECT_EQ(b.nunits, 4u);
-    EXPECT_EQ(b.nentries, 8u);
+    EXPECT_EQ(b.nentries, 10u);
 
     // Every single instruction word in every splice unit must be ARMv8.0-clean.
     for (uint32_t ui = 0; ui < b.nunits; ++ui) {
@@ -421,7 +530,8 @@ TEST(AmxSpliceBundle, OpensCleanlyIsPureArmv80AndFitsReal24B119DscAdrpRange)
     }
 
     // Verify exact 24B119 DSC ADRP+ADD reach from every Accelerate library to libdyld (_dlopen, _dlsym).
-    constexpr uint64_t kRealUnitVas[] = {0x2484078d4ull, 0x247b31210ull, 0x24759ee8cull, 0x24914d9e0ull};
+    constexpr uint64_t kRealUnitVas[] = {0x2484078d4ull, 0x247b31210ull, 0x24759ee8cull,
+                                         0x24914d9e0ull, 0x248c99140ull, 0x248b71c40ull};
     constexpr uint64_t kDyldTargets[] = {0x1804602acull, 0x18046058cull};
     for (uint64_t pc : kRealUnitVas) {
         for (uint64_t tgt : kDyldTargets) {
@@ -655,6 +765,8 @@ TEST(AmxSpliceBundle, BnnsMatMulAndFullyConnectedSplicesEndToEnd)
                                   {"0x18046058c+0", reinterpret_cast<const void *>(&mockDlsym)},
                                   {"_BNNSMatMul+4", reinterpret_cast<const void *>(&mockOrigBnnsMatMul)},
                                   {"0x248bb5f7c+4", reinterpret_cast<const void *>(&mockOrigBnnsFc)},
+                                  {"0x248c99140+4", reinterpret_cast<const void *>(&mockOrigBnnsGraphGemm)},
+                                  {"0x248b71c40+4", reinterpret_cast<const void *>(&mockOrigBnnsTier0Gemm)},
                               }));
 
     using MatMulFn = int (*)(bool, bool, float, const SwitchBnnsNDArray *, const SwitchBnnsNDArray *,
@@ -663,8 +775,12 @@ TEST(AmxSpliceBundle, BnnsMatMulAndFullyConnectedSplicesEndToEnd)
 
     auto fnMatMul = bnnsUnit.entry<MatMulFn>("_BNNSMatMul");
     auto fnFc = bnnsUnit.entryByVa<FcFn>(0x248bb5f7cull);
+    auto fnGraphGemm = bnnsUnit.entryByVa<BnnsGraphGemmFn>(0x248c99140ull);
+    auto fnTier0Gemm = bnnsUnit.entryByVa<BnnsTier0GemmFn>(0x248b71c40ull);
     ASSERT_NE(fnMatMul, nullptr);
     ASSERT_NE(fnFc, nullptr);
+    ASSERT_NE(fnGraphGemm, nullptr);
+    ASSERT_NE(fnTier0Gemm, nullptr);
 
     // Small FP32 MatMul bypasses dlopen cleanly.
     std::vector<float> sA = makeRandomFloats(16 * 16, 401);
@@ -773,6 +889,122 @@ TEST(AmxSpliceBundle, BnnsMatMulAndFullyConnectedSplicesEndToEnd)
                 fcRef.data(), 64);
     for (size_t i = 0; i < fcOut.size(); ++i)
         EXPECT_LE(std::fabs(fcOut[i] - fcRef[i]), 1e-4f);
+
+    // Internal BNNSGraph row-major choke point (0x248c99140) and tier-0 col-major kernel (0x248b71c40).
+    auto makeLayout = [](uint32_t dtype, uint64_t ld) {
+        const uint32_t elem = (dtype == SWITCH_BNNS_DTYPE_FLOAT16) ? 2u : 4u;
+        return SwitchBnnsInternalMatrixLayout{dtype, 0u, ld * elem, elem, 1u, {0, 0, 0}};
+    };
+
+    // 1. Workspace query bypasses dlopen completely and preserves every stack & register arg.
+    SwitchBnnsInternalMatrixLayout lA64 = makeLayout(SWITCH_BNNS_DTYPE_FLOAT32, 64);
+    SwitchBnnsInternalMatrixLayout lB64 = makeLayout(SWITCH_BNNS_DTYPE_FLOAT32, 64);
+    size_t wsSize = 0;
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnGraphGemm(0xa, 0, 1, 64, 64, 64, &lA64, 0, fcIn.data(), fcIn.size() * 4u, 0, &lB64, fcW.data(),
+                          fcW.size() * 4u, 0, SWITCH_BNNS_DTYPE_FLOAT32, fcOut.data(), fcOut.size() * 4u, 64, 0,
+                          nullptr, 0, SWITCH_BNNS_DTYPE_FLOAT32, 0, &wsSize, nullptr, 0),
+              91);
+    EXPECT_EQ(g_dl.dlopen_calls, 0);
+    EXPECT_EQ(g_fb.bnns_graph_gemm_calls, 1);
+    EXPECT_EQ(wsSize, 4096u);
+    EXPECT_EQ(g_fb.last_order, 0xa);
+    EXPECT_EQ(g_fb.last_tb, 1);
+    EXPECT_EQ(g_fb.last_A, fcIn.data());
+    EXPECT_EQ(g_fb.last_B, fcW.data());
+    EXPECT_EQ(g_fb.last_C, fcOut.data());
+    EXPECT_EQ(g_fb.last_ws_out, &wsSize);
+
+    // 2. Packed weights or small FP32 bypass dlopen cleanly.
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnGraphGemm(0xa, 0, 0, 64, 64, 64, &lA64, 0, fcIn.data(), fcIn.size() * 4u, 0, &lB64, fcW.data(),
+                          fcW.size() * 4u, 1, SWITCH_BNNS_DTYPE_FLOAT32, fcOut.data(), fcOut.size() * 4u, 64, 0,
+                          nullptr, 0, SWITCH_BNNS_DTYPE_FLOAT32, 0, nullptr, nullptr, 0),
+              91);
+    EXPECT_EQ(g_dl.dlopen_calls, 0);
+    EXPECT_EQ(g_fb.bnns_graph_gemm_calls, 1);
+
+    // 3. Large FP32 BNNSGraph matmul+bias executes end-to-end through 0x248c99140 splice -> Metal GPU.
+    std::vector<float> gBias = makeRandomFloats(64, 601);
+    std::fill(fcOut.begin(), fcOut.end(), 0.0f);
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnGraphGemm(0xa, 0, 1, 64, 64, 64, &lA64, 0, fcIn.data(), fcIn.size() * 4u, 0, &lB64, fcW.data(),
+                          fcW.size() * 4u, 0, SWITCH_BNNS_DTYPE_FLOAT32, fcOut.data(), fcOut.size() * 4u, 64,
+                          SWITCH_BNNS_DTYPE_FLOAT32, gBias.data(), gBias.size() * 4u, SWITCH_BNNS_DTYPE_FLOAT32, 0,
+                          nullptr, nullptr, 0),
+              0);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.bnns_graph_gemm_calls, 0);
+    for (uint32_t r = 0; r < 64; ++r) {
+        for (uint32_t c = 0; c < 64; ++c)
+            EXPECT_LE(std::fabs(fcOut[r * 64 + c] - (fcRef[r * 64 + c] + gBias[c])), 1e-4f);
+    }
+
+    // 4. Small FP16 through 0x248c99140 intercepts (avoids Cortex-A57 FP16 traps/slow path).
+    SwitchBnnsInternalMatrixLayout hLay16 = makeLayout(SWITCH_BNNS_DTYPE_FLOAT16, 16);
+    std::fill(hC.begin(), hC.end(), 0);
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnGraphGemm(0xa, 0, 0, 16, 16, 16, &hLay16, 0, hA.data(), hA.size() * 2u, 0, &hLay16, hB.data(),
+                          hB.size() * 2u, 0, SWITCH_BNNS_DTYPE_FLOAT16, hC.data(), hC.size() * 2u, 16, 0, nullptr, 0,
+                          SWITCH_BNNS_DTYPE_FLOAT16, 0, nullptr, nullptr, 0),
+              0);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.bnns_graph_gemm_calls, 0);
+    EXPECT_EQ(hC[0], 0x4C00u);
+
+    // 5. Direct tier-0 col-major kernel (0x248b71c40): GPU offload with alpha/beta/bias AND fallback arg preservation.
+    constexpr size_t tM = 68, tN = 72, tK = 64;
+    std::vector<float> tA = makeRandomFloats(tM * tK, 610);
+    std::vector<float> tB = makeRandomFloats(tK * tN, 611);
+    std::vector<float> tC = makeRandomFloats(tM * tN, 612);
+    std::vector<float> tRef = tC;
+    std::vector<float> tBias = makeRandomFloats(tM, 613);
+    SwitchBnnsInternalMatrixLayout tALay = makeLayout(SWITCH_BNNS_DTYPE_FLOAT32, tM);
+    SwitchBnnsInternalMatrixLayout tBLay = makeLayout(SWITCH_BNNS_DTYPE_FLOAT32, tK);
+
+    g_dl = {};
+    g_fb = {};
+    EXPECT_EQ(fnTier0Gemm(0xa, 0, 0, tM, tN, tK, 1.5f, -0.5f, &tALay, 0, tA.data(), tA.size() * 4u, 0, &tBLay,
+                          tB.data(), tB.size() * 4u, 0, SWITCH_BNNS_DTYPE_FLOAT32, tC.data(), tC.size() * 4u, tM,
+                          SWITCH_BNNS_DTYPE_FLOAT32, tBias.data(), tBias.size() * 4u, 0, 0, nullptr, nullptr, 0),
+              0);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.bnns_tier0_gemm_calls, 0);
+    cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, static_cast<int>(tM), static_cast<int>(tN),
+                static_cast<int>(tK), 1.5f, tA.data(), static_cast<int>(tM), tB.data(), static_cast<int>(tK), -0.5f,
+                tRef.data(), static_cast<int>(tM));
+    for (size_t col = 0; col < tN; ++col) {
+        for (size_t row = 0; row < tM; ++row)
+            EXPECT_LE(std::fabs(tC[col * tM + row] - (tRef[col * tM + row] + tBias[row])), 1e-4f);
+    }
+
+    // Absent libSwitchAMX (dlopen NULL) on 0x248b71c40 restores alpha/beta/regs/stack intact and calls original.
+    g_dl = {};
+    g_dl.return_null_handle = true;
+    g_fb = {};
+    EXPECT_EQ(fnTier0Gemm(0xa, 1, 0, tM, tN, tK, 2.25f, -0.75f, &tALay, 0, tA.data(), tA.size() * 4u, 0, &tBLay,
+                          tB.data(), tB.size() * 4u, 0, SWITCH_BNNS_DTYPE_FLOAT32, tC.data(), tC.size() * 4u, tM,
+                          SWITCH_BNNS_DTYPE_FLOAT32, tBias.data(), tBias.size() * 4u, 0, 0, nullptr, nullptr, 0),
+              92);
+    EXPECT_EQ(g_dl.dlopen_calls, 1);
+    EXPECT_EQ(g_fb.bnns_tier0_gemm_calls, 1);
+    EXPECT_EQ(g_fb.last_order, 0xa);
+    EXPECT_EQ(g_fb.last_ta, 1);
+    EXPECT_EQ(g_fb.last_tb, 0);
+    EXPECT_EQ(g_fb.last_M, static_cast<int64_t>(tM));
+    EXPECT_EQ(g_fb.last_N, static_cast<int64_t>(tN));
+    EXPECT_EQ(g_fb.last_K, static_cast<int64_t>(tK));
+    EXPECT_FLOAT_EQ(g_fb.last_alpha, 2.25f);
+    EXPECT_FLOAT_EQ(g_fb.last_beta, -0.75f);
+    EXPECT_EQ(g_fb.last_A, tA.data());
+    EXPECT_EQ(g_fb.last_B, tB.data());
+    EXPECT_EQ(g_fb.last_C, tC.data());
+    EXPECT_EQ(g_fb.last_ldc, static_cast<int64_t>(tM));
+    g_dl.return_null_handle = false;
 }
 
 }  // namespace

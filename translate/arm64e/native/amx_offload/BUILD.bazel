@@ -68,10 +68,16 @@ a64x_dsc_splice(
         _LIBBNNS + " _BNNSMatMul 0 d503237f _switch_bnns_matmul",
         # _BNNSDirectApplyFullyConnectedBatch (0x248bf497c) tail-branches to 0x248bb5f7c.
         _LIBBNNS + " - 248bb5f7c d503237f _switch_bnns_fc",
+        # BNNSGraph / MIL.framework / BNNSFilter* row-major threaded GEMM dispatcher (0x248c99140)
+        # and direct tier-0 column-major GEMM kernel (0x248b71c40, also covers Conv/__bnns_hgemm).
+        _LIBBNNS + " - 248c99140 d503237f _switch_bnns_graph_gemm",
+        _LIBBNNS + " - 248b71c40 d503237f _switch_bnns_tier0_gemm",
     ],
     imports = _DYLD_IMPORTS + [
         "_dsc_bnns_matmul_orig " + _LIBBNNS + " _BNNSMatMul 0 d503237f 4",
         "_dsc_bnns_fc_orig " + _LIBBNNS + " - 248bb5f7c d503237f 4",
+        "_dsc_bnns_graph_gemm_orig " + _LIBBNNS + " - 248c99140 d503237f 4",
+        "_dsc_bnns_tier0_gemm_orig " + _LIBBNNS + " - 248b71c40 d503237f 4",
     ],
 )
 

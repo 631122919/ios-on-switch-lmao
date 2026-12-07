@@ -49,12 +49,23 @@ bool finishResume()
     dc[kDcRegActControl] = savedActControl;
     dc[kDcScratchB] = savedScratchB;
     color->restoreAfterPowerUp();
+#if SWITCH_IPSW_KIND_24B119
+    configureEarlyRelbufPulse(false);
+    lastRelbufSwap = 0;
+#endif
     dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate;
     dc[kDcStateControl] = kGeneralActReq | kWinAActReq;
+#if SWITCH_IPSW_KIND_24B119
+    dc[kDcIntStatus] = kVblankInt | kFrameEndInt | vpulse3Mask() | kWinAUnderflowInt;
+    clearUnderflowCounts();
+    dc[kDcIntEnable] = savedIntEnable | vpulse3Mask();
+    dropFrameEndStatus(kVblankInt | kFrameEndInt | kVPulse3Int);
+#else
     dc[kDcIntStatus] = kVblankInt | kFrameEndInt | kWinAUnderflowInt;
     clearUnderflowCounts();
     dc[kDcIntEnable] = savedIntEnable;
     dropFrameEndStatus(kVblankInt | kFrameEndInt);
+#endif
     resumeAsyncAfterResume();
     planesResume();
     applyUiMemoryPlan();

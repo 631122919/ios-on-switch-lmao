@@ -1379,7 +1379,7 @@ vm_page_free_queue_handle_wakeups_and_unlock(vmp_free_list_result_t vmpr)
 #endif /* HAS_MTE */
 #if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 #define SWITCH_CONTIG64_PAGES        4u
-#define SWITCH_CONTIG64_MAX_BLOCKS   4096u
+#define SWITCH_CONTIG64_MAX_BLOCKS   1024u
 #define SWITCH_CONTIG64_SPLIT_MARGIN 1024u
 #define SWITCH_CONTIG64_SPLIT_BURST  8u
 #define SWITCH_CONTIG64_CTX_SLOTS    16u

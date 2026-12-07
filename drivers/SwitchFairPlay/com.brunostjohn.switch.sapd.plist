@@ -10,8 +10,6 @@
 	</array>
 	<key>UserName</key>
 	<string>root</string>
-	<key>RunAtLoad</key>
-	<true/>
 	<key>MachServices</key>
 	<dict>
 		<key>com.brunostjohn.switch.sapd</key>

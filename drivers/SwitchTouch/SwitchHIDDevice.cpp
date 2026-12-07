@@ -758,7 +758,10 @@ public:
         setProperty("VendorID", static_cast<unsigned long long>(kVendorID), 32);
         setProperty("ProductID", static_cast<unsigned long long>(profile->productID), 32);
         setProperty("Manufacturer", "Nintendo");
-        setProperty("Built-In", true);
+#if DEVELOPMENT || DEBUG
+        if (profile != &kProfiles[kSwitchHIDKeyboard])
+#endif
+            setProperty("Built-In", true);
         if (profile == &kProfiles[kSwitchHIDTouch])
             setProperty("ReportInterval", static_cast<unsigned long long>(kSwitchTouchReportIntervalUs), 32);
         if (isLight())
@@ -1082,6 +1085,14 @@ OSDefineMetaClassAndStructors(SwitchHIDDevice, IOHIDDevice)
         }
     }
 
+    void addTouchProperties(OSDictionary * dict)
+    {
+        const OSNumber *interval = OSNumber::withNumber(kSwitchTouchReportIntervalUs, 32);
+        if (!interval || !dict->setObject("ReportInterval", interval))
+            panic("SwitchHID: no memory for the touch properties");
+        interval->release();
+    }
+
     // IOHIDEventDriver for one of our devices only: IOHIDFamily's MatchPropertyTable compares VendorID, ProductID and the
     // DeviceUsagePairs against the device.
     OSDictionary *personality(const Profile &p)
@@ -1113,6 +1124,8 @@ OSDefineMetaClassAndStructors(SwitchHIDDevice, IOHIDDevice)
             dict->setObject("DeviceUsagePairs", pairs);
             if (&p == &kProfiles[kSwitchHIDLight])
                 addLightProperties(dict);
+            if (&p == &kProfiles[kSwitchHIDTouch])
+                addTouchProperties(dict);
         }
         OSSafeReleaseNULL(pair);
         OSSafeReleaseNULL(pairs);

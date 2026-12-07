@@ -304,3 +304,235 @@ L_relf_slow_clrex:
     clrex
 L_relf_slow:
     b       _dsc_objc_release_full_slow
+
+// Canonical protocol-list DFS (x2 = protocol_list_t *, x1 = target Protocol *, w7 = depth budget).
+// Returns w0 = 1 (match), 0 (no match), or -1 (non-canonical / depth limit -> caller falls back).
+// Preserves x1, w7, x19..x28, x29, x30.
+.p2align 4
+L_proto_list_match:
+    ldr     x3, [x2]
+    cbz     x3, L_plm_false
+    add     x4, x2, #8
+    add     x5, x4, x3, lsl #3
+L_plm_loop:
+    ldr     x6, [x4], #8
+    cbz     x6, L_plm_bail
+    ldr     w8, [x6, #68]
+    tbz     w8, #29, L_plm_bail
+    cmp     x6, x1
+    b.eq    L_plm_true
+    ldr     x2, [x6, #16]
+    cbz     x2, L_plm_next
+    ldr     x8, [x2]
+    cbz     x8, L_plm_next
+    cbz     w7, L_plm_bail
+    stp     x29, x30, [sp, #-32]!
+    stp     x4, x5, [sp, #16]
+    mov     x29, sp
+    sub     w7, w7, #1
+    bl      L_proto_list_match
+    add     w7, w7, #1
+    ldp     x4, x5, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    cbnz    w0, L_plm_ret
+L_plm_next:
+    cmp     x4, x5
+    b.ne    L_plm_loop
+L_plm_false:
+    mov     w0, #0
+L_plm_ret:
+    ret
+L_plm_true:
+    mov     w0, #1
+    ret
+L_plm_bail:
+    mov     w0, #-1
+    ret
+
+.p2align 4
+.global _switch_class_conformsToProtocol
+_switch_class_conformsToProtocol:
+    cbz     x0, L_cctp_false
+    cbz     x1, L_cctp_false
+    adrp    x8, _dsc_disable_proto_fixup@PAGE
+    ldrb    w8, [x8, _dsc_disable_proto_fixup@PAGEOFF]
+    cbnz    w8, L_cctp_slow
+    ldr     w8, [x1, #68]
+    tbz     w8, #29, L_cctp_slow
+    ldr     x8, [x0]
+    sub     x8, x8, #1
+    cmp     x8, #15
+    b.lo    L_cctp_slow
+    ldr     x8, [x0, #32]
+    tbz     x8, #63, L_cctp_slow
+    and     x8, x8, #0xffffffffffffff8
+    and     x8, x8, #0xff0007ffffffffff
+    add     x9, x8, #8
+    ldar    x9, [x9]
+    tbnz    w9, #0, L_cctp_rwe
+    ldr     x2, [x9, #40]
+    cbz     x2, L_cctp_false
+    tst     x2, #3
+    b.ne    L_cctp_slow
+    stp     x29, x30, [sp, #-32]!
+    stp     x0, x1, [sp, #16]
+    mov     x29, sp
+    mov     w7, #16
+    bl      L_proto_list_match
+    ldp     x8, x1, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    tbnz    w0, #31, L_cctp_bail_restore
+    ret
+L_cctp_rwe:
+    adrp    x10, _dsc_runtimeLock@PAGE
+    add     x10, x10, _dsc_runtimeLock@PAGEOFF
+    mrs     x11, TPIDRRO_EL0
+    ldr     w11, [x11, #0x18]
+1:
+    ldaxr   w12, [x10]
+    cbnz    w12, L_cctp_contended
+    stxr    w13, w11, [x10]
+    cbnz    w13, 1b
+    ldr     x9, [x8, #8]
+    tbz     w9, #0, L_cctp_rwe_push_bail
+    and     x9, x9, #0xfffffffffffffffe
+    ldr     x12, [x9, #24]
+    cbz     x12, L_cctp_rwe_empty
+    stp     x29, x30, [sp, #-64]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x29, sp
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x10
+    mov     w22, w11
+    and     x13, x12, #3
+    cbz     x13, L_cctp_rwe_single
+    cmp     x13, #1
+    b.ne    L_cctp_rwe_bail_frame
+    and     x23, x12, #0xfffffffffffffffc
+    ldr     w14, [x23], #8
+    cbz     w14, L_cctp_rwe_false_frame
+    add     x24, x23, x14, lsl #3
+L_cctp_arr_loop:
+    ldr     x2, [x23], #8
+    cbz     x2, L_cctp_arr_next
+    tst     x2, #3
+    b.ne    L_cctp_rwe_bail_frame
+    mov     x1, x20
+    mov     w7, #16
+    bl      L_proto_list_match
+    cbnz    w0, L_cctp_rwe_unlock_frame
+L_cctp_arr_next:
+    cmp     x23, x24
+    b.ne    L_cctp_arr_loop
+L_cctp_rwe_false_frame:
+    mov     w0, #0
+    b       L_cctp_rwe_unlock_frame
+L_cctp_rwe_single:
+    mov     x2, x12
+    mov     w7, #16
+    bl      L_proto_list_match
+    b       L_cctp_rwe_unlock_frame
+L_cctp_rwe_push_bail:
+    stp     x29, x30, [sp, #-64]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x29, sp
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x10
+    mov     w22, w11
+L_cctp_rwe_bail_frame:
+    mov     w0, #-1
+L_cctp_rwe_unlock_frame:
+    mov     w23, w0
+2:
+    ldxr    w2, [x21]
+    stlxr   w13, wzr, [x21]
+    cbnz    w13, 2b
+    cmp     w2, w22
+    b.eq    L_cctp_rwe_done
+    mov     x0, x21
+    mov     w1, w22
+    adrp    x16, _dsc_os_unfair_lock_unlock_slow@PAGE
+    add     x16, x16, _dsc_os_unfair_lock_unlock_slow@PAGEOFF
+    blr     x16
+L_cctp_rwe_done:
+    mov     w0, w23
+    mov     x8, x19
+    mov     x1, x20
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    tbnz    w0, #31, L_cctp_bail_restore
+    ret
+L_cctp_rwe_empty:
+3:
+    ldxr    w2, [x10]
+    stlxr   w13, wzr, [x10]
+    cbnz    w13, 3b
+    cmp     w2, w11
+    b.ne    L_cctp_rwe_empty_slow_unlock
+    mov     w0, #0
+    ret
+L_cctp_rwe_empty_slow_unlock:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    mov     x0, x10
+    mov     w1, w11
+    adrp    x16, _dsc_os_unfair_lock_unlock_slow@PAGE
+    add     x16, x16, _dsc_os_unfair_lock_unlock_slow@PAGEOFF
+    blr     x16
+    ldp     x29, x30, [sp], #16
+    mov     w0, #0
+    ret
+L_cctp_contended:
+    clrex
+    b       _dsc_class_conformsToProtocol_slow
+L_cctp_bail_restore:
+    mov     x0, x8
+L_cctp_slow:
+    b       _dsc_class_conformsToProtocol_slow
+L_cctp_false:
+    mov     w0, #0
+    ret
+
+.p2align 4
+.global _switch_protocol_conformsToProtocol
+_switch_protocol_conformsToProtocol:
+    cbz     x0, L_pctp_false
+    cbz     x1, L_pctp_false
+    cmp     x0, x1
+    b.eq    L_pctp_true
+    adrp    x8, _dsc_disable_proto_fixup@PAGE
+    ldrb    w8, [x8, _dsc_disable_proto_fixup@PAGEOFF]
+    cbnz    w8, L_pctp_slow
+    ldr     w8, [x0, #68]
+    tbz     w8, #29, L_pctp_slow
+    ldr     w8, [x1, #68]
+    tbz     w8, #29, L_pctp_slow
+    ldr     x2, [x0, #16]
+    cbz     x2, L_pctp_false
+    stp     x29, x30, [sp, #-32]!
+    stp     x0, x1, [sp, #16]
+    mov     x29, sp
+    mov     w7, #16
+    bl      L_proto_list_match
+    ldp     x8, x1, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    tbnz    w0, #31, L_pctp_bail_restore
+    ret
+L_pctp_bail_restore:
+    mov     x0, x8
+L_pctp_slow:
+    b       _dsc_protocol_conformsToProtocol_slow
+L_pctp_false:
+    mov     w0, #0
+    ret
+L_pctp_true:
+    mov     w0, #1
+    ret

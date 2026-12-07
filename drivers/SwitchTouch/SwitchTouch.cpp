@@ -79,6 +79,13 @@ extern "C" __attribute__((weak)) void switch_als_supply(bool)
 extern "C" __attribute__((weak)) void switch_joycon_note_touch_ms(uint64_t)
 {}
 
+extern "C" __attribute__((weak)) void switch_display_note_touch(void)
+{}
+
+// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
+extern "C" kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info,
+                                           mach_msg_type_number_t count);
+
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
 // For NativeLegacyDisplay's touch->swap / touch->scan (below, after the driver).
 static void switch_touch_note_report(uint64_t stamp);
@@ -513,6 +520,14 @@ OSDefineMetaClassAndStructors(SwitchTouch, IOService)
         panic("SwitchTouch: no interrupt nub for the touch INT line (PX1): %s", state);
     }
     loop = IOWorkLoop::workLoop();
+    if (loop) {
+        if (thread_t touchThread = loop->getThread()) {
+            thread_set_thread_name(touchThread, "SwitchTouch");
+            thread_precedence_policy_data_t policy = {.importance = 2};
+            (void)thread_policy_set(touchThread, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                                    THREAD_PRECEDENCE_POLICY_COUNT);
+        }
+    }
     stateLock = IOLockAlloc();
     alsCall = thread_call_allocate_with_options(&SwitchTouch::alsCallEntry, this, THREAD_CALL_PRIORITY_KERNEL,
                                                 THREAD_CALL_OPTIONS_ONCE);
@@ -1836,6 +1851,8 @@ void SwitchTouch::handle(const uint8_t *event)
         if (changed & bit)
             flush(true);
         begin(contact, x, y, z, now);
+        if (downCount == 0)
+            switch_display_note_touch();
 #if SWITCH_TOUCH_STATS
         stats.strength.add(z);
 #endif

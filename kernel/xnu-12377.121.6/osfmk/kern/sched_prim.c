@@ -112,6 +112,7 @@
 #include <kern/timer_queue.h>
 #include <kern/waitq.h>
 #include <kern/policy_internal.h>
+#include <switch/recorder.h>
 #include <switch/sched.h>
 #include <switch/sched_affinity.h>
 
@@ -2462,8 +2463,8 @@ thread_select(thread_t          thread,
 	assert(processor == current_processor());
 	assert((thread->state & (TH_RUN | TH_TERMINATE2)) == TH_RUN);
 
-	KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_START,
-	    0, pset->pending_AST_URGENT_cpu_mask, 0, 0);
+	SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_START,
+	    0, pset->pending_AST_URGENT_cpu_mask, 0, 0));
 
 	thread_select_outcome_t select_outcome = IDLE_NONE;
 	__kdebug_only int loop_count = -1;
@@ -2688,8 +2689,8 @@ thread_select(thread_t          thread,
 					sched_ipi_perform(next_rt_processor, next_rt_ipi_type);
 				}
 
-				KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-				    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+				SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+				    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome));
 				return thread;
 			}
 
@@ -2706,8 +2707,8 @@ thread_select(thread_t          thread,
 
 				pset_unlock(pset);
 
-				KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-				    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+				SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+				    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome));
 				return thread;
 			}
 		} else {
@@ -2794,8 +2795,8 @@ send_followup_ipi_before_idle:
 			}
 
 			if (new_thread) {
-				KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-				    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+				SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+				    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome));
 				return new_thread;
 			}
 		}
@@ -2875,8 +2876,8 @@ send_followup_ipi_before_idle:
 				pset_unlock(pset);
 			}
 
-			KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-			    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+			SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+			    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome));
 			return new_thread;
 		}
 
@@ -2914,8 +2915,8 @@ send_followup_ipi_before_idle:
 
 				pset_unlock(pset);
 
-				KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-				    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+				SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+				    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome));
 				return new_thread;
 			}
 			/* pset lock is dropped */
@@ -2971,8 +2972,8 @@ send_followup_ipi_before_idle:
 
 		clear_pending_AST_bits(pset, processor, select_outcome);
 
-		KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-		    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+		SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+		    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome));
 		pset_unlock(pset);
 		return thread;
 	}
@@ -2993,8 +2994,8 @@ send_followup_ipi_before_idle:
 	processor->next_idle_short = SCHED(processor_balance)(processor, pset);
 	/* pset lock is dropped */
 
-	KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-	    (uintptr_t)thread_tid(processor->idle_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+	SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+	    (uintptr_t)thread_tid(processor->idle_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome));
 
 	return processor->idle_thread;
 }

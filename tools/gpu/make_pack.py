@@ -47,6 +47,7 @@ import sys
 from pathlib import Path
 
 from tools.gpu.compute_corpus import (
+    amx_compute_dispatch_lines,
     archive_compute_facts_lines,
     quartzcore_compute_dispatch_lines,
     ui_compute_facts_lines,
@@ -500,15 +501,19 @@ def run_corpus(args: argparse.Namespace) -> None:
         _append_unique(
             lines, harvested, archive_backdrop_capture_lines(archive_text), report, 'archive backdrop capture kernels'
         )
+    seen = set(lines)
+    if archive_text and args.root:
+        _append_unique(
+            lines, seen, archive_compute_facts_lines(archive_text, Path(args.root)), report, 'archive compute facts'
+        )
+    if args.root:
+        _append_unique(lines, seen, ui_compute_facts_lines(Path(args.root)), report, 'ui/mps compute facts')
     if args.build == '24B119':
-        seen = set(lines)
-        if archive_text and args.root:
-            _append_unique(
-                lines, seen, archive_compute_facts_lines(archive_text, Path(args.root)), report, 'archive compute facts'
-            )
-        if args.root:
-            _append_unique(lines, seen, ui_compute_facts_lines(Path(args.root)), report, 'ui/mps compute facts')
         _append_unique(lines, seen, quartzcore_compute_dispatch_lines(), report, 'quartzcore compute dispatches')
+        if args.data_dir:
+            _append_unique(
+                lines, seen, amx_compute_dispatch_lines(Path(args.data_dir)), report, 'amx compute dispatches'
+            )
     lines = stand_in_lines(lines)
     if args.app_states:
         own = app_states(Path(args.app_states).read_text())

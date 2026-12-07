@@ -458,6 +458,34 @@ class WorkTest(unittest.TestCase):
         )
         self.assertTrue(work.apple(costs[1]))
 
+    def test_compiler_side_splits_libraries_translation_stages_store_and_codegen(self):
+        split = rec(
+            'SwitchShaderCompiler: made in 420 ms, queued 3 ms (prepare 40 us, pool 2 ms; class 0x21) for pid 55: '
+            'libraries 12 ms, translation and record 300 ms (1 more translations kept), stage compiles 98 ms '
+            '(2 of 2 made), store 10 ms: key',
+            2.0,
+            'SwitchShaderCompiler',
+        )
+        codegen = rec(
+            'SwitchShaderCompiler: made in 3800 ms, queued 0 ms (prepare 10 us, pool 0 ms; class 0x21) for pid 55: '
+            'libraries 0 ms, translation and record 0 ms (0 more translations kept), stage compiles 0 ms '
+            '(0 of 0 made), store 4 ms: library',
+            3.0,
+            'SwitchShaderCompiler',
+        )
+        costs = work.compiles([split, codegen])
+        self.assertEqual(
+            [(c.what, round(c.ms)) for c in costs],
+            [
+                ('compiler side: libraries', 12),
+                ('compiler side: translation', 300),
+                ('compiler side: stage compiles', 98),
+                ('compiler side: store', 10),
+                ('compiler side: store', 4),
+                ('compiler side: codegen', 3796),
+            ],
+        )
+
 
 class CommitTest(unittest.TestCase):
     def test_a_launch_names_its_first_commit_of_either_category(self):

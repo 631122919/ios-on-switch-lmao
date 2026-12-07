@@ -67,6 +67,7 @@ constexpr uint8_t kSpiPriority = 0xa0;  // below ArmCpu's timer PPI and IPI SGI 
 // from GICC_IAR; a tie goes to the lowest INTID.
 constexpr uint8_t kPmuPriority = 0x88;     // per-core PMUv3 overflow SPIs: above frames, below timers and IPIs
 constexpr uint8_t kFramePriority = 0x90;   // a late one is a late frame: above all other SPIs
+constexpr uint8_t kInputPriority = 0x94;   // touch GPIO and I2C3: below frames, above generic SPIs
 constexpr uint8_t kSerialPriority = 0xc0;  // high-rate UARTs behind hardware flow control: below all other SPIs
 constexpr uint32_t kPmuIntidFirst = 32 + 144, kPmuIntidLast = 32 + 147;
 // The SPIs a frame waits on: display controller A (frame end, vblank; NativeLegacyDisplay, TegraPanel), the GM20B
@@ -224,6 +225,9 @@ class ArmGIC : public IOInterruptController {
         if (isFrame(intid))
             return kFramePriority;
         switch (intid) {
+        case 32 + 87:  // GPIO5, Touch/IMU/Vol (TegraGPIO)
+        case 32 + 92:  // I2C3, Touch (SwitchTouch)
+            return kInputPriority;
         case 32 + 37:  // UART-B, Joy-Con (R) rail (SwitchJoyCon)
         case 32 + 46:  // UART-C, Joy-Con (L) rail
         case 32 + 90:  // UART-D, Bluetooth (SwitchBluetooth, BCM4356A3)

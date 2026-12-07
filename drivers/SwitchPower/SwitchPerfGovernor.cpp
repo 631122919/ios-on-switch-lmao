@@ -410,9 +410,7 @@ uint64_t boostUntil()
 
 uint64_t touchUntil()
 {
-    const uint64_t touch = __atomic_load_n(&gTouch.until, __ATOMIC_RELAXED);
-    const uint64_t frame = __atomic_load_n(&gFrame.until, __ATOMIC_RELAXED);
-    return frame > touch ? frame : touch;
+    return __atomic_load_n(&gTouch.until, __ATOMIC_RELAXED);
 }
 
 uint64_t launchWaitUntil()

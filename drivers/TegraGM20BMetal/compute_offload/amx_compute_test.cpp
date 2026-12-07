@@ -833,6 +833,528 @@ TEST(AmxCompute, MixedFp16ToFp32AndFp16FcAndNeonFallbackAccuracy)
     EXPECT_EQ(cOut[32 * 64 + 32], 0xFF204060u);
 }
 
+TEST(AmxCompute, Batched3DBnnsMatMulAndBroadcastMatchAccelerate)
+{
+    switch_amx_set_gpu_disabled(false);
+    switch_amx_reset_stats();
+
+    // 3DFirstMajor batched FP32 matmul (B=8, M=35, K=37, N=33 => 8*35*37*33 = 341880 >= 262144 => single GPU dispatch).
+    constexpr uint32_t B = 8, M = 35, K = 37, N = 33;
+    std::vector<float> A = randomFloats(B * M * K, 1301);
+    std::vector<float> Bm = randomFloats(B * K * N, 1302);
+    std::vector<float> C(B * M * N, 0.0f);
+    std::vector<float> refC(B * M * N, 0.0f);
+
+    BNNSNDArrayDescriptor dA{}, dB{}, dC{}, dRef{};
+    dA.layout = dB.layout = dC.layout = dRef.layout = BNNSDataLayout3DFirstMajor;
+    dA.data_type = dB.data_type = dC.data_type = dRef.data_type = BNNSDataTypeFloat32;
+    dA.size[0] = B;
+    dA.size[1] = M;
+    dA.size[2] = K;
+    dA.data = A.data();
+    dB.size[0] = B;
+    dB.size[1] = K;
+    dB.size[2] = N;
+    dB.data = Bm.data();
+    dC.size[0] = B;
+    dC.size[1] = M;
+    dC.size[2] = N;
+    dC.data = C.data();
+    dRef = dC;
+    dRef.data = refC.data();
+
+    int ret = -1;
+    ASSERT_EQ(switch_amx_bnns_matmul(false, false, 1.25f, reinterpret_cast<const SwitchBnnsNDArray *>(&dA),
+                                     reinterpret_cast<const SwitchBnnsNDArray *>(&dB),
+                                     reinterpret_cast<const SwitchBnnsNDArray *>(&dC), nullptr, nullptr, &ret),
+              1);
+    ASSERT_EQ(ret, 0);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    ASSERT_EQ(BNNSMatMul(false, false, 1.25f, &dA, &dB, &dRef, nullptr, nullptr), 0);
+#pragma clang diagnostic pop
+
+    float maxErr = 0.0f;
+    for (size_t i = 0; i < C.size(); ++i)
+        maxErr = std::max(maxErr, std::fabs(C[i] - refC[i]));
+    EXPECT_LE(maxErr, 1e-4f);
+
+    SwitchAmxStats st{};
+    switch_amx_get_stats(&st);
+    EXPECT_EQ(st.gpu_dispatches, 1u);
+
+    // 3DFirstMajor x 2DFirstMajor broadcast FP16 on both GPU and NEON fallback.
+    std::vector<uint16_t> hA = randomF16(B * M * K, 1303);
+    std::vector<uint16_t> hB = randomF16(K * N, 1304);
+    std::vector<uint16_t> hC_gpu(B * M * N, 0);
+    std::vector<uint16_t> hC_cpu(B * M * N, 0);
+    std::vector<uint16_t> hRef(B * M * N, 0);
+
+    BNNSNDArrayDescriptor hdA{}, hdB{}, hdC{}, hdRef{};
+    hdA.layout = BNNSDataLayout3DFirstMajor;
+    hdA.data_type = BNNSDataTypeFloat16;
+    hdA.size[0] = B;
+    hdA.size[1] = M;
+    hdA.size[2] = K;
+    hdA.data = hA.data();
+    hdB.layout = BNNSDataLayout2DFirstMajor;
+    hdB.data_type = BNNSDataTypeFloat16;
+    hdB.size[0] = K;
+    hdB.size[1] = N;
+    hdB.data = hB.data();
+    hdC.layout = BNNSDataLayout3DFirstMajor;
+    hdC.data_type = BNNSDataTypeFloat16;
+    hdC.size[0] = B;
+    hdC.size[1] = M;
+    hdC.size[2] = N;
+    hdC.data = hC_gpu.data();
+    hdRef = hdC;
+    hdRef.data = hRef.data();
+
+    ret = -1;
+    ASSERT_EQ(switch_amx_bnns_matmul(false, false, 1.0f, reinterpret_cast<const SwitchBnnsNDArray *>(&hdA),
+                                     reinterpret_cast<const SwitchBnnsNDArray *>(&hdB),
+                                     reinterpret_cast<const SwitchBnnsNDArray *>(&hdC), nullptr, nullptr, &ret),
+              1);
+    ASSERT_EQ(ret, 0);
+
+    switch_amx_set_gpu_disabled(true);
+    hdC.data = hC_cpu.data();
+    ret = -1;
+    ASSERT_EQ(switch_amx_bnns_matmul(false, false, 1.0f, reinterpret_cast<const SwitchBnnsNDArray *>(&hdA),
+                                     reinterpret_cast<const SwitchBnnsNDArray *>(&hdB),
+                                     reinterpret_cast<const SwitchBnnsNDArray *>(&hdC), nullptr, nullptr, &ret),
+              1);
+    ASSERT_EQ(ret, 0);
+    switch_amx_set_gpu_disabled(false);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    ASSERT_EQ(BNNSMatMul(false, false, 1.0f, &hdA, &hdB, &hdRef, nullptr, nullptr), 0);
+#pragma clang diagnostic pop
+
+    float maxHgpu = 0.0f, maxHcpu = 0.0f;
+    for (size_t i = 0; i < hRef.size(); ++i) {
+        const float want = switch_amx_f16_to_f32(hRef[i]);
+        maxHgpu = std::max(maxHgpu, std::fabs(switch_amx_f16_to_f32(hC_gpu[i]) - want));
+        maxHcpu = std::max(maxHcpu, std::fabs(switch_amx_f16_to_f32(hC_cpu[i]) - want));
+    }
+    EXPECT_LE(maxHgpu, 2e-2f);
+    EXPECT_LE(maxHcpu, 2e-2f);
+}
+
+TEST(AmxCompute, FcExtendedActivationsColMajorWeightsFp16ToF32AndGemvNeon)
+{
+    switch_amx_set_gpu_disabled(false);
+
+    // Test all extended activations on FP16->FP32 FC with column-major weights (GPU and zero-malloc NEON).
+    constexpr uint32_t B = 64, IN = 72, OUT = 68;
+    std::vector<uint16_t> hIn = randomF16(B * IN, 1401);
+    std::vector<uint16_t> hWCol = randomF16(IN * OUT, 1402);  // col-major: W(o, i) at o + i * OUT
+    std::vector<float> fBias = randomFloats(OUT, 1403);
+
+    const uint32_t acts[] = {
+        SWITCH_BNNS_ACT_SIGMOID, SWITCH_BNNS_ACT_TANH,       SWITCH_BNNS_ACT_SILU,
+        SWITCH_BNNS_ACT_RELU6,   SWITCH_BNNS_ACT_HARD_SWISH, SWITCH_BNNS_ACT_GELU_APPROX_SIGMOID,
+    };
+
+    auto applyRefAct = [](double x, uint32_t act) -> double {
+        auto sig = [](double z) {
+            return 1.0 / (1.0 + std::exp(-z));
+        };
+        switch (act) {
+        case SWITCH_BNNS_ACT_SIGMOID:
+            return sig(x);
+        case SWITCH_BNNS_ACT_TANH:
+            return std::tanh(x);
+        case SWITCH_BNNS_ACT_SILU:
+            return x * sig(x);
+        case SWITCH_BNNS_ACT_RELU6:
+            return std::clamp(x, 0.0, 6.0);
+        case SWITCH_BNNS_ACT_HARD_SWISH:
+            return x * (std::clamp(x + 3.0, 0.0, 6.0) / 6.0);
+        case SWITCH_BNNS_ACT_GELU_APPROX_SIGMOID:
+            return x * sig(1.702 * x);
+        default:
+            return x;
+        }
+    };
+
+    for (uint32_t act : acts) {
+        std::vector<float> outGpu(B * OUT, 0.0f);
+        std::vector<float> outCpu(B * OUT, 0.0f);
+
+        SwitchBnnsFCParams fc{};
+        fc.i_desc.layout = SWITCH_BNNS_LAYOUT_ROW_MAJOR;
+        fc.i_desc.size[0] = IN;
+        fc.i_desc.size[1] = B;
+        fc.i_desc.data = hIn.data();
+        fc.i_desc.data_type = SWITCH_BNNS_DTYPE_FLOAT16;
+
+        fc.w_desc.layout = SWITCH_BNNS_LAYOUT_COL_MAJOR;
+        fc.w_desc.size[0] = OUT;
+        fc.w_desc.size[1] = IN;
+        fc.w_desc.data = hWCol.data();
+        fc.w_desc.data_type = SWITCH_BNNS_DTYPE_FLOAT16;
+
+        fc.o_desc.layout = SWITCH_BNNS_LAYOUT_ROW_MAJOR;
+        fc.o_desc.size[0] = OUT;
+        fc.o_desc.size[1] = B;
+        fc.o_desc.data = outGpu.data();
+        fc.o_desc.data_type = SWITCH_BNNS_DTYPE_FLOAT32;
+
+        fc.bias.layout = SWITCH_BNNS_LAYOUT_VECTOR;
+        fc.bias.size[0] = OUT;
+        fc.bias.data = fBias.data();
+        fc.bias.data_type = SWITCH_BNNS_DTYPE_FLOAT32;
+        fc.activation.function = act;
+
+        int ret = -1;
+        ASSERT_EQ(switch_amx_bnns_fc(&fc, nullptr, &ret), 1) << "act=" << act;
+        ASSERT_EQ(ret, 0);
+
+        switch_amx_set_gpu_disabled(true);
+        fc.o_desc.data = outCpu.data();
+        ret = -1;
+        ASSERT_EQ(switch_amx_bnns_fc(&fc, nullptr, &ret), 1) << "act=" << act;
+        ASSERT_EQ(ret, 0);
+        switch_amx_set_gpu_disabled(false);
+
+        float maxGpuErr = 0.0f, maxCpuErr = 0.0f;
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t o = 0; o < OUT; ++o) {
+                double acc = static_cast<double>(fBias[o]);
+                for (uint32_t i = 0; i < IN; ++i) {
+                    acc += static_cast<double>(switch_amx_f16_to_f32(hIn[b * IN + i])) *
+                           static_cast<double>(switch_amx_f16_to_f32(hWCol[i * OUT + o]));
+                }
+                const float want = static_cast<float>(applyRefAct(acc, act));
+                maxGpuErr = std::max(maxGpuErr, std::fabs(outGpu[b * OUT + o] - want));
+                maxCpuErr = std::max(maxCpuErr, std::fabs(outCpu[b * OUT + o] - want));
+            }
+        }
+        EXPECT_LE(maxGpuErr, 1e-4f) << "GPU act=" << act;
+        EXPECT_LE(maxCpuErr, 1e-4f) << "CPU act=" << act;
+    }
+
+    // M=1 GEMV NEON accuracy (both !transB and transB, FP32 and FP16) + explicit pool trim safety.
+    constexpr uint32_t K1 = 79, N1 = 53;
+    std::vector<float> vA = randomFloats(K1, 1410);
+    std::vector<float> vB = randomFloats(K1 * N1, 1411);
+    std::vector<float> vC(N1, 0.0f);
+    std::vector<float> vRef(N1, 0.0f);
+    switch_amx_neon_sgemm(1, N1, K1, 1.0f, vA.data(), K1, vB.data(), N1, 0.0f, vC.data(), N1, nullptr, 0u);
+    refGemmDouble(false, false, false, 1, N1, K1, 1.0, vA.data(), K1, vB.data(), N1, 0.0, vRef.data(), N1);
+    for (uint32_t j = 0; j < N1; ++j)
+        EXPECT_LE(std::fabs(vC[j] - vRef[j]), 1e-4f);
+
+    std::vector<uint16_t> hA1 = randomF16(K1, 1412);
+    std::vector<uint16_t> hB1 = randomF16(N1 * K1, 1413);
+    std::vector<float> hOut1(N1, 0.0f);
+    switch_amx_neon_hgemm_f32out(1, N1, K1, 1.0f, hA1.data(), K1, hB1.data(), K1, 0.0f, hOut1.data(), N1, nullptr,
+                                 SWITCH_AMX_GEMM_TRANS_B);
+    for (uint32_t j = 0; j < N1; ++j) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < K1; ++k)
+            acc += static_cast<double>(switch_amx_f16_to_f32(hA1[k])) *
+                   static_cast<double>(switch_amx_f16_to_f32(hB1[j * K1 + k]));
+        EXPECT_LE(std::fabs(hOut1[j] - static_cast<float>(acc)), 1e-4f);
+    }
+
+    switch_amx_trim_pool();
+    ASSERT_TRUE(switch_amx_gpu_available());
+}
+
+TEST(AmxCompute, BnnsInternalGemmRowAndColMajorMatchReferenceAndGateFallbacks)
+{
+    switch_amx_set_gpu_disabled(false);
+    switch_amx_reset_stats();
+
+    auto makeLayout = [](uint32_t dtype, uint64_t strideElems) {
+        const uint32_t elemBytes = (dtype == SWITCH_BNNS_DTYPE_FLOAT16) ? 2u : 4u;
+        SwitchBnnsInternalMatrixLayout l{};
+        l.data_type = dtype;
+        l.stride_bytes = strideElems * elemBytes;
+        l.elem_or_align = elemBytes;
+        l.is_linear = 1u;
+        return l;
+    };
+
+    // 1. Row-major 0x248c99140 path: FP32 across all 4 transpose combos with padding & FP32/FP16 bias.
+    struct RmCase {
+        uint32_t transA, transB;
+        uint32_t M, N, K;
+        uint32_t padA, padB, padC;
+        uint32_t biasDtype;  // 0 = none, FP32, or FP16
+    };
+
+    const RmCase rmCases[] = {
+        {0, 0, 73, 67, 81, 0, 0, 0, 0},
+        {0, 1, 69, 71, 77, 5, 7, 9, SWITCH_BNNS_DTYPE_FLOAT32},
+        {1, 0, 75, 65, 67, 3, 4, 6, SWITCH_BNNS_DTYPE_FLOAT16},
+        {1, 1, 68, 72, 70, 2, 5, 3, SWITCH_BNNS_DTYPE_FLOAT32},
+    };
+    uint32_t seed = 2100;
+    for (const RmCase &tc : rmCases) {
+        const uint32_t aRows = tc.transA ? tc.K : tc.M;
+        const uint32_t aCols = tc.transA ? tc.M : tc.K;
+        const uint32_t bRows = tc.transB ? tc.N : tc.K;
+        const uint32_t bCols = tc.transB ? tc.K : tc.N;
+        const uint32_t lda = aCols + tc.padA;
+        const uint32_t ldb = bCols + tc.padB;
+        const uint32_t ldc = tc.N + tc.padC;
+
+        std::vector<float> A = randomFloats(static_cast<size_t>(aRows) * lda, seed++);
+        std::vector<float> B = randomFloats(static_cast<size_t>(bRows) * ldb, seed++);
+        std::vector<float> C(static_cast<size_t>(tc.M) * ldc, std::numeric_limits<float>::quiet_NaN());
+        constexpr float kGuard = 987.5f;
+        for (uint32_t r = 0; r < tc.M; ++r) {
+            for (uint32_t c = tc.N; c < ldc; ++c)
+                C[static_cast<size_t>(r) * ldc + c] = kGuard;
+        }
+        std::vector<float> biasF32 = randomFloats(tc.N, seed++);
+        std::vector<uint16_t> biasF16 = randomF16(tc.N, seed++);
+
+        SwitchBnnsInternalMatrixLayout aLay = makeLayout(SWITCH_BNNS_DTYPE_FLOAT32, lda);
+        SwitchBnnsInternalMatrixLayout bLay = makeLayout(SWITCH_BNNS_DTYPE_FLOAT32, ldb);
+        SwitchBnnsInternalGemmStackArgs sa{};
+        sa.A_ptr = A.data();
+        sa.A_bytes = A.size() * sizeof(float);
+        sa.B_layout = &bLay;
+        sa.B_ptr = B.data();
+        sa.B_bytes = B.size() * sizeof(float);
+        sa.C_dtype = SWITCH_BNNS_DTYPE_FLOAT32;
+        sa.C_ptr = C.data();
+        sa.C_bytes = C.size() * sizeof(float);
+        sa.ldc = ldc;
+        sa.bias_dtype = tc.biasDtype;
+        if (tc.biasDtype == SWITCH_BNNS_DTYPE_FLOAT32) {
+            sa.bias_ptr = biasF32.data();
+            sa.bias_bytes = biasF32.size() * sizeof(float);
+        } else if (tc.biasDtype == SWITCH_BNNS_DTYPE_FLOAT16) {
+            sa.bias_ptr = biasF16.data();
+            sa.bias_bytes = biasF16.size() * sizeof(uint16_t);
+        }
+
+        int ret = -1;
+        ASSERT_EQ(switch_amx_bnns_internal_gemm_rm(tc.transA, tc.transB, tc.M, tc.N, tc.K, &aLay, &sa, &ret), 1);
+        ASSERT_EQ(ret, 0);
+
+        std::vector<float> refC(static_cast<size_t>(tc.M) * ldc, 0.0f);
+        refGemmDouble(false, tc.transA != 0, tc.transB != 0, tc.M, tc.N, tc.K, 1.0, A.data(), lda, B.data(), ldb, 0.0,
+                      refC.data(), ldc);
+        float maxErr = 0.0f;
+        for (uint32_t r = 0; r < tc.M; ++r) {
+            for (uint32_t c = 0; c < tc.N; ++c) {
+                float want = refC[static_cast<size_t>(r) * ldc + c];
+                if (tc.biasDtype == SWITCH_BNNS_DTYPE_FLOAT32)
+                    want += biasF32[c];
+                else if (tc.biasDtype == SWITCH_BNNS_DTYPE_FLOAT16)
+                    want += switch_amx_f16_to_f32(biasF16[c]);
+                const float got = C[static_cast<size_t>(r) * ldc + c];
+                ASSERT_FALSE(std::isnan(got));
+                maxErr = std::max(maxErr, std::fabs(got - want));
+            }
+            for (uint32_t c = tc.N; c < ldc; ++c)
+                ASSERT_EQ(C[static_cast<size_t>(r) * ldc + c], kGuard);
+        }
+        EXPECT_LE(maxErr, 1e-4f);
+    }
+
+    // 2. Column-major 0x248b71c40 path: FP32 + FP16 + FP16->FP32 with alpha, beta, and col-major M-length bias.
+    struct CmCase {
+        uint32_t inDtype, outDtype, biasDtype;
+        uint32_t transA, transB;
+        uint32_t M, N, K;
+        float alpha, beta;
+        bool disableGpu;
+    };
+
+    const CmCase cmCases[] = {
+        {SWITCH_BNNS_DTYPE_FLOAT32, SWITCH_BNNS_DTYPE_FLOAT32, SWITCH_BNNS_DTYPE_FLOAT32, 0, 1, 71, 67, 79, 1.25f,
+         -0.5f, false},
+        {SWITCH_BNNS_DTYPE_FLOAT16, SWITCH_BNNS_DTYPE_FLOAT16, SWITCH_BNNS_DTYPE_FLOAT16, 1, 0, 68, 66, 74, 0.75f, 0.5f,
+         false},
+        {SWITCH_BNNS_DTYPE_FLOAT16, SWITCH_BNNS_DTYPE_FLOAT16, SWITCH_BNNS_DTYPE_FLOAT32, 0, 0, 29, 23, 31, 1.5f,
+         -0.25f, true},
+        {SWITCH_BNNS_DTYPE_FLOAT16, SWITCH_BNNS_DTYPE_FLOAT32, SWITCH_BNNS_DTYPE_FLOAT16, 1, 1, 66, 70, 68, -1.0f,
+         0.75f, false},
+        {SWITCH_BNNS_DTYPE_FLOAT16, SWITCH_BNNS_DTYPE_FLOAT32, SWITCH_BNNS_DTYPE_FLOAT32, 0, 1, 19, 17, 25, 1.0f, 0.0f,
+         true},
+    };
+    for (const CmCase &tc : cmCases) {
+        switch_amx_set_gpu_disabled(tc.disableGpu);
+        const uint32_t aInner = tc.transA ? tc.K : tc.M;
+        const uint32_t aOuter = tc.transA ? tc.M : tc.K;
+        const uint32_t bInner = tc.transB ? tc.N : tc.K;
+        const uint32_t bOuter = tc.transB ? tc.K : tc.N;
+        const uint32_t lda = aInner + 3u;
+        const uint32_t ldb = bInner + 5u;
+        const uint32_t ldc = tc.M + 4u;
+
+        std::vector<float> aF32, bF32, cF32, biasF32;
+        std::vector<uint16_t> aF16, bF16, cF16, biasF16;
+        if (tc.inDtype == SWITCH_BNNS_DTYPE_FLOAT32) {
+            aF32 = randomFloats(static_cast<size_t>(aOuter) * lda, seed++);
+            bF32 = randomFloats(static_cast<size_t>(bOuter) * ldb, seed++);
+        } else {
+            aF16 = randomF16(static_cast<size_t>(aOuter) * lda, seed++);
+            bF16 = randomF16(static_cast<size_t>(bOuter) * ldb, seed++);
+        }
+        std::vector<float> initCF32 = randomFloats(static_cast<size_t>(tc.N) * ldc, seed++);
+        if (tc.outDtype == SWITCH_BNNS_DTYPE_FLOAT32) {
+            cF32 = initCF32;
+        } else {
+            cF16.resize(initCF32.size());
+            for (size_t i = 0; i < initCF32.size(); ++i)
+                cF16[i] = switch_amx_f32_to_f16(initCF32[i]);
+        }
+        biasF32 = randomFloats(tc.M, seed++);
+        biasF16 = randomF16(tc.M, seed++);
+
+        SwitchBnnsInternalMatrixLayout aLay = makeLayout(tc.inDtype, lda);
+        SwitchBnnsInternalMatrixLayout bLay = makeLayout(tc.inDtype, ldb);
+        SwitchBnnsInternalGemmStackArgs sa{};
+        sa.A_ptr = (tc.inDtype == SWITCH_BNNS_DTYPE_FLOAT32) ? static_cast<const void *>(aF32.data()) : aF16.data();
+        sa.B_layout = &bLay;
+        sa.B_ptr = (tc.inDtype == SWITCH_BNNS_DTYPE_FLOAT32) ? static_cast<const void *>(bF32.data()) : bF16.data();
+        sa.C_dtype = tc.outDtype;
+        sa.C_ptr = (tc.outDtype == SWITCH_BNNS_DTYPE_FLOAT32) ? static_cast<void *>(cF32.data()) : cF16.data();
+        sa.ldc = ldc;
+        sa.bias_dtype = tc.biasDtype;
+        sa.bias_ptr =
+            (tc.biasDtype == SWITCH_BNNS_DTYPE_FLOAT32) ? static_cast<const void *>(biasF32.data()) : biasF16.data();
+
+        int ret = -1;
+        ASSERT_EQ(switch_amx_bnns_internal_gemm_cm(tc.transA, tc.transB, tc.M, tc.N, tc.K, tc.alpha, tc.beta, &aLay,
+                                                   &sa, &ret),
+                  1);
+        ASSERT_EQ(ret, 0);
+
+        float maxErr = 0.0f;
+        for (uint32_t j = 0; j < tc.N; ++j) {
+            for (uint32_t i = 0; i < tc.M; ++i) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < tc.K; ++k) {
+                    const size_t ai =
+                        tc.transA ? (static_cast<size_t>(i) * lda + k) : (static_cast<size_t>(k) * lda + i);
+                    const size_t bi =
+                        tc.transB ? (static_cast<size_t>(k) * ldb + j) : (static_cast<size_t>(j) * ldb + k);
+                    const double av =
+                        (tc.inDtype == SWITCH_BNNS_DTYPE_FLOAT32) ? aF32[ai] : switch_amx_f16_to_f32(aF16[ai]);
+                    const double bv =
+                        (tc.inDtype == SWITCH_BNNS_DTYPE_FLOAT32) ? bF32[bi] : switch_amx_f16_to_f32(bF16[bi]);
+                    acc += av * bv;
+                }
+                const size_t ci = static_cast<size_t>(j) * ldc + i;
+                const double oldC = (tc.outDtype == SWITCH_BNNS_DTYPE_FLOAT32)
+                                        ? initCF32[ci]
+                                        : switch_amx_f16_to_f32(switch_amx_f32_to_f16(initCF32[ci]));
+                double v = tc.alpha * acc + (tc.beta != 0.0f ? tc.beta * oldC : 0.0);
+                if (tc.biasDtype == SWITCH_BNNS_DTYPE_FLOAT32)
+                    v += (tc.outDtype == SWITCH_BNNS_DTYPE_FLOAT16)
+                             ? switch_amx_f16_to_f32(switch_amx_f32_to_f16(biasF32[i]))
+                             : biasF32[i];
+                else if (tc.biasDtype == SWITCH_BNNS_DTYPE_FLOAT16)
+                    v += switch_amx_f16_to_f32(biasF16[i]);
+                const float got =
+                    (tc.outDtype == SWITCH_BNNS_DTYPE_FLOAT32) ? cF32[ci] : switch_amx_f16_to_f32(cF16[ci]);
+                maxErr = std::max(maxErr, std::fabs(got - static_cast<float>(v)));
+            }
+        }
+        const float tol = (tc.outDtype == SWITCH_BNNS_DTYPE_FLOAT16) ? 2e-2f : 2e-4f;
+        EXPECT_LE(maxErr, tol);
+    }
+    switch_amx_set_gpu_disabled(false);
+
+    // 3. Single-row (M == 1) GEMV with stride_bytes == 0 and ldc == 0, plus FP16 alpha == 0 NaN safety.
+    std::vector<uint16_t> gA = randomF16(64, 2201);
+    std::vector<uint16_t> gB = randomF16(64 * 48, 2202);
+    std::vector<uint16_t> gC(48, 0);
+    SwitchBnnsInternalMatrixLayout zeroStrA = makeLayout(SWITCH_BNNS_DTYPE_FLOAT16, 0);
+    SwitchBnnsInternalMatrixLayout tightB = makeLayout(SWITCH_BNNS_DTYPE_FLOAT16, 48);
+    SwitchBnnsInternalGemmStackArgs gSa{};
+    gSa.A_ptr = gA.data();
+    gSa.B_layout = &tightB;
+    gSa.B_ptr = gB.data();
+    gSa.C_dtype = SWITCH_BNNS_DTYPE_FLOAT16;
+    gSa.C_ptr = gC.data();
+    gSa.ldc = 0;  // M == 1 => single row, normalized to N=48.
+    int ret = -1;
+    ASSERT_EQ(switch_amx_bnns_internal_gemm_rm(0, 0, 1, 48, 64, &zeroStrA, &gSa, &ret), 1);
+    ASSERT_EQ(ret, 0);
+    for (uint32_t j = 0; j < 48; ++j) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < 64; ++k)
+            acc += static_cast<double>(switch_amx_f16_to_f32(gA[k])) *
+                   static_cast<double>(switch_amx_f16_to_f32(gB[k * 48 + j]));
+        EXPECT_LE(std::fabs(switch_amx_f16_to_f32(gC[j]) - static_cast<float>(acc)), 2e-2f);
+    }
+
+    std::vector<uint16_t> nanH(16 * 16, 0x7E00u);
+    std::vector<uint16_t> outH(16 * 16, switch_amx_f32_to_f16(2.0f));
+    std::vector<uint16_t> biasH(16, switch_amx_f32_to_f16(1.5f));
+    SwitchBnnsInternalMatrixLayout hLay = makeLayout(SWITCH_BNNS_DTYPE_FLOAT16, 16);
+    SwitchBnnsInternalGemmStackArgs nanSa{};
+    nanSa.A_ptr = nanH.data();
+    nanSa.B_layout = &hLay;
+    nanSa.B_ptr = nanH.data();
+    nanSa.C_dtype = SWITCH_BNNS_DTYPE_FLOAT16;
+    nanSa.C_ptr = outH.data();
+    nanSa.ldc = 16;
+    nanSa.bias_dtype = SWITCH_BNNS_DTYPE_FLOAT16;
+    nanSa.bias_ptr = biasH.data();
+    ret = -1;
+    ASSERT_EQ(switch_amx_bnns_internal_gemm_cm(0, 0, 16, 16, 16, 0.0f, 3.0f, &hLay, &nanSa, &ret), 1);
+    ASSERT_EQ(ret, 0);
+    for (uint16_t v : outH)
+        EXPECT_FLOAT_EQ(switch_amx_f16_to_f32(v), 7.5f);
+
+    // 4. Rejections that must fall back (return 0): workspace query, packed, non-linear, BF16, aliasing, misaligned.
+    std::vector<float> fBuf(64 * 64, 1.0f);
+    SwitchBnnsInternalMatrixLayout fLay = makeLayout(SWITCH_BNNS_DTYPE_FLOAT32, 64);
+    SwitchBnnsInternalGemmStackArgs fbSa{};
+    fbSa.A_ptr = fBuf.data();
+    fbSa.B_layout = &fLay;
+    fbSa.B_ptr = fBuf.data();
+    fbSa.C_dtype = SWITCH_BNNS_DTYPE_FLOAT32;
+    fbSa.C_ptr = fBuf.data();  // aliased with A/B
+    fbSa.ldc = 64;
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_rm(0, 0, 64, 64, 64, &fLay, &fbSa, &ret), 0);
+
+    std::vector<float> fOut(64 * 64, 0.0f);
+    fbSa.C_ptr = fOut.data();
+    size_t wsQuery = 0;
+    fbSa.workspace_size_out = &wsQuery;
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_rm(0, 0, 64, 64, 64, &fLay, &fbSa, &ret), 0);
+    fbSa.workspace_size_out = nullptr;
+
+    fbSa.A_is_packed = 1;
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_rm(0, 0, 64, 64, 64, &fLay, &fbSa, &ret), 0);
+    fbSa.A_is_packed = 0;
+
+    fbSa.B_is_packed = 1;
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_cm(0, 0, 64, 64, 64, 1.0f, 0.0f, &fLay, &fbSa, &ret), 0);
+    fbSa.B_is_packed = 0;
+
+    SwitchBnnsInternalMatrixLayout nonLin = fLay;
+    nonLin.is_linear = 0;
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_rm(0, 0, 64, 64, 64, &nonLin, &fbSa, &ret), 0);
+
+    SwitchBnnsInternalMatrixLayout bf16Lay = makeLayout(0x18010u, 64);
+    fbSa.B_layout = &bf16Lay;
+    fbSa.C_dtype = 0x18010u;
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_rm(0, 0, 64, 64, 64, &bf16Lay, &fbSa, &ret), 0);
+
+    fbSa.B_layout = &fLay;
+    fbSa.C_dtype = SWITCH_BNNS_DTYPE_FLOAT32;
+    SwitchBnnsInternalMatrixLayout unalignedLay = fLay;
+    unalignedLay.stride_bytes = 257;
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_rm(0, 0, 64, 64, 64, &unalignedLay, &fbSa, &ret), 0);
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_rm(0, 0, 16, 16, 16, &fLay, &fbSa, &ret), 0);
+    EXPECT_EQ(switch_amx_bnns_internal_gemm_cm(0, 0, 64, 64, 64, 0.0f, 1.0f, &fLay, &fbSa, &ret), 0);
+}
+
 TEST(AmxCompute, BenchmarkHostMetalThroughput)
 {
     switch_amx_set_gpu_disabled(false);

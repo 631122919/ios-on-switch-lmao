@@ -57,6 +57,7 @@ ios_binary(
         "SwitchAppleID.h",
         "SwitchGrandSlam.h",
         "SwitchITunesCloud.h",
+        "SwitchImageRebind.h",
         "SwitchMescal.h",
         "SwitchObjCABI.h",
         "SwitchPushToken.h",

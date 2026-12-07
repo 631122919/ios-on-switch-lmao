@@ -21,7 +21,6 @@ L_bc_heap:
     add     w10, w9, #2
     stlxr   w12, w10, [x11]
     cbnz    w12, 1b
-    dmb     ish
 L_bc_ret:
     ret
 L_bc_clrex_ret:
@@ -49,7 +48,6 @@ _switch_block_release:
     sub     w10, w9, #2
     stlxr   w12, w10, [x11]
     cbnz    w12, 1b
-    dmb     ish
 L_br_ret:
     ret
 L_br_clrex_ret:

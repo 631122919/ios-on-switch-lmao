@@ -296,6 +296,11 @@ public:
     {
         return action(target, a0, a1, a2, a3);
     }
+
+    void *getThread() const
+    {
+        return nullptr;
+    }
 };
 
 // Interrupt event sources. A source with a provider is a level line the harness delivers (its own line checks, after
@@ -504,6 +509,29 @@ inline int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, uin
 }
 
 // --- Thread calls (<kern/thread_call.h>) ----------------------------------------------------------------------------
+typedef int kern_return_t;
+typedef int thread_policy_flavor_t;
+typedef int *thread_policy_t;
+typedef uint32_t mach_msg_type_number_t;
+
+struct thread_precedence_policy_data_t {
+    int importance;
+};
+
+enum {
+    THREAD_PRECEDENCE_POLICY = 3,
+    THREAD_PRECEDENCE_POLICY_COUNT = 1,
+};
+
+inline void thread_set_thread_name(thread_t, const char *)
+{}
+
+extern "C" inline kern_return_t thread_policy_set(thread_t, thread_policy_flavor_t, thread_policy_t,
+                                                  mach_msg_type_number_t)
+{
+    return 0;
+}
+
 typedef void *thread_call_param_t;
 typedef void (*thread_call_func_t)(thread_call_param_t param0, thread_call_param_t param1);
 

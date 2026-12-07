@@ -14,7 +14,7 @@ struct SwitchNVDECCompletion {
 };
 
 struct SwitchNVDECQueue {
-    static constexpr uint32_t kSlots = 8;
+    static constexpr uint32_t kSlots = 16;
 
     enum : uint32_t {
         kSlotEmpty = 0,

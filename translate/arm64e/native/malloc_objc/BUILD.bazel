@@ -16,6 +16,8 @@ _LIBOBJC_MSGSEND0 = "/usr/lib/objc/libobjcMsgSend.dylib"
 
 _LIBMALLOC = "/usr/lib/system/libsystem_malloc.dylib"
 
+_LIBPLATFORM = "/usr/lib/system/libsystem_platform.dylib"
+
 _LIBSWIFT = "/usr/lib/swift/libswiftCore.dylib"
 
 a64x_dsc_splice(
@@ -36,6 +38,8 @@ a64x_dsc_splice(
         _LIBOBJC + " _objc_autoreleaseReturnValue 0 d503237f _switch_objc_autoreleaseReturnValue",
         _LIBOBJC + " - 180406a14 d503237f _switch_objc_retain_full",
         _LIBOBJC + " - 180406aec b7f80300 _switch_objc_release_full",
+        _LIBOBJC + " _class_conformsToProtocol 0 d503237f _switch_class_conformsToProtocol",
+        _LIBOBJC + " _protocol_conformsToProtocol 0 d503237f _switch_protocol_conformsToProtocol",
     ],
     imports = [
         "_dsc_malloc_type_calloc " + _LIBMALLOC + " _malloc_type_calloc 0 aa0203e3 0",
@@ -58,6 +62,11 @@ a64x_dsc_splice(
         "_dsc_objc_tagged_classes " + _LIBOBJC + " - 1edd52fc8 0 0",
         "_dsc_objc_tagged_ext_sentinel " + _LIBOBJC + " - 1edd526b8 0 0",
         "_dsc_objc_tagged_ext_classes " + _LIBOBJC + " - 1edd527c8 0 0",
+        "_dsc_class_conformsToProtocol_slow " + _LIBOBJC + " _class_conformsToProtocol 0 d503237f 4",
+        "_dsc_protocol_conformsToProtocol_slow " + _LIBOBJC + " _protocol_conformsToProtocol 0 d503237f 4",
+        "_dsc_runtimeLock " + _LIBOBJC + " - 1edd53ac0 0 0",
+        "_dsc_disable_proto_fixup " + _LIBOBJC + " - 1eaf705a4 0 0",
+        "_dsc_os_unfair_lock_unlock_slow " + _LIBPLATFORM + " - 18c81e0fc d503237f 0",
     ],
 )
 

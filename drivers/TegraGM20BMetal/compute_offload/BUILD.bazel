@@ -60,6 +60,7 @@ filegroup(
 ios_binary(
     name = "libSwitchAMX",
     srcs = [
+        "switch_amx_bnns_internal.cpp",
         "switch_amx_dispatch.cpp",
         "switch_amx_metal.mm",
         "switch_amx_neon.cpp",
@@ -125,6 +126,7 @@ host_library(
 host_library(
     name = "switch_amx_host",
     srcs = [
+        "switch_amx_bnns_internal.cpp",
         "switch_amx_dispatch.cpp",
         "switch_amx_metal.h",
         "switch_amx_neon.cpp",

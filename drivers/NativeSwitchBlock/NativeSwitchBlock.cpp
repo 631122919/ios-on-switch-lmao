@@ -7067,6 +7067,7 @@ bool NativeSwitchBlock::setup()
         IOLog("SwitchSD: worker start failed\n");
         return false;
     }
+    thread_set_thread_name(thread, "SwitchSD_worker");
     thread_deallocate(thread);
     startCardDetect();
     cleanup.ok = true;

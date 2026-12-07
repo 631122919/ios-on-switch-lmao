@@ -340,6 +340,8 @@ sfi_ledger_entry_add(ledger_template_t template, sfi_class_id_t class_id)
 	return ledger_entry_add(template, ledger_name, "sfi", "MATUs");
 }
 
+static uint32_t switch_sfi_coalesced_mask[MAX_SFI_CLASS_ID];
+
 static void
 sfi_timer_global_off(
 	timer_call_param_t      param0 __unused,
@@ -366,19 +368,38 @@ sfi_timer_global_off(
 
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_SFI, SFI_OFF_TIMER) | DBG_FUNC_START, 0, 0, 0, 0, 0);
 
-	/* First set all configured classes into the off state, and program their "on" timer */
+	for (i = 0; i < MAX_SFI_CLASS_ID; i++) {
+		switch_sfi_coalesced_mask[i] = 0;
+	}
+
+	/* First set all configured classes into the off state, coalescing identical off-times onto one "on" timer */
 	for (i = 0; i < MAX_SFI_CLASS_ID; i++) {
 		if (sfi_classes[i].class_sfi_is_enabled) {
-			uint64_t on_timer_deadline;
+			uint64_t on_timer_deadline = now + sfi_classes[i].off_time_interval;
+			sfi_class_id_t leader = MAX_SFI_CLASS_ID;
 
 			sfi_classes[i].class_in_on_phase = FALSE;
-			sfi_classes[i].on_timer_programmed = TRUE;
+			for (sfi_class_id_t j = 0; j < i; j++) {
+				if (sfi_classes[j].class_sfi_is_enabled && sfi_classes[j].on_timer_programmed &&
+				    sfi_classes[j].off_time_interval == sfi_classes[i].off_time_interval) {
+					leader = j;
+					break;
+				}
+			}
 
-			/* Push out on-timer */
-			on_timer_deadline = now + sfi_classes[i].off_time_interval;
-			sfi_classes[i].on_timer_deadline = on_timer_deadline;
-
-			thread_call_enter_delayed_with_leeway(sfi_classes[i].on_timer, NULL, on_timer_deadline, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
+			if (leader < MAX_SFI_CLASS_ID) {
+				switch_sfi_coalesced_mask[leader] |= (1U << i);
+				sfi_classes[i].on_timer_deadline = sfi_classes[leader].on_timer_deadline;
+				if (sfi_classes[i].on_timer_programmed) {
+					sfi_classes[i].on_timer_programmed = FALSE;
+					thread_call_cancel(sfi_classes[i].on_timer);
+				}
+			} else {
+				switch_sfi_coalesced_mask[i] = (1U << i);
+				sfi_classes[i].on_timer_programmed = TRUE;
+				sfi_classes[i].on_timer_deadline = on_timer_deadline;
+				thread_call_enter_delayed_with_leeway(sfi_classes[i].on_timer, NULL, on_timer_deadline, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
+			}
 		} else {
 			/* If this class no longer needs SFI, make sure the timer is cancelled */
 			sfi_classes[i].class_in_on_phase = TRUE;
@@ -449,7 +470,7 @@ sfi_timer_per_class_on(
 	timer_call_param_t      param1 __unused)
 {
 	sfi_class_id_t sfi_class_id = (sfi_class_id_t)(uintptr_t)param0;
-	struct sfi_class_state  *sfi_class = &sfi_classes[sfi_class_id];
+	uint32_t wake_mask = 0;
 
 	spl_t s = splsched();
 
@@ -457,27 +478,27 @@ sfi_timer_per_class_on(
 
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_SFI, SFI_ON_TIMER) | DBG_FUNC_START, sfi_class_id, 0, 0, 0, 0);
 
-	/*
-	 * Any threads that may have accumulated in the ready queue for this class should get re-enqueued.
-	 * Since we have the sfi_lock held and have changed "class_in_on_phase", we expect
-	 * no new threads to be put on this wait queue until the global "off timer" has fired.
-	 */
+	wake_mask = switch_sfi_coalesced_mask[sfi_class_id] | (1U << sfi_class_id);
+	switch_sfi_coalesced_mask[sfi_class_id] = 0;
 
-	sfi_class->class_in_on_phase = TRUE;
-	sfi_class->on_timer_programmed = FALSE;
+	for (sfi_class_id_t cid = 0; cid < MAX_SFI_CLASS_ID; cid++) {
+		if ((wake_mask & (1U << cid)) != 0) {
+			sfi_classes[cid].class_in_on_phase = TRUE;
+			sfi_classes[cid].on_timer_programmed = FALSE;
+		}
+	}
 
 	simple_unlock(&sfi_lock);
+	splx(s);
 
-	/*
-	 * Issue the wakeup outside the lock to reduce lock hold time
-	 * rdar://problem/96463639
-	 */
-	__assert_only kern_return_t kret;
-
-	kret = waitq_wakeup64_all(&sfi_class->waitq,
-	    CAST_EVENT64_T(sfi_class_id),
-	    THREAD_AWAKENED, waitq_flags_splx(s));
-	assert(kret == KERN_SUCCESS || kret == KERN_NOT_WAITING);
+	for (sfi_class_id_t cid = 0; cid < MAX_SFI_CLASS_ID; cid++) {
+		if ((wake_mask & (1U << cid)) != 0) {
+			__assert_only kern_return_t kret = waitq_wakeup64_all(&sfi_classes[cid].waitq,
+			    CAST_EVENT64_T(cid),
+			    THREAD_AWAKENED, WAITQ_WAKEUP_DEFAULT);
+			assert(kret == KERN_SUCCESS || kret == KERN_NOT_WAITING);
+		}
+	}
 
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_SFI, SFI_ON_TIMER) | DBG_FUNC_END, 0, 0, 0, 0, 0);
 }
@@ -512,13 +533,20 @@ sfi_recompute_locked(uint64_t now)
 			sfi_classes[i].off_time_interval = 0;
 			sfi_classes[i].class_sfi_is_enabled = FALSE;
 			if (had_off) {
-				sfi_classes[i].class_in_on_phase = TRUE;
+				uint32_t dropped = switch_sfi_coalesced_mask[i] | (1U << i);
+				switch_sfi_coalesced_mask[i] = 0;
+				for (sfi_class_id_t j = 0; j < MAX_SFI_CLASS_ID; j++) {
+					switch_sfi_coalesced_mask[j] &= ~(1U << i);
+					if ((dropped & (1U << j)) != 0) {
+						sfi_classes[j].class_in_on_phase = TRUE;
+					}
+				}
 				if (sfi_classes[i].on_timer_programmed) {
 					sfi_classes[i].on_timer_programmed = FALSE;
 					sfi_classes[i].on_timer_deadline = ~0ULL;
 					thread_call_cancel(sfi_classes[i].on_timer);
 				}
-				wakeup_mask |= (1U << i);
+				wakeup_mask |= dropped;
 			}
 		}
 	}

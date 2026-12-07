@@ -156,7 +156,9 @@ class AirpTest(unittest.TestCase):
         if object_indices:
             tables['AIR_OBJECT_INDEX'] = (append_aligned(oi_table), len(object_indices))
 
-        struct.pack_into('<8I', data, 0, gpubin.MACHO, gpubin.APPLE_GPU, 0, 13, len(note_names), 40 * len(note_names), 0, 0)
+        struct.pack_into(
+            '<8I', data, 0, gpubin.MACHO, gpubin.APPLE_GPU, 0, 13, len(note_names), 40 * len(note_names), 0, 0
+        )
         at = 32
         for name in note_names:
             t_off, t_cnt = tables[name]
@@ -172,10 +174,18 @@ class AirpTest(unittest.TestCase):
         base_v, base_f = b'\x21' * 32, b'\x22' * 32
         spec_f0, spec_f1 = b'\x23' * 32, b'\x24' * 32
 
-        airc_k0 = FlatBuffer(b'AIRC').finish({2: (0, {0: (0, 'k_down'), 2: (0, [{0: (2, 0), 1: (1, 53), 2: (0, b'\x00')}])})})
-        airc_k1 = FlatBuffer(b'AIRC').finish({2: (0, {0: (0, 'k_down'), 2: (0, [{0: (2, 0), 1: (1, 53), 2: (0, b'\x01')}])})})
-        airc_f0 = FlatBuffer(b'AIRC').finish({2: (0, {0: (0, 'f_cube'), 2: (0, [{0: (2, 6), 1: (1, 53), 2: (0, b'\x00')}])})})
-        airc_f1 = FlatBuffer(b'AIRC').finish({2: (0, {0: (0, 'f_cube'), 2: (0, [{0: (2, 6), 1: (1, 53), 2: (0, b'\x01')}])})})
+        airc_k0 = FlatBuffer(b'AIRC').finish(
+            {2: (0, {0: (0, 'k_down'), 2: (0, [{0: (2, 0), 1: (1, 53), 2: (0, b'\x00')}])})}
+        )
+        airc_k1 = FlatBuffer(b'AIRC').finish(
+            {2: (0, {0: (0, 'k_down'), 2: (0, [{0: (2, 0), 1: (1, 53), 2: (0, b'\x01')}])})}
+        )
+        airc_f0 = FlatBuffer(b'AIRC').finish(
+            {2: (0, {0: (0, 'f_cube'), 2: (0, [{0: (2, 6), 1: (1, 53), 2: (0, b'\x00')}])})}
+        )
+        airc_f1 = FlatBuffer(b'AIRC').finish(
+            {2: (0, {0: (0, 'f_cube'), 2: (0, [{0: (2, 6), 1: (1, 53), 2: (0, b'\x01')}])})}
+        )
 
         ml_base = self._mini_metallib([('v_quad', 0, base_v, None), ('k_plain', 2, b'\x14' * 32, None)])
         ml_k0 = self._mini_metallib([('k_down', 2, base_k, None), ('__k_down_1', 2, spec_k0, base_k)], airc_k0)
@@ -189,7 +199,14 @@ class AirpTest(unittest.TestCase):
             {
                 1: (1, 1),
                 2: (1, 1),
-                3: (0, {0: (0, '__air_resolved__::v_quad_0'), 1: (0, '__air_resolved__::f_cube_0'), 3: (0, {9: (0, [{0: (2, 80)}])})}),
+                3: (
+                    0,
+                    {
+                        0: (0, '__air_resolved__::v_quad_0'),
+                        1: (0, '__air_resolved__::f_cube_0'),
+                        3: (0, {9: (0, [{0: (2, 80)}])}),
+                    },
+                ),
             }
         )
 

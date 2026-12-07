@@ -242,3 +242,36 @@ def quartzcore_compute_dispatch_lines() -> list[str]:
         ]
     )
     return lines
+
+
+AMX_COMPUTE_DISPATCHES = (
+    ('switch_sgemm_tiled', '16,16,1'),
+    ('switch_hgemm_tiled', '16,16,1'),
+    ('switch_hgemm_f32out_tiled', '16,16,1'),
+    ('switch_blur_h_argb8888', '128,1,1'),
+    ('switch_blur_v_argb8888', '16,16,1'),
+)
+
+
+def amx_compute_dispatch_lines(data_dir: Path) -> list[str]:
+    """Return dispatch D lines for libSwitchAMX's embedded metallib staged under data_dir."""
+    if not data_dir.is_dir():
+        return []
+    wanted = {name for name, _ in AMX_COMPUTE_DISPATCHES}
+    for path in sorted(data_dir.glob('*.metallib')):
+        sha = path.stem
+        if len(sha) != 64:
+            continue
+        try:
+            fns = metallib.functions(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not fns:
+            continue
+        names = {fn.name for fn in fns if fn.type == KERNEL_STAGE}
+        if wanted.issubset(names):
+            return [
+                f'D ok=1 tg={tg} edge=0,0,0 threads=0 | form=d opt=0 max=0 tgm=0 label=- | k {name} lib=data:{sha}  |'
+                for name, tg in AMX_COMPUTE_DISPATCHES
+            ]
+    return []

@@ -48,8 +48,15 @@ static inline bool switch_compat_is_app_executable(const char *rel)
     const size_t bundle_len = (size_t)(slash - rel);
     if (!switch_compat_has_suffix(rel, bundle_len, ".app"))
         return false;
-    if (bundle_len == sizeof("SwitchHWTest.app") - 1 && !memcmp(rel, "SwitchHWTest.app", bundle_len))
-        return false;
+    static const char *const excluded_apps[] = {
+        "SwitchHWTest.app", "SwitchHWTest27e.app",        "SwitchInstaller.app",
+        "Spotlight.app",    "WidgetRenderer_Default.app", "PencilPairingAngel.app",
+    };
+    for (size_t i = 0; i < sizeof(excluded_apps) / sizeof(excluded_apps[0]); ++i) {
+        const size_t excluded_len = strlen(excluded_apps[i]);
+        if (bundle_len == excluded_len && !memcmp(rel, excluded_apps[i], bundle_len))
+            return false;
+    }
     return true;
 }
 

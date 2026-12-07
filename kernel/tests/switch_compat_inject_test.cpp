@@ -142,6 +142,11 @@ TEST(CompatInjectRules, RejectsDeniedSystemPathsTraversalAndRespectsFeatureKillS
              "/System/Library/Frameworks/GSS.framework/Helpers/GSSCred",
              "/System/Library/DriverExtensions/Example.dext/Example",
              "/Applications/SwitchHWTest.app/SwitchHWTest",
+             "/Applications/SwitchHWTest27e.app/SwitchHWTest27e",
+             "/Applications/SwitchInstaller.app/SwitchInstaller",
+             "/Applications/Spotlight.app/Spotlight",
+             "/Applications/WidgetRenderer_Default.app/WidgetRenderer_Default",
+             "/Applications/PencilPairingAngel.app/PencilPairingAngel",
              "/Applications/MobileTimer.app/PlugIns/WorldClockWidget.appex/WorldClockWidget",
              "/System/Applications/Photos.app/PlugIns/PhotosReliveWidget.appex/PhotosReliveWidget",
              "/private/var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/App.app/PlugIns/"

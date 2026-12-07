@@ -17,6 +17,7 @@ namespace switch_compiler {
 namespace {
 
 constexpr size_t kSystemLibraries = 256;
+constexpr size_t kSystemFacts = 4096;
 constexpr char kKernelPrefix[] = "kernel | ";
 
 bool airOf(const gm20b::CompileRequest &r, const std::vector<std::map<std::string, gm20b::AirHash>> &air,
@@ -221,15 +222,36 @@ bool SystemLibraries::air(const std::string &path, std::map<std::string, gm20b::
     if (!gm20b::metallibAirHashes(real, out))
         return why = "not a metallib: " + path, false;
     std::lock_guard<std::mutex> l(lock_);
-    if (read_.size() < kSystemLibraries)
+    if (read_.size() < kSystemLibraries) {
         read_[path] = out;
+        resolved_[path] = std::move(real);
+    }
     return true;
 }
 
 std::string SystemLibraries::facts(const std::string &path, const std::string &function)
 {
-    std::string real, why;
-    return resolve(root_, path, real, why) ? gm20b::metallibListedFacts(real, function) : std::string();
+    const auto key = std::make_pair(path, function);
+    std::string real;
+    {
+        std::lock_guard<std::mutex> l(lock_);
+        const auto found = facts_.find(key);
+        if (found != facts_.end())
+            return found->second;
+        const auto res = resolved_.find(path);
+        if (res != resolved_.end())
+            real = res->second;
+    }
+    std::string why;
+    if (real.empty() && !resolve(root_, path, real, why))
+        return std::string();
+    std::string out = gm20b::metallibListedFacts(real, function);
+    std::lock_guard<std::mutex> l(lock_);
+    if (resolved_.size() < kSystemLibraries)
+        resolved_.emplace(path, std::move(real));
+    if (facts_.size() < kSystemFacts)
+        facts_.emplace(key, out);
+    return out;
 }
 
 std::string restacked(const std::string &bytes, uint64_t stack)

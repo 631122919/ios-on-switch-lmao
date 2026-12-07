@@ -2442,8 +2442,9 @@ bool SwitchThermal::start(IOService *provider)
     if (govLoop) {
         if (thread_t govThread = govLoop->getThread()) {
             thread_set_thread_name(govThread, "SwitchPerfGovernor");
-            // BASEPRI_KERNEL (81) - 7 = 74: below NativeLegacyDisplay (81) so DFLL ramps never preempt flips.
-            thread_precedence_policy_data_t policy = {.importance = -7};
+            // BASEPRI_KERNEL (81) - 1 = 80: just below NativeLegacyDisplay (81) so DFLL ramps never preempt flips,
+            // while staying well above backboardd (55) and user threads.
+            thread_precedence_policy_data_t policy = {.importance = -1};
             (void)thread_policy_set(govThread, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&policy),
                                     THREAD_PRECEDENCE_POLICY_COUNT);
         }

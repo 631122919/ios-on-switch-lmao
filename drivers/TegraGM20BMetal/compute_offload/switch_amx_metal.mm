@@ -5,6 +5,7 @@
 #include <mach/vm_page_size.h>
 #include <os/lock.h>
 #include <os/log.h>
+#include <time.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,17 +31,25 @@ os_log_t amxLog()
     return log;
 }
 
-bool computeMatrixSpanBytes(uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes, size_t &spanBytesOut,
-                            size_t &packedBytesOut)
+bool computeBatchedMatrixSpanBytes(uint32_t physBatch, uint32_t batchStride, uint32_t rows, uint32_t cols, uint32_t ld,
+                                   size_t elemBytes, size_t &spanBytesOut, size_t &packedBytesOut)
 {
-    if (rows == 0 || cols == 0 || ld < cols || elemBytes == 0)
+    if (physBatch == 0 || rows == 0 || cols == 0 || ld < cols || elemBytes == 0)
         return false;
-    // Metal kernels address elements with 32-bit uint indices; reject spans that would wrap.
-    const uint64_t maxElemIndex = static_cast<uint64_t>(rows - 1u) * ld + (cols - 1u);
+    const uint64_t sliceSpan = static_cast<uint64_t>(rows - 1u) * ld + cols;
+    if (physBatch > 1u && batchStride < sliceSpan)
+        return false;
+    const uint64_t maxElemIndex =
+        (physBatch > 1u ? static_cast<uint64_t>(physBatch - 1u) * batchStride : 0ull) + (sliceSpan - 1u);
     if (maxElemIndex >= UINT32_MAX)
         return false;
     const uint64_t elemSpan = maxElemIndex + 1u;
-    const uint64_t packedElems = static_cast<uint64_t>(rows) * cols;
+    const uint64_t packedSlice = static_cast<uint64_t>(rows) * cols;
+    if (packedSlice > UINT32_MAX)
+        return false;
+    const uint64_t packedElems = static_cast<uint64_t>(physBatch) * packedSlice;
+    if (packedElems > UINT32_MAX)
+        return false;
     size_t spanBytes = 0;
     size_t packedBytes = 0;
     if (__builtin_mul_overflow(static_cast<size_t>(elemSpan), elemBytes, &spanBytes) ||
@@ -49,6 +58,12 @@ bool computeMatrixSpanBytes(uint32_t rows, uint32_t cols, uint32_t ld, size_t el
     spanBytesOut = spanBytes;
     packedBytesOut = packedBytes;
     return true;
+}
+
+bool computeMatrixSpanBytes(uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes, size_t &spanBytesOut,
+                            size_t &packedBytesOut)
+{
+    return computeBatchedMatrixSpanBytes(1u, 0u, rows, cols, ld, elemBytes, spanBytesOut, packedBytesOut);
 }
 
 bool byteRangesOverlap(const void *a, size_t aBytes, const void *b, size_t bBytes)
@@ -86,7 +101,7 @@ struct alignas(16) SwitchGemmParams {
     uint32_t M, N, K;
     uint32_t lda, ldb, ldc;
     float alpha, beta;
-    uint32_t flags, pad0, pad1, pad2;
+    uint32_t flags, strideA, strideB, strideC;
 };
 
 struct alignas(16) SwitchBlurParams {
@@ -97,8 +112,12 @@ struct alignas(16) SwitchBlurParams {
     uint32_t mode, edge_mode, flags, bg_pixel;
 };
 
-constexpr size_t kMaxPooledBytes = 16ull << 20;
+constexpr size_t kMaxPoolTotalBytes = 16ull << 20;
 constexpr size_t kMaxPooledBuffers = 4;
+constexpr uint32_t kMaxInitAttempts = 4;
+constexpr uint64_t kBaseRetryNs = 2'000'000'000ull;
+constexpr uint64_t kIdleTrimNs = 5'000'000'000ull;
+constexpr uint64_t kIdleTrimLeewayNs = 1'000'000'000ull;
 
 struct PooledBuffer {
     id<MTLBuffer> buf = nil;
@@ -107,8 +126,10 @@ struct PooledBuffer {
 };
 
 struct SwitchAmxRuntime {
-    std::atomic<int> state{0};  // 0 = uninit, 1 = ready, -1 = unavailable/sandbox-refused
+    std::atomic<int> state{0};  // 0 = uninit/retryable, 1 = ready, -1 = permanently unavailable
     std::atomic<bool> forceDisabled{false};
+    std::atomic<uint64_t> nextRetryNs{0};
+    uint32_t initFailures = 0;
     os_unfair_lock initLock = OS_UNFAIR_LOCK_INIT;
     os_unfair_lock poolLock = OS_UNFAIR_LOCK_INIT;
 
@@ -123,12 +144,67 @@ struct SwitchAmxRuntime {
     id<MTLBuffer> dummyBias = nil;
     size_t maxBufLen = 0;
     PooledBuffer pool[kMaxPooledBuffers];
+    size_t poolTotalBytes = 0;
+    uint32_t poolInUseCount = 0;
+    bool idleTimerArmed = false;
+    dispatch_source_t memPressureSource = nil;
+    dispatch_source_t idleTimer = nil;
 
     std::atomic<uint64_t> gpuDispatches{0};
     std::atomic<uint64_t> cpuFallbacks{0};
     std::atomic<uint64_t> zeroCopyBinds{0};
     std::atomic<uint64_t> stagingBinds{0};
     std::atomic<bool> loggedDispatchError{false};
+
+    void installPoolMaintenanceLocked()
+    {
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        if (!memPressureSource) {
+            dispatch_source_t mp =
+                dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                       DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, q);
+            if (mp) {
+                dispatch_source_set_event_handler(mp, ^{
+                    this->trimPool();
+                });
+                dispatch_resume(mp);
+                memPressureSource = mp;
+            }
+        }
+        if (!idleTimer) {
+            dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+            if (t) {
+                dispatch_source_set_timer(t, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, kIdleTrimLeewayNs);
+                dispatch_source_set_event_handler(t, ^{
+                    this->trimPool();
+                });
+                dispatch_resume(t);
+                idleTimer = t;
+            }
+        }
+    }
+
+    void trimPool()
+    {
+        id<MTLBuffer> drop[kMaxPooledBuffers] = {};
+        size_t dropCount = 0;
+        os_unfair_lock_lock(&poolLock);
+        for (size_t i = 0; i < kMaxPooledBuffers; ++i) {
+            if (!pool[i].inUse && pool[i].buf) {
+                drop[dropCount++] = pool[i].buf;
+                pool[i].buf = nil;
+                poolTotalBytes -= pool[i].capacity;
+                pool[i].capacity = 0;
+            }
+        }
+        if (idleTimer && idleTimerArmed && poolTotalBytes == 0) {
+            dispatch_source_set_timer(idleTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, kIdleTrimLeewayNs);
+            idleTimerArmed = false;
+        }
+        os_unfair_lock_unlock(&poolLock);
+        for (size_t i = 0; i < dropCount; ++i)
+            drop[i] = nil;
+    }
 
     void logDispatchErrorOnce(const char *op, id<MTLCommandBuffer> cb)
     {
@@ -149,12 +225,20 @@ struct SwitchAmxRuntime {
         const int s = state.load(std::memory_order_acquire);
         if (s != 0)
             return s == 1;
+        const uint64_t retryAt = nextRetryNs.load(std::memory_order_relaxed);
+        if (retryAt != 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < retryAt)
+            return false;
 
         os_unfair_lock_lock(&initLock);
         const int lockedState = state.load(std::memory_order_relaxed);
         if (lockedState != 0) {
             os_unfair_lock_unlock(&initLock);
             return lockedState == 1;
+        }
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (nextRetryNs.load(std::memory_order_relaxed) > nowNs) {
+            os_unfair_lock_unlock(&initLock);
+            return false;
         }
 
         bool ok = false;
@@ -222,6 +306,7 @@ struct SwitchAmxRuntime {
                     psoBlurV = blurV;
                     dummyBias = dummy;
                     maxBufLen = static_cast<size_t>([dev maxBufferLength]);
+                    installPoolMaintenanceLocked();
                     ok = true;
                 }
             }
@@ -230,17 +315,28 @@ struct SwitchAmxRuntime {
                 os_log(amxLog(), "SwitchAMX: ready on %{public}s (maxBuffer=%zu MiB)",
                        device.name ? device.name.UTF8String : "unknown", maxBufLen >> 20);
             } else {
-                const char *kernelName = failKernel ? failKernel.UTF8String : "";
-                os_log_error(amxLog(),
-                             "SwitchAMX: unavailable at %{public}s%{public}s%{public}s "
-                             "(domain=%{public}s, code=%ld, err=%{public}s)",
-                             failStage ? failStage : "unknown", failKernel ? ":" : "", kernelName,
-                             failErr ? failErr.domain.UTF8String : "none",
-                             failErr ? static_cast<long>(failErr.code) : 0L,
-                             failErr ? failErr.localizedDescription.UTF8String : "none");
+                ++initFailures;
+                if (initFailures == 1u || initFailures >= kMaxInitAttempts) {
+                    const char *kernelName = failKernel ? failKernel.UTF8String : "";
+                    os_log_error(amxLog(),
+                                 "SwitchAMX: unavailable (attempt %u/%u) at %{public}s%{public}s%{public}s "
+                                 "(domain=%{public}s, code=%ld, err=%{public}s)",
+                                 initFailures, kMaxInitAttempts, failStage ? failStage : "unknown",
+                                 failKernel ? ":" : "", kernelName, failErr ? failErr.domain.UTF8String : "none",
+                                 failErr ? static_cast<long>(failErr.code) : 0L,
+                                 failErr ? failErr.localizedDescription.UTF8String : "none");
+                }
             }
         }
-        state.store(ok ? 1 : -1, std::memory_order_release);
+        if (ok) {
+            nextRetryNs.store(0, std::memory_order_relaxed);
+            state.store(1, std::memory_order_release);
+        } else if (initFailures >= kMaxInitAttempts) {
+            state.store(-1, std::memory_order_release);
+        } else {
+            const uint64_t backoff = kBaseRetryNs << (initFailures - 1u);
+            nextRetryNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + backoff, std::memory_order_relaxed);
+        }
         os_unfair_lock_unlock(&initLock);
         return ok;
     }
@@ -256,8 +352,14 @@ struct SwitchAmxRuntime {
         const size_t rounded = (bytes + 4095u) & ~size_t(4095u);
         if (maxBufLen && rounded > maxBufLen)
             return nil;
-        if (rounded <= kMaxPooledBytes) {
+        if (rounded <= kMaxPoolTotalBytes) {
+            id<MTLBuffer> evicted[kMaxPooledBuffers] = {};
+            size_t evictedCount = 0;
             os_unfair_lock_lock(&poolLock);
+            if (idleTimer && idleTimerArmed) {
+                dispatch_source_set_timer(idleTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, kIdleTrimLeewayNs);
+                idleTimerArmed = false;
+            }
             int freeEmpty = -1;
             int bestFit = -1;
             for (int i = 0; i < static_cast<int>(kMaxPooledBuffers); ++i) {
@@ -266,37 +368,60 @@ struct SwitchAmxRuntime {
                 if (pool[i].buf && pool[i].capacity >= rounded) {
                     if (bestFit < 0 || pool[i].capacity < pool[bestFit].capacity)
                         bestFit = i;
-                } else if (freeEmpty < 0) {
+                } else if (freeEmpty < 0 && !pool[i].buf) {
                     freeEmpty = i;
                 }
             }
             if (bestFit >= 0) {
                 pool[bestFit].inUse = true;
+                ++poolInUseCount;
                 id<MTLBuffer> b = pool[bestFit].buf;
                 os_unfair_lock_unlock(&poolLock);
                 slotOut = bestFit;
                 stagingBinds.fetch_add(1, std::memory_order_relaxed);
                 return b;
             }
-            if (freeEmpty >= 0) {
+            for (int i = 0; i < static_cast<int>(kMaxPooledBuffers) &&
+                            (freeEmpty < 0 || poolTotalBytes + rounded > kMaxPoolTotalBytes);
+                 ++i) {
+                if (!pool[i].inUse && pool[i].buf) {
+                    evicted[evictedCount++] = pool[i].buf;
+                    pool[i].buf = nil;
+                    poolTotalBytes -= pool[i].capacity;
+                    pool[i].capacity = 0;
+                    if (freeEmpty < 0)
+                        freeEmpty = i;
+                }
+            }
+            if (freeEmpty >= 0 && poolTotalBytes + rounded <= kMaxPoolTotalBytes) {
                 pool[freeEmpty].inUse = true;
+                ++poolInUseCount;
+                poolTotalBytes += rounded;
+                pool[freeEmpty].capacity = rounded;
                 os_unfair_lock_unlock(&poolLock);
+                for (size_t i = 0; i < evictedCount; ++i)
+                    evicted[i] = nil;
+
                 id<MTLBuffer> b = [device newBufferWithLength:rounded options:MTLResourceStorageModeShared];
                 if (!b) {
                     os_unfair_lock_lock(&poolLock);
                     pool[freeEmpty].inUse = false;
+                    --poolInUseCount;
+                    poolTotalBytes -= rounded;
+                    pool[freeEmpty].capacity = 0;
                     os_unfair_lock_unlock(&poolLock);
                     return nil;
                 }
                 os_unfair_lock_lock(&poolLock);
                 pool[freeEmpty].buf = b;
-                pool[freeEmpty].capacity = rounded;
                 os_unfair_lock_unlock(&poolLock);
                 slotOut = freeEmpty;
                 stagingBinds.fetch_add(1, std::memory_order_relaxed);
                 return b;
             }
             os_unfair_lock_unlock(&poolLock);
+            for (size_t i = 0; i < evictedCount; ++i)
+                evicted[i] = nil;
         }
 
         id<MTLBuffer> b = [device newBufferWithLength:rounded options:MTLResourceStorageModeShared];
@@ -311,6 +436,13 @@ struct SwitchAmxRuntime {
             return;
         os_unfair_lock_lock(&poolLock);
         pool[slot].inUse = false;
+        if (poolInUseCount > 0)
+            --poolInUseCount;
+        if (poolInUseCount == 0 && poolTotalBytes > 0 && idleTimer && !idleTimerArmed) {
+            dispatch_source_set_timer(idleTimer, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(kIdleTrimNs)),
+                                      DISPATCH_TIME_FOREVER, kIdleTrimLeewayNs);
+            idleTimerArmed = true;
+        }
         os_unfair_lock_unlock(&poolLock);
     }
 
@@ -361,11 +493,12 @@ void copyRows(uint8_t *dst, size_t dstStride, const uint8_t *src, size_t srcStri
         std::memcpy(dst + static_cast<size_t>(r) * dstStride, src + static_cast<size_t>(r) * srcStride, rowBytes);
 }
 
-bool bindMatrix(SwitchAmxRuntime &rt, const void *ptr, uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes,
-                size_t fullSpanBytes, size_t packedBytes, bool allowZeroCopy, bool copyIn, ScopedStaging &out,
-                uint32_t &effectiveLd)
+bool bindBatchedMatrix(SwitchAmxRuntime &rt, const void *ptr, uint32_t physBatch, uint32_t batchStride, uint32_t rows,
+                       uint32_t cols, uint32_t ld, size_t elemBytes, size_t fullSpanBytes, size_t packedBytes,
+                       bool allowZeroCopy, bool copyIn, ScopedStaging &out, uint32_t &effectiveLd,
+                       uint32_t &effectiveStride)
 {
-    if (!ptr || rows == 0 || cols == 0 || ld < cols)
+    if (!ptr || physBatch == 0 || rows == 0 || cols == 0 || ld < cols)
         return false;
     if (allowZeroCopy) {
         if (id<MTLBuffer> zc = rt.tryZeroCopy(ptr, fullSpanBytes)) {
@@ -373,11 +506,14 @@ bool bindMatrix(SwitchAmxRuntime &rt, const void *ptr, uint32_t rows, uint32_t c
             out.buf = zc;
             out.zeroCopy = true;
             effectiveLd = ld;
+            effectiveStride = (physBatch > 1u) ? batchStride : 0u;
             return true;
         }
     }
 
     const size_t rowBytes = static_cast<size_t>(cols) * elemBytes;
+    const size_t slicePackedElems = static_cast<size_t>(rows) * cols;
+    const size_t slicePackedBytes = slicePackedElems * elemBytes;
     out.rt = &rt;
     out.buf = rt.acquireStaging(packedBytes, out.slot);
     if (!out.buf)
@@ -385,29 +521,60 @@ bool bindMatrix(SwitchAmxRuntime &rt, const void *ptr, uint32_t rows, uint32_t c
     uint8_t *dst = static_cast<uint8_t *>([out.buf contents]);
     if (!dst)
         return false;
-    if (copyIn)
-        copyRows(dst, rowBytes, static_cast<const uint8_t *>(ptr), static_cast<size_t>(ld) * elemBytes, rows, rowBytes);
+    if (copyIn) {
+        const auto *src = static_cast<const uint8_t *>(ptr);
+        const size_t srcBatchBytes = static_cast<size_t>(batchStride) * elemBytes;
+        const size_t srcRowBytes = static_cast<size_t>(ld) * elemBytes;
+        for (uint32_t b = 0; b < physBatch; ++b) {
+            copyRows(dst + static_cast<size_t>(b) * slicePackedBytes, rowBytes,
+                     src + static_cast<size_t>(b) * srcBatchBytes, srcRowBytes, rows, rowBytes);
+        }
+    }
     effectiveLd = cols;
+    effectiveStride = (physBatch > 1u) ? static_cast<uint32_t>(slicePackedElems) : 0u;
     return true;
 }
 
-void finishOutputMatrix(const ScopedStaging &out, void *ptr, uint32_t rows, uint32_t cols, uint32_t ld,
-                        size_t elemBytes)
+bool bindMatrix(SwitchAmxRuntime &rt, const void *ptr, uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes,
+                size_t fullSpanBytes, size_t packedBytes, bool allowZeroCopy, bool copyIn, ScopedStaging &out,
+                uint32_t &effectiveLd)
+{
+    uint32_t unusedStride = 0;
+    return bindBatchedMatrix(rt, ptr, 1u, 0u, rows, cols, ld, elemBytes, fullSpanBytes, packedBytes, allowZeroCopy,
+                             copyIn, out, effectiveLd, unusedStride);
+}
+
+void finishOutputBatchedMatrix(const ScopedStaging &out, void *ptr, uint32_t physBatch, uint32_t batchStride,
+                               uint32_t rows, uint32_t cols, uint32_t ld, size_t elemBytes)
 {
     // Reading [buf contents] after GPU completion invalidates CPU dcache on Tegra X1's non-coherent SMMU path.
     const uint8_t *src = static_cast<const uint8_t *>([out.buf contents]);
     if (out.zeroCopy || !src)
         return;
     const size_t rowBytes = static_cast<size_t>(cols) * elemBytes;
-    copyRows(static_cast<uint8_t *>(ptr), static_cast<size_t>(ld) * elemBytes, src, rowBytes, rows, rowBytes);
+    const size_t slicePackedBytes = static_cast<size_t>(rows) * rowBytes;
+    const size_t dstRowBytes = static_cast<size_t>(ld) * elemBytes;
+    const size_t dstBatchBytes = static_cast<size_t>(batchStride) * elemBytes;
+    auto *dst = static_cast<uint8_t *>(ptr);
+    for (uint32_t b = 0; b < physBatch; ++b) {
+        copyRows(dst + static_cast<size_t>(b) * dstBatchBytes, dstRowBytes,
+                 src + static_cast<size_t>(b) * slicePackedBytes, rowBytes, rows, rowBytes);
+    }
 }
 
-bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K, float alpha, const void *A,
-             uint32_t lda, size_t aElemBytes, const void *B, uint32_t ldb, size_t bElemBytes, float beta, void *C,
-             uint32_t ldc, size_t cElemBytes, const void *bias, size_t biasElemBytes, uint32_t flags)
+void finishOutputMatrix(const ScopedStaging &out, void *ptr, uint32_t rows, uint32_t cols, uint32_t ld,
+                        size_t elemBytes)
+{
+    finishOutputBatchedMatrix(out, ptr, 1u, 0u, rows, cols, ld, elemBytes);
+}
+
+bool runGemmBatched(id<MTLComputePipelineState> pso, uint32_t batch, uint32_t M, uint32_t N, uint32_t K, float alpha,
+                    const void *A, uint32_t lda, uint32_t strideA, size_t aElemBytes, const void *B, uint32_t ldb,
+                    uint32_t strideB, size_t bElemBytes, float beta, void *C, uint32_t ldc, uint32_t strideC,
+                    size_t cElemBytes, const void *bias, size_t biasElemBytes, uint32_t flags)
 {
     SwitchAmxRuntime &rt = runtime();
-    if (!rt.ensureReady() || !pso)
+    if (!rt.ensureReady() || !pso || batch == 0)
         return false;
 
     const bool transA = (flags & SWITCH_AMX_GEMM_TRANS_A) != 0u;
@@ -418,13 +585,17 @@ bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K
     const uint32_t bCols = transB ? K : N;
     const bool hasBias = ((flags & SWITCH_AMX_GEMM_HAS_BIAS) != 0u && bias != nullptr);
 
+    const uint32_t physBatchA = (batch > 1u && strideA > 0u) ? batch : 1u;
+    const uint32_t physBatchB = (batch > 1u && strideB > 0u) ? batch : 1u;
+    const uint32_t physBatchC = batch;
+
     size_t aSpanBytes = 0, aPackedBytes = 0;
     size_t bSpanBytes = 0, bPackedBytes = 0;
     size_t cSpanBytes = 0, cPackedBytes = 0;
     size_t biasSpanBytes = 0, biasPackedBytes = 0;
-    if (!computeMatrixSpanBytes(aRows, aCols, lda, aElemBytes, aSpanBytes, aPackedBytes) ||
-        !computeMatrixSpanBytes(bRows, bCols, ldb, bElemBytes, bSpanBytes, bPackedBytes) ||
-        !computeMatrixSpanBytes(M, N, ldc, cElemBytes, cSpanBytes, cPackedBytes))
+    if (!computeBatchedMatrixSpanBytes(physBatchA, strideA, aRows, aCols, lda, aElemBytes, aSpanBytes, aPackedBytes) ||
+        !computeBatchedMatrixSpanBytes(physBatchB, strideB, bRows, bCols, ldb, bElemBytes, bSpanBytes, bPackedBytes) ||
+        !computeBatchedMatrixSpanBytes(physBatchC, strideC, M, N, ldc, cElemBytes, cSpanBytes, cPackedBytes))
         return false;
     if (hasBias && !computeMatrixSpanBytes(1u, N, N, biasElemBytes, biasSpanBytes, biasPackedBytes))
         return false;
@@ -434,7 +605,8 @@ bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K
         return false;
 
     const size_t page = vm_page_size;
-    const bool sameAB = (A == B && aSpanBytes == bSpanBytes && aElemBytes == bElemBytes);
+    const bool sameAB = (A == B && aSpanBytes == bSpanBytes && aElemBytes == bElemBytes && physBatchA == physBatchB &&
+                         strideA == strideB);
     const bool abPageOverlap = !sameAB && pageRangesOverlap(A, aSpanBytes, B, bSpanBytes, page);
     const bool acPageOverlap = pageRangesOverlap(A, aSpanBytes, C, cSpanBytes, page);
     const bool bcPageOverlap = pageRangesOverlap(B, bSpanBytes, C, cSpanBytes, page);
@@ -451,19 +623,23 @@ bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K
     @autoreleasepool {
         ScopedStaging bufA, bufB, bufC, bufBias;
         uint32_t effLda = 0, effLdb = 0, effLdc = 0;
-        if (!bindMatrix(rt, A, aRows, aCols, lda, aElemBytes, aSpanBytes, aPackedBytes, allowZcA, true, bufA, effLda))
+        uint32_t effStrideA = 0, effStrideB = 0, effStrideC = 0;
+        if (!bindBatchedMatrix(rt, A, physBatchA, strideA, aRows, aCols, lda, aElemBytes, aSpanBytes, aPackedBytes,
+                               allowZcA, true, bufA, effLda, effStrideA))
             return false;
 
         if (sameAB && (bufA.zeroCopy || (aRows == bRows && aCols == bCols && lda == ldb))) {
             bufB.buf = bufA.buf;
             bufB.zeroCopy = bufA.zeroCopy;
             effLdb = bufA.zeroCopy ? ldb : effLda;
-        } else if (!bindMatrix(rt, B, bRows, bCols, ldb, bElemBytes, bSpanBytes, bPackedBytes, allowZcB, true, bufB,
-                               effLdb)) {
+            effStrideB = effStrideA;
+        } else if (!bindBatchedMatrix(rt, B, physBatchB, strideB, bRows, bCols, ldb, bElemBytes, bSpanBytes,
+                                      bPackedBytes, allowZcB, true, bufB, effLdb, effStrideB)) {
             return false;
         }
 
-        if (!bindMatrix(rt, C, M, N, ldc, cElemBytes, cSpanBytes, cPackedBytes, allowZcC, beta != 0.0f, bufC, effLdc))
+        if (!bindBatchedMatrix(rt, C, physBatchC, strideC, M, N, ldc, cElemBytes, cSpanBytes, cPackedBytes, allowZcC,
+                               beta != 0.0f, bufC, effLdc, effStrideC))
             return false;
 
         id<MTLBuffer> biasMetal = rt.dummyBias;
@@ -475,7 +651,8 @@ bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K
             biasMetal = bufBias.buf;
         }
 
-        const SwitchGemmParams params{M, N, K, effLda, effLdb, effLdc, alpha, beta, flags, 0, 0, 0};
+        const SwitchGemmParams params{M,     N,    K,     effLda,     effLdb,     effLdc,
+                                      alpha, beta, flags, effStrideA, effStrideB, effStrideC};
         id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
         if (!enc)
@@ -487,7 +664,7 @@ bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K
         [enc setBuffer:bufC.buf offset:0 atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
         [enc setBuffer:biasMetal offset:0 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 31u) / 32u, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 31u) / 32u, batch)
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         [enc endEncoding];
 
@@ -498,10 +675,18 @@ bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K
             return false;
         }
 
-        finishOutputMatrix(bufC, C, M, N, ldc, cElemBytes);
+        finishOutputBatchedMatrix(bufC, C, physBatchC, strideC, M, N, ldc, cElemBytes);
         rt.gpuDispatches.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+}
+
+bool runGemm(id<MTLComputePipelineState> pso, uint32_t M, uint32_t N, uint32_t K, float alpha, const void *A,
+             uint32_t lda, size_t aElemBytes, const void *B, uint32_t ldb, size_t bElemBytes, float beta, void *C,
+             uint32_t ldc, size_t cElemBytes, const void *bias, size_t biasElemBytes, uint32_t flags)
+{
+    return runGemmBatched(pso, 1u, M, N, K, alpha, A, lda, 0u, aElemBytes, B, ldb, 0u, bElemBytes, beta, C, ldc, 0u,
+                          cElemBytes, bias, biasElemBytes, flags);
 }
 
 }  // namespace
@@ -539,6 +724,42 @@ bool switch_amx_metal_hgemm_f32out(uint32_t M, uint32_t N, uint32_t K, float alp
         return false;
     return runGemm(rt.psoHgemmF32Out, M, N, K, alpha, A, lda, sizeof(uint16_t), B, ldb, sizeof(uint16_t), beta, C, ldc,
                    sizeof(float), bias, sizeof(float), flags);
+}
+
+bool switch_amx_metal_sgemm_batched(uint32_t batch, uint32_t M, uint32_t N, uint32_t K, float alpha, const float *A,
+                                    uint32_t lda, uint32_t strideA, const float *B, uint32_t ldb, uint32_t strideB,
+                                    float beta, float *C, uint32_t ldc, uint32_t strideC, const float *bias,
+                                    uint32_t flags)
+{
+    SwitchAmxRuntime &rt = runtime();
+    if (!rt.ensureReady())
+        return false;
+    return runGemmBatched(rt.psoSgemm, batch, M, N, K, alpha, A, lda, strideA, sizeof(float), B, ldb, strideB,
+                          sizeof(float), beta, C, ldc, strideC, sizeof(float), bias, sizeof(float), flags);
+}
+
+bool switch_amx_metal_hgemm_batched(uint32_t batch, uint32_t M, uint32_t N, uint32_t K, float alpha, const uint16_t *A,
+                                    uint32_t lda, uint32_t strideA, const uint16_t *B, uint32_t ldb, uint32_t strideB,
+                                    float beta, uint16_t *C, uint32_t ldc, uint32_t strideC, const uint16_t *bias,
+                                    uint32_t flags)
+{
+    SwitchAmxRuntime &rt = runtime();
+    if (!rt.ensureReady())
+        return false;
+    return runGemmBatched(rt.psoHgemm, batch, M, N, K, alpha, A, lda, strideA, sizeof(uint16_t), B, ldb, strideB,
+                          sizeof(uint16_t), beta, C, ldc, strideC, sizeof(uint16_t), bias, sizeof(uint16_t), flags);
+}
+
+bool switch_amx_metal_hgemm_f32out_batched(uint32_t batch, uint32_t M, uint32_t N, uint32_t K, float alpha,
+                                           const uint16_t *A, uint32_t lda, uint32_t strideA, const uint16_t *B,
+                                           uint32_t ldb, uint32_t strideB, float beta, float *C, uint32_t ldc,
+                                           uint32_t strideC, const float *bias, uint32_t flags)
+{
+    SwitchAmxRuntime &rt = runtime();
+    if (!rt.ensureReady())
+        return false;
+    return runGemmBatched(rt.psoHgemmF32Out, batch, M, N, K, alpha, A, lda, strideA, sizeof(uint16_t), B, ldb, strideB,
+                          sizeof(uint16_t), beta, C, ldc, strideC, sizeof(float), bias, sizeof(float), flags);
 }
 
 bool switch_amx_metal_blur_argb8888(const uint32_t *src, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
@@ -659,6 +880,11 @@ SWITCH_AMX_EXPORT void switch_amx_set_gpu_disabled(bool disabled)
 SWITCH_AMX_EXPORT bool switch_amx_gpu_available(void)
 {
     return runtime().ensureReady();
+}
+
+SWITCH_AMX_EXPORT void switch_amx_trim_pool(void)
+{
+    runtime().trimPool();
 }
 
 SWITCH_AMX_EXPORT void switch_amx_get_stats(struct SwitchAmxStats *out)

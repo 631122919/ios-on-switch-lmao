@@ -5891,8 +5891,8 @@ vm_pageout(void)
 	vm_pageout_state.vm_memory_pressure = 0;
 	vm_pageout_state.vm_page_filecache_min = 0;
 #if CONFIG_JETSAM
-	vm_pageout_state.vm_page_filecache_min_divisor = 70;
-	vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
+	vm_pageout_state.vm_page_filecache_min_divisor = 40;
+	vm_pageout_state.vm_page_xpmapped_min_divisor = 28;
 #else
 	vm_pageout_state.vm_page_filecache_min_divisor = 27;
 	vm_pageout_state.vm_page_xpmapped_min_divisor = 36;

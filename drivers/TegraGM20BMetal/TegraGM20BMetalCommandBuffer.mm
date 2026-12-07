@@ -799,7 +799,12 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
     if (!drawable)
         return;
     if (gRM->raw->role() == gm20b::Device::Role::RenderServer) {
-        cb->_presents = true;
+        cb->_presents.store(true, std::memory_order_relaxed);
+        if (!cb->_committed.load(std::memory_order_relaxed)) {
+            cb->_scheduledPresents.push_back({drawable, kind, value});
+            cb->_hasScheduledPresents.store(true, std::memory_order_relaxed);
+            return;
+        }
         [cb addScheduledHandler:^(id<MTLCommandBuffer> c) {
             if (presents(c))
                 gm20bRunDeferredPresent({drawable, kind, value});

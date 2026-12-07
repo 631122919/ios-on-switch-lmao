@@ -399,6 +399,29 @@ class ComputeCorpusExpansion(unittest.TestCase):
             [f'D ok=1 tg=0,0,0 edge=0,0,0 threads=0 | form=f opt=0 | k compute_clear lib={qc}  |'],
         )
 
+    def test_amx_compute_dispatches_finds_staged_embedded_metallib(self):
+        sha = 'c' * 64
+        fake_fns = [
+            metallib.Function(name=name, type=2, constants=(), air='air 2.6')
+            for name, _ in compute_corpus.AMX_COMPUTE_DISPATCHES
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            (data_dir / f'{sha}.metallib').write_bytes(b'MTLB')
+            with mock.patch.object(metallib, 'functions', return_value=fake_fns):
+                lines = compute_corpus.amx_compute_dispatch_lines(data_dir)
+        self.assertEqual(len(lines), 5)
+        self.assertIn(
+            f'D ok=1 tg=16,16,1 edge=0,0,0 threads=0 | form=d opt=0 max=0 tgm=0 label=- | '
+            f'k switch_sgemm_tiled lib=data:{sha}  |',
+            lines,
+        )
+        self.assertIn(
+            f'D ok=1 tg=128,1,1 edge=0,0,0 threads=0 | form=d opt=0 max=0 tgm=0 label=- | '
+            f'k switch_blur_h_argb8888 lib=data:{sha}  |',
+            lines,
+        )
+
     def test_quartzcore_compute_dispatches_are_well_formed(self):
         lines = compute_corpus.quartzcore_compute_dispatch_lines()
         self.assertEqual(len(lines), 70)

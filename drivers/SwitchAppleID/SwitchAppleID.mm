@@ -6,12 +6,14 @@
 #import "SwitchAnisette.h"
 #import "SwitchGrandSlam.h"
 #import "SwitchITunesCloud.h"
+#import "SwitchImageRebind.h"
 #import "SwitchMescal.h"
 #import "SwitchObjCABI.h"
 #import "SwitchPushToken.h"
 #import "AbsintheBag.h"
 
 #import <Security/Security.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -413,15 +415,20 @@ void switch_appleid_reset_for_test(void)
     os_unfair_lock_unlock(&switch_appleid_lock);
 }
 #else
+static SecKeyRef (*switch_original_sec_key_create_random)(CFDictionaryRef, CFErrorRef *);
+static OSStatus (*switch_original_sec_item_add)(CFDictionaryRef, CFTypeRef *);
+static OSStatus (*switch_original_sec_item_update)(CFDictionaryRef, CFDictionaryRef);
+
 static SecKeyRef switch_sec_key_create_random(CFDictionaryRef parameters, CFErrorRef *error)
 {
-    SecKeyRef key = SecKeyCreateRandomKey(parameters, error);
+    auto original = switch_original_sec_key_create_random ?: SecKeyCreateRandomKey;
+    SecKeyRef key = original(parameters, error);
     if (key)
         return key;
     CFDictionaryRef software = switch_appleid_software_key_attributes(parameters);
     if (!software)
         return key;
-    key = SecKeyCreateRandomKey(software, error);
+    key = original(software, error);
     CFRelease(software);
     static bool logged;
     if (!logged) {
@@ -437,35 +444,68 @@ static SecKeyRef switch_sec_key_create_random(CFDictionaryRef parameters, CFErro
 
 static OSStatus switch_sec_item_add(CFDictionaryRef attributes, CFTypeRef *result)
 {
+    auto original = switch_original_sec_item_add ?: SecItemAdd;
     CFDictionaryRef fixed = switch_appleid_downgrade_keychain_attributes(attributes);
     if (fixed) {
-        OSStatus status = SecItemAdd(fixed, result);
+        OSStatus status = original(fixed, result);
         CFRelease(fixed);
         return status;
     }
-    return SecItemAdd(attributes, result);
+    return original(attributes, result);
 }
 
 static OSStatus switch_sec_item_update(CFDictionaryRef query, CFDictionaryRef attributesToUpdate)
 {
+    auto original = switch_original_sec_item_update ?: SecItemUpdate;
     CFDictionaryRef fixed = switch_appleid_downgrade_keychain_attributes(attributesToUpdate);
     if (fixed) {
-        OSStatus status = SecItemUpdate(query, fixed);
+        OSStatus status = original(query, fixed);
         CFRelease(fixed);
         return status;
     }
-    return SecItemUpdate(query, attributesToUpdate);
+    return original(query, attributesToUpdate);
 }
 
-__attribute__((used)) static const struct {
-    const void *replacement;
-    const void *original;
-} switch_sec_interpose[] __attribute__((section("__DATA,__interpose"))) = {
-    {reinterpret_cast<const void *>(switch_sec_key_create_random),
-     reinterpret_cast<const void *>(SecKeyCreateRandomKey)},
-    {reinterpret_cast<const void *>(switch_sec_item_add), reinterpret_cast<const void *>(SecItemAdd)},
-    {reinterpret_cast<const void *>(switch_sec_item_update), reinterpret_cast<const void *>(SecItemUpdate)},
-};
+// Rebind Security GOT slots in non-cache images only (SwitchImageRebind.h skips MH_DYLIB_IN_CACHE)
+// so dyld shared-cache __DATA_CONST pages are never unnested by __DATA,__interpose.
+static void switch_appleid_rebind_image(const struct mach_header *header, intptr_t slide)
+{
+    if (!header || (header->flags & kSwitchMachHeaderInCacheFlag) != 0u)
+        return;
+    Dl_info selfInfo{};
+    if (dladdr(reinterpret_cast<const void *>(switch_appleid_rebind_image), &selfInfo) && selfInfo.dli_fbase == header)
+        return;
+    if (switch_original_sec_key_create_random) {
+        (void)switch_rebind_image_got(header, slide,
+                                      reinterpret_cast<const void *>(switch_original_sec_key_create_random),
+                                      reinterpret_cast<void *>(switch_sec_key_create_random), nullptr);
+    }
+    if (switch_original_sec_item_add) {
+        (void)switch_rebind_image_got(header, slide, reinterpret_cast<const void *>(switch_original_sec_item_add),
+                                      reinterpret_cast<void *>(switch_sec_item_add), nullptr);
+    }
+    if (switch_original_sec_item_update) {
+        (void)switch_rebind_image_got(header, slide, reinterpret_cast<const void *>(switch_original_sec_item_update),
+                                      reinterpret_cast<void *>(switch_sec_item_update), nullptr);
+    }
+}
+
+static void switch_appleid_init_sec_rebinds(void)
+{
+    void *fn = dlsym(RTLD_DEFAULT, "SecKeyCreateRandomKey");
+    switch_original_sec_key_create_random = reinterpret_cast<SecKeyRef (*)(CFDictionaryRef, CFErrorRef *)>(
+        fn ?: reinterpret_cast<void *>(SecKeyCreateRandomKey));
+    fn = dlsym(RTLD_DEFAULT, "SecItemAdd");
+    switch_original_sec_item_add =
+        reinterpret_cast<OSStatus (*)(CFDictionaryRef, CFTypeRef *)>(fn ?: reinterpret_cast<void *>(SecItemAdd));
+    fn = dlsym(RTLD_DEFAULT, "SecItemUpdate");
+    switch_original_sec_item_update =
+        reinterpret_cast<OSStatus (*)(CFDictionaryRef, CFDictionaryRef)>(fn ?: reinterpret_cast<void *>(SecItemUpdate));
+
+    const uint32_t imageCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imageCount; ++i)
+        switch_appleid_rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+}
 
 static void switch_appleid_log_once(bool *logged, NSError *error)
 {
@@ -517,15 +557,15 @@ static bool switch_appleid_registering;
 
 static void switch_appleid_image_added(const struct mach_header *header, intptr_t slide)
 {
-    (void)header;
-    (void)slide;
     if (__atomic_load_n(&switch_appleid_registering, __ATOMIC_ACQUIRE))
         return;
+    switch_appleid_rebind_image(header, slide);
     switch_appleid_apply();
 }
 
 __attribute__((constructor)) static void switch_appleid_start(void)
 {
+    switch_appleid_init_sec_rebinds();
     // Collapse dyld's synchronous per-image callbacks for already-loaded images into one pass.
     __atomic_store_n(&switch_appleid_registering, true, __ATOMIC_RELEASE);
     _dyld_register_func_for_add_image(switch_appleid_image_added);

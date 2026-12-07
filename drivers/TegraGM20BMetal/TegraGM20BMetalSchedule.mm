@@ -1116,7 +1116,8 @@ void submitLoop()
                 }
                 r.waiting.park(ticket, dependencies, deadline);
                 if (wait == gm20b::HeadWait::compile) {
-                    fallbackScheduledPresentsToDeferred(cb);
+                    if (r.raw->role() != gm20b::Device::Role::RenderServer)
+                        fallbackScheduledPresentsToDeferred(cb);
                     gm20bSetCompileWaits(cb, std::move(compileWaits));
                 } else
                     cb->_submitOwner.clearIf(selfPort);

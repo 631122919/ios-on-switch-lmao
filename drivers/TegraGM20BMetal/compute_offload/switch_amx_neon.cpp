@@ -14,6 +14,26 @@
 
 namespace {
 
+inline float safeSigmoid(float x)
+{
+    if (x >= 0.0f)
+        return 1.0f / (1.0f + std::exp(-x));
+    const float e = std::exp(x);
+    return e / (1.0f + e);
+}
+
+inline float safeTanh(float x)
+{
+    const float a = std::fabs(x);
+    if (a >= 10.0f)
+        return x < 0.0f ? -1.0f : 1.0f;
+    if (a < 1e-3f)
+        return x * (1.0f - (1.0f / 3.0f) * x * x);
+    const float e = std::exp(-2.0f * a);
+    const float t = (1.0f - e) / (1.0f + e);
+    return x < 0.0f ? -t : t;
+}
+
 inline float applyEpilogue(float acc, float alpha, float beta, float oldC, float biasVal, uint32_t flags)
 {
     float v = alpha * acc;
@@ -21,19 +41,57 @@ inline float applyEpilogue(float acc, float alpha, float beta, float oldC, float
         v = std::fma(beta, oldC, v);
     if ((flags & SWITCH_AMX_GEMM_HAS_BIAS) != 0u)
         v += biasVal;
-    if ((flags & SWITCH_AMX_GEMM_RELU) != 0u && v < 0.0f)
-        v = 0.0f;
-    return v;
+    const uint32_t act = flags & SWITCH_AMX_GEMM_ACT_MASK;
+    if (act == 0u) {
+        if ((flags & SWITCH_AMX_GEMM_RELU) != 0u && v < 0.0f)
+            v = 0.0f;
+        return v;
+    }
+    switch (act) {
+    case SWITCH_AMX_GEMM_ACT_SIGMOID:
+        return safeSigmoid(v);
+    case SWITCH_AMX_GEMM_ACT_TANH:
+        return safeTanh(v);
+    case SWITCH_AMX_GEMM_ACT_SILU:
+        return v * safeSigmoid(v);
+    case SWITCH_AMX_GEMM_ACT_RELU6:
+        return std::clamp(v, 0.0f, 6.0f);
+    case SWITCH_AMX_GEMM_ACT_HARD_SWISH:
+        return v * (std::clamp(v + 3.0f, 0.0f, 6.0f) * (1.0f / 6.0f));
+    case SWITCH_AMX_GEMM_ACT_GELU_APPROX_SIGMOID:
+        return v * safeSigmoid(1.702f * v);
+    default:
+        return v;
+    }
 }
 
-inline void sgemmBlock4x4(uint32_t K, const float *a0, const float *a1, const float *a2, const float *a3,
-                          const float *bBase, uint32_t ldb, float out[4][4])
+#if defined(__aarch64__)
+// FCVTL is mandatory ARMv8.0 (not ARMv8.2 FP16 arithmetic).
+inline float32x4_t loadF16x4(const uint16_t *p)
+{
+    return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p)));
+}
+#endif
+
+inline void convertF16RowToF32(const uint16_t *src, float *dst, uint32_t count)
+{
+    uint32_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 4u <= count; i += 4u)
+        vst1q_f32(dst + i, loadF16x4(src + i));
+#endif
+    for (; i < count; ++i)
+        dst[i] = switch_amx_f16_to_f32(src[i]);
+}
+
+inline void sgemmBlock4x4Accum(uint32_t K, const float *a0, const float *a1, const float *a2, const float *a3,
+                               const float *bBase, uint32_t ldb, float *c0Out, float *c1Out, float *c2Out, float *c3Out)
 {
 #if defined(__aarch64__)
-    float32x4_t c0 = vdupq_n_f32(0.0f);
-    float32x4_t c1 = vdupq_n_f32(0.0f);
-    float32x4_t c2 = vdupq_n_f32(0.0f);
-    float32x4_t c3 = vdupq_n_f32(0.0f);
+    float32x4_t c0 = vld1q_f32(c0Out);
+    float32x4_t c1 = vld1q_f32(c1Out);
+    float32x4_t c2 = vld1q_f32(c2Out);
+    float32x4_t c3 = vld1q_f32(c3Out);
     for (uint32_t k = 0; k < K; ++k) {
         const float32x4_t bv = vld1q_f32(bBase + static_cast<size_t>(k) * ldb);
         c0 = vfmaq_n_f32(c0, bv, a0[k]);
@@ -41,24 +99,204 @@ inline void sgemmBlock4x4(uint32_t K, const float *a0, const float *a1, const fl
         c2 = vfmaq_n_f32(c2, bv, a2[k]);
         c3 = vfmaq_n_f32(c3, bv, a3[k]);
     }
-    vst1q_f32(out[0], c0);
-    vst1q_f32(out[1], c1);
-    vst1q_f32(out[2], c2);
-    vst1q_f32(out[3], c3);
+    vst1q_f32(c0Out, c0);
+    vst1q_f32(c1Out, c1);
+    vst1q_f32(c2Out, c2);
+    vst1q_f32(c3Out, c3);
 #else
-    for (int r = 0; r < 4; ++r)
-        for (int c = 0; c < 4; ++c)
-            out[r][c] = 0.0f;
     for (uint32_t k = 0; k < K; ++k) {
         const float *br = bBase + static_cast<size_t>(k) * ldb;
         for (int c = 0; c < 4; ++c) {
-            out[0][c] += a0[k] * br[c];
-            out[1][c] += a1[k] * br[c];
-            out[2][c] += a2[k] * br[c];
-            out[3][c] += a3[k] * br[c];
+            c0Out[c] = std::fma(a0[k], br[c], c0Out[c]);
+            c1Out[c] = std::fma(a1[k], br[c], c1Out[c]);
+            c2Out[c] = std::fma(a2[k], br[c], c2Out[c]);
+            c3Out[c] = std::fma(a3[k], br[c], c3Out[c]);
         }
     }
 #endif
+}
+
+inline void sgemmBlock1x4Accum(uint32_t K, const float *a0, const float *bBase, uint32_t ldb, float *c0Out)
+{
+#if defined(__aarch64__)
+    float32x4_t c0 = vld1q_f32(c0Out);
+    for (uint32_t k = 0; k < K; ++k)
+        c0 = vfmaq_n_f32(c0, vld1q_f32(bBase + static_cast<size_t>(k) * ldb), a0[k]);
+    vst1q_f32(c0Out, c0);
+#else
+    for (uint32_t k = 0; k < K; ++k) {
+        const float *br = bBase + static_cast<size_t>(k) * ldb;
+        for (int c = 0; c < 4; ++c)
+            c0Out[c] = std::fma(a0[k], br[c], c0Out[c]);
+    }
+#endif
+}
+
+inline void sgemmBlock4x4(uint32_t K, const float *a0, const float *a1, const float *a2, const float *a3,
+                          const float *bBase, uint32_t ldb, float out[4][4])
+{
+    std::memset(out, 0, sizeof(float) * 16u);
+    sgemmBlock4x4Accum(K, a0, a1, a2, a3, bBase, ldb, out[0], out[1], out[2], out[3]);
+}
+
+inline float readScalarElem(const float *p)
+{
+    return *p;
+}
+
+inline float readScalarElem(const uint16_t *p)
+{
+    return switch_amx_f16_to_f32(*p);
+}
+
+inline void writeScalarElem(float *p, float v)
+{
+    *p = v;
+}
+
+inline void writeScalarElem(uint16_t *p, float v)
+{
+    *p = switch_amx_f32_to_f16(v);
+}
+
+template <typename TOut, typename TBias>
+void hgemmImpl(uint32_t M, uint32_t N, uint32_t K, float alpha, const uint16_t *A, uint32_t lda, const uint16_t *B,
+               uint32_t ldb, float beta, TOut *C, uint32_t ldc, const TBias *bias, uint32_t flags)
+{
+    const bool transA = (flags & SWITCH_AMX_GEMM_TRANS_A) != 0u;
+    const bool transB = (flags & SWITCH_AMX_GEMM_TRANS_B) != 0u;
+    const bool hasBias = (flags & SWITCH_AMX_GEMM_HAS_BIAS) != 0u && bias != nullptr;
+
+    if (!transA && transB) {
+        for (uint32_t i = 0; i < M; ++i) {
+            const uint16_t *ar = A + static_cast<size_t>(i) * lda;
+            TOut *cr = C + static_cast<size_t>(i) * ldc;
+            uint32_t j = 0;
+            for (; j + 4u <= N; j += 4u) {
+                const uint16_t *b0 = B + static_cast<size_t>(j + 0u) * ldb;
+                const uint16_t *b1 = B + static_cast<size_t>(j + 1u) * ldb;
+                const uint16_t *b2 = B + static_cast<size_t>(j + 2u) * ldb;
+                const uint16_t *b3 = B + static_cast<size_t>(j + 3u) * ldb;
+                uint32_t k = 0;
+#if defined(__aarch64__)
+                float32x4_t acc0 = vdupq_n_f32(0.0f);
+                float32x4_t acc1 = vdupq_n_f32(0.0f);
+                float32x4_t acc2 = vdupq_n_f32(0.0f);
+                float32x4_t acc3 = vdupq_n_f32(0.0f);
+                for (; k + 4u <= K; k += 4u) {
+                    const float32x4_t av = loadF16x4(ar + k);
+                    acc0 = vfmaq_f32(acc0, av, loadF16x4(b0 + k));
+                    acc1 = vfmaq_f32(acc1, av, loadF16x4(b1 + k));
+                    acc2 = vfmaq_f32(acc2, av, loadF16x4(b2 + k));
+                    acc3 = vfmaq_f32(acc3, av, loadF16x4(b3 + k));
+                }
+                float s0 = vaddvq_f32(acc0);
+                float s1 = vaddvq_f32(acc1);
+                float s2 = vaddvq_f32(acc2);
+                float s3 = vaddvq_f32(acc3);
+#else
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#endif
+                for (; k < K; ++k) {
+                    const float av = switch_amx_f16_to_f32(ar[k]);
+                    s0 = std::fma(av, switch_amx_f16_to_f32(b0[k]), s0);
+                    s1 = std::fma(av, switch_amx_f16_to_f32(b1[k]), s1);
+                    s2 = std::fma(av, switch_amx_f16_to_f32(b2[k]), s2);
+                    s3 = std::fma(av, switch_amx_f16_to_f32(b3[k]), s3);
+                }
+                const float sums[4] = {s0, s1, s2, s3};
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    const float oldC = (beta != 0.0f) ? readScalarElem(cr + j + c) : 0.0f;
+                    const float bVal = hasBias ? readScalarElem(bias + j + c) : 0.0f;
+                    writeScalarElem(cr + j + c, applyEpilogue(sums[c], alpha, beta, oldC, bVal, flags));
+                }
+            }
+            for (; j < N; ++j) {
+                const uint16_t *br = B + static_cast<size_t>(j) * ldb;
+                uint32_t k = 0;
+#if defined(__aarch64__)
+                float32x4_t accv = vdupq_n_f32(0.0f);
+                for (; k + 4u <= K; k += 4u)
+                    accv = vfmaq_f32(accv, loadF16x4(ar + k), loadF16x4(br + k));
+                float acc = vaddvq_f32(accv);
+#else
+                float acc = 0.0f;
+#endif
+                for (; k < K; ++k)
+                    acc = std::fma(switch_amx_f16_to_f32(ar[k]), switch_amx_f16_to_f32(br[k]), acc);
+                const float oldC = (beta != 0.0f) ? readScalarElem(cr + j) : 0.0f;
+                const float bVal = hasBias ? readScalarElem(bias + j) : 0.0f;
+                writeScalarElem(cr + j, applyEpilogue(acc, alpha, beta, oldC, bVal, flags));
+            }
+        }
+        return;
+    }
+
+    constexpr uint32_t kTileM = 4u;
+    constexpr uint32_t kTileN = 32u;
+    constexpr uint32_t kTileK = 64u;
+    alignas(16) float aTile[kTileM][kTileK];
+    alignas(16) float bTile[kTileK][kTileN];
+    alignas(16) float cTile[kTileM][kTileN];
+
+    for (uint32_t i0 = 0; i0 < M; i0 += kTileM) {
+        const uint32_t mBlk = std::min(kTileM, M - i0);
+        for (uint32_t j0 = 0; j0 < N; j0 += kTileN) {
+            const uint32_t nBlk = std::min(kTileN, N - j0);
+            for (uint32_t r = 0; r < mBlk; ++r)
+                std::memset(cTile[r], 0, static_cast<size_t>(nBlk) * sizeof(float));
+
+            for (uint32_t k0 = 0; k0 < K; k0 += kTileK) {
+                const uint32_t kBlk = std::min(kTileK, K - k0);
+                for (uint32_t r = 0; r < mBlk; ++r) {
+                    if (!transA) {
+                        convertF16RowToF32(A + static_cast<size_t>(i0 + r) * lda + k0, aTile[r], kBlk);
+                    } else {
+                        for (uint32_t k = 0; k < kBlk; ++k)
+                            aTile[r][k] = switch_amx_f16_to_f32(A[static_cast<size_t>(k0 + k) * lda + (i0 + r)]);
+                    }
+                }
+                for (uint32_t k = 0; k < kBlk; ++k) {
+                    if (!transB) {
+                        convertF16RowToF32(B + static_cast<size_t>(k0 + k) * ldb + j0, bTile[k], nBlk);
+                    } else {
+                        for (uint32_t c = 0; c < nBlk; ++c)
+                            bTile[k][c] = switch_amx_f16_to_f32(B[static_cast<size_t>(j0 + c) * ldb + (k0 + k)]);
+                    }
+                }
+
+                uint32_t c = 0;
+                if (mBlk == 4u) {
+                    for (; c + 4u <= nBlk; c += 4u) {
+                        sgemmBlock4x4Accum(kBlk, aTile[0], aTile[1], aTile[2], aTile[3], &bTile[0][c], kTileN,
+                                           &cTile[0][c], &cTile[1][c], &cTile[2][c], &cTile[3][c]);
+                    }
+                } else {
+                    for (; c + 4u <= nBlk; c += 4u) {
+                        for (uint32_t r = 0; r < mBlk; ++r)
+                            sgemmBlock1x4Accum(kBlk, aTile[r], &bTile[0][c], kTileN, &cTile[r][c]);
+                    }
+                }
+                for (; c < nBlk; ++c) {
+                    for (uint32_t r = 0; r < mBlk; ++r) {
+                        float acc = cTile[r][c];
+                        for (uint32_t k = 0; k < kBlk; ++k)
+                            acc = std::fma(aTile[r][k], bTile[k][c], acc);
+                        cTile[r][c] = acc;
+                    }
+                }
+            }
+
+            for (uint32_t r = 0; r < mBlk; ++r) {
+                TOut *cr = C + static_cast<size_t>(i0 + r) * ldc + j0;
+                for (uint32_t c = 0; c < nBlk; ++c) {
+                    const float oldC = (beta != 0.0f) ? readScalarElem(cr + c) : 0.0f;
+                    const float bVal = hasBias ? readScalarElem(bias + j0 + c) : 0.0f;
+                    writeScalarElem(cr + c, applyEpilogue(cTile[r][c], alpha, beta, oldC, bVal, flags));
+                }
+            }
+        }
+    }
 }
 
 inline void unpackRgba(uint32_t px, float out[4])
@@ -190,12 +428,22 @@ void switch_amx_neon_sgemm(uint32_t M, uint32_t N, uint32_t K, float alpha, cons
         }
         for (; i < M; ++i) {
             const float *ar = A + static_cast<size_t>(i) * lda;
-            for (uint32_t j = 0; j < N; ++j) {
+            float *cr = C + static_cast<size_t>(i) * ldc;
+            uint32_t j = 0;
+            for (; j + 4u <= N; j += 4u) {
+                float blk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                sgemmBlock1x4Accum(K, ar, B + j, ldb, blk);
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    const float bVal = bias ? bias[j + c] : 0.0f;
+                    const float oldC = (beta != 0.0f) ? cr[j + c] : 0.0f;
+                    cr[j + c] = applyEpilogue(blk[c], alpha, beta, oldC, bVal, flags);
+                }
+            }
+            for (; j < N; ++j) {
                 float acc = 0.0f;
                 for (uint32_t k = 0; k < K; ++k)
                     acc = std::fma(ar[k], B[static_cast<size_t>(k) * ldb + j], acc);
-                float &dst = C[static_cast<size_t>(i) * ldc + j];
-                dst = applyEpilogue(acc, alpha, beta, (beta != 0.0f) ? dst : 0.0f, bias ? bias[j] : 0.0f, flags);
+                cr[j] = applyEpilogue(acc, alpha, beta, (beta != 0.0f) ? cr[j] : 0.0f, bias ? bias[j] : 0.0f, flags);
             }
         }
         return;
@@ -205,12 +453,53 @@ void switch_amx_neon_sgemm(uint32_t M, uint32_t N, uint32_t K, float alpha, cons
         // Common BNNS fully-connected layout: B is stored transposed (N x K), so inner dot products are contiguous.
         for (uint32_t i = 0; i < M; ++i) {
             const float *ar = A + static_cast<size_t>(i) * lda;
-            for (uint32_t j = 0; j < N; ++j) {
+            float *cr = C + static_cast<size_t>(i) * ldc;
+            uint32_t j = 0;
+            for (; j + 4u <= N; j += 4u) {
+                const float *b0 = B + static_cast<size_t>(j + 0u) * ldb;
+                const float *b1 = B + static_cast<size_t>(j + 1u) * ldb;
+                const float *b2 = B + static_cast<size_t>(j + 2u) * ldb;
+                const float *b3 = B + static_cast<size_t>(j + 3u) * ldb;
+                uint32_t k = 0;
+#if defined(__aarch64__)
+                float32x4_t acc0 = vdupq_n_f32(0.0f);
+                float32x4_t acc1 = vdupq_n_f32(0.0f);
+                float32x4_t acc2 = vdupq_n_f32(0.0f);
+                float32x4_t acc3 = vdupq_n_f32(0.0f);
+                for (; k + 4u <= K; k += 4u) {
+                    const float32x4_t av = vld1q_f32(ar + k);
+                    acc0 = vfmaq_f32(acc0, av, vld1q_f32(b0 + k));
+                    acc1 = vfmaq_f32(acc1, av, vld1q_f32(b1 + k));
+                    acc2 = vfmaq_f32(acc2, av, vld1q_f32(b2 + k));
+                    acc3 = vfmaq_f32(acc3, av, vld1q_f32(b3 + k));
+                }
+                float s0 = vaddvq_f32(acc0);
+                float s1 = vaddvq_f32(acc1);
+                float s2 = vaddvq_f32(acc2);
+                float s3 = vaddvq_f32(acc3);
+#else
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#endif
+                for (; k < K; ++k) {
+                    const float av = ar[k];
+                    s0 = std::fma(av, b0[k], s0);
+                    s1 = std::fma(av, b1[k], s1);
+                    s2 = std::fma(av, b2[k], s2);
+                    s3 = std::fma(av, b3[k], s3);
+                }
+                const float sums[4] = {s0, s1, s2, s3};
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    const float oldC = (beta != 0.0f) ? cr[j + c] : 0.0f;
+                    const float bVal = bias ? bias[j + c] : 0.0f;
+                    cr[j + c] = applyEpilogue(sums[c], alpha, beta, oldC, bVal, flags);
+                }
+            }
+            for (; j < N; ++j) {
                 const float *br = B + static_cast<size_t>(j) * ldb;
                 uint32_t k = 0;
 #if defined(__aarch64__)
                 float32x4_t accv = vdupq_n_f32(0.0f);
-                for (; k + 4 <= K; k += 4)
+                for (; k + 4u <= K; k += 4u)
                     accv = vfmaq_f32(accv, vld1q_f32(ar + k), vld1q_f32(br + k));
                 float acc = vaddvq_f32(accv);
 #else
@@ -218,8 +507,7 @@ void switch_amx_neon_sgemm(uint32_t M, uint32_t N, uint32_t K, float alpha, cons
 #endif
                 for (; k < K; ++k)
                     acc = std::fma(ar[k], br[k], acc);
-                float &dst = C[static_cast<size_t>(i) * ldc + j];
-                dst = applyEpilogue(acc, alpha, beta, (beta != 0.0f) ? dst : 0.0f, bias ? bias[j] : 0.0f, flags);
+                cr[j] = applyEpilogue(acc, alpha, beta, (beta != 0.0f) ? cr[j] : 0.0f, bias ? bias[j] : 0.0f, flags);
             }
         }
         return;
@@ -243,68 +531,14 @@ void switch_amx_neon_hgemm(uint32_t M, uint32_t N, uint32_t K, float alpha, cons
                            const uint16_t *B, uint32_t ldb, float beta, uint16_t *C, uint32_t ldc, const uint16_t *bias,
                            uint32_t flags)
 {
-    const bool transA = (flags & SWITCH_AMX_GEMM_TRANS_A) != 0u;
-    const bool transB = (flags & SWITCH_AMX_GEMM_TRANS_B) != 0u;
-
-    std::vector<float> aBuf(static_cast<size_t>(M) * K);
-    std::vector<float> bBuf(static_cast<size_t>(K) * N);
-    std::vector<float> cBuf(static_cast<size_t>(M) * N);
-    std::vector<float> biasBuf;
-
-    for (uint32_t i = 0; i < M; ++i)
-        for (uint32_t k = 0; k < K; ++k)
-            aBuf[static_cast<size_t>(i) * K + k] = switch_amx_f16_to_f32(transA ? A[static_cast<size_t>(k) * lda + i]
-                                                                                : A[static_cast<size_t>(i) * lda + k]);
-
-    for (uint32_t k = 0; k < K; ++k)
-        for (uint32_t j = 0; j < N; ++j)
-            bBuf[static_cast<size_t>(k) * N + j] = switch_amx_f16_to_f32(transB ? B[static_cast<size_t>(j) * ldb + k]
-                                                                                : B[static_cast<size_t>(k) * ldb + j]);
-
-    if (beta != 0.0f) {
-        for (uint32_t i = 0; i < M; ++i)
-            for (uint32_t j = 0; j < N; ++j)
-                cBuf[static_cast<size_t>(i) * N + j] = switch_amx_f16_to_f32(C[static_cast<size_t>(i) * ldc + j]);
-    }
-
-    const float *biasPtr = nullptr;
-    if ((flags & SWITCH_AMX_GEMM_HAS_BIAS) != 0u && bias != nullptr) {
-        biasBuf.resize(N);
-        for (uint32_t j = 0; j < N; ++j)
-            biasBuf[j] = switch_amx_f16_to_f32(bias[j]);
-        biasPtr = biasBuf.data();
-    }
-
-    const uint32_t packedFlags = flags & ~(SWITCH_AMX_GEMM_TRANS_A | SWITCH_AMX_GEMM_TRANS_B);
-    switch_amx_neon_sgemm(M, N, K, alpha, aBuf.data(), K, bBuf.data(), N, beta, cBuf.data(), N, biasPtr, packedFlags);
-
-    for (uint32_t i = 0; i < M; ++i)
-        for (uint32_t j = 0; j < N; ++j)
-            C[static_cast<size_t>(i) * ldc + j] = switch_amx_f32_to_f16(cBuf[static_cast<size_t>(i) * N + j]);
+    hgemmImpl(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, bias, flags);
 }
 
 void switch_amx_neon_hgemm_f32out(uint32_t M, uint32_t N, uint32_t K, float alpha, const uint16_t *A, uint32_t lda,
                                   const uint16_t *B, uint32_t ldb, float beta, float *C, uint32_t ldc,
                                   const float *bias, uint32_t flags)
 {
-    const bool transA = (flags & SWITCH_AMX_GEMM_TRANS_A) != 0u;
-    const bool transB = (flags & SWITCH_AMX_GEMM_TRANS_B) != 0u;
-
-    std::vector<float> aBuf(static_cast<size_t>(M) * K);
-    std::vector<float> bBuf(static_cast<size_t>(K) * N);
-
-    for (uint32_t i = 0; i < M; ++i)
-        for (uint32_t k = 0; k < K; ++k)
-            aBuf[static_cast<size_t>(i) * K + k] = switch_amx_f16_to_f32(transA ? A[static_cast<size_t>(k) * lda + i]
-                                                                                : A[static_cast<size_t>(i) * lda + k]);
-
-    for (uint32_t k = 0; k < K; ++k)
-        for (uint32_t j = 0; j < N; ++j)
-            bBuf[static_cast<size_t>(k) * N + j] = switch_amx_f16_to_f32(transB ? B[static_cast<size_t>(j) * ldb + k]
-                                                                                : B[static_cast<size_t>(k) * ldb + j]);
-
-    const uint32_t packedFlags = flags & ~(SWITCH_AMX_GEMM_TRANS_A | SWITCH_AMX_GEMM_TRANS_B);
-    switch_amx_neon_sgemm(M, N, K, alpha, aBuf.data(), K, bBuf.data(), N, beta, C, ldc, bias, packedFlags);
+    hgemmImpl(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, bias, flags);
 }
 
 bool switch_amx_cpu_blur_argb8888(const uint32_t *src, uint32_t src_w, uint32_t src_h, uint32_t src_stride,

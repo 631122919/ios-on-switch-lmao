@@ -31,7 +31,7 @@ struct ObjcBundleFixture : ::testing::Test {
 TEST_F(ObjcBundleFixture, AllCodeAndInplaceWordsAreStrictArmv80)
 {
     EXPECT_EQ(b.nunits, 3u);
-    EXPECT_EQ(b.nentries, 26u);
+    EXPECT_EQ(b.nentries, 28u);
     EXPECT_EQ(b.ninplace, 608u);
 
     for (uint32_t ui = 0; ui < b.nunits; ui++) {
@@ -158,6 +158,9 @@ struct ObjcRuntimeMocks {
     int relf_slow = 0;
     int relf_underflow = 0;
     int relf_dealloc = 0;
+    int cctp_slow = 0;
+    int pctp_slow = 0;
+    int unlock_slow = 0;
     bool fail_calloc = false;
     void *last_obj = nullptr;
     uint64_t last_sel = 0;
@@ -268,6 +271,30 @@ void mockRelfDealloc(void *obj)
     g_objc.relf_dealloc++;
     g_objc.last_obj = obj;
 }
+
+int mockCctpSlow(void *cls, void *proto)
+{
+    (void)cls;
+    (void)proto;
+    g_objc.cctp_slow++;
+    return 1;
+}
+
+int mockPctpSlow(void *p1, void *p2)
+{
+    (void)p1;
+    (void)p2;
+    g_objc.pctp_slow++;
+    return 1;
+}
+
+void mockUnlockSlow(uint32_t *lock, uint32_t tid, uint32_t oldVal)
+{
+    (void)lock;
+    (void)tid;
+    (void)oldVal;
+    g_objc.unlock_slow++;
+}
 }  // extern "C"
 
 struct alignas(16) FakeObjcClass {
@@ -291,6 +318,10 @@ TEST_F(ObjcBundleFixture, ObjcRuntimeFastPathsAndRetainReleaseStress)
     uint64_t *tagged_classes = u.allocNear<uint64_t>(8);
     uint64_t *tagged_ext_sentinel = u.allocNear<uint64_t>();
     uint64_t *tagged_ext_classes = u.allocNear<uint64_t>(256);
+    uint32_t *runtime_lock = u.allocNear<uint32_t>();
+    uint8_t *disable_proto_fixup = u.allocNear<uint8_t>();
+    *runtime_lock = 0;
+    *disable_proto_fixup = 0;
     *sel_init = 0x5E110170ull;
     *sel_new = 0x5E10E000ull;
 
@@ -324,6 +355,11 @@ TEST_F(ObjcBundleFixture, ObjcRuntimeFastPathsAndRetainReleaseStress)
                            {"0x1edd52fc8", {tagged_classes, false}},
                            {"0x1edd526b8", {tagged_ext_sentinel, false}},
                            {"0x1edd527c8", {tagged_ext_classes, false}},
+                           {"_class_conformsToProtocol+4", {reinterpret_cast<const void *>(mockCctpSlow), true}},
+                           {"_protocol_conformsToProtocol+4", {reinterpret_cast<const void *>(mockPctpSlow), true}},
+                           {"0x1edd53ac0", {runtime_lock, false}},
+                           {"0x1eaf705a4", {disable_proto_fixup, false}},
+                           {"0x18c81e0fc", {reinterpret_cast<const void *>(mockUnlockSlow), true}},
                        }));
 
     auto f_rawz = u.entryVa<void *(*)(void *)>(0x1804068a0);
@@ -413,6 +449,135 @@ TEST_F(ObjcBundleFixture, ObjcRuntimeFastPathsAndRetainReleaseStress)
     EXPECT_EQ(g_objc.relf_dealloc, 0);
     EXPECT_EQ(g_objc.retf_slow, 0);
     EXPECT_EQ(g_objc.relf_slow, 0);
+
+    auto f_cctp = u.entry<int (*)(void *, void *)>("_class_conformsToProtocol");
+    auto f_pctp = u.entry<int (*)(void *, void *)>("_protocol_conformsToProtocol");
+    ASSERT_NE(f_cctp, nullptr);
+    ASSERT_NE(f_pctp, nullptr);
+
+    struct FakeProtocol {
+        uint64_t isa;
+        const char *name;
+        void *protocols;  // +16
+        uint64_t pad[5];
+        uint32_t size;
+        uint32_t flags;  // +68
+    };
+
+    static_assert(offsetof(FakeProtocol, protocols) == 16);
+    static_assert(offsetof(FakeProtocol, flags) == 68);
+
+    struct FakeProtoList {
+        uint64_t count;
+        FakeProtocol *list[4];
+    };
+
+    struct FakeProtoArray {
+        uint32_t count;
+        uint32_t pad;
+        FakeProtoList *lists[4];
+    };
+
+    struct FakeClassRo {
+        uint64_t pad[5];
+        void *baseProtocols;  // +40
+    };
+
+    static_assert(offsetof(FakeClassRo, baseProtocols) == 40);
+
+    struct FakeClassRw {
+        uint64_t flags;
+        uint64_t ro_or_ext;  // +8
+    };
+
+    struct FakeClassRwe {
+        uint64_t pad[3];
+        uint64_t protocols;  // +24
+    };
+
+    static_assert(offsetof(FakeClassRwe, protocols) == 24);
+
+    constexpr uint32_t kCanonical = 0x20000000u;
+    FakeProtocol pRoot{0, "NSObject", nullptr, {}, 0, kCanonical};
+    FakeProtoList rootList{1, {&pRoot}};
+    FakeProtocol pMid{0, "UIFocusEnvironment", &rootList, {}, 0, kCanonical};
+    FakeProtoList midList{1, {&pMid}};
+    FakeProtocol pLeaf{0, "UIFocusItem", &midList, {}, 0, kCanonical};
+    FakeProtocol pOther{0, "NSCopying", nullptr, {}, 0, kCanonical};
+    FakeProtocol pNonCanon{0, "DynamicProto", nullptr, {}, 0, 0};
+
+    // _protocol_conformsToProtocol fast paths
+    EXPECT_EQ(f_pctp(nullptr, &pRoot), 0);
+    EXPECT_EQ(f_pctp(&pRoot, nullptr), 0);
+    EXPECT_EQ(f_pctp(&pRoot, &pRoot), 1);
+    EXPECT_EQ(f_pctp(&pLeaf, &pMid), 1);
+    EXPECT_EQ(f_pctp(&pLeaf, &pRoot), 1);
+    EXPECT_EQ(f_pctp(&pLeaf, &pOther), 0);
+    EXPECT_EQ(g_objc.pctp_slow, 0);
+    EXPECT_EQ(f_pctp(&pLeaf, &pNonCanon), 1);
+    EXPECT_EQ(g_objc.pctp_slow, 1);
+
+    // Lock-free immutable ro paths
+    FakeClassRo roEmpty{};
+    FakeClassRw rwEmpty{0, reinterpret_cast<uint64_t>(&roEmpty)};
+    FakeObjcClass clsRo{};
+    clsRo.isa = reinterpret_cast<uint64_t>(&meta);
+    clsRo.bits = (1ull << 63) | reinterpret_cast<uint64_t>(&rwEmpty);
+    EXPECT_EQ(f_cctp(&clsRo, &pRoot), 0);
+    EXPECT_EQ(g_objc.cctp_slow, 0);
+
+    FakeProtoList clsList{1, {&pLeaf}};
+    FakeClassRo roPopulated{};
+    roPopulated.baseProtocols = &clsList;
+    FakeClassRw rwPopulated{0, reinterpret_cast<uint64_t>(&roPopulated)};
+    clsRo.bits = (1ull << 63) | reinterpret_cast<uint64_t>(&rwPopulated);
+    EXPECT_EQ(f_cctp(&clsRo, &pLeaf), 1);
+    EXPECT_EQ(f_cctp(&clsRo, &pMid), 1);
+    EXPECT_EQ(f_cctp(&clsRo, &pRoot), 1);
+    EXPECT_EQ(f_cctp(&clsRo, &pOther), 0);
+    EXPECT_EQ(g_objc.cctp_slow, 0);
+
+    // class_rw_ext_t paths (single list, multi-list array_t, empty, contended lock)
+    FakeClassRwe rwe{};
+    FakeClassRw rwExt{0, reinterpret_cast<uint64_t>(&rwe) | 1ull};
+    FakeObjcClass clsRwe{};
+    clsRwe.isa = reinterpret_cast<uint64_t>(&meta);
+    clsRwe.bits = (1ull << 63) | reinterpret_cast<uint64_t>(&rwExt);
+
+    rwe.protocols = 0;
+    EXPECT_EQ(f_cctp(&clsRwe, &pRoot), 0);
+    EXPECT_EQ(*runtime_lock, 0u);
+
+    rwe.protocols = reinterpret_cast<uint64_t>(&clsList);
+    EXPECT_EQ(f_cctp(&clsRwe, &pRoot), 1);
+    EXPECT_EQ(f_cctp(&clsRwe, &pOther), 0);
+    EXPECT_EQ(*runtime_lock, 0u);
+
+    FakeProtoList extraList{1, {&pOther}};
+    FakeProtoArray arr{2, 0, {&clsList, &extraList}};
+    rwe.protocols = reinterpret_cast<uint64_t>(&arr) | 1ull;
+    EXPECT_EQ(f_cctp(&clsRwe, &pRoot), 1);
+    EXPECT_EQ(f_cctp(&clsRwe, &pOther), 1);
+    EXPECT_EQ(f_cctp(&clsRwe, &pMid), 1);
+    EXPECT_EQ(*runtime_lock, 0u);
+    EXPECT_EQ(g_objc.cctp_slow, 0);
+
+    // Contended runtimeLock -> falls back cleanly
+    *runtime_lock = 0x1234u;
+    EXPECT_EQ(f_cctp(&clsRwe, &pRoot), 1);
+    EXPECT_EQ(g_objc.cctp_slow, 1);
+    *runtime_lock = 0;
+
+    // Non-canonical target, disable flag, unrealized class -> fall back cleanly
+    EXPECT_EQ(f_cctp(&clsRo, &pNonCanon), 1);
+    EXPECT_EQ(g_objc.cctp_slow, 2);
+    *disable_proto_fixup = 1;
+    EXPECT_EQ(f_cctp(&clsRo, &pRoot), 1);
+    EXPECT_EQ(g_objc.cctp_slow, 3);
+    *disable_proto_fixup = 0;
+    clsRo.bits &= ~(1ull << 63);
+    EXPECT_EQ(f_cctp(&clsRo, &pRoot), 1);
+    EXPECT_EQ(g_objc.cctp_slow, 4);
 }
 
 }  // namespace

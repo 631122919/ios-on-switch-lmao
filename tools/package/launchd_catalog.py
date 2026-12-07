@@ -76,7 +76,7 @@ def add_bootstrap_jobs(
             sapd_job.get('Label') != SAPD_LABEL
             or sapd_job.get('ProgramArguments') != ['/usr/libexec/sapd']
             or sapd_job.get('UserName') != 'root'
-            or sapd_job.get('RunAtLoad') is not True
+            or sapd_job.get('RunAtLoad', False) is not False
             or sapd_job.get('MachServices') != {SAPD_LABEL: True}
             or sapd_job['MachServices'].get(SAPD_LABEL) is not True
             or sapd_job.get('KeepAlive') != {'SuccessfulExit': False}

@@ -207,7 +207,9 @@ AVDEmitter *avd_emitter_create(NVDECClient *client)
     AVDEmitter *e = calloc(1, sizeof(*e));
     if (!e)
         return NULL;
-    e->queue = dispatch_queue_create("com.brunostjohn.switch.avd.completions", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    e->queue = dispatch_queue_create("com.brunostjohn.switch.avd.completions", attr);
     if (!e->queue) {
         free(e);
         return NULL;

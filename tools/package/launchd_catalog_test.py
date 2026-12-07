@@ -64,7 +64,7 @@ class LaunchdCatalogTest(unittest.TestCase):
         for change in (
             {'UserName': 'mobile'},
             {'ProgramArguments': ['/usr/libexec/other']},
-            {'RunAtLoad': False},
+            {'RunAtLoad': True},
             {'KeepAlive': False},
             {'MachServices': {}},
             {'MachServices': {'com.brunostjohn.switch.sapd': 1}},

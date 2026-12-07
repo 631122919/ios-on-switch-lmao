@@ -430,6 +430,12 @@ extern "C" __attribute__((weak)) void tegra_display_power_up(void)
 static constexpr uint64_t kDisplayAPA = 0x54200000;
 static constexpr uint32_t kDcIntStatus = 0x037, kDcIntMask = 0x038, kDcIntEnable = 0x039, kFrameEndInt = 1u << 1,
                           kVblankInt = 1u << 2;
+#if SWITCH_IPSW_KIND_24B119
+static constexpr uint32_t kDcDispSignalOptions0 = 0x400, kDcDispRefToSync = 0x406, kDcDispSyncWidth = 0x407,
+                          kDcDispBackPorch = 0x408, kDcDispActive = 0x409, kDcDispFrontPorch = 0x40a,
+                          kDcDispVPulse3Control = 0x424, kDcDispVPulse3PosA = 0x425;
+static constexpr uint32_t kVPulse3Enable = 1u << 20, kVPulse3LastEndA = 1u << 8;
+#endif
 static constexpr uint32_t kDisplayAInterrupt = 105, kCarDisp1Id = 27;  // Linux TEGRA210_CLK_DISP1
 // DISPLAY_COMMAND bits 6:5: 0 stop, 1 continuous display (hekate di.h DISP_CTRL_MODE_*); an assembly register, latched by GENERAL_ACT_REQ.
 static constexpr uint32_t kDcDisplayCommand = 0x032, kDcModeMask = 3u << 5, kDcModeContinuous = 1u << 5;
@@ -1377,16 +1383,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // the frame timing the frame-miss hint runs on (stamps, marks, presents) and none of the counters.
     static constexpr bool stats = SWITCH_FRAME_LINES;
     uint64_t statsStart = 0, lastSubmit = 0, lastRetire = 0, deferredAt = 0;
-    Span stQueue = {}, stFlipWait = {}, stMap = {}, stGpu = {}, stCache = {}, stScan = {}, stCopy = {}, stRetire = {},
-         stInterval = {}, stClient = {}, stVsyncLate = {};
+    [[maybe_unused]] static inline Span stQueue = {}, stFlipWait = {}, stMap = {}, stGpu = {}, stCache = {},
+                                        stScan = {}, stCopy = {}, stRetire = {}, stInterval = {}, stClient = {},
+                                        stVsyncLate = {};
     uint32_t stSwaps = 0, stVsyncs = 0, stGpuTimeouts = 0, stNewMaps = 0, stSourceAttr = 0x100;
     uint32_t stUnderflows = 0;  // DC A frame ends with WIN_A_UF_INT latched (window A ran dry during a line)
     uint32_t stFast = 0,
              stByte = 0;  // block-linear copies: of a tiled source as it is, and by the byte loop
     uint32_t stGpuCopies = 0, stGpuDeclined = 0;
-    Span stGpuCopy = {};     // GPU frame copies done, offers declined, offer to completion
-    uint32_t stIrqBase = 0;  // switch_interrupt_count(105) at the last stats line
-    uint32_t stVblanks = 0;  // V_BLANKs the filter took while vsync was armed
+    [[maybe_unused]] static inline Span stGpuCopy = {};  // GPU frame copies done, offers declined, offer to completion
+    uint32_t stIrqBase = 0;                              // switch_interrupt_count(105) at the last stats line
+    uint32_t stVblanks = 0;                              // V_BLANKs the filter took while vsync was armed
     // Frame pacing (r6-lows). A present is a flip DC A latched, timed at the frame end (or V_BLANK) whose interrupt showed it, as the
     // filter stamped it: the moment the new frame starts to scan. Under the gate unless said otherwise:
     //   presentGap    present-to-present intervals under kGapUs (longer ones are idle screens or stalls: stGaps, not in the quantiles)
@@ -1404,7 +1411,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     FrameHists *hists = nullptr;  // presentGap, latency, touchScan; from start() on, debug kernels
     uint32_t stVb[4] = {}, stGaps[2] = {}, stPresents = 0, stLatch[2] = {};
     uint64_t lastPresent = 0;
-    Span stFeLate = {};
+    [[maybe_unused]] static inline Span stFeLate = {};
     uint64_t feStamp = 0, feLast = 0, fePeriodSum = 0, fePeriodMin = UINT64_MAX, fePeriodMax = 0;
     uint32_t fePeriodN = 0, stFeFolded = 0;
     static inline uint64_t fePeriodSumSeen = 0;  // fePeriodSum and fePeriodN at the last stats line: they only grow
@@ -1430,17 +1437,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         FrameTimeline tl;
     };
 
-    FrameMark taken = {}, marks[TegraScanoutRing::kMaxEntries] = {};
+    static FrameMark taken, marks[TegraScanoutRing::kMaxEntries];
 #endif
 
     static constexpr unsigned kLongCauses = switch_slow_present::kCauses;
 
-    Span stPQueue = {}, stPWait = {}, stPCopy = {}, stPLatch = {};
+    [[maybe_unused]] static inline Span stPQueue = {}, stPWait = {}, stPCopy = {}, stPLatch = {};
     // r17-touch: for a present whose swap was submitted after a touch report the screen had not yet followed with one,
     // that report's interrupt to the swap's submission (touch->swap) and to its scan-out (touch->scan): how old the
     // touch input is when a frame that can answer it reaches the panel. A lower bound on touch-to-photon (the frame may
     // answer an older report if the app's pipeline is deeper); the slow-motion test measures the whole of it.
-    Span stTouchSwap = {};
+    [[maybe_unused]] static inline Span stTouchSwap = {};
     uint32_t stReplaced = 0, stCollapsed = 0;
     // Static: the instance is at the 16 KiB a kalloc_type class may have.
     static inline uint32_t stLong[kLongCauses] = {}, stLongFrames[kLongCauses] = {};
@@ -1949,6 +1956,10 @@ private:
         const uint32_t status = takeFrameEndStatus();
         if (hwSuspended)
             return;  // a status taken just before the SC7 power-down: the registers are unclocked now
+#if SWITCH_IPSW_KIND_24B119
+        if (status & kVPulse3Int)
+            sendEarlyRelbuf();
+#endif
         const uint64_t tickFrom = landscapeRunClock();
         if (status & kFrameEndInt)
             frameEnds = frameEnds + 1;
@@ -2560,9 +2571,13 @@ private:
             panic("SwitchDisplay: cannot attach the DC A interrupt (INTID %u)", kDisplayAInterrupt);
         dcEnable = dc[kDcIntEnable];
         dcMask = dc[kDcIntMask];
-        dc[kDcIntStatus] = kVblankInt | kFrameEndInt;
-        dc[kDcIntEnable] = dcEnable | kVblankInt | kFrameEndInt;
-        intMaskStart((dcMask & ~kVblankInt) | kFrameEndInt);
+#if SWITCH_IPSW_KIND_24B119
+        configureEarlyRelbufPulse(true);
+#endif
+        const uint32_t pulseBit = vpulse3Mask();
+        dc[kDcIntStatus] = kVblankInt | kFrameEndInt | pulseBit;
+        dc[kDcIntEnable] = dcEnable | kVblankInt | kFrameEndInt | pulseBit;
+        intMaskStart((dcMask & ~kVblankInt) | kFrameEndInt | pulseBit);
         vblankSource->enable();
         vsyncTimer->setTimeoutMS(250);
         IOLog("SwitchDisplay: vsync from the DC A vblank interrupt (INTID %u)\n", kDisplayAInterrupt);
@@ -2608,12 +2623,16 @@ private:
         OSSafeReleaseNULL(vblankSource);
         writeIntMask(~0u, dcMask);
         intMaskDead();
+        __atomic_store_n(&vpulse3Armed, false, __ATOMIC_RELEASE);
+#if SWITCH_IPSW_KIND_24B119
+        lastRelbufSwap = 0;
+#endif
         dc[kDcIntEnable] = dcEnable;
-        dc[kDcIntStatus] = kVblankInt | kFrameEndInt;
+        dc[kDcIntStatus] = kVblankInt | kFrameEndInt | kVPulse3Int;
         color->detach();
         dc = SwitchMMIOWords();
         OSSafeReleaseNULL(dcMap);
-        dropFrameEndStatus(kVblankInt | kFrameEndInt);
+        dropFrameEndStatus(kVblankInt | kFrameEndInt | kVPulse3Int);
     }
 
     void startVsync()
@@ -3649,7 +3668,7 @@ public:
         if (on != scanoutStopped)
             return true;
         if (!on)
-            writeIntMask(kVblankInt | kFrameEndInt, 0);
+            writeIntMask(kVblankInt | kFrameEndInt | kVPulse3Int, 0);
         // Assembly copy for both the read and the write, as the rotation code leaves it: only the ACT_REQ below moves the mode.
         dc[kDcStateAccess] = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
         dc[kDcDisplayCommand] = (dc[kDcDisplayCommand] & ~kDcModeMask) | (on ? kDcModeContinuous : 0);
@@ -3657,15 +3676,15 @@ public:
         dc[kDcStateControl] = kGeneralActReq;
         dc[kDcStateControl] = kGeneralUpdate;
         dc[kDcStateControl] = kGeneralActReq;
-        dropFrameEndStatus(kVblankInt | kFrameEndInt);
+        dropFrameEndStatus(kVblankInt | kFrameEndInt | kVPulse3Int);
         // A window underflow latched around the stop is not the rotated scanout failing (checkRotation counts runs of them).
-        dc[kDcIntStatus] = kVblankInt | kFrameEndInt | uiUnderflow();
+        dc[kDcIntStatus] = kVblankInt | kFrameEndInt | kVPulse3Int | uiUnderflow();
         clearUnderflowCounts();
         underflowRun = 0;
         setIntMaskScanoutStopped(!on);
         publishCompletionPass();
         if (on) {
-            writeIntMask(0, kFrameEndInt | (vsyncArmed ? kVblankInt : 0));
+            writeIntMask(0, kFrameEndInt | vpulse3Mask() | (vsyncArmed ? kVblankInt : 0));
         } else {
             landscapeScanoutStopped();
             armFlipDeadline();  // what is in flight now settles
@@ -5420,6 +5439,71 @@ public:
     static constexpr uint64_t kPresentationLeadUs = 650;
     static inline uint64_t presentationLeadTicksCache = 0;
     static inline bool relbufSent = false;
+    static inline uint32_t lastRelbufSwap = 0;
+
+    // Program DC A V_PULSE3 ~1 ms before FRAME_END so relbuf arrives before Core Animation wakes at T - 500 us.
+    void configureEarlyRelbufPulse(bool latchNow)
+    {
+        if (!primary || !dc)
+            return;
+        const uint32_t access = dc[kDcStateAccess];
+        dc[kDcStateAccess] =
+            latchNow ? ((access | kReadMuxActive) & ~kWriteMuxActive) : (access & ~(kReadMuxActive | kWriteMuxActive));
+        const uint32_t vRef = dc[kDcDispRefToSync] >> 16;
+        const uint32_t vSync = dc[kDcDispSyncWidth] >> 16;
+        const uint32_t vBack = dc[kDcDispBackPorch] >> 16;
+        const uint32_t vActive = dc[kDcDispActive] >> 16;
+        const uint32_t vFront = dc[kDcDispFrontPorch] >> 16;
+        const uint32_t vTotal = vSync + vBack + vActive + vFront;
+        const uint32_t endOfActive = vRef + vSync + vBack + vActive;
+        const uint32_t leadLines = vTotal / 16u;
+        if (vActive < 256u || vTotal <= vActive || vTotal > 16384u || leadLines < 2u || endOfActive <= leadLines + 2u) {
+            dc[kDcStateAccess] = access;
+            __atomic_store_n(&vpulse3Armed, false, __ATOMIC_RELEASE);
+            return;
+        }
+        const uint32_t startA = endOfActive - leadLines;
+        const uint32_t endA = startA + 1u;
+        dc[kDcStateAccess] = access & ~(kReadMuxActive | kWriteMuxActive);
+        dc[kDcDispVPulse3Control] = kVPulse3LastEndA;
+        dc[kDcDispVPulse3PosA] = (endA << 16) | startA;
+        dc[kDcDispSignalOptions0] = dc[kDcDispSignalOptions0] | kVPulse3Enable;
+        dc[kDcIntPolarity] = dc[kDcIntPolarity] | kVPulse3Int;
+        if (latchNow) {
+            dc[kDcStateControl] = kGeneralUpdate;
+            dc[kDcStateControl] = kGeneralActReq;
+        }
+        dc[kDcStateAccess] = access;
+        __atomic_store_n(&vpulse3Armed, true, __ATOMIC_RELEASE);
+    }
+
+    void sendEarlyRelbuf()
+    {
+        if (!primary || !latchRetire)
+            return;
+        uint64_t seq = 0;
+        if (ring.pending != kNoBuffer)
+            seq = entryPendingSeq[ring.pending] ? entryPendingSeq[ring.pending] : entrySeq[ring.pending];
+        else if (planeLatch.requested()) {
+            const PlaneSet &ps = planeSetOf(planeLatch.armed);
+            seq = ps.pendingSeq ? ps.pendingSeq : ps.seq;
+        }
+        const OriginalLegacySwapRequest *req = takenRequest(seq);
+        if (!req)
+            return;
+        uint32_t armedSwapId = 0;
+        memcpy(&armedSwapId, reinterpret_cast<const unsigned char *>(req) + swapId, sizeof(armedSwapId));
+        if (!armedSwapId)
+            return;
+        const uint64_t now = mach_absolute_time();
+        const uint64_t lastFe = __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE);
+        const uint64_t period = refreshTicks();
+        if (!period)
+            return;
+        const uint64_t upcomingFe =
+            lastFe && now > lastFe && now - lastFe < period ? lastFe + period : now + period / 16u;
+        notifyRelbufInfo(armedSwapId, upcomingFe);
+    }
 
     static uint64_t presentationLeadTicks()
     {
@@ -5435,6 +5519,9 @@ public:
     // before it is free from then, which is what lets Core Animation start the next frame before its vsync time.
     void notifyRelbufInfo(uint32_t swap, uint64_t shownAt)
     {
+        if (swap == lastRelbufSwap)
+            return;
+        lastRelbufSwap = swap;
         const uint64_t released = switch_relbuf_info::releasedAt(shownAt, presentationLeadTicks());
 #if SWITCH_FRAME_TIMELINE
         const uint64_t calledAt = mach_absolute_time();
@@ -6528,6 +6615,10 @@ constinit uint32_t NativeLegacyDisplay::stPlaneGpuByCpu = 0;
 constinit uint32_t NativeLegacyDisplay::stPlaneGpuStreamRefused = 0;
 constinit uint32_t NativeLegacyDisplay::stPlaneGpuJobful = 0;
 constinit switch_display::VerdictRing<NativeLegacyDisplay::Verdict, 32> NativeLegacyDisplay::verdicts;
+#if SWITCH_FRAME_TIMELINE
+constinit NativeLegacyDisplay::FrameMark NativeLegacyDisplay::taken = {};
+constinit NativeLegacyDisplay::FrameMark NativeLegacyDisplay::marks[TegraScanoutRing::kMaxEntries] = {};
+#endif
 constinit NativeLegacyDisplay::LandscapeState NativeLegacyDisplay::landscapeState;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
 constinit NativeLegacyDisplay::ColumnScanState NativeLegacyDisplay::columnScan;
@@ -6622,6 +6713,12 @@ extern "C" bool native_legacy_display_set_scanout(bool on)
 extern "C" void native_legacy_frame_end_hold(void)
 {
     __atomic_fetch_add(&gFrameEndHolds, 1u, __ATOMIC_ACQ_REL);
+    if (NativeLegacyDisplay *display = __atomic_load_n(&NativeLegacyDisplay::primaryDisplay, __ATOMIC_ACQUIRE))
+        display->holdFrameEnd();
+}
+
+extern "C" void switch_display_note_touch(void)
+{
     if (NativeLegacyDisplay *display = __atomic_load_n(&NativeLegacyDisplay::primaryDisplay, __ATOMIC_ACQUIRE))
         display->holdFrameEnd();
 }

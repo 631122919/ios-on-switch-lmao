@@ -41,8 +41,8 @@ void switch_boot_band_lift(const char *why);
 #define BAND_WAVE2      3
 #define BAND_WAVES      3
 #define BAND_UPTIME_NS  120000000000ull
-#define BAND_WAVE1_NS   5000000000ull
-#define BAND_WAVE2_NS   12000000000ull
+#define BAND_WAVE1_NS   8000000000ull
+#define BAND_WAVE2_NS   18000000000ull
 
 struct band_rule {
 	const char *name;
@@ -102,6 +102,19 @@ static const struct band_rule band_names[] = {
 	{"AppPredictionIntentsHelperService", BAND_WAVE2},
 	{"ReportCrash", BAND_WAVE2},
 	{"OTAUpdate", BAND_WAVE2},
+	{"BackgroundShortcutRunner", BAND_WAVE2},
+	{"NewsToday2", BAND_WAVE2},
+	{"biomesyncd", BAND_WAVE2},
+	{"photoanalysisd", BAND_WAVE2},
+	{"mediaanalysisd", BAND_WAVE2},
+	{"switch-aotd", BAND_WAVE2},
+	{"sapd", BAND_WAVE2},
+	{"aned", BAND_WAVE2},
+	{"replicatord", BAND_WAVE2},
+	{"adid", BAND_WAVE2},
+	{"devicecheckd", BAND_WAVE2},
+	{"SiriSearchFeedback", BAND_WAVE2},
+	{"PencilPairingAngel", BAND_WAVE2},
 };
 
 static const uint64_t band_wave_delay_ns[BAND_WAVES] = {

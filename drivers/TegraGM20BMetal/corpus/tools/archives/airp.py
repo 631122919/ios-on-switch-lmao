@@ -74,7 +74,7 @@ class Archive:
                 continue
             ftype = ent['TYPE'][0] if ent.get('TYPE') else -1
             spec = lib_specs[ml_idx][1] if 'SPCI' in ent and lib_specs[ml_idx] is not None else None
-            name = (spec.base if spec and spec.base else gpubin.name_of(ent))
+            name = spec.base if spec and spec.base else gpubin.name_of(ent)
             base_hash = ent['SPCI'][1:33] if 'SPCI' in ent and len(ent['SPCI']) >= 33 else fhash
             self.hashes.setdefault(name, base_hash)
             modules.append((name, spec.constants if spec else (), spec is not None, ftype))

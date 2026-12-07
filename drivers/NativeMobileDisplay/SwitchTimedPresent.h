@@ -132,7 +132,7 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
     // stays 1 indefinitely (2-frame / 32.8 ms latch-up). Explicit presentAtTime:/CAMetalDisplayLink targets clamp to
     // >= F(k+2) + 100 us (at or past nextFrameEnd + P).
     if (!c.phasedOrdinary && requested > nextFrameEnd + (c.period * 3) / 4 &&
-        requested < nextFrameEnd + c.period - c.period / 16)
+        requested < nextFrameEnd + c.period - c.period / 32)
         return Decision::Due;
     return ordinary && c.phasedOrdinary ? Decision::Ordinary : Decision::Early;
 }

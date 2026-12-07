@@ -2166,7 +2166,7 @@ scan:
 		    | ARM_PTE_TYPE_VALID | ARM_PTE_AF | ARM_PTE_NX | ARM_PTE_PNX
 		    | ARM_PTE_AP((prot & VM_PROT_WRITE) ? AP_RWNA : AP_RONA)
 		    | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT);
-		pte |= ARM_PTE_SH(SH_OUTER_MEMORY);
+		pte |= ARM_PTE_SH(SH_INNER_MEMORY);
 #if __ARM_KERNEL_PROTECT__
 		pte |= ARM_PTE_NG;
 #endif /* __ARM_KERNEL_PROTECT__ */
@@ -3597,13 +3597,14 @@ pmap_reference(
 #if !__ARM_16K_PG__
 
 /*
- * Sticky per-64 KiB physical block bitmap marking managed blocks that have ever
- * held ARM_PTE_HINT so PV-list walks skip non-hinted pages in a single test.
+ * Per-64 KiB physical block refcount of active ARM_PTE_HINT mappings on managed
+ * blocks so PV-list walks skip non-hinted pages and unmapped blocks re-enable
+ * batched TLB flushes.
  */
 #define SWITCH_HINT_BITMAP_WORDS 1024u
 #define SWITCH_HINT_BITMAP_BITS  ((uint64_t)SWITCH_HINT_BITMAP_WORDS * 64ULL)
-static uint64_t switch_hint_managed_bitmap[SWITCH_HINT_BITMAP_WORDS];
-static bool switch_hint_managed_overflow = false;
+static uint16_t switch_hint_managed_counts[SWITCH_HINT_BITMAP_BITS];
+static uint32_t switch_hint_managed_overflow = 0;
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
 /* osfmk/kern/switch_kprof.c reports these: blocks folded, entered hinted, unfolded, and the unfolds reference or
@@ -3624,9 +3625,32 @@ switch_hint_managed_mark(pmap_paddr_t pa)
 {
 	const uint64_t blk = switch_hint_managed_blk_index(pa);
 	if (__probable(blk < SWITCH_HINT_BITMAP_BITS)) {
-		os_atomic_or(&switch_hint_managed_bitmap[blk >> 6], 1ULL << (blk & 63u), release);
+		uint16_t cur = os_atomic_load(&switch_hint_managed_counts[blk], relaxed);
+		while (cur != UINT16_MAX &&
+		    !os_atomic_cmpxchg(&switch_hint_managed_counts[blk], cur, (uint16_t)(cur + 1u), release)) {
+			cur = os_atomic_load(&switch_hint_managed_counts[blk], relaxed);
+		}
 	} else {
-		os_atomic_store(&switch_hint_managed_overflow, true, release);
+		os_atomic_inc(&switch_hint_managed_overflow, release);
+	}
+}
+
+static inline void
+switch_hint_managed_unmark(pmap_paddr_t pa)
+{
+	const uint64_t blk = switch_hint_managed_blk_index(pa);
+	if (__probable(blk < SWITCH_HINT_BITMAP_BITS)) {
+		uint16_t cur = os_atomic_load(&switch_hint_managed_counts[blk], relaxed);
+		while (cur != 0u && cur != UINT16_MAX &&
+		    !os_atomic_cmpxchg(&switch_hint_managed_counts[blk], cur, (uint16_t)(cur - 1u), release)) {
+			cur = os_atomic_load(&switch_hint_managed_counts[blk], relaxed);
+		}
+	} else {
+		uint32_t cur = os_atomic_load(&switch_hint_managed_overflow, relaxed);
+		while (cur != 0u &&
+		    !os_atomic_cmpxchg(&switch_hint_managed_overflow, cur, cur - 1u, release)) {
+			cur = os_atomic_load(&switch_hint_managed_overflow, relaxed);
+		}
 	}
 }
 
@@ -3635,10 +3659,9 @@ switch_hint_managed_test(pmap_paddr_t pa)
 {
 	const uint64_t blk = switch_hint_managed_blk_index(pa);
 	if (__probable(blk < SWITCH_HINT_BITMAP_BITS)) {
-		return (os_atomic_load(&switch_hint_managed_bitmap[blk >> 6], acquire) &
-		       (1ULL << (blk & 63u))) != 0ULL;
+		return os_atomic_load(&switch_hint_managed_counts[blk], acquire) != 0u;
 	}
-	return os_atomic_load(&switch_hint_managed_overflow, acquire);
+	return os_atomic_load(&switch_hint_managed_overflow, acquire) != 0u;
 }
 
 typedef struct {
@@ -3741,11 +3764,19 @@ switch_pmap_hint_unfold_locked(pmap_t pmap, pt_entry_t *pte_p, vm_map_address_t 
 	uint64_t block_va = switch_pmap_hint_block_va(va);
 	unsigned int pais[SWITCH_PMAP_HINT_HW_PTES];
 	unsigned int n = switch_pmap_hint_lock_block_pvs(block, pais);
+	const pt_entry_t first = os_atomic_load(&block[0], relaxed);
+	const pmap_paddr_t base_pa = pte_to_pa(first);
+	const bool had_managed_hint =
+	    ((first & SWITCH_PMAP_PTE_TYPE_MASK) == SWITCH_PMAP_PTE_TYPE_VALID) &&
+	    ((first & ARM_PTE_HINT) != 0ULL) && pa_valid(base_pa);
 	switch_pmap_hint_bbm_ctx_t ctx = { .pmap = pmap };
 	bool unfolded = switch_pmap_hint_unfold_block(
 		(uint64_t *)block, block_va, &switch_pmap_hint_bbm_ops, &ctx);
 	switch_pmap_hint_unlock_block_pvs(pais, n);
 	if (unfolded) {
+		if (had_managed_hint) {
+			switch_hint_managed_unmark(base_pa);
+		}
 		SWITCH_HINT_COUNT(switch_hint_unfolded);
 	}
 	return unfolded;
@@ -3768,6 +3799,9 @@ switch_pmap_hint_promote_locked(pmap_t pmap, pt_entry_t *block, vm_map_address_t
 			switch_pmap_hint_bbm_ctx_t ctx = { .pmap = pmap };
 			promoted = switch_pmap_hint_promote_block(
 				(uint64_t *)block, block_va, &switch_pmap_hint_bbm_ops, &ctx);
+			if (!promoted && first_managed) {
+				switch_hint_managed_unmark(base_pa);
+			}
 		}
 	}
 	switch_pmap_hint_unlock_block_pvs(pais, n);
@@ -3785,10 +3819,19 @@ switch_pmap_hint_set_ng_locked(pmap_t pmap, pt_entry_t *pte_p, vm_map_address_t 
 	uint64_t block_va = switch_pmap_hint_block_va(va);
 	unsigned int pais[SWITCH_PMAP_HINT_HW_PTES];
 	unsigned int n = switch_pmap_hint_lock_block_pvs(block, pais);
+	const pt_entry_t first = os_atomic_load(&block[0], relaxed);
+	const pmap_paddr_t base_pa = pte_to_pa(first);
+	const bool had_managed_hint =
+	    !preserve_hint &&
+	    ((first & SWITCH_PMAP_PTE_TYPE_MASK) == SWITCH_PMAP_PTE_TYPE_VALID) &&
+	    ((first & ARM_PTE_HINT) != 0ULL) && pa_valid(base_pa);
 	switch_pmap_hint_bbm_ctx_t ctx = { .pmap = pmap };
 	bool updated = switch_pmap_hint_set_ng_block(
 		(uint64_t *)block, block_va, preserve_hint, &switch_pmap_hint_bbm_ops, &ctx);
 	switch_pmap_hint_unlock_block_pvs(pais, n);
+	if (updated && had_managed_hint) {
+		switch_hint_managed_unmark(base_pa);
+	}
 	return updated;
 }
 
@@ -8019,11 +8062,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
 		break;
 	case VM_WIMG_WTHRU:
 		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITETHRU);
-		pte |= ARM_PTE_SH(SH_OUTER_MEMORY);
+		pte |= ARM_PTE_SH(SH_INNER_MEMORY);
 		break;
 	case VM_WIMG_COPYBACK:
 		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
-		pte |= ARM_PTE_SH(SH_OUTER_MEMORY);
+		pte |= ARM_PTE_SH(SH_INNER_MEMORY);
 		break;
 	case VM_WIMG_INNERWBACK:
 		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_INNERWRITEBACK);
@@ -8031,7 +8074,7 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
 		break;
 	default:
 		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT);
-		pte |= ARM_PTE_SH(SH_OUTER_MEMORY);
+		pte |= ARM_PTE_SH(SH_INNER_MEMORY);
 	}
 
 	return pte;
@@ -11401,7 +11444,7 @@ pmap_map_globals(
 	pte |= ARM_PTE_NG;
 #endif /* __ARM_KERNEL_PROTECT__ */
 	pte |= ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
-	pte |= ARM_PTE_SH(SH_OUTER_MEMORY);
+	pte |= ARM_PTE_SH(SH_INNER_MEMORY);
 	*ptep = pte;
 	FLUSH_PTE();
 	PMAP_UPDATE_TLBS(kernel_pmap, LOWGLOBAL_ALIAS, LOWGLOBAL_ALIAS + PAGE_SIZE, false, true);

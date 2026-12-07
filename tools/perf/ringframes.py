@@ -72,6 +72,7 @@ def frames(events: list[ktrace.Event]) -> list[Frame]:
             i += 1
         before = f.swap
     points = [e for e in events if e.id in ktrace.FRAME_POINTS]
+    prev_flip = 0
     for n, f in enumerate(out):
         start = f.jobs[0].kicked if f.jobs else f.swap
         vsyncs = [e.ts for e in points if e.id == ktrace.VSYNC and e.ts <= start]
@@ -83,8 +84,11 @@ def frames(events: list[ktrace.Event]) -> list[Frame]:
         f.present, f.gpu_sequence = present.ts, present.args[0]
         done = _first(points, ktrace.PRESENT_DONE, present.ts, lambda e, f=f: e.args[0] == f.gpu_sequence)
         f.present_done = done.ts if done else 0
-        flip = _first(points, ktrace.FLIP, f.present_done or present.ts)
+        flip_after = max(present.ts, prev_flip + 1) if prev_flip else present.ts
+        flip = _first(points, ktrace.FLIP, flip_after)
         f.flip = flip.ts if flip else 0
+        if f.flip:
+            prev_flip = f.flip
         latch = _first(points, ktrace.LATCH, f.flip) if flip else None
         f.latch = latch.ts if latch else 0
         shown = _first(points, ktrace.FRAME_TICKET, present.ts, lambda e, f=f: _same(e.args[0], e.args[1], f))

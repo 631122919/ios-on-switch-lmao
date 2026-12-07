@@ -106,6 +106,7 @@
 #include <kern/timer_queue.h>
 #include <kern/waitq.h>
 #include <kern/policy_internal.h>
+#include <switch/recorder.h>
 #include <switch/sched.h>
 #include <switch/sched_affinity.h>
 
@@ -2507,8 +2508,8 @@ thread_select(thread_t          thread,
 	assert(processor == current_processor());
 	assert((thread->state & (TH_RUN | TH_TERMINATE2)) == TH_RUN);
 
-	KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_START,
-	    0, pset->pending_AST_URGENT_cpu_mask, 0, 0);
+	SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_START,
+	    0, pset->pending_AST_URGENT_cpu_mask, 0, 0));
 
 	__kdebug_only int idle_reason = 0;
 	__kdebug_only int delay_count = 0;
@@ -2732,8 +2733,8 @@ restart:
 					sched_ipi_perform(next_rt_processor, next_rt_ipi_type);
 				}
 
-				KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-				    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 1);
+				SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+				    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 1));
 				return thread;
 			}
 
@@ -2748,8 +2749,8 @@ restart:
 
 				pset_unlock(pset);
 
-				KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-				    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 2);
+				SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+				    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 2));
 				return thread;
 			}
 		} else {
@@ -2823,8 +2824,8 @@ send_followup_ipi_before_idle:
 			}
 
 			if (new_thread) {
-				KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-				    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 3);
+				SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+				    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 3));
 				return new_thread;
 			}
 		}
@@ -2888,8 +2889,8 @@ send_followup_ipi_before_idle:
 			if (ast_processor) {
 				sched_ipi_perform(ast_processor, ipi_type);
 			}
-			KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-			    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 4);
+			SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+			    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 4));
 			return new_thread;
 		}
 
@@ -2921,8 +2922,8 @@ send_followup_ipi_before_idle:
 
 				pset_unlock(pset);
 
-				KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-				    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 5);
+				SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+				    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 5));
 				return new_thread;
 			}
 
@@ -2961,8 +2962,8 @@ idle:
 
 			clear_pending_AST_bits(pset, processor, 6);
 
-			KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-			    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 6);
+			SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+			    (uintptr_t)thread_tid(thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 6));
 			pset_unlock(pset);
 			return thread;
 		}
@@ -2985,8 +2986,8 @@ idle:
 		new_thread = processor->idle_thread;
 	} while (new_thread == THREAD_NULL);
 
-	KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
-	    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 10 + idle_reason);
+	SWITCH_RECORDER_QUIET(KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+	    (uintptr_t)thread_tid(new_thread), pset->pending_AST_URGENT_cpu_mask, delay_count, 10 + idle_reason));
 	return new_thread;
 }
 

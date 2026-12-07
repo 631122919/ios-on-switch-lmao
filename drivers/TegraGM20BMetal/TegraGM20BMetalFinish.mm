@@ -159,9 +159,9 @@ static void dispatchScheduled(SwitchMetalCommandBuffer *cb, std::vector<MTLComma
                               std::vector<SwitchMetalDeferredPresent> scheduledPresents = {},
                               bool inlinePresents = false)
 {
-    bool canInlinePresents = inlinePresents && handlers.empty() && !scheduledPresents.empty() &&
-                             ![NSThread isMainThread] && cb->_queue->_handlerExec.idle() &&
-                             (!cb->_before || cb->_before->_scheduledTurn.ran());
+    bool canInlinePresents = (inlinePresents || gRM->raw->role() == gm20b::Device::Role::RenderServer) &&
+                             handlers.empty() && !scheduledPresents.empty() && ![NSThread isMainThread] &&
+                             cb->_queue->_handlerExec.idle() && (!cb->_before || cb->_before->_scheduledTurn.ran());
     if (canInlinePresents)
         for (const SwitchMetalDeferredPresent &p : scheduledPresents)
             if (p.kind != SwitchMetalDeferredPresent::Kind::Immediate)

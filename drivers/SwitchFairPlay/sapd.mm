@@ -211,22 +211,6 @@ int main(int argc, char **argv)
         });
         xpc_connection_activate(listener);
         os_log(OS_LOG_DEFAULT, "SwitchSAPD: XPC service ready: %{public}@", kSwitchSAPServiceName);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), adiQueue, ^{
-            @autoreleasepool {
-                NSError *warmError = nil;
-                if ([session anisetteWithType:2 error:&warmError])
-                    os_log(OS_LOG_DEFAULT, "SwitchSAPD: prewarmed store ADI runtime");
-                else
-                    os_log(OS_LOG_DEFAULT, "SwitchSAPD: store ADI prewarm deferred: %{public}@", warmError);
-                dispatch_async(sapQueue, ^{
-                    @autoreleasepool {
-                        NSError *sapWarmError = nil;
-                        if ([session prepareWithError:&sapWarmError])
-                            os_log(OS_LOG_DEFAULT, "SwitchSAPD: prewarmed SAP session");
-                    }
-                });
-            }
-        });
         dispatch_main();
     }
 }
