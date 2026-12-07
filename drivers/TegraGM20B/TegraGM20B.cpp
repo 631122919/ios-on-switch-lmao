@@ -22,6 +22,7 @@
 #include <stdarg.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
 #include "../SwitchSuspend/SwitchWake.h"
 #include "TegraGM20BGpu.h"
@@ -352,6 +353,15 @@ extern "C" void tgm_journal_impl(const char *fmt, ...)
 	switch_power_journal("%s", line);
 }
 
+extern "C" void tgm_trail_impl(const char *fmt, ...)
+{
+	char line[64];
+	va_list ap;  // NOLINT(cppcoreguidelines-init-variables): va_start initializes it
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	switch_power_trail("%s", line);
+}
 #endif
 
 extern "C" void tegra_gm20b_suspend(void)
@@ -374,6 +384,7 @@ extern "C" void tegra_gm20b_resume(void)
 	if (!__atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) || tgm_shutting_down())
 		return;
 	IOLockLock(gRailLock);
+	tgm_trail("gpu wake: lock held=%d", gRailSC7Held);
 	if (gRailSC7Held) {
 		tgm_rail_sc7_release();
 	} else {
@@ -382,9 +393,11 @@ extern "C" void tegra_gm20b_resume(void)
 	gRailSC7Held = 0;
 	__atomic_store_n(&gSleeping, 0, __ATOMIC_RELEASE);
 	IOLockUnlock(gRailLock);
+	tgm_trail("gpu wake: thermal_gpu_ready");
 	switch_thermal_gpu_ready();
 	if (!tgm_shutting_down())
 		thread_call_enter(gRailCall);
+	tgm_trail("gpu wake: done");
 }
 
 extern "C" int tgm_rail_shutdown_begin(void)

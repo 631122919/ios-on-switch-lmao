@@ -114,6 +114,7 @@ constexpr uint32_t kActionPriority = 1000;
 // The SoC watchdog over the sleep and wake actions (debug kernels): longer than IOPMrootDomain's 35 s sleep/wake
 // watchdog, so that a hung hook ends in its panic (whose stackshot names the hook) and this only catches what that misses.
 constexpr unsigned kActionWatchSeconds = 60;
+constexpr unsigned kWakeWatchSeconds = 16;
 
 // ArmCpu panics on a halt unless SC7 is on (armcpu_system_sleep_enable), so whenever it is not, a CPU assertion
 // keeps IOPMrootDomain from sleeping (checkSystemSleepAllowed: kPMCPUAssertion), idle and demand sleep alike.
@@ -496,7 +497,7 @@ void SwitchSuspend::wakeDevices()
     // The time between the last sleep step and the first wake step: SC7 and the firmware's warm boot, by this clock.
     const uint64_t asleepMS = suspendedAt ? switch_ns_since(suspendedAt) / 1000000 : 0;
     switch_sleep_trail(SWITCH_STEP_WAKE);
-    switch_power_trail_watch(kActionWatchSeconds, "wake action");
+    switch_power_trail_watch(kWakeWatchSeconds, "wake action");
     const bool socRtcFired = disarmSocRtcMs();
 #if DEVELOPMENT || DEBUG
     disarmBackstop();

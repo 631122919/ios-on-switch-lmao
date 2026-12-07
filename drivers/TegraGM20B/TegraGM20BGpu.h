@@ -59,6 +59,12 @@ void tgm_journal_impl(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 		if (TGM_DEBUG_PROBES)                  \
 			tgm_journal_impl(__VA_ARGS__); \
 	} while (0)
+void tgm_trail_impl(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define tgm_trail(...)                               \
+	do {                                         \
+		if (TGM_DEBUG_PROBES)                \
+			tgm_trail_impl(__VA_ARGS__); \
+	} while (0)
 int tgm_stage(void);
 void tgm_get_info(struct tgm_info *info);
 uint64_t tgm_timestamp_ns(void);

@@ -262,15 +262,18 @@ int tgm_m2_device_init(struct nvkm_device *device, const char **at)
 	int ret = 0;
 
 	/* nvkm_device_preinit(); Tegra has no device preinit and GM20B no devinit (nvkm_devinit_post takes NULL) */
+	tgm_sc7_trail("gpu wake: intr_unarm");
 	nvkm_intr_unarm(device);
 	list_for_each_entry(subdev, &device->subdev, head)
 	{
 		*at = subdev->name;
+		tgm_sc7_trail("gpu wake: preinit %s", subdev->name);
 		ret = nvkm_subdev_preinit(subdev);
 		if (ret)
 			return ret;
 	}
 	*at = "preinit";
+	tgm_sc7_trail("gpu wake: post/top/unlock");
 	ret = nvkm_devinit_post(device->devinit);
 	if (!ret)
 		ret = nvkm_top_parse(device);
@@ -280,6 +283,7 @@ int tgm_m2_device_init(struct nvkm_device *device, const char **at)
 		return ret;
 	m2_step(device, "preinit done, privring/timer/clk still up from M1", "");
 
+	tgm_sc7_trail("gpu wake: intr_rearm");
 	nvkm_intr_rearm(device);
 	list_for_each_entry(subdev, &device->subdev, head)
 	{
@@ -297,12 +301,14 @@ int tgm_m2_device_init(struct nvkm_device *device, const char **at)
 				   elpg, nvkm_rd32(device, 0x00020c));
 		}
 		m2_step(device, "init ", subdev->name);
+		tgm_sc7_trail("gpu wake: init %s", subdev->name);
 		ret = nvkm_subdev_init(subdev);
 		if (ret)
 			return ret;
 	}
 	/* nvkm_acpi_init() and nvkm_therm_clkgate_enable() have nothing to do here: no ACPI, no therm subdev on GM20B */
 	m2_step(device, "subdevs up, next GR (FECS/GPCCS booted by the PMU)", "");
+	tgm_sc7_trail("gpu wake: m2_device_init ok");
 	return 0;
 }
 

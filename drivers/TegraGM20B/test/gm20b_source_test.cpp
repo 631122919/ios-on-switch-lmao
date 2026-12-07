@@ -1124,12 +1124,24 @@ TEST(GM20BSleepSource, SleepAndWakeOrder)
 	// the boot's order: the GPCPLL relock (tgm_clk_raise) before ACR, the PMU and GR (tgm_m2_device_init); interrupts on before
 	// nvkm's first init that may wait for one
 	const CodeText wake = Block(gpu(), "void tgm_wake(void)").after("case TGM_SLEEP_FULL:");
-	EXPECT_TRUE(wake.before("wake_power_up();", "wake_m1();"));
-	EXPECT_TRUE(wake.before("wake_m1();", "wake_clock();"));
-	EXPECT_TRUE(wake.before("wake_clock();", "wake_device();"));
-	EXPECT_TRUE(wake.before("wake_device();", "wake_nvkm();"));
-	EXPECT_TRUE(wake.before("wake_nvkm();", "wake_fence();"));
+	EXPECT_TRUE(
+		wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_POWER);", "wake_power_up();"));
+	EXPECT_TRUE(wake.before("wake_power_up();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_M1);"));
+	EXPECT_TRUE(wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_M1);", "wake_m1();"));
+	EXPECT_TRUE(wake.before("wake_m1();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_CLOCK);"));
+	EXPECT_TRUE(wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_CLOCK);", "wake_clock();"));
+	EXPECT_TRUE(
+		wake.before("wake_clock();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_DEVICE);"));
+	EXPECT_TRUE(
+		wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_DEVICE);", "wake_device();"));
+	EXPECT_TRUE(wake.before("wake_device();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_NVKM);"));
+	EXPECT_TRUE(wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_NVKM);", "wake_nvkm();"));
+	EXPECT_TRUE(wake.before("wake_nvkm();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_FENCE);"));
+	EXPECT_TRUE(wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_FENCE);", "wake_fence();"));
 	EXPECT_TRUE(wake.before("wake_fence();", "wake_open();"));
+	EXPECT_TRUE(Block(gpu(), "static void wake_open(void)")
+			    .before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_OPEN);",
+				    "wake_open_locked();"));
 	EXPECT_TRUE(Block(gpu(), "static void wake_power_up(void)")
 			    .before("tegra_gm20b_rail_ungate(", "nvxnu_irq_resume();"));
 	EXPECT_TRUE(

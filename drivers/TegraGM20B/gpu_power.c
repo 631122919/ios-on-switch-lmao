@@ -40,6 +40,10 @@ static struct {
 	int idle_on;
 } sc7;
 
+#if TGM_DEBUG_PROBES
+int tgm_sc7_waking;
+#endif
+
 static u64 us_since(u64 start)
 {
 	return (nvxnu_nanotime() - start) / 1000;
@@ -284,14 +288,18 @@ static void sleep_power_down(void)
 static void wake_power_up(void)
 {
 	u64 start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
-	int ret = tegra_gm20b_rail_ungate();
+	int ret = 0;
 	int uv = 0;
 
+	tgm_sc7_trail("gpu wake: rail_ungate");
+	ret = tegra_gm20b_rail_ungate();
+	tgm_sc7_trail("gpu wake: irq_resume ret=%d", ret);
 	if (ret) {
 		nvxnu_panic("tegra-gm20b: wake: GPU power-up failed: %d (VDD_GPU, clocks, clamp)",
 			    ret);
 	}
 	nvxnu_irq_resume();
+	tgm_sc7_trail("gpu wake: power_up ok");
 	if (TGM_DEBUG_PROBES)
 		tegra_gm20b_rail_get_uv(&uv);
 	tgm_journal("tegra-gm20b: wake: VDD_GPU %d uV, clocks on, out of reset and clamp: %llu us",
@@ -317,22 +325,28 @@ static void wake_m1(void)
 {
 	struct nvkm_device *device = tgm_gpu.device;
 	u64 start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
-	u32 boot0 = nvkm_rd32(device, 0x000000);
+	u32 boot0 = 0;
 	u32 ring = 0;
 	int ret = 0;
 
+	tgm_sc7_trail("gpu wake: m1 rd boot0");
+	boot0 = nvkm_rd32(device, 0x000000);
+	tgm_sc7_trail("gpu wake: m1 boot0=%08x", boot0);
 	if (boot0 != tgm_gpu.boot0) {
 		nvxnu_panic("tegra-gm20b: wake: BOOT_0 reads %08x after the power-up, %08x before "
 			    "sleep",
 			    boot0, tgm_gpu.boot0);
 	}
+	tgm_sc7_trail("gpu wake: m1 privring");
 	ret = nvkm_subdev_init(device->privring);
+	tgm_sc7_trail("gpu wake: m1 timer ret=%d", ret);
 	if (!ret)
 		ret = nvkm_subdev_init(&device->timer->subdev);
 	if (!ret)
 		stamp_reseed(device);
 	ring = nvkm_rd32(device,
 			 0x120050); /* PRI_RINGMASTER_START_RESULTS, bit 0 = connectivity pass */
+	tgm_sc7_trail("gpu wake: m1 clk ring=%08x ret=%d", ring, ret);
 	if (!ret)
 		ret = nvkm_subdev_init(&device->clk->subdev);
 	if (!ret) {
@@ -355,13 +369,17 @@ static void wake_clock(void)
 	struct nvkm_device *device = tgm_gpu.device;
 	u64 start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
 	char line[200] = "";
-	int ret = tgm_clk_raise(line, sizeof(line));
+	int ret = 0;
 	int ceiling_ret = 0;
 	int khz = 0;
 	int expected_floor = 0;
 	u32 cfg = 0;
 	u32 dvfs1 = 0;
 	u32 vco = 0;
+
+	tgm_sc7_trail("gpu wake: clk_raise");
+	ret = tgm_clk_raise(line, sizeof(line));
+	tgm_sc7_trail("gpu wake: clk_raised ret=%d", ret);
 
 #if TGM_DEBUG_PROBES
 	tgm_rail_wake_seen(nvkm_rd32(device, GPCPLL_COEFF_R));
@@ -427,7 +445,11 @@ static void wake_nvkm(void)
 	u64 start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
 	u32 chans = 0;
 	u32 dead = 0;
-	int ret = nvif_client_resume(&tgm_gpu.client);
+	int ret = 0;
+
+	tgm_sc7_trail("gpu wake: client_resume");
+	ret = nvif_client_resume(&tgm_gpu.client);
+	tgm_sc7_trail("gpu wake: client_resume ret=%d", ret);
 
 	if (ret)
 		nvxnu_panic("tegra-gm20b: wake: nvkm object resume failed: %d", ret);
@@ -462,6 +484,7 @@ static void wake_fence(void)
 		tgm_journal("tegra-gm20b: wake: no kernel channel to test the GPU on");
 		return;
 	}
+	tgm_sc7_trail("gpu wake: fence lock %s", chan->owner);
 	mutex_lock(lock);
 	ret = chan_push_wait(chan, CHAN_FENCE_DWORDS);
 	if (ret) {
@@ -470,6 +493,7 @@ static void wake_fence(void)
 	}
 	seqno = chan_fence(chan);
 	mutex_unlock(lock);
+	tgm_sc7_trail("gpu wake: fence wait %u", seqno);
 	for (;;) {
 		u32 seq = nvxnu_wake_seq();
 		if ((s32)(tgm_chan_completed(chan) - seqno) >= 0)
@@ -506,8 +530,10 @@ static void gate_open(void)
 static void wake_open(void)
 {
 	u64 start = nvxnu_nanotime();
-	const char *clock = wake_open_locked();
+	const char *clock = NULL;
 
+	switch_sleep_mark(SWITCH_STEP_GPU_WAKE_OPEN);
+	clock = wake_open_locked();
 	mutex_unlock(&tgm_gpu.lock);
 	gate_open();
 	tgm_journal("tegra-gm20b: wake: submissions open, idle clock %s: %llu us", clock,
@@ -557,6 +583,7 @@ void tgm_wake(void)
 	enum tgm_sleep_plan plan = sc7.plan;
 
 	sc7.plan = TGM_SLEEP_NOTHING;
+	tgm_trail("gpu wake: plan=%d stage=%d", (int)plan, tgm_gpu.stage);
 	switch (plan) {
 	case TGM_SLEEP_NOTHING:
 		return;
@@ -567,24 +594,37 @@ void tgm_wake(void)
 	case TGM_SLEEP_FULL:
 		break;
 	}
+#if TGM_DEBUG_PROBES
+	tgm_sc7_waking = 1;
+#endif
+	switch_sleep_mark(SWITCH_STEP_GPU_WAKE_POWER);
 	wake_power_up();
+	switch_sleep_mark(SWITCH_STEP_GPU_WAKE_M1);
 	wake_m1();
+	switch_sleep_mark(SWITCH_STEP_GPU_WAKE_CLOCK);
 	wake_clock();
+	switch_sleep_mark(SWITCH_STEP_GPU_WAKE_DEVICE);
 	wake_device();
 	tgm_recover_arm(tgm_gpu.device);
+	switch_sleep_mark(SWITCH_STEP_GPU_WAKE_NVKM);
 	wake_nvkm();
 	/* before the gate opens: a job queued from then on is the hang rule's again */
 	tgm_promise_resume();
+	switch_sleep_mark(SWITCH_STEP_GPU_WAKE_FENCE);
 	switch_idle_note_gpu_kick();
 	wake_fence();
 	tgm_clkgate_enable(tgm_gpu.device);
 	wake_open();
+	tgm_sc7_trail("gpu wake: post-open");
 	switch_gpu_pack_sleep_end();
 	switch_gpu_backing_resume();
 	tgm_sched_resume();
 	tgm_deadline_resume();
 #if TGM_STATS
 	tgm_stats_resume();
+#endif
+#if TGM_DEBUG_PROBES
+	tgm_sc7_waking = 0;
 #endif
 }
 

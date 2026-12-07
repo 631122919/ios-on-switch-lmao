@@ -236,6 +236,7 @@ kernel_driver(
         "{tree}/kernel/switch/include",
     ] + IPSW_KIND_FLAGS,
     hdr_deps = [
+        "diagnostics/switch",
         "drivers/ArmGIC",
         "drivers/SwitchSuspend",
         "drivers/TegraDisplayFlip",

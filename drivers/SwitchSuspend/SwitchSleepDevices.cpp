@@ -157,6 +157,7 @@ void switch_wake_devices(bool darkWake)
     switch_sleep_timed(SWITCH_STEP_WAKE_HOST1X, tegra_host1x_resume);  // before GPU, media and display
     switch_sleep_timed(SWITCH_STEP_WAKE_GPU,
                        tegra_gm20b_resume);  // before media and display: its frames go through the GPU present
+    switch_sleep_mark(SWITCH_STEP_WAKE_MEDIA);
     tegra_media_resume();
     switch_sleep_mark(SWITCH_STEP_WAKE_AUDIO);
     {

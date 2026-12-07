@@ -273,6 +273,7 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_TRUE(activate.has("CNTRL2_WAKE_DET_EN"));
 
     const CodeText wake(Block(suspendSrc, "void SwitchSuspend::wakeDevices()"));
+    EXPECT_TRUE(wake.has("switch_power_trail_watch(kWakeWatchSeconds, \"wake action\");"));
     EXPECT_TRUE(wake.before("tegra_apbdma_resume();", "tegra_i2c_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume();", "switch_pmic_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume()", "switch_pd_wake_reason()"));
@@ -325,7 +326,8 @@ TEST(SwitchSc7Source, GicI2cApbdmaAndSeQuiesceAndRestoreCleanly)
     EXPECT_TRUE(wakeDev.before("switch_block_resume", "switch_power_journal_resume();"));
     EXPECT_TRUE(wakeDev.before("switch_sensors_resume", "switch_thermal_resume"));
     EXPECT_TRUE(wakeDev.before("tegra_host1x_resume", "tegra_gm20b_resume"));
-    EXPECT_TRUE(wakeDev.before("tegra_gm20b_resume", "tegra_media_resume();"));
+    EXPECT_TRUE(wakeDev.before("tegra_gm20b_resume", "switch_sleep_mark(SWITCH_STEP_WAKE_MEDIA);"));
+    EXPECT_TRUE(wakeDev.before("switch_sleep_mark(SWITCH_STEP_WAKE_MEDIA);", "tegra_media_resume();"));
     EXPECT_TRUE(wakeDev.before("tegra_media_resume();", "tegra_display_resume_mode(darkWake);"));
     EXPECT_TRUE(wakeDev.has("switch_audio_resume_mode(darkWake);"));
     EXPECT_TRUE(wakeDev.has("switch_buttons_resume();"));
