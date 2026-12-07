@@ -15,6 +15,8 @@
 
 constexpr uint32_t kSwitchSdCacheMaxCopyBytes = 256u * 1024u;
 constexpr uint32_t kSwitchSdCacheMaxCopySectors = kSwitchSdCacheMaxCopyBytes / kSwitchCacheSectorBytes;
+constexpr uint32_t kSwitchSdCacheMaxIngestBytes = 16u * 1024u;
+constexpr uint32_t kSwitchSdCacheMaxIngestSectors = kSwitchSdCacheMaxIngestBytes / kSwitchCacheSectorBytes;
 constexpr uint32_t kSwitchSdCacheMaxFlushRuns = 32u;
 constexpr uint32_t kSwitchSdCacheMaxFlushSlots = 1024u;
 constexpr uint32_t kSwitchSdCacheBgFlushSlots = 256u;
@@ -354,23 +356,31 @@ public:
     }
 
     template <typename StageFn>
-    bool finishRootRead(uint64_t lba, uint32_t sectors, uint64_t queuedNs, const uint8_t *directKva, StageFn &&stageFn)
+    bool finishRootRead(uint64_t lba, uint32_t sectors, uint64_t queuedNs, const uint8_t *directKva, StageFn &&stageFn,
+                        bool allowIngest = true)
     {
         if (!ready || !sectors)
+            return true;
+        const bool wantIngest =
+            allowIngest && (lba & 7ULL) == 0 && (sectors & 7u) == 0 && sectors <= kSwitchSdCacheMaxIngestSectors;
+        if (!wantIngest && __atomic_load_n(&approxDirty, __ATOMIC_ACQUIRE) == 0)
             return true;
         const uint64_t firstBlock = lba / kSwitchCacheBlockSectors;
         const uint64_t lastBlock = (lba + sectors - 1ULL) / kSwitchCacheBlockSectors;
         IOLockLock(lock);
-        const bool canIngest = !shutdown && !suspended && (lba & 7ULL) == 0 && (sectors & 7u) == 0 &&
-                               sectors <= kSwitchSdCacheMaxCopySectors && queuedNs > lastRootMutationNs &&
+        const bool canIngest = wantIngest && !shutdown && !suspended && queuedNs > lastRootMutationNs &&
                                !overlapsDirectWriteLocked(firstBlock, lastBlock) && hasAllocatableCleanSlotLocked();
         if (canIngest) {
             (void)warmCache.invalidateRange(firstBlock, lastBlock);
-            const uint32_t bytes = sectors * kSwitchCacheSectorBytes;
             if (directKva) {
                 (void)cache.ingestCleanSectors(lba, sectors, directKva);
-            } else if (stageFn(0, copyScratch, bytes, false)) {
-                (void)cache.ingestCleanSectors(lba, sectors, copyScratch);
+            } else {
+                uint32_t srcOff = 0;
+                for (uint64_t b = firstBlock; b <= lastBlock; ++b, srcOff += kSwitchCacheBlockBytes) {
+                    (void)cache.ingestCleanBlockWith(b, [&](uint8_t *dst) {
+                        return stageFn(srcOff, dst, kSwitchCacheBlockBytes, false);
+                    });
+                }
             }
         }
         bool ok = true;

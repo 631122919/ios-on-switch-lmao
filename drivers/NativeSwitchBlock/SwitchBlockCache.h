@@ -53,6 +53,8 @@ enum SwitchCacheSlotFlags : uint8_t {
     kSlotSupersededCrossEpoch = 1u << 1,
     // Overwritten or discarded while kFlushing in the same unsealed epoch: free on completion, never retry.
     kSlotSupersededSameEpoch = 1u << 2,
+    // Promoted to kSlotCleanProtected or flushed from dirty; eligible for Tier-2 eviction compression.
+    kSlotWasProtected = 1u << 3,
 };
 
 enum SwitchCacheSlabState : uint8_t {
@@ -341,9 +343,9 @@ public:
         return overlaid;
     }
 
-    bool ingestCleanBlock(uint64_t blockIdx, const uint8_t *data)
+    template <typename FillFn> bool ingestCleanBlockWith(uint64_t blockIdx, FillFn &&fillFn)
     {
-        if (!data || blockIdx == kSwitchCacheNoBlock)
+        if (blockIdx == kSwitchCacheNoBlock)
             return false;
         if (hashLookup(blockIdx) != kSwitchCacheNoSlot) {
             SWITCH_CACHE_STAT_ADD(ingestSkipped, 1);
@@ -354,7 +356,11 @@ public:
             SWITCH_CACHE_STAT_ADD(ingestSkipped, 1);
             return false;
         }
-        memcpy(slotVa(idx), data, kSwitchCacheBlockBytes);
+        if (!fillFn(slotVa(idx))) {
+            releaseSlot(idx);
+            SWITCH_CACHE_STAT_ADD(ingestSkipped, 1);
+            return false;
+        }
         slots[idx].blockIdx = blockIdx;
         slots[idx].epoch = 0;
         slots[idx].state = kSlotCleanProbation;
@@ -364,6 +370,16 @@ public:
         ++slabs[idx >> kSwitchCacheSlabShift].cleanCount;
         SWITCH_CACHE_STAT_ADD(ingestInserted, 1);
         return true;
+    }
+
+    bool ingestCleanBlock(uint64_t blockIdx, const uint8_t *data)
+    {
+        if (!data)
+            return false;
+        return ingestCleanBlockWith(blockIdx, [data](uint8_t *dst) {
+            memcpy(dst, data, kSwitchCacheBlockBytes);
+            return true;
+        });
     }
 
     uint32_t ingestCleanSectors(uint64_t lba512, uint32_t count512, const uint8_t *data)
@@ -866,6 +882,7 @@ private:
         if (slots[idx].state == kSlotCleanProbation) {
             listUnlink(probationList, idx);
             slots[idx].state = kSlotCleanProtected;
+            slots[idx].flags |= kSlotWasProtected;
             listPush(protectedList, idx, true);
             SWITCH_CACHE_STAT_ADD(promotions, 1);
             enforceProtectedCap();
@@ -887,8 +904,10 @@ private:
         } else {
             return kSwitchCacheNoSlot;
         }
-        if (cleanEvictFn && slots[victim].blockIdx != kSwitchCacheNoBlock)
+        if ((slots[victim].flags & kSlotWasProtected) != 0 && cleanEvictFn &&
+            slots[victim].blockIdx != kSwitchCacheNoBlock) {
             cleanEvictFn(cleanEvictCtx, slots[victim].blockIdx, slotVa(victim));
+        }
         hashRemove(victim);
         --slabs[victim >> kSwitchCacheSlabShift].cleanCount;
         resetSlot(victim, kSlotFree);
@@ -1224,6 +1243,7 @@ private:
             } else {
                 slots[idx].epoch = 0;
                 slots[idx].state = kSlotCleanProtected;
+                slots[idx].flags |= kSlotWasProtected;
                 ++slabs[s].cleanCount;
                 listPush(protectedList, idx, true);
                 enforceProtectedCap();

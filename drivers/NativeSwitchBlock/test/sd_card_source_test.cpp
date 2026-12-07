@@ -177,6 +177,34 @@ TEST(SdCardSource, BarrierRingCacheAndFxEventContract)
     for (const char *fn :
          {"void NativeSwitchBlock::stop(", "void NativeSwitchBlock::suspend()", "void NativeSwitchBlock::shutdown()"}) {
         EXPECT_THAT(body(fn), HasSubstr("thread_call_cancel_wait(cacheFlushCall)")) << fn;
+        EXPECT_THAT(body(fn), HasSubstr("thread_call_cancel_wait(cacheShrinkCall)")) << fn;
+    }
+
+    const std::string setupCache = body("void NativeSwitchBlock::setupHostCache()");
+    EXPECT_THAT(setupCache, Not(HasSubstr("thread_call_allocate(")));
+    EXPECT_THAT(setupCache, HasSubstr("THREAD_CALL_PRIORITY_KERNEL"));
+    EXPECT_THAT(setupCache, HasSubstr("cacheShrinkCall = thread_call_allocate_with_options("));
+
+    const std::string shrink = body("void NativeSwitchBlock::shrinkCacheForPressure()");
+    EXPECT_THAT(shrink, HasSubstr("thread_call_enter(cacheShrinkCall)"));
+
+    const std::string express = body("bool NativeSwitchBlockDevice::submitExpress(");
+    EXPECT_THAT(express, HasSubstr("SWITCH_EXPRESS_IO_PAGEIO"));
+    EXPECT_THAT(express, HasSubstr("SWITCH_EXPRESS_IO_STREAM"));
+    EXPECT_THAT(express, HasSubstr("SWITCH_EXPRESS_IO_PASSIVE"));
+
+    const std::string completeSlot = body("void NativeSwitchBlock::completeSlot(");
+    EXPECT_THAT(completeSlot, HasSubstr("const bool allowIngest = !r->replay && !r->noCacheIngest;"));
+
+    const std::string cacheHost = SourceText("../SwitchSdCacheHost.h");
+    EXPECT_THAT(cacheHost, HasSubstr("kSwitchSdCacheMaxIngestSectors"));
+    EXPECT_THAT(cacheHost, HasSubstr("ingestCleanBlockWith("));
+    EXPECT_THAT(cacheHost, HasSubstr("!wantIngest && __atomic_load_n(&approxDirty, __ATOMIC_ACQUIRE) == 0"));
+
+    for (const char *pageoutPath : {"../../../kernel/xnu-10063.141.1/osfmk/vm/vm_pageout.c",
+                                    "../../../kernel/xnu-12377.121.6/osfmk/vm/vm_pageout.c"}) {
+        const std::string pageout = SourceText(pageoutPath);
+        EXPECT_THAT(pageout, HasSubstr("switch_sd_cache_pressure_shrink")) << pageoutPath;
     }
 }
 

@@ -3025,6 +3025,12 @@ vm_pageout_scan(void)
 	     vm_page_free_count < vm_page_free_min)
 	    ? ~0u : (vm_page_free_target + 1024u));
 #endif
+	extern void switch_sd_cache_pressure_shrink(void) __attribute__((weak));
+	if (switch_sd_cache_pressure_shrink != NULL &&
+	    (vm_page_free_wanted > 0 || vm_page_free_wanted_privileged > 0 ||
+	     vm_page_free_count < vm_page_free_target)) {
+		switch_sd_cache_pressure_shrink();
+	}
 
 	vm_page_lock_queues();
 

@@ -403,7 +403,8 @@ struct Request {
     bool express : 1;     // submitted via switch_block_express (buffer holds upl_page_info_t* or wired KVA, unretained)
     bool expressUpl : 1;  // when express: buffer is upl_page_info_t* (false: wired kernel VA)
     // Fills the 2-byte alignment pad before IOStorageCompletion so sizeof(Request) remains 64 bytes.
-    uint16_t bufferOffsetSectors;
+    uint16_t bufferOffsetSectors : 15;
+    uint16_t noCacheIngest : 1;  // skip block-cache clean read ingest (page-in, streaming, cryptex, passive)
     IOStorageCompletion completion;
     uint64_t queuedNs;
 };
@@ -684,6 +685,7 @@ class NativeSwitchBlock : public IOService {
     uint32_t activeWrites = 0;  // under queueLock: write slots currently executing in the pipeline
     SwitchSdCacheHost *cacheHost = nullptr;
     thread_call_t cacheFlushCall = nullptr;
+    thread_call_t cacheShrinkCall = nullptr;
     SwitchSdFlushPolicy maintPolicy = {};
     bool fxEventEnabled = false;
     bool hostMaintEnabled = false;
@@ -987,7 +989,9 @@ class NativeSwitchBlock : public IOService {
     void destroyHostCache();
     void armCacheFlushTimer(uint64_t deadlineNs);
     static void cacheFlushTimerFired(thread_call_param_t owner, thread_call_param_t);
-    void checkVmPressureAndShrink();
+    static void cacheShrinkFired(thread_call_param_t owner, thread_call_param_t);
+    bool checkVmPressureAndShrink();
+    void shrinkCacheForPressureWorker();
     bool trySynchronizeRootCache(bool barrierOnly, IOReturn *outStatus);
     bool issueCacheFlushRunAdma(const SwitchCacheFlushRun &run, const uint32_t *runSlots, bool *outBounceFallback);
     bool issueCacheFlushRun(const SwitchCacheFlushRun &run, const uint32_t *runSlots);
@@ -1333,6 +1337,7 @@ IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, U
                           false,
                           false,
                           0,
+                          static_cast<uint16_t>(replay ? 1u : 0u),
                           *completion,
                           0};
     bool cacheOk = false;
@@ -1362,7 +1367,7 @@ IOReturn NativeSwitchBlockDevice::readRange(IOMemoryDescriptor *buffer, uint64_t
     const uint64_t offsetSectors = bufferOffset / kSector;
     const uint64_t bytes = count * kSector;
     const uint64_t total = buffer->getLength();
-    if (offsetSectors > UINT16_MAX || bufferOffset > total || bytes > total - bufferOffset)
+    if (offsetSectors > 0x7fffu || bufferOffset > total || bytes > total - bufferOffset)
         return kIOReturnBadArgument;
     if (shared && !owner->filesPresent())
         return kIOReturnNoMedia;
@@ -1392,6 +1397,7 @@ IOReturn NativeSwitchBlockDevice::readRange(IOMemoryDescriptor *buffer, uint64_t
                           false,
                           false,
                           static_cast<uint16_t>(offsetSectors),
+                          1u,
                           *completion,
                           0};
     bool cacheOk = false;
@@ -1436,7 +1442,7 @@ bool NativeSwitchBlockDevice::submitExpress(const switch_block_express_io *io)
         return false;
     const bool isUpl = (io->flags & SWITCH_EXPRESS_IO_UPL) != 0;
     const uint64_t offsetSectors = isUpl ? (io->upl_offset / kSector) : 0;
-    if (offsetSectors > UINT16_MAX)
+    if (offsetSectors > 0x7fffu)
         return false;
     const bool replay =
         !write && &switch_vm_prefetch_is_replay_thread && switch_vm_prefetch_is_replay_thread(current_thread());
@@ -1449,16 +1455,29 @@ bool NativeSwitchBlockDevice::submitExpress(const switch_block_express_io *io)
         switchSdAdd(&gIo.chosen, 1);
 #endif
     const bool fua = write && (io->flags & SWITCH_EXPRESS_IO_FUA) != 0;
+    const uint16_t noCacheIngest =
+        (replay || (io->flags & (SWITCH_EXPRESS_IO_PAGEIO | SWITCH_EXPRESS_IO_STREAM | SWITCH_EXPRESS_IO_PASSIVE)) != 0)
+            ? 1u
+            : 0u;
     const IOStorageCompletion completion = {io->bp, expressCompletion, nullptr};
     void *const memPtr = isUpl ? io->upl_pages : reinterpret_cast<void *>(io->datap);
-    const Request spec = {nullptr,    reinterpret_cast<IOMemoryDescriptor *>(memPtr),
-                          io->lba,    io->sectors,
-                          klass,      write,
-                          false,      false,
-                          shared,     replay,
-                          fua,        true,
-                          isUpl,      static_cast<uint16_t>(offsetSectors),
-                          completion, 0};
+    const Request spec = {nullptr,
+                          reinterpret_cast<IOMemoryDescriptor *>(memPtr),
+                          io->lba,
+                          io->sectors,
+                          klass,
+                          write,
+                          false,
+                          false,
+                          shared,
+                          replay,
+                          fua,
+                          true,
+                          isUpl,
+                          static_cast<uint16_t>(offsetSectors),
+                          noCacheIngest,
+                          completion,
+                          0};
     bool cacheOk = false;
     if (!shared && owner->tryCacheIo(spec, &cacheOk)) {
         if (completion.action) {
@@ -1533,7 +1552,8 @@ bool NativeSwitchBlock::readFilesAhead(IOMemoryDescriptor *buffer, uint64_t lba,
                                   true,    false,
                                   false,   false,
                                   false,   0,
-                                  filled,  0};
+                                  1u,      filled,
+                                  0};
             if (self->submit(spec) == kIOReturnSuccess)
                 return true;
             self->aheadMemory.memory->release();
@@ -1580,8 +1600,9 @@ void NativeSwitchBlock::aheadFilled(void *target, void *, IOReturn status, UInt6
         // The job's hold on the buffer becomes the queued request's.
         bool submitAlone(const AheadJob &job) const
         {
-            const Request spec = {nullptr, job.buffer, job.lba, job.sectors, job.klass, false, false,          false,
-                                  true,    false,      false,   false,       false,     0,     job.completion, 0};
+            const Request spec = {nullptr, job.buffer, job.lba, job.sectors,    job.klass, false,
+                                  false,   false,      true,    false,          false,     false,
+                                  false,   0,          1u,      job.completion, 0};
             return self->submit(spec) == kIOReturnSuccess;
         }
 
@@ -3313,7 +3334,8 @@ void NativeSwitchBlock::completeSlot(PipeSlot &slot, int step)
             const auto stageFn = [&](uint32_t off, uint8_t *buf, uint32_t len, bool toClient) {
                 return stageRequest(r, off, buf, len, toClient);
             };
-            if (!cacheHost->finishRootRead(r->lba, r->sectors, r->queuedNs, directKva, stageFn)) {
+            const bool allowIngest = !r->replay && !r->noCacheIngest;
+            if (!cacheHost->finishRootRead(r->lba, r->sectors, r->queuedNs, directKva, stageFn, allowIngest)) {
                 result = kIOReturnIOError;
                 break;
             }
@@ -4096,10 +4118,10 @@ void NativeSwitchBlock::armCacheFlushTimer(uint64_t deadlineNs)
                                           THREAD_CALL_DELAY_LEEWAY);
 }
 
-void NativeSwitchBlock::checkVmPressureAndShrink()
+bool NativeSwitchBlock::checkVmPressureAndShrink()
 {
     if (!cacheHost)
-        return;
+        return false;
     const unsigned int freePages = vm_page_free_count;
     const unsigned int targetPages = vm_page_free_target;
     const unsigned int minPages = vm_page_free_min;
@@ -4110,14 +4132,26 @@ void NativeSwitchBlock::checkVmPressureAndShrink()
         delta = 1u;
     }
     if (!delta)
-        return;
+        return false;
     bool needWake = false;
     (void)cacheHost->shrinkBy(delta, &needWake);
     if (needWake)
         wakeWorker(true);
+    return needWake;
 }
 
 void NativeSwitchBlock::shrinkCacheForPressure()
+{
+    if (!cacheHost || !cacheHost->hasShrinkableMemoryApprox())
+        return;
+    if (cacheShrinkCall) {
+        thread_call_enter(cacheShrinkCall);
+        return;
+    }
+    shrinkCacheForPressureWorker();
+}
+
+void NativeSwitchBlock::shrinkCacheForPressureWorker()
 {
     if (!cacheHost || !cacheHost->hasShrinkableMemoryApprox())
         return;
@@ -4134,10 +4168,15 @@ void NativeSwitchBlock::shrinkCacheForPressure()
         wakeWorker(true);
 }
 
+void NativeSwitchBlock::cacheShrinkFired(thread_call_param_t owner, thread_call_param_t)
+{
+    static_cast<NativeSwitchBlock *>(owner)->shrinkCacheForPressureWorker();
+}
+
 void NativeSwitchBlock::cacheFlushTimerFired(thread_call_param_t owner, thread_call_param_t)
 {
     auto *const self = static_cast<NativeSwitchBlock *>(owner);
-    self->checkVmPressureAndShrink();
+    (void)self->checkVmPressureAndShrink();
     self->wakeWorker(true);
 }
 
@@ -4793,8 +4832,10 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                     vm_page_free_count < vm_page_free_target) {
                     __atomic_store_n(&self->workerSleeping, false, __ATOMIC_RELEASE);
                     IOLockUnlock(self->queueLock);
-                    self->checkVmPressureAndShrink();
+                    const bool needDrain = self->checkVmPressureAndShrink();
                     IOLockLock(self->queueLock);
+                    if (needDrain)
+                        break;
                     continue;
                 }
                 const uint64_t now = switch_now_ns();
@@ -6229,6 +6270,8 @@ void NativeSwitchBlock::suspend()
     IOLockUnlock(queueLock);
     if (cacheFlushCall)
         (void)thread_call_cancel_wait(cacheFlushCall);
+    if (cacheShrinkCall)
+        (void)thread_call_cancel_wait(cacheShrinkCall);
     if (trimCall)
         (void)thread_call_cancel_wait(trimCall);
     if (trimSaveCall)
@@ -6441,6 +6484,11 @@ void NativeSwitchBlock::releaseResources()
         thread_call_free(cacheFlushCall);
         cacheFlushCall = nullptr;
     }
+    if (cacheShrinkCall) {
+        (void)thread_call_cancel_wait(cacheShrinkCall);
+        thread_call_free(cacheShrinkCall);
+        cacheShrinkCall = nullptr;
+    }
     destroyHostCache();
     if (trimCall) {
         (void)thread_call_cancel_wait(trimCall);
@@ -6561,6 +6609,8 @@ void NativeSwitchBlock::stop(IOService *provider)
     }
     if (cacheFlushCall)
         (void)thread_call_cancel_wait(cacheFlushCall);
+    if (cacheShrinkCall)
+        (void)thread_call_cancel_wait(cacheShrinkCall);
     if (trimCall)
         (void)thread_call_cancel_wait(trimCall);
     if (trimSaveCall)
@@ -6653,6 +6703,8 @@ void NativeSwitchBlock::shutdown()
         cacheHost->setShutdown(true);
     if (cacheFlushCall)
         (void)thread_call_cancel_wait(cacheFlushCall);
+    if (cacheShrinkCall)
+        (void)thread_call_cancel_wait(cacheShrinkCall);
     if (trimCall)
         (void)thread_call_cancel_wait(trimCall);
     if (trimSaveCall)
@@ -6788,7 +6840,10 @@ void NativeSwitchBlock::setupHostCache()
         IOLog("SwitchSD: host block cache allocation failed; continuing without RAM cache\n");
         return;
     }
-    cacheFlushCall = thread_call_allocate(&NativeSwitchBlock::cacheFlushTimerFired, this);
+    cacheFlushCall = thread_call_allocate_with_options(&NativeSwitchBlock::cacheFlushTimerFired, this,
+                                                       THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    cacheShrinkCall = thread_call_allocate_with_options(&NativeSwitchBlock::cacheShrinkFired, this,
+                                                        THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     cacheHost = host;
     IOLog("SwitchSD: host block cache %u MiB + %u MiB warm LZ4 (%s, %s)\n", cacheHost->activeSlabsApprox() * 4u,
           cacheHost->warmCacheKibApprox() >> 10, cacheHost->writeBackConfigured() ? "write-back" : "read-only",

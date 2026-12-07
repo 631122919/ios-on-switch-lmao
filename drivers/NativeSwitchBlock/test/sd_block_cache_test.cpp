@@ -936,4 +936,33 @@ TEST(SwitchBlockCacheTest, RandomizedFuzzAgainstGoldenModel)
     }
 }
 
+TEST(SwitchBlockCacheTest, IngestCleanBlockWithDirectCopyAndFailureRollback)
+{
+    TestRig rig(1, 1);
+    const std::vector<uint8_t> expected = makeBlock(42);
+    EXPECT_TRUE(rig.cache.ingestCleanBlockWith(7, [&](uint8_t *dst) {
+        memcpy(dst, expected.data(), kSwitchCacheBlockBytes);
+        return true;
+    }));
+    const SwitchCacheLookup hit = rig.cache.lookupBlock(7, false);
+    ASSERT_TRUE(hit.hit());
+    EXPECT_FALSE(hit.dirty);
+    EXPECT_EQ(memcmp(hit.va, expected.data(), kSwitchCacheBlockBytes), 0);
+
+    bool called = false;
+    EXPECT_FALSE(rig.cache.ingestCleanBlockWith(7, [&](uint8_t *) {
+        called = true;
+        return true;
+    }));
+    EXPECT_FALSE(called);
+
+    const uint32_t freeBefore = rig.cache.freeSlots();
+    EXPECT_FALSE(rig.cache.ingestCleanBlockWith(8, [](uint8_t *) {
+        return false;
+    }));
+    EXPECT_FALSE(rig.cache.lookupBlock(8, false).hit());
+    EXPECT_EQ(rig.cache.freeSlots(), freeBefore);
+    EXPECT_EQ(rig.cache.check(), nullptr);
+}
+
 }  // namespace

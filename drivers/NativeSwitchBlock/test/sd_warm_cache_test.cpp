@@ -373,4 +373,62 @@ TEST(SwitchWarmBlockCacheTest, TwoTierGoldenModelFuzz)
     EXPECT_EQ(t1.check(), nullptr);
 }
 
+TEST(SwitchWarmBlockCacheTest, ProbationOneHitScanSkipsWarmCacheAndProtectedGraduates)
+{
+    SwitchBlockCacheConfig cfg = {};
+    cfg.maxSlabs = 1;
+    cfg.minSlabs = 1;
+    cfg.dirtyHighWatermarkPct = 70;
+    cfg.probationTargetPct = 25;
+    std::vector<SwitchCacheSlot> slots(kSwitchCacheSlabBlocks);
+    std::vector<uint32_t> t1Buckets(4096);
+    std::vector<uint32_t> scratch(kSwitchCacheSlabBlocks);
+    auto slabMem = std::make_unique<uint8_t[]>(kSwitchCacheSlabBytes);
+
+    SwitchBlockCache t1;
+    ASSERT_TRUE(t1.init(slots.data(), t1Buckets.data(), 4096, scratch.data(), cfg));
+    ASSERT_EQ(t1.addSlab(slabMem.get(), 0x80000000ULL, nullptr), 0);
+
+    WarmRig t2(2, 4096, 4096);
+    uint64_t evictCalls = 0;
+
+    struct Ctx {
+        SwitchWarmBlockCache *warm;
+        uint64_t *calls;
+    } ctx{&t2.warm, &evictCalls};
+
+    t1.setCleanEvictCallback(
+        [](void *raw, uint64_t blockIdx, const uint8_t *data) {
+            auto *c = static_cast<Ctx *>(raw);
+            ++(*c->calls);
+            (void)c->warm->insert(blockIdx, data);
+        },
+        &ctx);
+
+    for (uint64_t b = 0; b < 3000; ++b)
+        ASSERT_TRUE(t1.ingestCleanBlock(b, makeStructuredBlock(b).data()));
+    EXPECT_EQ(evictCalls, 0u);
+    EXPECT_EQ(t2.warm.activeEntries(), 0u);
+
+    for (uint64_t b = 10000; b < 11000; ++b) {
+        ASSERT_TRUE(t1.ingestCleanBlock(b, makeStructuredBlock(b).data()));
+        ASSERT_TRUE(t1.lookupBlock(b, true).hit());
+    }
+    for (uint64_t b = 20000; b < 22000; ++b)
+        ASSERT_TRUE(t1.ingestCleanBlock(b, makeStructuredBlock(b).data()));
+
+    EXPECT_GT(evictCalls, 0u);
+    EXPECT_GT(t2.warm.activeEntries(), 0u);
+    Block out = {};
+    uint32_t warmHits = 0;
+    for (uint64_t b = 10000; b < 11000; ++b) {
+        if (t2.warm.lookup(b, out.data())) {
+            ASSERT_EQ(out, makeStructuredBlock(b));
+            ++warmHits;
+        }
+    }
+    EXPECT_GT(warmHits, 0u);
+    EXPECT_EQ(t1.check(), nullptr);
+}
+
 }  // namespace
