@@ -1916,23 +1916,23 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateScrollTranslateFastPath)
               0x268a87000u);
     EXPECT_EQ(adrp_page(AddressOf(*expose_pred, expose_pred->edit[3], 0), Word(expose_pred->edit[3].patched)),
               0x268a8d000u);
-    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[0], 28), Word(scroll_mode->edit[0].patched + 28)),
-              0x268a87000u);  // SBFluidSwitcherPersonality (+0xd50)
-    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[2], 4), Word(scroll_mode->edit[2].patched + 4)),
+    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[1], 4), Word(scroll_mode->edit[1].patched + 4)),
+              0x268a8e000u);  // SBiPadOSPlatformSwitcherModifier (+0x6b8)
+    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[2], 0), Word(scroll_mode->edit[2].patched)),
               0x268a8c000u);  // SBMainSwitcherRootSwitcherModifier (+0x498) & SBMixedGridSwitcherModifier (+0x640)
-    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[3], 12), Word(scroll_mode->edit[3].patched + 12)),
+    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[3], 8), Word(scroll_mode->edit[3].patched + 8)),
               0x268a8d000u);  // SBScrollingSwitcherModifier (+0x720)
     EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[0], 20), Word(scroll_mode->edit[0].patched + 20)),
               AddressOf(*expose_pred, expose_pred->edit[0], 0));
-    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[1], 8), Word(scroll_mode->edit[1].patched + 8)),
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[1], 16), Word(scroll_mode->edit[1].patched + 16)),
               0x228058230u);  // isKindOfClass:
-    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[2], 16), Word(scroll_mode->edit[2].patched + 16)),
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[2], 12), Word(scroll_mode->edit[2].patched + 12)),
               0x228058230u);
-    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[3], 24), Word(scroll_mode->edit[3].patched + 24)),
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[3], 20), Word(scroll_mode->edit[3].patched + 20)),
               0x228058230u);
-    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[4], 16), Word(scroll_mode->edit[4].patched + 16)),
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[4], 12), Word(scroll_mode->edit[4].patched + 12)),
               0x228058230u);
-    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[4], 28), Word(scroll_mode->edit[4].patched + 28)),
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[4], 24), Word(scroll_mode->edit[4].patched + 24)),
               0x2280f2390u);  // numberOfFloatingAppLayouts
 
     // Slot 9, Slot 11, Slot 18, Slot 19 wiring.
