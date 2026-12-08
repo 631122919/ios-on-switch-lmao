@@ -2546,10 +2546,7 @@ static uint64_t try_hot_spillfree_lse(const struct site *s, uint32_t sh_dead, in
 
 static bool is_stub_class(enum a64x_class c, uint32_t w)
 {
-    uint32_t one;
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_JSCVT ||
-           c == A64X_FCMA || c == A64X_RDM || c == A64X_SB ||
-           ((c == A64X_PAC_LDRA || c == A64X_FP16) && !a64x_rewrite1(w, &one));
+    return a64x_needs_stub(c, w);
 }
 
 static bool has_vspill(const uint32_t *st, int n)
@@ -4670,9 +4667,7 @@ int a64x_cmd_plan2(int argc, char **argv)
                     continue;
                 uint32_t w = u32(fb[f], 4 * x), one;
                 enum a64x_class c = a64x_classify(w);
-                bool rw = c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP ||
-                          a64x_rewrite1(w, &one) || c == A64X_FP16 || c == A64X_FCMA || c == A64X_JSCVT ||
-                          c == A64X_RDM;
+                bool rw = a64x_rewrite1(w, &one) || a64x_needs_stub(c, w);
                 bool full_data = !BITV(codebits[f], x), simple_data = data[k >> 3] & (1 << (k & 7));
                 if (full_data && !simple_data) {
                     miss_words++;

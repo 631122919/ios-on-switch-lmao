@@ -2,7 +2,8 @@
  * a64x_rewrite.c: turn A12 (ARMv8.3) instructions into ARMv8.0 code.
  *
  *  - a64x_rewrite1(): the 4-byte-for-4-byte rewrites. Pointer authentication is the identity (user's rule):
- *    nothing is ever signed, every authentication succeeds, PACGA yields 0.
+ *    nothing is ever signed, every authentication succeeds. PACGA lowers to a CRC32X stub so hash tables
+ *    such as libobjc's namedClassTableHash still spread keys across buckets.
  *  - a64x_stub(): out-of-line ARMv8.0 code for an instruction that needs more than one word (LSE atomics, far
  *    LDRA). The site becomes `B stub`; the stub ends with `B site+4` (or `RET` when shared). An LSE stub is an
  *    exclusive loop with the instruction's acquire (LDAXR) and release (STLXR) bits, plus a DMB ISH where it has both
@@ -219,6 +220,16 @@ bool a64x_eval_jscvt(uint64_t bits, uint32_t *out_w)
     return exact;
 }
 
+uint64_t a64x_eval_pacga(uint64_t xn, uint64_t xm)
+{
+    uint32_t crc = (uint32_t)(xn ^ (xn >> 32));
+    for (int i = 0; i < 64; i++) {
+        uint32_t bit = (crc ^ (uint32_t)(xm >> i)) & 1u;
+        crc = (crc >> 1) ^ (bit ? 0xEDB88320u : 0u);
+    }
+    return ((uint64_t)crc) << 32;
+}
+
 bool a64x_rewrite1(uint32_t w, uint32_t *out)
 {
     enum a64x_class c = a64x_classify(w);
@@ -238,8 +249,7 @@ bool a64x_rewrite1(uint32_t w, uint32_t *out)
         *out = NOP;
         return true;
     case A64X_PAC_PACGA:
-        *out = 0xAA1F03E0u | rt; /* MOV Xd, XZR: PACGA yields 0 */
-        return true;
+        return false;
     case A64X_PAC_LDRA: {
         /* LDRAA/LDRAB Xt, [Xn, #simm10*8]{!}: the address is Xn + offset, unauthenticated */
         int32_t imm = 0;
@@ -584,6 +594,8 @@ uint32_t a64x_stub_gprs(uint32_t w)
         return XMASK(rs) | XMASK(rn) | XMASK(rt);
     case A64X_PAC_LDRA:
         return XMASK(rn) | XMASK(rt);
+    case A64X_PAC_PACGA:
+        return XMASK(rs) | XMASK(rn) | XMASK(rt);
     case A64X_JSCVT:
         return XMASK(rt);
     case A64X_FP16: {
@@ -1608,6 +1620,48 @@ int a64x_stub_v(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, u
     return a64x_stub_ex(w, site_pc, stub_pc, dead, vdead, shared ? A64X_STUB_SHARED : 0u, out, max);
 }
 
+/*
+ * PACGA Xd, Xn, Xm|SP: deterministic 32-bit CRC32X mix of (Xn, Xm) placed in Xd[63:32] with Xd[31:0] = 0.
+ * Preserves NZCV and satisfies both hash callers (libobjc namedClassTableHash) and MAC sign/verify pairs.
+ */
+static int stub_pacga(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, bool shared, uint32_t redzone,
+                      uint32_t *out, int max)
+{
+    uint32_t rm = BITS(w, 20, 16), rn = BITS(w, 9, 5), rd = BITS(w, 4, 0);
+    struct emit e = {out, 0, max, stub_pc};
+    if (rd == 31) {
+        emit_ret(&e, shared, ret_pc);
+        return e.n;
+    }
+    bool need_tmp = (rm == 31) || (rd == rm && rn != 31);
+    uint32_t tmp = 31, spill = 0;
+    if (need_tmp) {
+        uint32_t avoid = XMASK(rm) | XMASK(rn) | XMASK(rd) | XMASK(18) | XMASK(29) | XMASK(30);
+        if (pick_scratch(dead, avoid, 1, &tmp, &spill) < 0) {
+            return -1;
+        }
+        emit_spill(&e, spill, true, redzone);
+    }
+    uint32_t frame = (uint32_t)spill_bytes(spill, redzone);
+    uint32_t mreg = rm;
+    if (rm == 31) {
+        put(&e, enc_addi(true, tmp, 31, frame, false));
+        mreg = tmp;
+    }
+    uint32_t seed_reg = 31;
+    if (rn != 31) {
+        seed_reg = (rd == mreg) ? tmp : rd;
+        put(&e, 0xCA408000u | (rn << 16) | (rn << 5) | seed_reg); /* EOR Xseed, Xn, Xn, LSR #32 */
+    }
+    put(&e, 0x9AC04C00u | (mreg << 16) | (seed_reg << 5) | rd); /* CRC32X Wd, Wseed, Xm */
+    put(&e, 0xD3607C00u | (rd << 5) | rd);                      /* LSL Xd, Xd, #32 */
+    if (spill) {
+        emit_spill(&e, spill, false, redzone);
+    }
+    emit_ret(&e, shared, ret_pc);
+    return e.n;
+}
+
 int a64x_stub_ex(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, uint32_t vdead, uint32_t flags,
                  uint32_t *out, int max)
 {
@@ -1629,6 +1683,8 @@ int a64x_stub_ex(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, 
         }
         return stub_ldra(w, stub_pc, ret_pc, shared, out, max);
     }
+    case A64X_PAC_PACGA:
+        return stub_pacga(w, stub_pc, ret_pc, dead, shared, redzone, out, max);
     case A64X_JSCVT:
         return stub_jscvt(w, stub_pc, ret_pc, dead, shared, redzone, out, max);
     case A64X_FCMA:
@@ -1744,7 +1800,7 @@ static bool is_control_flow(uint32_t w)
 int a64x_inline_tiny(uint32_t w, uint32_t dead, uint32_t vdead, uint32_t *out, int max)
 {
     enum a64x_class c = a64x_classify(w);
-    if (c != A64X_SB && c != A64X_PAC_LDRA && c != A64X_FP16) {
+    if (c != A64X_SB && c != A64X_PAC_LDRA && c != A64X_PAC_PACGA && c != A64X_FP16) {
         return -1;
     }
     uint32_t one;

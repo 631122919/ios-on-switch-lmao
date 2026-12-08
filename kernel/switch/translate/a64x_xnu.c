@@ -473,10 +473,7 @@ static uint32_t a64x_xnu_enc_bl(uint64_t from, uint64_t to)
 
 static bool a64x_xnu_is_stub_class(enum a64x_class c, uint32_t w)
 {
-    uint32_t one;
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_JSCVT ||
-           c == A64X_FCMA || c == A64X_RDM || c == A64X_SB ||
-           ((c == A64X_PAC_LDRA || c == A64X_FP16) && !a64x_rewrite1(w, &one));
+    return a64x_needs_stub(c, w);
 }
 
 struct a64x_sh_slot {
@@ -2062,13 +2059,18 @@ int a64x_emulate_user(arm_saved_state_t *state, uint32_t w)
         }
         error = 0;
         break;
-    case A64X_PAC_PACGA:
+    case A64X_PAC_PACGA: {
         if (!is_jit) {
             goto unhandled;
         }
-        set_reg(state, rt, 0);
+        if (rt != 31) {
+            uint64_t xn = rn == 31 ? 0 : reg(state, rn);
+            uint64_t xm = rs == 31 ? get_saved_state_sp(state) : reg(state, rs);
+            set_reg(state, rt, a64x_eval_pacga(xn, xm));
+        }
         error = 0;
         break;
+    }
     case A64X_PAC_RET:
         if (!is_jit) {
             goto unhandled;

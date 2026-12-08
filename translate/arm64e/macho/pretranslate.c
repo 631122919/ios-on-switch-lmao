@@ -778,10 +778,7 @@ static uint32_t enc_bl(uint64_t from, uint64_t to)
 
 static bool needs_stub(enum a64x_class c, uint32_t w)
 {
-    uint32_t one;
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_JSCVT ||
-           c == A64X_FCMA || c == A64X_RDM || c == A64X_SB ||
-           ((c == A64X_PAC_LDRA || c == A64X_FP16) && !a64x_rewrite1(w, &one));
+    return a64x_needs_stub(c, w);
 }
 
 struct inline_unit {

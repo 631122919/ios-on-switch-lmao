@@ -33,7 +33,7 @@ const Case kCases[] = {
     {0xDAC11862, A64X_PAC_DP, true, kNop, "autda x2, x3"},
     {0xDAC123E0, A64X_PAC_DP, true, kNop, "paciza x0"},
     {0xDAC143FE, A64X_PAC_XPAC, true, kNop, "xpaci x30"},
-    {0x9AC23020, A64X_PAC_PACGA, true, 0xAA1F03E0, "pacga x0, x1, x2 -> mov x0, xzr"},
+    {0x9AC23020, A64X_PAC_PACGA, false, 0, "pacga x0, x1, x2: CRC32X stub"},
     {0xF8201420, A64X_PAC_LDRA, true, 0xF9400420, "ldraa x0, [x1, #8] -> ldr x0, [x1, #8]"},
     {0xF87C1C20, A64X_PAC_LDRA, false, 0, "ldraa x0, [x1, #-504]!: out of LDR pre-index range, a stub"},
     {0xF87FF420, A64X_PAC_LDRA, true, 0xF85F8020, "ldraa x0, [x1, #-8] -> ldur x0, [x1, #-8]"},

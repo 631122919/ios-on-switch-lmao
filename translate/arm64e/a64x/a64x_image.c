@@ -10,12 +10,6 @@
  */
 #include "a64x.h"
 
-static bool needs_stub(enum a64x_class c)
-{
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_PAC_LDRA ||
-           c == A64X_JSCVT || c == A64X_FCMA || c == A64X_FP16 || c == A64X_RDM || c == A64X_SB;
-}
-
 uint32_t a64x_translate_page(const uint32_t *in, uint32_t *out, uint32_t nwords, uint64_t va,
                              const struct a64x_code_map *code, struct a64x_stub_region *sr, uint32_t cursor,
                              struct a64x_stats *st)
@@ -45,7 +39,7 @@ uint32_t a64x_translate_page(const uint32_t *in, uint32_t *out, uint32_t nwords,
             }
             continue;
         }
-        if (needs_stub(c) && sr) {
+        if (a64x_needs_stub(c, w) && sr) {
             uint64_t site = va + 4ull * i;
             uint64_t stub_va = sr->va + 4ull * cursor;
             uint32_t dead = a64x_dead_regs_window(in, (int)nwords, (int)i);

@@ -51,8 +51,8 @@ static bool is_auth_check_brk(uint32_t w)
 
 static bool needs_stub(enum a64x_class c)
 {
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_FP16 ||
-           c == A64X_FCMA || c == A64X_JSCVT || c == A64X_RDM;
+    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_PAC_PACGA ||
+           c == A64X_FP16 || c == A64X_FCMA || c == A64X_JSCVT || c == A64X_RDM;
 }
 
 /* code-word bitmaps per cache file, from the images' instruction sections */

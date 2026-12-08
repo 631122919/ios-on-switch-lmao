@@ -86,15 +86,6 @@ static uint32_t pac_dropped_operands(uint32_t w, enum a64x_class c)
                 mask |= 1u << rm;
             }
         }
-    } else if (c == A64X_PAC_PACGA) {
-        uint32_t rn = (w >> 5) & 31u;
-        uint32_t rm = (w >> 16) & 31u;
-        if (rn < 31u) {
-            mask |= 1u << rn;
-        }
-        if (rm < 31u) {
-            mask |= 1u << rm;
-        }
     } else if (a64x_is_pac_hint(w)) {
         /* PACIA1716 / AUTIA1716 / PACIB1716 / AUTIB1716 sign X17 using X16 as modifier. */
         uint32_t op = w & 0xFE0u;

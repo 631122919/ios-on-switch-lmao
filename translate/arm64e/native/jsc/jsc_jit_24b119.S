@@ -20,21 +20,6 @@
     b.eq    30f
     cmp     \t0, #0xf9
     b.eq    40f
-    cmp     \t0, #0x9a
-    b.ne    99f
-
-    // PACGA -> MOV Xd, XZR
-    mov     \t2, #0xfc00
-    movk    \t2, #0xffe0, lsl #16
-    and     \t1, \wreg, \t2
-    mov     \t2, #0x3000
-    movk    \t2, #0x9ac0, lsl #16
-    cmp     \t1, \t2
-    b.ne    99f
-    and     \wreg, \wreg, #0x1f
-    mov     \t2, #0x03e0
-    movk    \t2, #0xaa1f, lsl #16
-    orr     \wreg, \wreg, \t2
     b       99f
 
 10: // RETAA/RETAB -> RET; BRAA*/BLRAA* -> BR/BLR Xn

@@ -97,8 +97,8 @@ static void pg_flush(void)
 
 static bool needs_stub(enum a64x_class c)
 {
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_FP16 ||
-           c == A64X_FCMA || c == A64X_JSCVT || c == A64X_RDM;
+    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_PAC_PACGA ||
+           c == A64X_FP16 || c == A64X_FCMA || c == A64X_JSCVT || c == A64X_RDM;
 }
 
 static void scan_words(const uint8_t *p, uint64_t size, uint64_t *img)

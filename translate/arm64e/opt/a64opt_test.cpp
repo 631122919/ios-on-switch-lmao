@@ -1269,6 +1269,41 @@ TEST(A64Opt, PreservesNonAapcsRegistersAcrossInlineLse)
     };
     verify_preserved(outlined_fn, 2, true);
 }
+
+TEST(A64Opt, KeepsPacgaOperandsAndExpandsInline)
+{
+    // Mirrors libobjc's namedClassTableHash: chains PACGA across two 64-bit chunks and returns top 32 bits.
+    const uint32_t fn[] = {
+        0xD503237Fu,  // pacibsp
+        0xD2800008u,  // mov x8, #0
+        0x9AC03108u,  // pacga x8, x8, x0
+        0x9AC13108u,  // pacga x8, x8, x1
+        0xD360FD00u,  // lsr x0, x8, #32
+        0xD65F0FFFu,  // retab
+    };
+    struct a64opt_fn_in in = {};
+    in.words = fn;
+    in.nwords = sizeof(fn) / sizeof(fn[0]);
+    in.orig_va = 0x18040e528ull;
+    in.clone_va = 0x187fe8000ull;
+
+    struct a64opt_fn_out out = {};
+    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
+    AssertStrictlyArmv80(out);
+    EXPECT_EQ(out.stats.pac_disc_deleted, 0u);
+
+    JitCode jit(16384);
+    ASSERT_NE(jit.base, nullptr);
+    jit.Write(0, out.words, out.nwords);
+    using HashFn = uint64_t (*)(uint64_t, uint64_t);
+    const uint64_t c0 = 0x676E69727453534Eull;  // "NSString"
+    const uint64_t c1 = 0x0000007765695649ull;  // "IView\0\0\0"
+    const uint64_t expected = a64x_eval_pacga(a64x_eval_pacga(0, c0), c1) >> 32;
+    EXPECT_NE(expected, 0u);
+    EXPECT_EQ(jit.As<HashFn>(0)(c0, c1), expected);
+    EXPECT_NE(jit.As<HashFn>(0)(c0, c1), jit.As<HashFn>(0)(c1, c0));
+    a64opt_fn_out_free(&out);
+}
 #endif
 
 }  // namespace

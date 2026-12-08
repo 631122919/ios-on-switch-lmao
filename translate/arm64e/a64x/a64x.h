@@ -29,7 +29,7 @@ enum a64x_class {
     A64X_PAC_ERET,   /* ERETAA/ERETAB (EL1 only)                                        */
     A64X_PAC_DP,     /* PACIA..AUTDZB register forms                  -> NOP            */
     A64X_PAC_XPAC,   /* XPACI/XPACD                                   -> NOP            */
-    A64X_PAC_PACGA,  /* PACGA                                         -> EOR/MOV        */
+    A64X_PAC_PACGA,  /* PACGA                                         -> stub (CRC32X)  */
     A64X_PAC_LDRA,   /* LDRAA/LDRAB                                   -> LDR/LDUR or stub */
     A64X_LSE_CAS,    /* CAS{A,L,AL}{B,H,}                             -> stub           */
     A64X_LSE_CASP,   /* CASP{A,L,AL}                                  -> stub           */
@@ -75,8 +75,18 @@ bool a64x_class_is_baseline(enum a64x_class c);
 
 /* One-word ARMv8.0 replacement (PAC identity, LDAPR->LDAR, LDLAR/STLLR, DC CVAP, encodable LDRA). */
 bool a64x_rewrite1(uint32_t w, uint32_t *out);
+
+static inline bool a64x_needs_stub(enum a64x_class c, uint32_t w)
+{
+    uint32_t one;
+    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_PAC_PACGA ||
+           c == A64X_JSCVT || c == A64X_FCMA || c == A64X_RDM || c == A64X_SB ||
+           ((c == A64X_PAC_LDRA || c == A64X_FP16) && !a64x_rewrite1(w, &one));
+}
+
 void a64x_decode_ldra(uint32_t w, int32_t *out_imm, bool *out_wb);
 bool a64x_eval_jscvt(uint64_t bits, uint32_t *out_w);
+uint64_t a64x_eval_pacga(uint64_t xn, uint64_t xm);
 /* GPRs read/written by w (false if not decoded); and the X registers dead at a site given the words after it. */
 bool a64x_regs(uint32_t w, uint32_t *rd_mask, uint32_t *wr_mask);
 /*

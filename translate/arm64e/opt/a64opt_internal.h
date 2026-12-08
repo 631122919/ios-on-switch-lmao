@@ -111,11 +111,7 @@ static inline bool a64opt_is_call(uint32_t w)
 
 static inline bool a64opt_is_stub_site(uint32_t w)
 {
-    enum a64x_class c = a64x_classify(w);
-    uint32_t one = 0;
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_JSCVT ||
-           c == A64X_FCMA || c == A64X_RDM || c == A64X_SB ||
-           ((c == A64X_PAC_LDRA || c == A64X_FP16) && !a64x_rewrite1(w, &one));
+    return a64x_needs_stub(a64x_classify(w), w);
 }
 
 bool a64opt_blk_push(struct a64opt_blk *b, const struct a64opt_ir *ir);
