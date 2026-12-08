@@ -169,15 +169,37 @@ def scenario_steps(
     raise ValueError(f'unknown scenario {name!r}; expected one of {", ".join(SCENARIOS)}')
 
 
+def build_scenario_shell(steps: list[tuple[list[str] | None, float]], *, mark: bool = False) -> str:
+    """Build one shell command for all scenario steps so sshd/switch-sshd.sh never forks mid-capture."""
+    c = shlex.quote(ctl.CTL_BIN)
+    parts: list[str] = []
+    for argv, pause in steps:
+        if argv == ['double-home']:
+            parts.append(f'{c} button home; sleep 0.10; {c} button home')
+        elif argv is not None:
+            parts.append(f'{c} ' + ' '.join(shlex.quote(a) for a in argv))
+        if pause > 0:
+            parts.append(f'sleep {pause:.2f}')
+    if mark:
+        parts.append(f'{shlex.quote(SYSCTL_BIN)} -w debug.switch_recorder_mark=1')
+    return '; '.join(parts)
+
+
 def _run_scenario(
     transport: ctl.DeviceTransport,
     steps: list[tuple[list[str] | None, float]],
     on_midpoint: list[threading.Thread] | None = None,
-) -> None:
+    *,
+    mark: bool = False,
+) -> subprocess.CompletedProcess | None:
+    if not on_midpoint:
+        timeout = max(20, int(sum(p for _, p in steps) + len(steps) * 3 + 15))
+        cmd = build_scenario_shell(steps, mark=mark)
+        return transport.run_shell(cmd, timeout=timeout) if cmd else None
     mid = max(1, len(steps) // 2)
     fired = False
     for i, (argv, pause) in enumerate(steps):
-        if not fired and i >= mid and on_midpoint:
+        if not fired and i >= mid:
             fired = True
             for th in on_midpoint:
                 th.start()
@@ -188,9 +210,10 @@ def _run_scenario(
             transport.ctl(argv, timeout=15)
         if pause > 0:
             time.sleep(pause)
-    if not fired and on_midpoint:
+    if not fired:
         for th in on_midpoint:
             th.start()
+    return None
 
 
 def _recorder_fields(transport: ctl.DeviceTransport) -> dict[str, str]:
@@ -244,10 +267,10 @@ def _capture_recorder(env: _CaptureEnv) -> str:
             print(f'set debug.switch_recorder_period_us={env.opts.period_us} (was {prev_period})', file=sys.stderr)
     try:
         before = _recorder_fields(env.transport)
-        _run_scenario(env.transport, env.steps)
-        mark = env.transport.run_argv([SYSCTL_BIN, '-w', 'debug.switch_recorder_mark=1'], timeout=10)
-        if mark.returncode != 0:
-            raise RuntimeError(f'failed to trigger mark: {mark.stderr.decode("utf-8", "replace").strip()}')
+        mark = _run_scenario(env.transport, env.steps, mark=True)
+        if mark is None or mark.returncode != 0:
+            err = mark.stderr.decode('utf-8', 'replace').strip() if mark is not None else 'empty scenario'
+            raise RuntimeError(f'failed to trigger mark: {err}')
         remote_rec = _wait_new_rec(env.transport, before)
         if not remote_rec:
             raise RuntimeError('timed out waiting for Switch-recorder-*.rec after mark')

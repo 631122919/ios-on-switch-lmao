@@ -35,6 +35,13 @@ class LiveCaptureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             live.scenario_steps('no-such-scenario')
 
+    def test_build_scenario_shell_batches_steps_and_mark(self):
+        cmd = live.build_scenario_shell([(['double-home'], 0.5), (['swipe', '1', '2', '3', '4'], 0.0)], mark=True)
+        self.assertIn('button home; sleep 0.10;', cmd)
+        self.assertIn('sleep 0.50', cmd)
+        self.assertIn('swipe 1 2 3 4', cmd)
+        self.assertTrue(cmd.endswith('debug.switch_recorder_mark=1'))
+
     def test_parse_stackshot_stream_decodes_multiple_frames(self):
         blob1 = b'\x01\x02\x03\x04'
         blob2 = b'hello-kcdata'
