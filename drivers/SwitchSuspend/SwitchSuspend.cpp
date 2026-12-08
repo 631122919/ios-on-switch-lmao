@@ -35,6 +35,7 @@
 #include "../SwitchUSB/SwitchUSB.h"
 #include "../TegraAPBDMA/TegraAPBDMA.h"
 #include "../TegraBPMP/TegraBPMP.h"
+#include "../TegraDFLL/TegraDFLL.h"
 #include "../TegraGPIO/TegraGPIO.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
@@ -164,7 +165,9 @@ const char *SwitchSuspend::checkPmc(char *why, size_t size)
     // Preserve OSC_PREPWR [23:16] (TRM p. 469, reset 0x3f = 7.7 ms) when setting [15:0].
     wr(PMC_COREPWRGOOD_TIMER, (rd(PMC_COREPWRGOOD_TIMER) & ~0xffffu) | kCorePowerGood);
     wr(PMC_COREPWROFF_TIMER, kCorePowerOff);
-    (void)rd(PMC_COREPWROFF_TIMER);
+    wr(PMC_CPUPWRGOOD_TIMER, 0);
+    wr(PMC_CPUPWROFF_TIMER, 0);
+    (void)rd(PMC_CPUPWROFF_TIMER);
     return nullptr;
 }
 
@@ -391,9 +394,23 @@ void SwitchSuspend::sleepDevices()
     switch_sleep_storage();
     switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);
     switch_pmic_suspend();
+    if (!__atomic_load_n(&sc7Aborted, __ATOMIC_ACQUIRE)) {
+        char dfllLine[160] = "";
+        const int dfllErr = tegra_dfll_cpu_sc7_arm(dfllLine, sizeof(dfllLine));
+        if (dfllErr) {
+            __atomic_store_n(&sc7Aborted, true, __ATOMIC_RELEASE);
+#if DEVELOPMENT || DEBUG
+            __atomic_fetch_add(&sc7Aborts, 1u, __ATOMIC_RELAXED);
+#endif
+            switch_power_event("SwitchSuspend: sleep %u: DFLL SC7 arm failed (%d: %s); aborting SC7 entry", sleeps + 1,
+                               dfllErr, dfllLine);
+        } else {
+            switch_power_journal("SwitchSuspend: sleep dfll: %s", dfllLine);
+        }
+    }
 #if DEVELOPMENT || DEBUG
     {
-        char pmic[160] = "";
+        char pmic[224] = "";
         switch_pmic_sleep_report(pmic, sizeof(pmic));
         switch_power_journal("SwitchSuspend: sleep pmic: %s", pmic);
     }
@@ -510,6 +527,7 @@ void SwitchSuspend::wakeDevices()
         switch_power_journal("SwitchSuspend: wake i2c: %llu us", switch_ns_since(at) / 1000);
     }
     switch_pmic_resume();
+    tegra_dfll_cpu_sc7_disarm();
     switch_sleep_mark(SWITCH_STEP_RESUME);
     switch_battery_gauge gaugeAfter = {};
 #if DEVELOPMENT || DEBUG

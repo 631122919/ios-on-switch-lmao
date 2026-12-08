@@ -1783,7 +1783,7 @@ void SwitchThermal::resume()
             self->fanStalled = false;
             self->tachLastOkNs = 0;
             self->selectProfile();
-            self->setDrive(kSafeDrive);
+            self->setDrive(0);
             self->sensorReady = false;
             self->tmpOp = TmpOp::Idle;
             self->evalDeferred = false;

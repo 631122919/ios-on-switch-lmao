@@ -114,6 +114,15 @@ int tegra_dfll_cpu_disable_to_pllx(char *why, size_t len);
 // thermal indices re-applied; enable may follow. 0 before a prepare; -EBUSY if it was still enabled.
 int tegra_dfll_cpu_resume(char *why, size_t len);
 
+// Arms the DFLL registers bpmpfw_b01's CRAIL power-down handler reads (DFLL_CTRL = OPEN_LOOP with I2C output
+// inhibited, DFLL_I2C_CFG = MAX77812 slave address, DFLL_I2C_VDD_REG_ADDR = M4_VOUT) so BPMP clears MAX77812
+// EN_M4 before SC7 drops VDD_CORE and writes PMC_SCRATCH201 for sc7exit_b01. Works before prepare and under
+// switch-no-dfll; -EBUSY if the CPU is still on the DFLL.
+int tegra_dfll_cpu_sc7_arm(char *why, size_t len);
+
+// Clears the SC7-armed state after wake or SC7 abort; restores DFLL_CTRL = 0 if CAR was not reset.
+void tegra_dfll_cpu_sc7_disarm(void);
+
 // The OPP table prepare built (L4T cvb.c build_opp_table from this chip's CVB row: rates with their CVB voltages,
 // rounded up to the 5 mV step and clamped to [the CVB Vmin, the table's max_millivolts]), ascending, rates up to
 // max_hz (never above TEGRA_DFLL_CPU_MAX_HZ): kHz into khz[], mV into mv[], at most cap rows. Returns the row count,

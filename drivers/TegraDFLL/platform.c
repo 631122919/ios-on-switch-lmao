@@ -116,6 +116,19 @@
 #define MAX77812_PHASE211 0x33
 #define MAX77812_M4_VOUT 0x26
 
+#define DFLL_CTRL 0x000
+#define DFLL_CTRL_OPEN_LOOP 1u
+#define DFLL_OUTPUT_CFG 0x020
+#define DFLL_OUTPUT_CFG_I2C_ENABLE BIT(30)
+#define DFLL_OUTPUT_CFG_PWM_ENABLE BIT(6)
+#define DFLL_OUTPUT_FORCE 0x024
+#define DFLL_I2C_CFG 0x040
+#define DFLL_I2C_CFG_ARB_ENABLE BIT(20)
+#define DFLL_I2C_CFG_SIZE_MASK (0x7u << 12)
+#define DFLL_I2C_CFG_SLAVE_ADDR_SHIFT_7BIT 1u
+#define DFLL_I2C_VDD_REG_ADDR 0x044
+#define DFLL_INTR_EN 0x060
+
 static volatile u8 *car, *fuse, *apbmisc, *i2c5, *dfll;
 static int init_err = 1; /* 1: not done yet, the next call runs it */
 static char init_why[96];
@@ -876,4 +889,81 @@ int tdfll_platform_init(char *why, size_t len)
 	if (err)
 		fail(why, len, err, "%s", init_why);
 	return err;
+}
+
+/* bpmpfw_b01's cpu_pmic_ops_up() returns early whenever DFLL_CTRL == 0, leaving MAX77812 EN_M4 set
+ * so VDD_CPU stays driven into VDD_CORE = 0 V in SC7. Arm OPEN_LOOP with I2C output inhibited and
+ * the board's MAX77812 address / M4_VOUT so BPMP clears EN_M4 and writes PMC_SCRATCH201 for
+ * sc7exit_b01, even before prepare or under switch-no-dfll. */
+int tdfll_platform_sc7_arm(char *why, size_t len)
+{
+	u32 id = 0;
+	u8 addr = 0;
+	u32 out_cfg = 0;
+	u32 i2c_cfg = 0;
+	u32 ctrl = 0;
+	u32 vdd_reg = 0;
+	int err = map_blocks(why, len);
+
+	if (err)
+		return err;
+	switch_car_fuse_readable();
+	id = tegra_read_chipid();
+	if (tegra_hidrev_get_chipid(id) != TEGRA210B01 || tegra_hidrev_get_majorrev(id) != 2 ||
+	    tegra_hidrev_get_minorrev(id) != 1) {
+		if (why && len)
+			snprintf(why, len, "not T210B01 (HIDREV %#x)", id);
+		return 0;
+	}
+	addr = (switch_mmio_read32(fuse, FUSE_ODM28_B01) & 1) ? MAX77812_PHASE211
+							      : MAX77812_PHASE31;
+	err = cl_dvfs_bring_up(why, len);
+	if (err)
+		return err;
+	if (switch_mmio_read32(car, RST_DFLL_DVCO) & DVCO_RESET)
+		dvco_reset_set(false);
+	out_cfg = switch_mmio_read32(dfll, DFLL_OUTPUT_CFG) &
+		  ~(DFLL_OUTPUT_CFG_I2C_ENABLE | DFLL_OUTPUT_CFG_PWM_ENABLE);
+	switch_mmio_write32(dfll, DFLL_OUTPUT_CFG, out_cfg);
+	switch_mmio_write32(dfll, DFLL_OUTPUT_FORCE, 0);
+	switch_mmio_write32(dfll, DFLL_INTR_EN, 0);
+	i2c_cfg = ((u32)addr << DFLL_I2C_CFG_SLAVE_ADDR_SHIFT_7BIT) | DFLL_I2C_CFG_SIZE_MASK |
+		  DFLL_I2C_CFG_ARB_ENABLE;
+	switch_mmio_write32(dfll, DFLL_I2C_CFG, i2c_cfg);
+	switch_mmio_write32(dfll, DFLL_I2C_VDD_REG_ADDR, MAX77812_M4_VOUT);
+	(void)switch_mmio_read32(dfll, DFLL_I2C_CFG);
+	switch_mmio_write32(dfll, DFLL_CTRL, DFLL_CTRL_OPEN_LOOP);
+	ctrl = switch_mmio_read32(dfll, DFLL_CTRL);
+	udelay(1);
+	out_cfg = switch_mmio_read32(dfll, DFLL_OUTPUT_CFG);
+	i2c_cfg = switch_mmio_read32(dfll, DFLL_I2C_CFG);
+	vdd_reg = switch_mmio_read32(dfll, DFLL_I2C_VDD_REG_ADDR);
+	if ((ctrl & 3u) != DFLL_CTRL_OPEN_LOOP || (out_cfg & DFLL_OUTPUT_CFG_I2C_ENABLE) ||
+	    ((i2c_cfg >> DFLL_I2C_CFG_SLAVE_ADDR_SHIFT_7BIT) & 0x7fu) != addr ||
+	    (vdd_reg & 0xffu) != MAX77812_M4_VOUT) {
+		switch_mmio_write32(dfll, DFLL_CTRL, 0);
+		(void)switch_mmio_read32(dfll, DFLL_CTRL);
+		return fail(why, len, -EIO,
+			    "DFLL SC7 arm readback mismatch (CTRL %#x OUT %#x I2C %#x REG %#x)",
+			    ctrl, out_cfg, i2c_cfg, vdd_reg);
+	}
+	if (why && len) {
+		snprintf(why, len, "CTRL %#x OUT %#x I2C %#x REG %#x (MAX77812 %#x)", ctrl, out_cfg,
+			 i2c_cfg, vdd_reg, addr);
+	}
+	return 0;
+}
+
+void tdfll_platform_sc7_disarm(void)
+{
+	if (!car || !dfll)
+		return;
+	if ((switch_mmio_read32(car, RST_DEVICES_W) & W_DVFS) ||
+	    !(switch_mmio_read32(car, CLK_OUT_ENB_W) & W_DVFS))
+		return;
+	if ((switch_mmio_read32(dfll, DFLL_CTRL) & 3u) == DFLL_CTRL_OPEN_LOOP) {
+		switch_mmio_write32(dfll, DFLL_CTRL, 0);
+		(void)switch_mmio_read32(dfll, DFLL_CTRL);
+		udelay(1);
+	}
 }

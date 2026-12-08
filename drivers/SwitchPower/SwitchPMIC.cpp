@@ -99,6 +99,8 @@ enum : uint8_t {
     IRQTOP = 0x05,
     ONOFFIRQ = 0x0b,
     ONOFFIRQM = 0x12,
+    LDO0_CFG = 0x23,
+    LDO1_CFG = 0x25,
     ONOFFCNFG1 = 0x41,
     ONOFFCNFG2 = 0x42
 };
@@ -106,6 +108,8 @@ enum : uint8_t {
 constexpr uint8_t kSoftReset = 1u << 7, kSleepEnable = 1u << 2;  // ONOFFCNFG1 SFT_RST, SLPEN
 constexpr uint8_t kWakeOnSoftReset = 1u << 7, kWakeAlarm1 = 1u << 2, kWakeAlarm2 = 1u << 1,
                   kWakeEn0 = 1u << 0;  // ONOFFCNFG2
+constexpr uint8_t kLdoPowerModeMask = 3u << 6;
+constexpr uint8_t kMax77801 = 0x18, kMax77801Config1 = 0x02, kMax77801Cfg1Fpwm = 1u << 0;
 
 // The module's 32 kHz clock (top of file; hekate bdk/power/max77620.h, Linux pinctrl-max77620.c).
 enum : uint8_t {
@@ -459,7 +463,8 @@ public:
 
 namespace {
 SwitchRTC *volatile gRTC;
-uint8_t gSavedOnOffCnfg1, gSavedOnOffCnfg2;
+uint8_t gSavedOnOffCnfg1, gSavedOnOffCnfg2, gSavedLdo0, gSavedLdo1, gSavedMax77801Cfg1;
+bool gSavedLdo0Valid, gSavedLdo1Valid, gSavedMax77801Valid;
 bool gPmicSuspended;
 
 volatile uint8_t *mapCachedMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
@@ -892,6 +897,41 @@ extern "C" void switch_pmic_suspend(void)
         IOLog("SwitchPMIC: suspend write failed (I2C5 %d)\n", err);
         return;
     }
+    // LDO0 (avdd_dsi_csi, 1.2 V) and LDO1 (avdd_pll_uerefe / vdd-pex / avddio_usb, 1.05 V) have FPS_SRC_NONE
+    // in the OLED DT so FPS1 does not turn them off in SC7; MAX77801 drops FPWM to PFM (regulator-state-mem).
+    gSavedLdo0Valid = false;
+    gSavedLdo1Valid = false;
+    gSavedMax77801Valid = false;
+    uint8_t ldo0 = 0;
+    if (readByte(kPmic, LDO0_CFG, &ldo0) == 0) {
+        gSavedLdo0 = ldo0;
+        gSavedLdo0Valid = true;
+        if ((ldo0 & kLdoPowerModeMask) != 0) {
+            const uint8_t off = static_cast<uint8_t>(ldo0 & ~kLdoPowerModeMask);
+            if (const int ldoErr = writeByte(kPmic, LDO0_CFG, off))
+                IOLog("SwitchPMIC: suspend LDO0 disable failed (I2C5 %d)\n", ldoErr);
+        }
+    }
+    uint8_t ldo1 = 0;
+    if (readByte(kPmic, LDO1_CFG, &ldo1) == 0) {
+        gSavedLdo1 = ldo1;
+        gSavedLdo1Valid = true;
+        if ((ldo1 & kLdoPowerModeMask) != 0) {
+            const uint8_t off = static_cast<uint8_t>(ldo1 & ~kLdoPowerModeMask);
+            if (const int ldoErr = writeByte(kPmic, LDO1_CFG, off))
+                IOLog("SwitchPMIC: suspend LDO1 disable failed (I2C5 %d)\n", ldoErr);
+        }
+    }
+    uint8_t cfg1 = 0;
+    if (readByte(kMax77801, kMax77801Config1, &cfg1) == 0) {
+        gSavedMax77801Cfg1 = cfg1;
+        gSavedMax77801Valid = true;
+        if ((cfg1 & kMax77801Cfg1Fpwm) != 0) {
+            const uint8_t pfm = static_cast<uint8_t>(cfg1 & ~kMax77801Cfg1Fpwm);
+            if (const int cfgErr = writeByte(kMax77801, kMax77801Config1, pfm))
+                IOLog("SwitchPMIC: suspend MAX77801 PFM switch failed (I2C5 %d)\n", cfgErr);
+        }
+    }
 #if DEVELOPMENT || DEBUG
     switch_pmic_mark_suspend();
 #endif
@@ -908,6 +948,28 @@ extern "C" void switch_pmic_resume(void)
         err = writeByte(kPmic, ONOFFCNFG2, gSavedOnOffCnfg2);
     if (err)
         IOLog("SwitchPMIC: resume restore failed (I2C5 %d)\n", err);
+    bool ldoRestored = false;
+    if (gSavedLdo0Valid && (gSavedLdo0 & kLdoPowerModeMask) != 0) {
+        if (const int ldoErr = writeByte(kPmic, LDO0_CFG, gSavedLdo0))
+            IOLog("SwitchPMIC: resume LDO0 restore failed (I2C5 %d)\n", ldoErr);
+        else
+            ldoRestored = true;
+    }
+    if (gSavedLdo1Valid && (gSavedLdo1 & kLdoPowerModeMask) != 0) {
+        if (const int ldoErr = writeByte(kPmic, LDO1_CFG, gSavedLdo1))
+            IOLog("SwitchPMIC: resume LDO1 restore failed (I2C5 %d)\n", ldoErr);
+        else
+            ldoRestored = true;
+    }
+    if (gSavedMax77801Valid && (gSavedMax77801Cfg1 & kMax77801Cfg1Fpwm) != 0) {
+        if (const int cfgErr = writeByte(kMax77801, kMax77801Config1, gSavedMax77801Cfg1))
+            IOLog("SwitchPMIC: resume MAX77801 FPWM restore failed (I2C5 %d)\n", cfgErr);
+    }
+    gSavedLdo0Valid = false;
+    gSavedLdo1Valid = false;
+    gSavedMax77801Valid = false;
+    if (ldoRestored)
+        IOSleep(1);
 #if DEVELOPMENT || DEBUG
     switch_pmic_mark_resume();
 #endif
@@ -961,18 +1023,21 @@ extern "C" int switch_rtc_resume(void)
 // max77620_i2c_suspend sets (ONOFFCNFG1 SLPEN bit 2 for the DT's FPS sleep; ONOFFCNFG2 WK_EN0 bit 0 cleared).
 extern "C" void switch_pmic_sleep_report(char *line, size_t size)
 {
-    static const uint8_t regs[] = {ONOFFCNFG1, ONOFFCNFG2, IRQTOPM, 0x0e, 0x12, 0x43, 0x44, 0x45, 0x4f};
+    static const uint8_t regs[] = {ONOFFCNFG1, ONOFFCNFG2, IRQTOPM, 0x0e,     0x12,    0x43,
+                                   0x44,       0x45,       0x4f,    LDO0_CFG, LDO1_CFG};
     uint8_t v[sizeof(regs)] = {};
     uint8_t rtcMask = 0;
+    uint8_t m77801 = 0;
     int err = 0;
     for (size_t i = 0; i < sizeof(regs) && !err; ++i)
         err = readByte(kPmic, regs[i], &v[i]);
     if (!err)
         err = readByte(kRtc, RTC_INT_MASK, &rtcMask);
+    const int m77801Err = readByte(kMax77801, kMax77801Config1, &m77801);
     snprintf(line, size,
              "ONOFFCNFG1 %#04x ONOFFCNFG2 %#04x IRQTOPM %#04x INTENLBT %#04x ONOFFIRQM %#04x FPS_CFG %#04x %#04x %#04x "
-             "FPS_SD0 %#04x RTCINTM %#04x (I2C5 %d)",
-             v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], rtcMask, err);
+             "FPS_SD0 %#04x LDO0 %#04x LDO1 %#04x MAX77801 %#04x(%d) RTCINTM %#04x (I2C5 %d)",
+             v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], m77801, m77801Err, rtcMask, err);
 }
 #endif
 

@@ -199,3 +199,117 @@ TEST(TegraDfllClDvfs, DisableToPllxRestoresPllpOut4AfterWarmbootReset)
 		EXPECT_EQ(car(kCclkg), (1u << 29) | 0x8888u);
 	});
 }
+
+TEST(TegraDfllClDvfs, Sc7ArmProgramsOpenLoopWithI2cInhibitedAndBpmpPmicInfo)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		constexpr uint32_t kDfllCtrl = 0x000, kDfllOutCfg = 0x020, kDfllOutForce = 0x024;
+		constexpr uint32_t kDfllI2cCfg = 0x040, kDfllI2cVddReg = 0x044, kDfllIntrEn = 0x060;
+		constexpr uint32_t kRstDfllDvco = 0x2f4, kFuseOdm28 = 0x240;
+		constexpr int kEBUSY = -16;
+
+		tegra_dfll_fake_console();
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_FUSE, kFuseOdm28) =
+			1u;  // OLED MAX77812 @ 0x33
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, kRstDfllDvco) = 1u;
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllOutCfg) =
+			(1u << 30) | (1u << 6) | 0x051f0100u;
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllOutForce) = 0x45u;
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllIntrEn) = 0x3u;
+
+		char why[160] = "";
+		ASSERT_EQ(tegra_dfll_cpu_enable(1785000000UL, why, sizeof(why)), 0) << why;
+		EXPECT_EQ(tegra_dfll_cpu_sc7_arm(why, sizeof(why)), kEBUSY);
+
+		ASSERT_EQ(tegra_dfll_cpu_disable_to_pllx(why, sizeof(why)), 0) << why;
+		ASSERT_EQ(tegra_dfll_cpu_sc7_arm(why, sizeof(why)), 0) << why;
+
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl), 1u);
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllOutCfg) &
+				  ((1u << 30) | (1u << 6)),
+			  0u);
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllOutForce), 0u);
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllIntrEn), 0u);
+		const uint32_t i2cCfg = *tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllI2cCfg);
+		EXPECT_EQ((i2cCfg >> 1) & 0x7fu, 0x33u);
+		EXPECT_NE(i2cCfg & (1u << 20), 0u);
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllI2cVddReg) & 0xffu,
+			  0x26u);
+		EXPECT_EQ(car(kRstDfllDvco) & 1u, 0u);
+
+		EXPECT_EQ(tegra_dfll_cpu_enable(1785000000UL, why, sizeof(why)), kEBUSY);
+		EXPECT_EQ(tegra_dfll_cpu_prepare(why, sizeof(why)), kEBUSY);
+		EXPECT_EQ(tegra_dfll_cpu_set_rate(1785000000UL), kEBUSY);
+		EXPECT_EQ(tegra_dfll_cpu_set_thermal(0, 0), kEBUSY);
+		EXPECT_EQ(tegra_dfll_cpu_disable_to_pllx(why, sizeof(why)), kEBUSY);
+	});
+}
+
+TEST(TegraDfllClDvfs, Sc7ArmWorksBeforePrepareAndAcrossRepeatedNoDfllSleeps)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		constexpr uint32_t kDfllCtrl = 0x000, kDfllOutCfg = 0x020;
+		constexpr uint32_t kDfllI2cCfg = 0x040, kDfllI2cVddReg = 0x044;
+
+		tegra_dfll_fake_console();
+		char why[160] = "";
+		ASSERT_EQ(tegra_dfll_cpu_sc7_arm(why, sizeof(why)), 0) << why;
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl), 1u);
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllOutCfg) & (1u << 30), 0u);
+		EXPECT_EQ((*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllI2cCfg) >> 1) & 0x7fu,
+			  0x31u);
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllI2cVddReg) & 0xffu,
+			  0x26u);
+
+		tegra_dfll_fake_cl_dvfs_reset();
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl) = 0;
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllI2cCfg) = 0;
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllI2cVddReg) = 0;
+		tegra_dfll_cpu_sc7_disarm();
+
+		tegra_dfll_fake_car_writes = 0;
+		ASSERT_EQ(tegra_dfll_cpu_sc7_arm(why, sizeof(why)), 0) << why;
+		expectBroughtUpFromReset(carLog());
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl), 1u);
+		EXPECT_EQ((*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllI2cCfg) >> 1) & 0x7fu,
+			  0x31u);
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllI2cVddReg) & 0xffu,
+			  0x26u);
+		EXPECT_EQ(tegra_dfll_fake.cl_dvfs_unsafe, 0u);
+		EXPECT_EQ(tegra_dfll_fake.car_direct_writes, 0u);
+
+		tegra_dfll_cpu_sc7_disarm();
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl), 0u);
+		EXPECT_EQ(prepare(), 0);
+	});
+}
+
+TEST(TegraDfllClDvfs, Sc7DisarmAndResumeRecoverFromBothRealAndAbortedSc7)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		constexpr uint32_t kDfllCtrl = 0x000;
+		tegra_dfll_fake_console();
+		char why[160] = "";
+		ASSERT_EQ(prepare(), 0);
+
+		ASSERT_EQ(tegra_dfll_cpu_sc7_arm(why, sizeof(why)), 0) << why;
+		ASSERT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl), 1u);
+		tegra_dfll_cpu_sc7_disarm();
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl), 0u);
+		ASSERT_EQ(tegra_dfll_cpu_resume(why, sizeof(why)), 0) << why;
+
+		ASSERT_EQ(tegra_dfll_cpu_sc7_arm(why, sizeof(why)), 0) << why;
+		ASSERT_EQ(tegra_dfll_cpu_resume(why, sizeof(why)), 0) << why;
+		EXPECT_EQ(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl), 0u);
+
+		ASSERT_EQ(tegra_dfll_cpu_sc7_arm(why, sizeof(why)), 0) << why;
+		tegra_dfll_fake_cl_dvfs_reset();
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, kDfllCtrl) = 0;
+		tegra_dfll_cpu_sc7_disarm();
+		tegra_dfll_fake_car_writes = 0;
+		ASSERT_EQ(tegra_dfll_cpu_resume(why, sizeof(why)), 0) << why;
+		expectBroughtUpFromReset(carLog());
+		EXPECT_EQ(tegra_dfll_fake.cl_dvfs_unsafe, 0u);
+		EXPECT_EQ(tegra_dfll_fake.car_direct_writes, 0u);
+	});
+}

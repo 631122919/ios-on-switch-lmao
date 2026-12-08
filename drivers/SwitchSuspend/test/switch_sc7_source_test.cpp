@@ -210,9 +210,16 @@ TEST(SwitchSc7Source, PmicProgramsSlpenAndClearWakeEn0ForSc7)
     EXPECT_TRUE(suspend.has("kSleepEnable"));
     EXPECT_TRUE(suspend.has("kWakeEn0"));
     EXPECT_TRUE(suspend.has("kWakeAlarm2"));
+    EXPECT_TRUE(suspend.has("LDO0_CFG"));
+    EXPECT_TRUE(suspend.has("LDO1_CFG"));
+    EXPECT_TRUE(suspend.has("kMax77801Config1"));
     const CodeText resume(Block(pmic, "extern \"C\" void switch_pmic_resume(void)"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg1"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg2"));
+    EXPECT_TRUE(resume.has("gSavedLdo0"));
+    EXPECT_TRUE(resume.has("gSavedLdo1"));
+    EXPECT_TRUE(resume.has("gSavedMax77801Cfg1"));
+    EXPECT_TRUE(resume.has("IOSleep(1)"));
 }
 
 TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
@@ -251,13 +258,20 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_EQ(sleepCode.count("PMC_WAKE_MASK"), 0u);
     EXPECT_TRUE(sleep.before("switch_sleep_storage();", "switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);"));
     EXPECT_TRUE(sleep.before("switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);", "switch_pmic_suspend();"));
-    EXPECT_TRUE(sleep.before("switch_pmic_suspend();", "switch_pmic_sleep_report("));
+    EXPECT_TRUE(sleep.before("switch_pmic_suspend();", "tegra_dfll_cpu_sc7_arm("));
+    EXPECT_TRUE(sleep.before("tegra_dfll_cpu_sc7_arm(", "switch_pmic_sleep_report("));
     EXPECT_TRUE(sleep.before("switch_pmic_sleep_report(", "tegra_i2c_suspend();"));
     EXPECT_TRUE(sleep.before("tegra_i2c_suspend();", "tegra_apbdma_suspend();"));
 
     const CodeText checkPmc(Block(suspendSrc, "const char *SwitchSuspend::checkPmc("));
     EXPECT_TRUE(checkPmc.has("(rd(PMC_COREPWRGOOD_TIMER) & ~0xffffu) | kCorePowerGood"));
+    EXPECT_TRUE(checkPmc.has("wr(PMC_CPUPWRGOOD_TIMER, 0);"));
+    EXPECT_TRUE(checkPmc.has("wr(PMC_CPUPWROFF_TIMER, 0);"));
     EXPECT_TRUE(CodeText(suspendSrc).has("static_assert(kCorePmu == 0xffu"));
+
+    const CodeText thermalResume(Block(thermal, "void SwitchThermal::resume()"));
+    EXPECT_TRUE(thermalResume.has("self->setDrive(0);"));
+    EXPECT_FALSE(thermalResume.has("self->setDrive(kSafeDrive);"));
 
     const CodeText quiesce(Block(suspendSrc, "void SwitchSuspend::quiesce()"));
     EXPECT_TRUE(quiesce.before("PMC_CNTRL2", "PMC_WAKE_LVL"));
@@ -293,7 +307,8 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
         EXPECT_EQ(arm.count("isLPWMode()"), lpw ? 1u : 0u);
         EXPECT_TRUE(arm.before("switch_wake_full_in_lpw(reason)", "switch_wake_devices(darkWake)"));
     }
-    EXPECT_TRUE(wake.before("switch_pmic_resume();", "switch_sleep_mark(SWITCH_STEP_RESUME);"));
+    EXPECT_TRUE(wake.before("switch_pmic_resume();", "tegra_dfll_cpu_sc7_disarm();"));
+    EXPECT_TRUE(wake.before("tegra_dfll_cpu_sc7_disarm();", "switch_sleep_mark(SWITCH_STEP_RESUME);"));
     EXPECT_TRUE(wake.has("switch_idle_set_c7_paused(false);"));
 }
 

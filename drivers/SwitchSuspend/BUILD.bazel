@@ -51,6 +51,7 @@ kernel_driver(
         "drivers/SwitchWLAN",
         "drivers/TegraAPBDMA",
         "drivers/TegraBPMP",
+        "drivers/TegraDFLL",
         "drivers/TegraGM20B",
         "drivers/TegraGPIO",
         "drivers/TegraHost1x",
