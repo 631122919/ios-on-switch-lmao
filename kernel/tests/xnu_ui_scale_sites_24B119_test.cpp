@@ -1779,6 +1779,23 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateExposeScrollFastPath)
         }
     }
 
+    for (const switch_us_site *s : {predicate, dispatch}) {
+        SCOPED_TRACE(switch_ui_scale_sites::NameOf(*s));
+        for (unsigned i = 0; i < s->edits; ++i) {
+            const switch_us_edit &e = s->edit[i];
+            for (unsigned at = 0; at < e.length; at += 4) {
+                const uint32_t w = Word(e.stock + at);
+                if ((w >> 26) == 0x25u) {
+                    const uint64_t pc = AddressOf(*s, e, at);
+                    const uint64_t target = BranchTarget(pc, w);
+                    const uint64_t dist = target >= pc ? target - pc : pc - target;
+                    EXPECT_GE(dist, 0x400000u) << "local BL in stock cave can be redirected by a64opt at " << std::hex
+                                               << pc << " -> " << target;
+                }
+            }
+        }
+    }
+
     EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[3], 20), Word(track->edit[3].patched + 20)), 0x22710b72cu);
     EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[2], 8), Word(track->edit[2].patched + 8)), 0x22710bc6cu);
     EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[2], 20), Word(track->edit[2].patched + 20)), 0x22710bc6cu);
@@ -1787,15 +1804,21 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateExposeScrollFastPath)
     EXPECT_EQ(BranchTarget(AddressOf(*skip_layout, skip_layout->edit[1], 8), Word(skip_layout->edit[1].patched + 8)),
               0x22713ea78u);
     EXPECT_EQ(BranchTarget(AddressOf(*skip_layout, skip_layout->edit[2], 12), Word(skip_layout->edit[2].patched + 12)),
-              0x2271e59ccu);
+              AddressOf(*predicate, predicate->edit[0], 0));
     EXPECT_EQ(BranchTarget(AddressOf(*arm_expose, arm_expose->edit[0], 8), Word(arm_expose->edit[0].patched)),
-              0x2271e2000u);
+              AddressOf(*dispatch, dispatch->edit[0], 0));
+    EXPECT_EQ(AddressOf(*dispatch, dispatch->edit[0], 0), 0x2271e2014u);
     EXPECT_EQ(BranchTarget(AddressOf(*expose_hook, expose_hook->edit[0], 4), Word(expose_hook->edit[0].patched)),
-              0x2271e2040u);
+              AddressOf(*dispatch, dispatch->edit[2], 0));
+    EXPECT_EQ(AddressOf(*dispatch, dispatch->edit[2], 0), 0x2271e2054u);
+    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[0], 12), Word(dispatch->edit[0].patched + 12)),
+              0x228003a50u);
     EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[1], 4), Word(dispatch->edit[1].patched + 4)),
-              0x2271e59ccu);
+              AddressOf(*predicate, predicate->edit[0], 0));
     EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[1], 28), Word(dispatch->edit[1].patched + 28)),
               0x2280ee020u);
+    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[3], 24), Word(dispatch->edit[3].patched + 24)),
+              0x2280cac90u);
     EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[5], 20), Word(dispatch->edit[5].patched + 20)),
               0x227a40b0cu);
     EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[5], 28), Word(dispatch->edit[5].patched + 28)),
