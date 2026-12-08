@@ -907,6 +907,77 @@ TEST(XnuUiScaleSites24B119, SwitcherCardsAreTheLandscapeScaleOnlyInLandscape)
     EXPECT_EQ(576 * PatchedPageScale(0.3, 1024, 576, 0.25), 144);
 }
 
+TEST(XnuUiScaleSites24B119, MixedGridSwitcherCardScaleMatchesLandscapeScaleOnlyForDoubleRowLandscape)
+{
+    const switch_us_site *site = Named("SpringBoard mixed-grid app switcher landscape card scale");
+    ASSERT_NE(site, nullptr);
+    EXPECT_FALSE(site->every_scale);
+    EXPECT_EQ(site->slot, 16u);
+    ASSERT_EQ(site->edits, 2u);
+
+    const switch_us_edit &early = site->edit[0], &scale = site->edit[1];
+    EXPECT_EQ(early.kind, SWITCH_US_GRID_SCALE);
+    EXPECT_EQ(AddressOf(*site, early, 0), 0x22744bc0cu);
+    ASSERT_EQ(early.length, 28u);
+    ASSERT_EQ(early.at, 8u);
+    ASSERT_EQ(early.size, 12u);
+    EXPECT_EQ(Word(early.stock), 0xaa1403e0u);  // mov x0, x20
+    EXPECT_EQ(BranchTarget(AddressOf(*site, early, 4), Word(early.stock + 4)),
+              0x2280d8e60u);  // disableFullScreenCardScaleRounding
+    EXPECT_EQ(BranchTarget(AddressOf(*site, early, 8), Word(early.stock + 8)), 0x22744bc20u);  // tbz w0, #0, +0xc
+    EXPECT_EQ(BranchTarget(AddressOf(*site, early, 16), Word(early.stock + 16)), 0x22744bc48u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, early, 24), Word(early.stock + 24)), 0x2280d4900u);  // containerViewBounds
+
+    EXPECT_EQ(scale.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, scale, 0), 0x22744bc28u);
+    ASSERT_EQ(scale.length, 32u);
+    ASSERT_EQ(scale.at, 0u);
+    ASSERT_EQ(scale.size, 32u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, scale, 16), Word(scale.stock + 16)), 0x22744bc48u);
+    EXPECT_EQ(Word(scale.patched), 0x1e6ad000u);       // fmov d0, #0.34375
+    EXPECT_EQ(Word(scale.patched + 4), 0x1e602100u);   // fcmp d8, d0
+    EXPECT_EQ(Word(scale.patched + 8), 0x1e634444u);   // fccmp d2, d3, #4, mi
+    EXPECT_EQ(Word(scale.patched + 12), 0x1e68cd68u);  // fcsel d8, d11, d8, gt
+    EXPECT_EQ(Word(scale.patched + 16), 0x1e620900u);  // fmul d0, d8, d2
+    EXPECT_EQ(Word(scale.patched + 20), 0x1e664000u);  // frinta d0, d0
+    EXPECT_EQ(Word(scale.patched + 24), 0x1e621809u);  // fdiv d9, d0, d2
+    EXPECT_EQ(Word(scale.patched + 28), 0x1e627929u);  // fminnm d9, d9, d2
+
+    for (unsigned i = 0; i < site->edits; ++i) {
+        const switch_us_edit &e = site->edit[i];
+        for (unsigned at = 0; at < e.length; at += 4)
+            EXPECT_EQ(a64x_classify(Word(e.stock + at)), A64X_OK) << i << " stock+" << at;
+    }
+    for (unsigned at = 0; at < scale.size; at += 4)
+        EXPECT_EQ(a64x_classify(Word(scale.patched + at)), A64X_OK) << "patched+" << at;
+
+    for (const char *name : {"1.25", "1.6"}) {
+        SCOPED_TRACE(name);
+        const switch_ui_scale *s = switch_ui_scale_named(name);
+        ASSERT_NE(s, nullptr);
+        uint8_t out[12] = {};
+        ASSERT_TRUE(switch_ui_scale_edit_bytes(early.kind, s, out, early.size));
+        EXPECT_EQ(Word(out), 0x1e604109u);  // fmov d9, d8
+        EXPECT_EQ(BranchTarget(AddressOf(*site, early, 12), Word(out + 4)), 0x22744bc48u);
+        for (unsigned at = 0; at < early.size; at += 4)
+            EXPECT_EQ(a64x_classify(Word(out + at)), A64X_OK) << at;
+    }
+
+    auto mixed_grid_scale = [](double base, double w, double h, double landscape, bool disable_rounding) {
+        if (disable_rounding)
+            return base;
+        const double eff = (base < 0.34375 && w > h) ? landscape : base;
+        const double rounded = std::round(eff * w) / w;
+        return std::isnan(rounded) ? w : rounded;
+    };
+    EXPECT_DOUBLE_EQ(mixed_grid_scale(0.30, 1024.0, 576.0, 0.25, false), 0.25);
+    EXPECT_DOUBLE_EQ(mixed_grid_scale(0.30, 800.0, 450.0, 0.1875, false), 0.1875);
+    EXPECT_NEAR(mixed_grid_scale(0.30, 576.0, 1024.0, 0.25, false), 0.30, 0.5 / 576.0);
+    EXPECT_NEAR(mixed_grid_scale(0.42, 1024.0, 576.0, 0.25, false), 0.42, 0.5 / 1024.0);
+    EXPECT_DOUBLE_EQ(mixed_grid_scale(0.30, 0.0, 576.0, 0.25, false), 0.0);
+    EXPECT_DOUBLE_EQ(mixed_grid_scale(0.30, 1024.0, 576.0, 0.25, true), 0.30);
+}
+
 TEST(XnuUiScaleSites24B119, PlaceholderAndTimelineDeadlinesAreScaledInBothCopies)
 {
     const switch_us_site *site = Named("WidgetKit placeholder and timeline batch deadlines");
@@ -1125,7 +1196,7 @@ TEST(XnuUiScaleSites24B119, TableReloadUsesEffectiveFocusAndKeepsItsResetAndDrag
     EXPECT_TRUE(site->every_scale);
     ASSERT_EQ(site->edits, 2u);
     EXPECT_EQ(site->slot, 3u);
-    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 16u);
+    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 20u);
     EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-10063.141.1/osfmk/vm/vm_shared_region.c"), 5u);
     const switch_us_edit &first = site->edit[0], &second = site->edit[1];
     EXPECT_EQ(AddressOf(*site, first, 0), 0x184c56508u);
@@ -1260,13 +1331,16 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "TextInputUI iPad keyboard layout class below 730 points" ||
                                  name == "SpotlightUI initial scene frame from display configuration" ||
                                  name == "SpringBoard windowed apps strip-hidden configuration cache" ||
-                                 name == "SpringBoard switcher scroll event and visible-items tracking" ||
+                                 name == "SpringBoard switcher scroll event and anchor tracking" ||
                                  name == "SpringBoard switcher scroll skip duplicate viewWillLayout" ||
-                                 name == "SpringBoard switcher scroll skip unchanged Expose layout and style" ||
+                                 name == "SpringBoard switcher scroll incremental translate layout fast path" ||
                                  name == "SpringBoard switcher scroll arm Expose incremental view model update" ||
                                  name == "SpringBoard Expose incremental visible-items scroll update" ||
                                  name == "SpringBoard steady-state Expose modifier predicate helper" ||
-                                 name == "SpringBoard Expose scroll layout dispatch helpers";
+                                 name == "SpringBoard Expose scroll layout dispatch helpers" ||
+                                 name == "SpringBoard steady-state Expose and MixedGrid scroll predicate helper" ||
+                                 name == "SpringBoard switcher scroll anchor and incremental translate helper" ||
+                                 name == "SpringBoard switcher scroll eligibility and view translation helpers";
         EXPECT_EQ(kCache.sites[i].every_scale, every_scale) << name;
     }
 }
@@ -1741,32 +1815,46 @@ TEST(XnuUiScaleSites24B119, WindowedAppsWindowingConfigNormalizesStripHiddenCach
     }
 }
 
-TEST(XnuUiScaleSites24B119, SwitcherSteadyStateExposeScrollFastPath)
+TEST(XnuUiScaleSites24B119, SwitcherSteadyStateScrollTranslateFastPath)
 {
-    const switch_us_site *track = Named("SpringBoard switcher scroll event and visible-items tracking");
+    const switch_us_site *track = Named("SpringBoard switcher scroll event and anchor tracking");
     const switch_us_site *will_layout = Named("SpringBoard switcher scroll skip duplicate viewWillLayout");
-    const switch_us_site *skip_layout = Named("SpringBoard switcher scroll skip unchanged Expose layout and style");
+    const switch_us_site *translate_hook = Named("SpringBoard switcher scroll incremental translate layout fast path");
     const switch_us_site *arm_expose = Named("SpringBoard switcher scroll arm Expose incremental view model update");
     const switch_us_site *expose_hook = Named("SpringBoard Expose incremental visible-items scroll update");
-    const switch_us_site *predicate = Named("SpringBoard steady-state Expose modifier predicate helper");
-    const switch_us_site *dispatch = Named("SpringBoard Expose scroll layout dispatch helpers");
+    const switch_us_site *expose_pred = Named("SpringBoard steady-state Expose modifier predicate helper");
+    const switch_us_site *expose_disp = Named("SpringBoard Expose scroll layout dispatch helpers");
+    const switch_us_site *scroll_mode = Named("SpringBoard steady-state Expose and MixedGrid scroll predicate helper");
+    const switch_us_site *scroll_op = Named("SpringBoard switcher scroll anchor and incremental translate helper");
+    const switch_us_site *scroll_helpers =
+        Named("SpringBoard switcher scroll eligibility and view translation helpers");
     ASSERT_NE(track, nullptr);
     ASSERT_NE(will_layout, nullptr);
-    ASSERT_NE(skip_layout, nullptr);
+    ASSERT_NE(translate_hook, nullptr);
     ASSERT_NE(arm_expose, nullptr);
     ASSERT_NE(expose_hook, nullptr);
-    ASSERT_NE(predicate, nullptr);
-    ASSERT_NE(dispatch, nullptr);
+    ASSERT_NE(expose_pred, nullptr);
+    ASSERT_NE(expose_disp, nullptr);
+    ASSERT_NE(scroll_mode, nullptr);
+    ASSERT_NE(scroll_op, nullptr);
+    ASSERT_NE(scroll_helpers, nullptr);
 
     EXPECT_EQ(track->slot, 9u);
     EXPECT_EQ(will_layout->slot, 10u);
-    EXPECT_EQ(skip_layout->slot, 11u);
+    EXPECT_EQ(translate_hook->slot, 11u);
     EXPECT_EQ(arm_expose->slot, 12u);
     EXPECT_EQ(expose_hook->slot, 13u);
-    EXPECT_EQ(predicate->slot, 14u);
-    EXPECT_EQ(dispatch->slot, 15u);
+    EXPECT_EQ(expose_pred->slot, 14u);
+    EXPECT_EQ(expose_disp->slot, 15u);
+    EXPECT_EQ(scroll_mode->slot, 17u);
+    EXPECT_EQ(scroll_op->slot, 18u);
+    EXPECT_EQ(scroll_helpers->slot, 19u);
 
-    for (const switch_us_site *s : {track, will_layout, skip_layout, arm_expose, expose_hook, predicate, dispatch}) {
+    const std::vector<const switch_us_site *> all_sites = {
+        track,       will_layout, translate_hook, arm_expose, expose_hook,
+        expose_pred, expose_disp, scroll_mode,    scroll_op,  scroll_helpers,
+    };
+    for (const switch_us_site *s : all_sites) {
         SCOPED_TRACE(switch_ui_scale_sites::NameOf(*s));
         EXPECT_TRUE(s->every_scale);
         for (unsigned i = 0; i < s->edits; ++i) {
@@ -1779,7 +1867,7 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateExposeScrollFastPath)
         }
     }
 
-    for (const switch_us_site *s : {predicate, dispatch}) {
+    for (const switch_us_site *s : {expose_pred, expose_disp, scroll_mode, scroll_op, scroll_helpers}) {
         SCOPED_TRACE(switch_ui_scale_sites::NameOf(*s));
         for (unsigned i = 0; i < s->edits; ++i) {
             const switch_us_edit &e = s->edit[i];
@@ -1796,9 +1884,13 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateExposeScrollFastPath)
         }
     }
 
-    EXPECT_EQ(AddressOf(*predicate, predicate->edit[0], 0), 0x227463494u);
-    EXPECT_EQ(Word(predicate->edit[0].stock),
-              0xd503237fu);  // pacibsp entry of -[SBPPTRunner _runDashBoardDismissTestWithOptions:]
+    EXPECT_EQ(AddressOf(*expose_pred, expose_pred->edit[0], 0), 0x227463494u);
+    EXPECT_EQ(AddressOf(*scroll_mode, scroll_mode->edit[0], 0), 0x2277f5bf0u);
+    EXPECT_EQ(AddressOf(*scroll_op, scroll_op->edit[0], 0), 0x22786e5c4u);
+    EXPECT_EQ(AddressOf(*scroll_helpers, scroll_helpers->edit[0], 0), 0x2278f93dcu);
+    for (const switch_us_site *s : {expose_pred, scroll_mode, scroll_op, scroll_helpers}) {
+        EXPECT_EQ(Word(s->edit[0].stock), 0xd503237fu) << switch_ui_scale_sites::NameOf(*s);  // pacibsp function entry
+    }
     for (size_t i = 0; i < kCache.count; ++i) {
         const switch_us_site &s = kCache.sites[i];
         for (unsigned j = 0; j < s.edits; ++j) {
@@ -1818,53 +1910,131 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateExposeScrollFastPath)
             imm -= (1LL << 21);
         return (pc & ~0xfffULL) + static_cast<uint64_t>(imm << 12);
     };
-    EXPECT_EQ(adrp_page(AddressOf(*predicate, predicate->edit[0], 20), Word(predicate->edit[0].patched + 20)),
-              0x268a87000u);
-    EXPECT_EQ(adrp_page(AddressOf(*predicate, predicate->edit[3], 0), Word(predicate->edit[3].patched)), 0x268a8d000u);
-    EXPECT_EQ(BranchTarget(AddressOf(*predicate, predicate->edit[0], 28), Word(predicate->edit[0].patched + 28)),
-              0x228058230u);
-    EXPECT_EQ(BranchTarget(AddressOf(*predicate, predicate->edit[3], 12), Word(predicate->edit[3].patched + 12)),
-              0x228058230u);
-    EXPECT_EQ(BranchTarget(AddressOf(*predicate, predicate->edit[4], 4), Word(predicate->edit[4].patched + 4)),
-              0x228058230u);
 
-    EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[3], 20), Word(track->edit[3].patched + 20)), 0x22710b72cu);
-    EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[2], 8), Word(track->edit[2].patched + 8)), 0x22710bc6cu);
-    EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[2], 20), Word(track->edit[2].patched + 20)), 0x22710bc6cu);
-    EXPECT_EQ(BranchTarget(AddressOf(*skip_layout, skip_layout->edit[0], 4), Word(skip_layout->edit[0].patched + 4)),
-              0x2280ca300u);
-    EXPECT_EQ(BranchTarget(AddressOf(*skip_layout, skip_layout->edit[1], 8), Word(skip_layout->edit[1].patched + 8)),
-              0x22713ea78u);
-    EXPECT_EQ(BranchTarget(AddressOf(*skip_layout, skip_layout->edit[2], 12), Word(skip_layout->edit[2].patched + 12)),
-              AddressOf(*predicate, predicate->edit[0], 0));
+    // Slot 14 (Expose predicate) and Slot 17 (Expose + MixedGrid predicate) classref pages and stubs.
+    EXPECT_EQ(adrp_page(AddressOf(*expose_pred, expose_pred->edit[0], 20), Word(expose_pred->edit[0].patched + 20)),
+              0x268a87000u);
+    EXPECT_EQ(adrp_page(AddressOf(*expose_pred, expose_pred->edit[3], 0), Word(expose_pred->edit[3].patched)),
+              0x268a8d000u);
+    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[0], 28), Word(scroll_mode->edit[0].patched + 28)),
+              0x268a87000u);  // SBFluidSwitcherPersonality (+0xd50)
+    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[2], 4), Word(scroll_mode->edit[2].patched + 4)),
+              0x268a8c000u);  // SBMainSwitcherRootSwitcherModifier (+0x498) & SBMixedGridSwitcherModifier (+0x640)
+    EXPECT_EQ(adrp_page(AddressOf(*scroll_mode, scroll_mode->edit[3], 12), Word(scroll_mode->edit[3].patched + 12)),
+              0x268a8d000u);  // SBScrollingSwitcherModifier (+0x720)
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[0], 20), Word(scroll_mode->edit[0].patched + 20)),
+              AddressOf(*expose_pred, expose_pred->edit[0], 0));
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[1], 8), Word(scroll_mode->edit[1].patched + 8)),
+              0x228058230u);  // isKindOfClass:
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[2], 16), Word(scroll_mode->edit[2].patched + 16)),
+              0x228058230u);
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[3], 24), Word(scroll_mode->edit[3].patched + 24)),
+              0x228058230u);
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[4], 16), Word(scroll_mode->edit[4].patched + 16)),
+              0x228058230u);
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_mode, scroll_mode->edit[4], 28), Word(scroll_mode->edit[4].patched + 28)),
+              0x2280f2390u);  // numberOfFloatingAppLayouts
+
+    // Slot 9, Slot 11, Slot 18, Slot 19 wiring.
+    EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[1], 8), Word(track->edit[1].patched + 8)), 0x227109268u);
+    EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[1], 16), Word(track->edit[1].patched + 16)), 0x227109270u);
+    EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[2], 0), Word(track->edit[2].patched)), 0x2271093f8u);
+    EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[2], 8), Word(track->edit[2].patched + 8)), 0x2271093f8u);
+
+    EXPECT_EQ(BranchTarget(AddressOf(*translate_hook, translate_hook->edit[0], 16),
+                           Word(translate_hook->edit[0].patched + 16)),
+              0x22713e9d4u);
+    EXPECT_EQ(BranchTarget(AddressOf(*translate_hook, translate_hook->edit[0], 28),
+                           Word(translate_hook->edit[0].patched + 28)),
+              AddressOf(*scroll_op, scroll_op->edit[0], 0));
+    EXPECT_EQ(
+        BranchTarget(AddressOf(*translate_hook, translate_hook->edit[1], 0), Word(translate_hook->edit[1].patched)),
+        0x22713ea88u);
+    EXPECT_EQ(BranchTarget(AddressOf(*translate_hook, translate_hook->edit[2], 12),
+                           Word(translate_hook->edit[2].patched + 12)),
+              AddressOf(*scroll_op, scroll_op->edit[0], 0));
+    EXPECT_EQ(BranchTarget(AddressOf(*translate_hook, translate_hook->edit[2], 16),
+                           Word(translate_hook->edit[2].patched + 16)),
+              0x22713ea8cu);
+    EXPECT_EQ(BranchTarget(AddressOf(*translate_hook, translate_hook->edit[2], 20),
+                           Word(translate_hook->edit[2].patched + 20)),
+              0x2280ca300u);  // _updateVisibleItems
+
+    constexpr uint64_t kTranslateDictX = 0x2278f9448u;
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_op, scroll_op->edit[2], 16), Word(scroll_op->edit[2].patched + 16)),
+              AddressOf(*scroll_helpers, scroll_helpers->edit[0], 0));
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_op, scroll_op->edit[3], 0), Word(scroll_op->edit[3].patched)),
+              0x228001800u);  // contentOffset
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_op, scroll_op->edit[4], 12), Word(scroll_op->edit[4].patched + 12)),
+              kTranslateDictX);
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_op, scroll_op->edit[4], 20), Word(scroll_op->edit[4].patched + 20)),
+              kTranslateDictX);
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_op, scroll_op->edit[4], 28), Word(scroll_op->edit[4].patched + 28)),
+              kTranslateDictX);
+
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_helpers, scroll_helpers->edit[0], 20),
+                           Word(scroll_helpers->edit[0].patched + 20)),
+              0x228005460u);  // count
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_helpers, scroll_helpers->edit[2], 24),
+                           Word(scroll_helpers->edit[2].patched + 24)),
+              AddressOf(*scroll_mode, scroll_mode->edit[0], 0));  // tail-call steady_scroll_mode
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_helpers, scroll_helpers->edit[3], 28),
+                           Word(scroll_helpers->edit[3].patched + 28)),
+              0x228011980u);  // objectEnumerator
+    EXPECT_EQ(
+        BranchTarget(AddressOf(*scroll_helpers, scroll_helpers->edit[4], 0), Word(scroll_helpers->edit[4].patched)),
+        0x228133ac0u);  // objc_claimAutoreleasedReturnValue
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_helpers, scroll_helpers->edit[4], 16),
+                           Word(scroll_helpers->edit[4].patched + 16)),
+              0x2280117c0u);  // nextObject
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_helpers, scroll_helpers->edit[4], 28),
+                           Word(scroll_helpers->edit[4].patched + 28)),
+              0x228004ef0u);  // center
+    EXPECT_EQ(
+        BranchTarget(AddressOf(*scroll_helpers, scroll_helpers->edit[5], 8), Word(scroll_helpers->edit[5].patched + 8)),
+        0x22800a090u);  // setCenter:
+    EXPECT_EQ(BranchTarget(AddressOf(*scroll_helpers, scroll_helpers->edit[5], 16),
+                           Word(scroll_helpers->edit[5].patched + 16)),
+              0x228133b30u);  // objc_release_x19
+
+    // Expose Part 1 skip wiring (Slots 12, 13, 15).
     EXPECT_EQ(BranchTarget(AddressOf(*arm_expose, arm_expose->edit[0], 8), Word(arm_expose->edit[0].patched)),
-              AddressOf(*dispatch, dispatch->edit[0], 0));
-    EXPECT_EQ(AddressOf(*dispatch, dispatch->edit[0], 0), 0x2271e2014u);
+              AddressOf(*expose_disp, expose_disp->edit[0], 0));
+    EXPECT_EQ(AddressOf(*expose_disp, expose_disp->edit[0], 0), 0x2271e2014u);
     EXPECT_EQ(BranchTarget(AddressOf(*expose_hook, expose_hook->edit[0], 4), Word(expose_hook->edit[0].patched)),
-              AddressOf(*dispatch, dispatch->edit[2], 0));
-    EXPECT_EQ(AddressOf(*dispatch, dispatch->edit[2], 0), 0x2271e2054u);
-    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[0], 12), Word(dispatch->edit[0].patched + 12)),
+              AddressOf(*expose_disp, expose_disp->edit[2], 0));
+    EXPECT_EQ(AddressOf(*expose_disp, expose_disp->edit[2], 0), 0x2271e2054u);
+    EXPECT_EQ(BranchTarget(AddressOf(*expose_disp, expose_disp->edit[0], 12), Word(expose_disp->edit[0].patched + 12)),
               0x228003a50u);
-    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[1], 4), Word(dispatch->edit[1].patched + 4)),
-              AddressOf(*predicate, predicate->edit[0], 0));
-    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[1], 28), Word(dispatch->edit[1].patched + 28)),
+    EXPECT_EQ(BranchTarget(AddressOf(*expose_disp, expose_disp->edit[1], 4), Word(expose_disp->edit[1].patched + 4)),
+              AddressOf(*expose_pred, expose_pred->edit[0], 0));
+    EXPECT_EQ(BranchTarget(AddressOf(*expose_disp, expose_disp->edit[1], 28), Word(expose_disp->edit[1].patched + 28)),
               0x2280ee020u);
-    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[3], 24), Word(dispatch->edit[3].patched + 24)),
+    EXPECT_EQ(BranchTarget(AddressOf(*expose_disp, expose_disp->edit[3], 24), Word(expose_disp->edit[3].patched + 24)),
               0x2280cac90u);
-    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[5], 20), Word(dispatch->edit[5].patched + 20)),
+    EXPECT_EQ(BranchTarget(AddressOf(*expose_disp, expose_disp->edit[5], 20), Word(expose_disp->edit[5].patched + 20)),
               0x227a40b0cu);
-    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, dispatch->edit[5], 28), Word(dispatch->edit[5].patched + 28)),
+    EXPECT_EQ(BranchTarget(AddressOf(*expose_disp, expose_disp->edit[5], 28), Word(expose_disp->edit[5].patched + 28)),
               0x227a403a4u);
 
-    struct ScrollFastPath {
-        uint8_t flag = 0;
+    // Behavioral model of the unified scroll anchor + translate state machine (Slots 9, 10, 11, 17, 18, 19).
+    struct ScrollStateMachine {
+        uint8_t flag = 0;           // +0x782
+        bool anchor_valid = false;  // +0x418
+        double anchor_x = 0.0;      // +0x408
+        double scroll_x = 0.0;
+        std::vector<double> card_base_x;  // unshifted layout x for visible cards
+        std::vector<double> card_center_x;
 
         void DispatchEvent(bool is_current_scroll, int phase, bool sync_update_ran)
         {
             flag = 0;
+            const bool pure_scroll = is_current_scroll && phase == 0;
+            if (!pure_scroll)
+                anchor_valid = false;
             if (sync_update_ran)
                 flag = 1;
-            if (is_current_scroll && phase == 0 && flag == 0)
+            if (pure_scroll && flag == 0)
                 flag = 0xff;
         }
 
@@ -1875,48 +2045,96 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateExposeScrollFastPath)
             return (prev & 1u) != 0;
         }
 
-        bool LayoutSubviewsSkipsLayoutAndStyle(unsigned added, unsigned removed, bool has_completion,
-                                               bool has_transition, bool steady_expose)
+        // Returns true if the incremental translate fast path ran; false if full layout ran.
+        bool LayoutSubviews(bool has_completion, bool eligible, bool add_card_at_base_x = false,
+                            double new_base_x = 0.0)
         {
-            if (added != 0 || removed != 0)
-                flag = 0;
             const uint8_t cur = flag;
             flag = 0;
-            return cur == 2u && !has_completion && !has_transition && steady_expose;
+            if (cur == 2u && !has_completion && anchor_valid && eligible) {
+                const double dx = anchor_x - scroll_x;
+                anchor_x = scroll_x;
+                for (double &cx : card_center_x)
+                    cx += dx;
+                if (add_card_at_base_x) {
+                    // _updateVisibleItems runs after translating existing cards and lays out new cards at scroll_x.
+                    card_base_x.push_back(new_base_x);
+                    card_center_x.push_back(new_base_x - scroll_x);
+                }
+                return true;
+            }
+            // Slow path: full layout sets every card to base_x - scroll_x, then anchors iff !has_completion && eligible.
+            if (add_card_at_base_x)
+                card_base_x.push_back(new_base_x);
+            card_center_x.resize(card_base_x.size());
+            for (size_t i = 0; i < card_base_x.size(); ++i)
+                card_center_x[i] = card_base_x[i] - scroll_x;
+            anchor_valid = !has_completion && eligible;
+            if (anchor_valid)
+                anchor_x = scroll_x;
+            return false;
         }
     };
 
-    ScrollFastPath sm;
+    ScrollStateMachine sm;
+    sm.card_base_x = {300.0, 620.0, 940.0};
+    sm.scroll_x = 100.0;
+    // Initial full layout anchors scroll_x = 100.0.
+    EXPECT_FALSE(sm.LayoutSubviews(false, true));
+    EXPECT_TRUE(sm.anchor_valid);
+    EXPECT_DOUBLE_EQ(sm.anchor_x, 100.0);
+    EXPECT_EQ(sm.card_center_x, (std::vector<double>{200.0, 520.0, 840.0}));
+
+    // Steady scroll frame translates cards cleanly (Expose and MixedGrid both move instead of freezing).
+    sm.scroll_x = 135.5;
     sm.DispatchEvent(true, 0, false);
     EXPECT_TRUE(sm.ViewWillLayoutSkipsPersonality());
-    EXPECT_TRUE(sm.LayoutSubviewsSkipsLayoutAndStyle(0, 0, false, false, true));
-    EXPECT_EQ(sm.flag, 0u);
+    EXPECT_TRUE(sm.LayoutSubviews(false, true));
+    EXPECT_EQ(sm.card_center_x, (std::vector<double>{164.5, 484.5, 804.5}));
 
+    // Card-entry frame translates existing cards BEFORE _updateVisibleItems adds the new card at scroll_x.
+    sm.scroll_x = 180.0;
     sm.DispatchEvent(true, 0, false);
     EXPECT_TRUE(sm.ViewWillLayoutSkipsPersonality());
-    EXPECT_FALSE(sm.LayoutSubviewsSkipsLayoutAndStyle(1, 0, false, false, true));
-    EXPECT_EQ(sm.flag, 0u);
+    EXPECT_TRUE(sm.LayoutSubviews(false, true, true, 1260.0));
+    EXPECT_EQ(sm.card_center_x, (std::vector<double>{120.0, 440.0, 760.0, 1080.0}));
 
+    // Two scroll events coalesced before one layout pass produce exact total delta with zero drift.
+    sm.scroll_x = 195.0;
     sm.DispatchEvent(true, 0, false);
-    sm.DispatchEvent(false, 0, false);
-    EXPECT_FALSE(sm.ViewWillLayoutSkipsPersonality());
-    EXPECT_FALSE(sm.LayoutSubviewsSkipsLayoutAndStyle(0, 0, false, false, true));
+    sm.scroll_x = 220.0;
+    sm.DispatchEvent(true, 0, false);
+    EXPECT_TRUE(sm.ViewWillLayoutSkipsPersonality());
+    EXPECT_TRUE(sm.LayoutSubviews(false, true));
+    EXPECT_EQ(sm.card_center_x, (std::vector<double>{80.0, 400.0, 720.0, 1040.0}));
 
+    // Scroll end (phase == 1) invalidates anchor and runs full layout, then re-anchors for the next gesture.
     sm.DispatchEvent(true, 1, false);
+    EXPECT_FALSE(sm.anchor_valid);
     EXPECT_FALSE(sm.ViewWillLayoutSkipsPersonality());
-    EXPECT_FALSE(sm.LayoutSubviewsSkipsLayoutAndStyle(0, 0, false, false, true));
+    EXPECT_FALSE(sm.LayoutSubviews(false, true));
+    EXPECT_TRUE(sm.anchor_valid);
 
+    // Non-scroll event invalidates anchor and runs full layout.
+    sm.DispatchEvent(false, 0, false);
+    EXPECT_FALSE(sm.anchor_valid);
+    EXPECT_FALSE(sm.LayoutSubviews(false, true));
+    EXPECT_TRUE(sm.anchor_valid);
+
+    // Synchronous response layout preserves flag == 1 (skip duplicate viewWillLayout) and runs full layout.
     sm.DispatchEvent(true, 0, true);
     EXPECT_TRUE(sm.ViewWillLayoutSkipsPersonality());
-    EXPECT_FALSE(sm.LayoutSubviewsSkipsLayoutAndStyle(0, 0, false, false, true));
+    EXPECT_FALSE(sm.LayoutSubviews(false, true));
 
+    // Non-nil completion or ineligible mode (transition, gesture, shelves, floating apps) falls back and clears anchor.
     sm.DispatchEvent(true, 0, false);
     EXPECT_TRUE(sm.ViewWillLayoutSkipsPersonality());
-    EXPECT_FALSE(sm.LayoutSubviewsSkipsLayoutAndStyle(0, 0, true, false, true));
+    EXPECT_FALSE(sm.LayoutSubviews(true, true));
+    EXPECT_FALSE(sm.anchor_valid);
+
+    EXPECT_FALSE(sm.LayoutSubviews(false, true));  // re-anchor
     sm.DispatchEvent(true, 0, false);
     EXPECT_TRUE(sm.ViewWillLayoutSkipsPersonality());
-    EXPECT_FALSE(sm.LayoutSubviewsSkipsLayoutAndStyle(0, 0, false, true, true));
-    sm.DispatchEvent(true, 0, false);
-    EXPECT_TRUE(sm.ViewWillLayoutSkipsPersonality());
-    EXPECT_FALSE(sm.LayoutSubviewsSkipsLayoutAndStyle(0, 0, false, false, false));
+    EXPECT_FALSE(sm.LayoutSubviews(false, false));
+    EXPECT_FALSE(sm.anchor_valid);
 }

@@ -113,7 +113,7 @@ switch_sr_mark_contig_object(vm_object_t obj, uint64_t va, uint64_t obj_offset, 
 struct vnode;
 extern memory_object_t switch_shared_cache_text_pager(vm_object_t file_object, uint64_t object_base, uint64_t file_offset,
     uint64_t size, uint64_t unslid_address, struct vnode *vp, unsigned slot, uint64_t *range_offset, uint64_t *range_size);
-#define SWITCH_TEXT_SLOTS 16  /* 24B119 .36: grid scale, native canvas, ControlCenterUI, launch/notif, switcher scroll */
+#define SWITCH_TEXT_SLOTS 20  /* 24B119 .36: grid scale, native canvas, ControlCenterUI, launch/notif, switcher scroll */
 
 /*
  * Switch: replace a few pages of an executable cache mapping, just entered in the shared region, with apple_protect
