@@ -59,7 +59,10 @@ void arm_gic_suspend(void);
 void arm_gic_resume(void);
 void tegra_i2c_suspend(void);
 void tegra_i2c_resume(void);
+#if DEVELOPMENT || DEBUG
 void switch_pmic_sleep_report(char *line, size_t size);
+void switch_pmic_rails_report(char *line, size_t size);
+#endif
 bool switch_display_power_enabled(void);  // SwitchBrightness
 }
 
@@ -85,7 +88,24 @@ enum : uint32_t {
     PMC_WAKE2_STATUS = kPmc + 0x168,
     PMC_SW_WAKE2_STATUS = kPmc + 0x16c,
     PMC_CNTRL2 = kPmc + 0x440,
+#if DEVELOPMENT || DEBUG
+    PMC_PWRGATE_STATUS = kPmc + 0x038,
+    PMC_PWR_DET_VAL = kPmc + 0x0e4,
+    PMC_IO_DPD_STATUS = kPmc + 0x1bc,
+    PMC_IO_DPD2_STATUS = kPmc + 0x1c4,
+    PMC_SCRATCH201 = kPmc + 0x844,
+#endif
 };
+
+#if DEVELOPMENT || DEBUG
+enum : uint32_t {
+    CAR_RST_DEVICES_H = 0x008,
+    CAR_CLK_OUT_ENB_H = 0x014,
+    CAR_CLK_SOURCE_I2C5 = 0x128,
+    CAR_RST_DEVICES_W = 0x35c,
+    CAR_CLK_OUT_ENB_W = 0x364,
+};
+#endif
 
 enum : uint32_t {
     CNTRL_LATCH_WAKEUPS = 1u << 5,
@@ -410,9 +430,12 @@ void SwitchSuspend::sleepDevices()
     }
 #if DEVELOPMENT || DEBUG
     {
-        char pmic[224] = "";
+        char pmic[160] = "";
         switch_pmic_sleep_report(pmic, sizeof(pmic));
         switch_power_journal("SwitchSuspend: sleep pmic: %s", pmic);
+        char rails[160] = "";
+        switch_pmic_rails_report(rails, sizeof(rails));
+        switch_power_journal("SwitchSuspend: sleep rails: %s", rails);
     }
 #endif
     const uint64_t us = switch_ns_since(start) / 1000;
@@ -422,6 +445,15 @@ void SwitchSuspend::sleepDevices()
     switch_power_journal("SwitchSuspend: sleep i2c (last; devices took %llu.%03llu ms)", us / 1000, us % 1000);
     tegra_i2c_suspend();
     tegra_apbdma_suspend();
+#if DEVELOPMENT || DEBUG
+    switch_power_journal("SwitchSuspend: sleep sc7diag: S201 %#x PG %#x DPD %#x/%#x PDET %#x I2C5 %u/%u/%#x DVFS %u/%u",
+                         rd(PMC_SCRATCH201), rd(PMC_PWRGATE_STATUS), rd(PMC_IO_DPD_STATUS), rd(PMC_IO_DPD2_STATUS),
+                         rd(PMC_PWR_DET_VAL), car ? ((switch_mmio_read32(car, CAR_CLK_OUT_ENB_H) >> 15) & 1u) : 0u,
+                         car ? ((switch_mmio_read32(car, CAR_RST_DEVICES_H) >> 15) & 1u) : 0u,
+                         car ? switch_mmio_read32(car, CAR_CLK_SOURCE_I2C5) : 0u,
+                         car ? ((switch_mmio_read32(car, CAR_CLK_OUT_ENB_W) >> 27) & 1u) : 0u,
+                         car ? ((switch_mmio_read32(car, CAR_RST_DEVICES_W) >> 27) & 1u) : 0u);
+#endif
     suspendedAt = mach_absolute_time();
 }
 
@@ -526,6 +558,16 @@ void SwitchSuspend::wakeDevices()
         tegra_i2c_resume();
         switch_power_journal("SwitchSuspend: wake i2c: %llu us", switch_ns_since(at) / 1000);
     }
+#if DEVELOPMENT || DEBUG
+    {
+        char rails[160] = "";
+        switch_pmic_rails_report(rails, sizeof(rails));
+        switch_power_journal("SwitchSuspend: wake sc7diag: S201 %#x PG %#x DPD %#x/%#x PDET %#x", rd(PMC_SCRATCH201),
+                             rd(PMC_PWRGATE_STATUS), rd(PMC_IO_DPD_STATUS), rd(PMC_IO_DPD2_STATUS),
+                             rd(PMC_PWR_DET_VAL));
+        switch_power_journal("SwitchSuspend: wake rails: %s", rails);
+    }
+#endif
     switch_pmic_resume();
     tegra_dfll_cpu_sc7_disarm();
     switch_sleep_mark(SWITCH_STEP_RESUME);

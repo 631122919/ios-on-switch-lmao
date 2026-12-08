@@ -1952,8 +1952,8 @@ extern "C" int tegra_i2c_transfer(unsigned bus, uint8_t addr, const void *tx, si
     return waitSyncRequest(gBus[bus - 1], req);
 }
 
-// System sleep (drivers/SwitchSuspend): mark each ready bus suspended, drain any active transfer, mask its interrupt
-// and save I2C5's pre-SC7 CAR clock rate without holding any sleeping lock across SC7. Queued requests resume on wake.
+// System sleep (drivers/SwitchSuspend): mark each ready bus suspended, drain any active transfer, mask its interrupt,
+// save I2C5's pre-SC7 CAR clock rate, and gate I2C5 without holding any sleeping lock across SC7.
 extern "C" void tegra_i2c_suspend(void)
 {
     for (unsigned bus = 1; bus <= kBuses; ++bus) {
@@ -1982,6 +1982,12 @@ extern "C" void tegra_i2c_suspend(void)
             }
             w32(b.regs, INT_MASK, 0);
             (void)r32(b.regs, INT_STATUS);
+            if (bus == 5) {
+                // bpmpfw_b01 skips resetting I2C5 out of packet mode if CLK_OUT_ENB_H[15] is still set,
+                // leaving its normal-mode MAX77812 VDD_CPU disable broken in SC7.
+                w32(gCar, info.enable + 4, 1u << info.bit);
+                (void)r32(gCar, info.enableState);
+            }
         }
     }
 }

@@ -145,6 +145,10 @@ TEST(TegraI2CSource, Sc7SuspendAvoidsHoldingIOLocksAndPreservesI2C5Clock)
     EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.pumpCall)", "thread_call_cancel_wait(b.completeCall)"));
     EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.completeCall)", "disableIrq(b);"));
     EXPECT_TRUE(suspend.has("b.savedClkSource = r32(gCar, info.source);"));
+    EXPECT_TRUE(
+        suspend.before("b.savedClkDivisor = r32(b.regs, CLK_DIVISOR);", "w32(gCar, info.enable + 4, 1u << info.bit);"));
+    EXPECT_TRUE(suspend.before("w32(b.regs, INT_MASK, 0);", "w32(gCar, info.enable + 4, 1u << info.bit);"));
+    EXPECT_TRUE(suspend.before("w32(gCar, info.enable + 4, 1u << info.bit);", "(void)r32(gCar, info.enableState);"));
 
     const CodeText resume = Block(source, "extern \"C\" void tegra_i2c_resume(void)");
     EXPECT_TRUE(resume.has("if (bus == 5 && !b.owned)"));

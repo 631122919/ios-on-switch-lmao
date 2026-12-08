@@ -1034,10 +1034,37 @@ extern "C" void switch_pmic_sleep_report(char *line, size_t size)
     if (!err)
         err = readByte(kRtc, RTC_INT_MASK, &rtcMask);
     const int m77801Err = readByte(kMax77801, kMax77801Config1, &m77801);
+    snprintf(
+        line, size,
+        "ONOFF %02x/%02x IRQM %02x/%02x/%02x/%02x FPS %02x/%02x/%02x SD0F %02x L0/1 %02x/%02x M801 %02x(%d) err %d",
+        v[0], v[1], v[2], v[3], v[4], rtcMask, v[5], v[6], v[7], v[8], v[9], v[10], m77801, m77801Err, err);
+}
+
+extern "C" void switch_pmic_rails_report(char *line, size_t size)
+{
+    static const uint8_t m812Regs[] = {0x06, 0x23, 0x24, 0x25, 0x26};
+    static const uint8_t pmicRegs[] = {0x16, 0x17, 0x18, 0x19, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x31, 0x33};
+    uint8_t m812Addr = 0;
+    uint8_t m812[sizeof(m812Regs)] = {};
+    int m812Err = TEGRA_I2C_EIO;
+    for (uint8_t addr : switchclk::kMax77812Addresses) {
+        if (readByte(addr, m812Regs[0], &m812[0]) == 0) {
+            m812Addr = addr;
+            m812Err = 0;
+            for (size_t i = 1; i < sizeof(m812Regs) && !m812Err; ++i)
+                m812Err = readByte(addr, m812Regs[i], &m812[i]);
+            break;
+        }
+    }
+    uint8_t p[sizeof(pmicRegs)] = {};
+    int pmicErr = 0;
+    for (size_t i = 0; i < sizeof(pmicRegs) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, pmicRegs[i], &p[i]);
     snprintf(line, size,
-             "ONOFFCNFG1 %#04x ONOFFCNFG2 %#04x IRQTOPM %#04x INTENLBT %#04x ONOFFIRQM %#04x FPS_CFG %#04x %#04x %#04x "
-             "FPS_SD0 %#04x LDO0 %#04x LDO1 %#04x MAX77801 %#04x(%d) RTCINTM %#04x (I2C5 %d)",
-             v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], m77801, m77801Err, rtcMask, err);
+             "M812@%02x EN %02x V %02x/%02x/%02x/%02x SD %02x/%02x/%02x/%02x L2..8 %02x/%02x/%02x/%02x/%02x/%02x/%02x "
+             "(%d/%d)",
+             m812Addr, m812[0], m812[1], m812[2], m812[3], m812[4], p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+             p[8], p[9], p[10], m812Err, pmicErr);
 }
 #endif
 
