@@ -8428,7 +8428,8 @@ vm_page_find_contiguous(
 	ppnum_t         max_pnum,
 	ppnum_t         pnum_mask,
 	boolean_t       wire,
-	int             flags)
+	int             flags,
+	boolean_t       allow_steal)
 {
 	vm_page_list_t  list = { };
 	ppnum_t         prevcontaddr = 0;
@@ -8483,7 +8484,7 @@ full_scan_again:
 	vm_free_page_lock();
 
 #if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
-	if (switch_contig64_blocks > 0) {
+	if (allow_steal && switch_contig64_blocks > 0) {
 		unsigned int want = vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN;
 		if (vm_page_free_reserved + contig_pages > want) {
 			want = vm_page_free_reserved + contig_pages;
@@ -8502,6 +8503,10 @@ full_scan_again:
 	scanned = 0;
 	considered = 0;
 	free_available = vm_page_free_count - vm_page_free_reserved;
+	if (!allow_steal && free_available < (int)contig_pages) {
+		vm_free_page_unlock();
+		goto done_scanning;
+	}
 
 	wrapped = FALSE;
 
@@ -8544,6 +8549,8 @@ retry:
 			 * not aligned
 			 */
 			RESET_STATE_OF_RUN();
+		} else if (!allow_steal && m->vmp_q_state != VM_PAGE_ON_FREE_Q) {
+			RESET_STATE_OF_RUN();
 		} else if (!vm_page_is_relocatable(m,
 		    VM_RELOCATE_REASON_CONTIGUOUS)) {
 			/*
@@ -8567,6 +8574,8 @@ retry:
 			VM_PAGE_CHECK(m);
 			if (m->vmp_q_state == VM_PAGE_ON_FREE_Q) {
 				free_considered++;
+			} else if (!allow_steal) {
+				RESET_STATE_OF_RUN();
 			} else {
 				/*
 				 * This page is not free.
@@ -8631,6 +8640,10 @@ did_consider:
 			 * dropped the lock protecting the vm_page_free_queue
 			 */
 			free_available = vm_page_free_count - vm_page_free_reserved;
+			if (!allow_steal && free_available < (int)contig_pages) {
+				vm_free_page_unlock();
+				goto done_scanning;
+			}
 			considered = 0;
 
 			yielded++;
@@ -8659,7 +8672,7 @@ did_consider:
 			goto retry;
 		}
 #if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
-		if (!switch_contig64_drained && switch_contig64_blocks > 0) {
+		if (allow_steal && !switch_contig64_drained && switch_contig64_blocks > 0) {
 			switch_contig64_drained = true;
 			os_atomic_inc(&switch_contig64_bulk_alloc, relaxed);
 			unsigned int before = switch_contig64_blocks;
@@ -8708,6 +8721,8 @@ did_consider:
 
 #if !VM_PAGE_FIND_CONTIGUOUS_CAN_STEAL
 			assert(m1->vmp_q_state == VM_PAGE_ON_FREE_Q);
+#else
+			assert(allow_steal || m1->vmp_q_state == VM_PAGE_ON_FREE_Q);
 #endif
 			if (m1->vmp_q_state == VM_PAGE_ON_FREE_Q) {
 				vm_page_free_queue_steal(options, m1);
@@ -8752,6 +8767,7 @@ did_consider:
 				/*
 				 * try to relocate/steal the page
 				 */
+				assert(allow_steal);
 				if (abort_run) {
 					continue;
 				}
@@ -8966,7 +8982,7 @@ done_scanning:
 	vm_page_verify_free_lists();
 #endif
 #if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
-	if (list.vmpl_count == 0 && !switch_contig64_drained &&
+	if (allow_steal && list.vmpl_count == 0 && !switch_contig64_drained &&
 	    os_atomic_load(&switch_contig64_blocks, relaxed) > 0) {
 		switch_contig64_drained = true;
 		os_atomic_inc(&switch_contig64_bulk_alloc, relaxed);
@@ -8974,7 +8990,7 @@ done_scanning:
 		goto full_scan_again;
 	}
 #endif
-	if (list.vmpl_count == 0 && zone_gc_called < 2) {
+	if (allow_steal && list.vmpl_count == 0 && zone_gc_called < 2) {
 		printf("%s(num=%d,low=%d): found %d pages at 0x%llx...scanned %d pages...  yielded %d times...  dumped run %d times... stole %d pages... stole %d compressed pages... wired count is %d\n",
 		    __func__, contig_pages, max_pnum, npages, (vm_object_offset_t)start_pnum << PAGE_SHIFT,
 		        scanned, yielded, dumped_run, stolen_pages, compressed_pages, vm_page_wire_count);
@@ -9060,14 +9076,15 @@ switch_vm_zero_page_list(vm_page_t list, vm_size_t page_count, kma_flags_t flags
 }
 #endif
 
-__mockable kern_return_t
-cpm_allocate(
+static kern_return_t
+cpm_allocate_internal(
 	vm_size_t       size,
 	vm_page_t       *list,
 	ppnum_t         max_pnum,
 	ppnum_t         pnum_mask,
 	boolean_t       wire,
-	int             flags)
+	int             flags,
+	boolean_t       allow_steal)
 {
 	vm_page_t               pages;
 	unsigned int            npages;
@@ -9087,7 +9104,7 @@ cpm_allocate(
 	 *	list large enough to satisfy the request;
 	 *	the region will be physically contiguous.
 	 */
-	pages = vm_page_find_contiguous(npages, max_pnum, pnum_mask, wire, flags);
+	pages = vm_page_find_contiguous(npages, max_pnum, pnum_mask, wire, flags, allow_steal);
 
 	if (pages == VM_PAGE_NULL) {
 		return KERN_NO_SPACE;
@@ -9133,6 +9150,30 @@ cpm_allocate(
 
 	*list = pages;
 	return KERN_SUCCESS;
+}
+
+__mockable kern_return_t
+cpm_allocate(
+	vm_size_t       size,
+	vm_page_t       *list,
+	ppnum_t         max_pnum,
+	ppnum_t         pnum_mask,
+	boolean_t       wire,
+	int             flags)
+{
+	return cpm_allocate_internal(size, list, max_pnum, pnum_mask, wire, flags, TRUE);
+}
+
+kern_return_t
+switch_cpm_allocate_free(
+	vm_size_t       size,
+	vm_page_t       *list,
+	ppnum_t         max_pnum,
+	ppnum_t         pnum_mask,
+	boolean_t       wire,
+	int             flags)
+{
+	return cpm_allocate_internal(size, list, max_pnum, pnum_mask, wire, flags, FALSE);
 }
 
 

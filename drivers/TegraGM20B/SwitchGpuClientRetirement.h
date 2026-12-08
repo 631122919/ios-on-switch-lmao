@@ -695,8 +695,10 @@ IOReturn AGXDeviceUserClient::freeBo(Bo **p)
 {
 	Bo *bo = *p;
 	bool bound = false;
-	for (uint32_t i = 0; i < nbinds_ && !bound; i++)
-		bound = binds_[i].bo == bo;
+	if (bo->bindings) {
+		for (uint32_t i = 0; i < nbinds_ && !bound; i++)
+			bound = binds_[i].bo == bo;
+	}
 	BindingTable::Snapshot *snapshot = bound ? BindingTable::prepare(nbinds_) : nullptr;
 	if (bound && !snapshot)
 		return kIOReturnNoMemory;
@@ -716,11 +718,13 @@ IOReturn AGXDeviceUserClient::freeBo(Bo **p)
 #endif
 	boIndex_.erase(bo->handle);
 	bumpBoGen();
-	for (uint32_t i = 0; i < nbinds_;) {
-		if (binds_[i].bo == bo) {
-			unbindOverlaps(binds_[i].va, binds_[i].range, bo);
-		} else {
-			i++;
+	if (bound) {
+		for (uint32_t i = 0; i < nbinds_;) {
+			if (binds_[i].bo == bo) {
+				unbindOverlaps(binds_[i].va, binds_[i].range, bo);
+			} else {
+				i++;
+			}
 		}
 	}
 	if (snapshot)
@@ -733,9 +737,15 @@ IOReturn AGXDeviceUserClient::freeBo(Bo **p)
 // Whole binds of `only` (BoFree) or every bind (close) in the range retire.
 void AGXDeviceUserClient::unbindOverlaps(uint64_t va, uint64_t range, Bo *only)
 {
-	for (uint32_t i = 0; i < nbinds_;) {
+	if (!range) {
+		scheduleRetirement();
+		return;
+	}
+	const uint64_t end = va + range;
+	for (uint32_t i = switch_gpu_binding_first_overlap(binds_, nbinds_, va);
+	     i < nbinds_ && binds_[i].va < end;) {
 		Binding &b = binds_[i];
-		if (b.va < va + range && va < b.va + b.range && (!only || b.bo == only)) {
+		if (va < b.va + b.range && (!only || b.bo == only)) {
 			if (only)
 				noteBind(TGM_BIND_FREED, b.va, b.range, b.bo, b.bo_offset,
 					 b.retirement->kind);

@@ -106,7 +106,6 @@ bool Device::createBlockTextureOver(void *bytes, uint64_t length, uint32_t width
     }
     const bool inPlace = blockImageInPlace(uintptr_t(bytes), layout);
     const uint32_t kind = inPlace ? TGM_LAYOUT_KIND : kPteKindPitch;
-    cleanToMemory(bytes, layout.bytes);
     Import *i = new Import;
     if (!k_.importPages(bytes, length, i->bo, 0, true) || !k_.bindImport(bytes, i->bo, kind)) {
         delete i;

@@ -354,4 +354,12 @@ TEST(GM20BFacadeHotPathSource, RangeEncodeResetsEveryDataMemberAndCentralizesKer
     EXPECT_THAT(step, Not(HasSubstr("!dispatchUses_.empty()")));
 }
 
+TEST(GM20BFacadeHotPathSource, BlockNoCopyImportDoesNotRedundantlyCleanInUserland)
+{
+    const std::string chains = SourceText("../texture_chains.cpp");
+    const CodeText over = Block(chains, "bool Device::createBlockTextureOver(");
+    EXPECT_FALSE(over.has("cleanToMemory("));
+    EXPECT_TRUE(over.has("k_.importPages(bytes, length, i->bo, 0, true)"));
+}
+
 }  // namespace

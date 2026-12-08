@@ -9,6 +9,7 @@
 
 #include "bazel/testing/source_text.h"
 #include "switch/pmap_hint.h"
+#include "switch/tiled_fault.h"
 
 namespace {
 
@@ -376,6 +377,52 @@ TEST(SwitchVmContig64, ReclaimBlocksForPagesNeverOverflowsNearUintMax)
         EXPECT_EQ(fn(kMax - 2u), 0x40000000u);
         EXPECT_EQ(fn(kMax - 1u), 0x40000000u);
         EXPECT_EQ(fn(kMax), 0x40000000u);
+    }
+}
+
+TEST(SwitchVmContig64, SwitchKmemAllocRunsNeverStealsPagesOrDrainsContig64)
+{
+    for (const char *tree : {"xnu-10063.141.1", "xnu-12377.121.6"}) {
+        const std::string vmKern = SourceText(std::string("../") + tree + "/osfmk/vm/vm_kern.c");
+        const std::string vmRes = SourceText(std::string("../") + tree + "/osfmk/vm/vm_resident.c");
+
+        const std::string allocRuns = Body(vmKern, "\nswitch_kmem_alloc_runs(");
+        EXPECT_THAT(allocRuns, HasSubstr("switch_cpm_allocate_free(")) << tree;
+        EXPECT_THAT(allocRuns, Not(HasSubstr("cpm_allocate("))) << tree;
+        EXPECT_THAT(allocRuns, HasSubstr("vm_page_free_reserved")) << tree;
+
+        const std::string findContig = Body(vmRes, "\nvm_page_find_contiguous(");
+        EXPECT_THAT(findContig, HasSubstr("if (!allow_steal && free_available < (int)contig_pages)")) << tree;
+        EXPECT_THAT(findContig, HasSubstr("else if (!allow_steal && m->vmp_q_state != VM_PAGE_ON_FREE_Q)")) << tree;
+        EXPECT_THAT(findContig, HasSubstr("if (allow_steal && switch_contig64_blocks > 0)")) << tree;
+        EXPECT_THAT(findContig, HasSubstr("if (allow_steal && !switch_contig64_drained && switch_contig64_blocks > 0)"))
+            << tree;
+        EXPECT_THAT(findContig, HasSubstr("assert(allow_steal);")) << tree;
+        EXPECT_THAT(findContig, HasSubstr("zone_gc_called < 2")) << tree;
+        EXPECT_THAT(findContig, HasSubstr("allow_steal && ")) << tree;
+
+        const std::string cpmFree = Body(vmRes, "\nswitch_cpm_allocate_free(");
+        EXPECT_THAT(cpmFree, HasSubstr("cpm_allocate_internal(size, list, max_pnum, pnum_mask, wire, flags, FALSE)"))
+            << tree;
+    }
+
+    const std::string fresh = SourceText("../switch/iokit/fresh_memory.cpp");
+    const std::string freshFn = Body(fresh, "IOMemoryDescriptor *switch_iokit_fresh_memory(");
+    EXPECT_EQ(Count(freshFn, "switch_kmem_alloc_runs("), 1u);
+    EXPECT_THAT(freshFn, HasSubstr("kernel_memory_allocate(kernel_map, &va, size, mask, flags, VM_KERN_MEMORY_IOKIT)"));
+}
+
+TEST(SwitchVmTiledFault, FourGiBPhysical16KPagesHaveZeroBucketCollisions)
+{
+    std::vector<uint8_t> seen(SWITCH_VM_TILED_BUCKETS, 0u);
+    constexpr uint32_t kStartPn = 0x80000000u >> 14;
+    constexpr uint32_t kPages = static_cast<uint32_t>(4ULL << 30 >> 14);
+    ASSERT_EQ(kPages, SWITCH_VM_TILED_BUCKETS);
+    for (uint32_t i = 0; i < kPages; ++i) {
+        const uint32_t b = switch_vm_tiled_bucket(kStartPn + i);
+        ASSERT_LT(b, SWITCH_VM_TILED_BUCKETS);
+        ASSERT_EQ(seen[b], 0u) << "collision at pn=" << (kStartPn + i) << " bucket=" << b;
+        seen[b] = 1u;
     }
 }
 

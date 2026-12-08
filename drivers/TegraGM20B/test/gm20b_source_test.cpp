@@ -2328,3 +2328,35 @@ TEST(GM20BInstmemBatchSource, HardwareHandoffsSyncAndFlushInstobjLtcState)
 	EXPECT_TRUE(
 		runlWork.afterLast("mutex_unlock(&runl->mutex);").has("tgm_sched_runl_unlocked("));
 }
+
+TEST(GM20BBindsAndViewsHotPathSource, OverlapScansBinarySearchAndScratchScanGuardsCount)
+{
+	const std::string bindsH = SourceText("../SwitchGpuClientBinds.h");
+	const CodeText cutOverlaps = Block(bindsH, "IOReturn AGXDeviceUserClient::cutOverlaps(");
+	EXPECT_TRUE(cutOverlaps.has("switch_gpu_binding_first_overlap("));
+	EXPECT_FALSE(cutOverlaps.has("for (uint32_t i = 0; i < nbinds_;"));
+
+	const CodeText workQueued = Block(bindsH, "bool AGXDeviceUserClient::workQueued(");
+	EXPECT_TRUE(workQueued.has("switch_gpu_binding_first_overlap("));
+	EXPECT_FALSE(workQueued.has("for (uint32_t i = 0; i < nbinds_"));
+
+	const std::string retireH = SourceText("../SwitchGpuClientRetirement.h");
+	const CodeText unbindOverlaps = Block(retireH, "void AGXDeviceUserClient::unbindOverlaps(");
+	EXPECT_TRUE(unbindOverlaps.has("switch_gpu_binding_first_overlap("));
+	EXPECT_FALSE(unbindOverlaps.has("for (uint32_t i = 0; i < nbinds_;"));
+
+	const CodeText freeBo = Block(retireH, "IOReturn AGXDeviceUserClient::freeBo(");
+	EXPECT_TRUE(freeBo.has("if (bo->bindings)"));
+	EXPECT_TRUE(freeBo.has("if (bound)"));
+
+	const CodeText bindOp = Block(SourceText("../TegraGM20BUserClientChannel.cpp"),
+				      "IOReturn AGXDeviceUserClient::bindOp(");
+	EXPECT_TRUE(bindOp.has("switch_gpu_binding_first_overlap("));
+
+	const std::string viewsSrc = SourceText("../TegraGM20BViews.cpp");
+	const CodeText faultFn = Block(viewsSrc, "extern \"C\" int tegra_gm20b_tiled_cpu_fault(");
+	EXPECT_TRUE(faultFn.before("__atomic_load_n(&gScratchMarked, __ATOMIC_ACQUIRE)",
+				   "tgm_coh_find_tiled_scratch_pa(pa);"));
+	EXPECT_EQ(CodeText(viewsSrc).count("t.scratchMarked"), 4u);
+	EXPECT_EQ(CodeText(viewsSrc).count("t->scratchMarked"), 0u);
+}

@@ -2062,6 +2062,7 @@ host_test(
         "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderEncoder.mm",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalSplitPlan.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalStandIns.h",
+        "//drivers/TegraGM20BMetal:texture_chains.cpp",
     ],
 )
 

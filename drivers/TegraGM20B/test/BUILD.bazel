@@ -1265,6 +1265,7 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BReadback.cpp",
         "//drivers/TegraGM20B:TegraGM20BRelayout.cpp",
         "//drivers/TegraGM20B:TegraGM20BSurfaceClient.cpp",
+        "//drivers/TegraGM20B:TegraGM20BViews.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientPark.cpp",

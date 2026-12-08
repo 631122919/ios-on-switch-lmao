@@ -25,10 +25,12 @@ IOReturn AGXDeviceUserClient::cutOverlaps(uint64_t va, uint64_t range, bool now,
 					  RetiredBinding **spare)
 {
 	const uint64_t end = va + range;
-	for (uint32_t i = 0; i < nbinds_;) {
+	for (uint32_t i = switch_gpu_binding_first_overlap(binds_, nbinds_, va,
+							   switch_gpu_binding_mapped_end<Binding>);
+	     i < nbinds_ && binds_[i].va < end;) {
 		const Binding b = binds_[i];
 		const uint64_t bEnd = switch_gpu_binding_mapped_end(b);
-		if (b.va >= end || va >= bEnd) {
+		if (va >= bEnd) {
 			++i;
 			continue;
 		}
@@ -156,9 +158,9 @@ bool AGXDeviceUserClient::bindingIs(const Binding &binding, const TegraGM20BAbiB
 // retireBatch is unmapping lose their mappings under unmapLock_ alone, so they are read under it.
 bool AGXDeviceUserClient::workQueued(uint64_t va, uint64_t range) const
 {
-	bool held = false;
-	for (uint32_t i = 0; i < nbinds_ && !held; ++i)
-		held = binds_[i].va < va + range && va < switch_gpu_binding_mapped_end(binds_[i]);
+	const uint32_t first = switch_gpu_binding_first_overlap(
+		binds_, nbinds_, va, switch_gpu_binding_mapped_end<Binding>);
+	bool held = range != 0 && first < nbinds_ && binds_[first].va < va + range;
 	const auto holds = [&](const RetiredBinding *list) {
 		for (const auto *record = list; record; record = record->next) {
 			uint64_t from = 0, bytes = 0;

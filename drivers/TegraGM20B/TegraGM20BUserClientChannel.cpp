@@ -109,16 +109,22 @@ IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &change
 		}
 		const uint64_t tailStart = op.va + op.range;
 		const uint64_t tailEnd = op.va + pteRange;
-		for (uint32_t i = 0; i < nbinds_; ++i) {
-			const Binding &b = binds_[i];
+		const auto mappedEnd = [](const Binding &b) {
 			uint64_t from = 0, span = 0;
-			uint64_t bEnd = b.va + b.range;
+			const uint64_t logicalEnd = b.va + b.range;
 			if (b.retirement && b.retirement->mapping &&
 			    !switch_gpu_mapping_span(b.retirement->mapping, &from, &span) &&
-			    from + span > bEnd)
-				bEnd = from + span;
+			    from + span > logicalEnd)
+				return from + span;
+			return logicalEnd;
+		};
+		for (uint32_t i = switch_gpu_binding_first_overlap(binds_, nbinds_, tailStart,
+								   mappedEnd);
+		     i < nbinds_ && binds_[i].va < tailEnd; ++i) {
+			const Binding &b = binds_[i];
+			const uint64_t bEnd = mappedEnd(b);
 			const bool removedWhole = op.va <= b.va && b.va + b.range <= tailStart;
-			if (!removedWhole && b.va < tailEnd && bEnd > tailStart) {
+			if (!removedWhole && bEnd > tailStart) {
 				noteBind(TGM_BIND_REFUSED, op.va, op.range, bo, op.bo_offset,
 					 uint8_t(op.kind));
 				switch_refusal("vm-bind", "tail-overlap",

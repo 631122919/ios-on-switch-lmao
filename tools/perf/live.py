@@ -159,6 +159,7 @@ def scenario_steps(
         ]
     if name == 'control-center':
         return [
+            (['button', 'home'], 0.35),
             (['swipe', '1180', '12', '1180', '460', '--ms', '260', '--steps', '20'], 0.85),
             (['swipe', '640', '690', '640', '200', '--ms', '240', '--steps', '18'], 0.45),
         ]

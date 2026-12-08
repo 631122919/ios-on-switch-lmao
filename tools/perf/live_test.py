@@ -32,6 +32,7 @@ class LiveCaptureTest(unittest.TestCase):
         for name in live.SCENARIOS:
             steps = live.scenario_steps(name, duration_s=2.0, bundle='com.apple.Preferences')
             self.assertGreater(len(steps), 0, name)
+        self.assertEqual(live.scenario_steps('control-center')[0][0], ['button', 'home'])
         with self.assertRaises(ValueError):
             live.scenario_steps('no-such-scenario')
 

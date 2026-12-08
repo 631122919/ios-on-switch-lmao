@@ -2898,10 +2898,17 @@ host_test(
     ("27", "12377.121.6"),
 ]]
 
+copy_file(
+    name = "switch_tiled_fault",
+    src = "//kernel/switch:include/switch/tiled_fault.h",
+    out = "switch/tiled_fault.h",
+)
+
 host_test(
     name = "switch_vm_contig64_test",
     srcs = [
         "switch/pmap_hint.h",
+        "switch/tiled_fault.h",
         "switch_vm_contig64_test.cpp",
         ":vm_contig64_blocks_17",
         ":vm_contig64_blocks_27",
@@ -2909,14 +2916,17 @@ host_test(
         ":vm_contig64_mark_27",
     ],
     data = [
+        "//kernel/switch:iokit/fresh_memory.cpp",
         "//kernel/xnu-10063.141.1/osfmk:mach/arm/vm_param.h",
         "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_kern.c",
         "//kernel/xnu-10063.141.1/osfmk:vm/vm_page.h",
         "//kernel/xnu-10063.141.1/osfmk:vm/vm_pageout.c",
         "//kernel/xnu-10063.141.1/osfmk:vm/vm_resident.c",
         "//kernel/xnu-10063.141.1/osfmk:vm/vm_shared_region.c",
         "//kernel/xnu-12377.121.6/osfmk:mach/arm/vm_param.h",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_kern.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_page.h",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
