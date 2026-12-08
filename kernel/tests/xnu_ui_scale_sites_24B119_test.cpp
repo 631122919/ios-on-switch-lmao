@@ -1796,6 +1796,38 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateExposeScrollFastPath)
         }
     }
 
+    EXPECT_EQ(AddressOf(*predicate, predicate->edit[0], 0), 0x227463494u);
+    EXPECT_EQ(Word(predicate->edit[0].stock),
+              0xd503237fu);  // pacibsp entry of -[SBPPTRunner _runDashBoardDismissTestWithOptions:]
+    for (size_t i = 0; i < kCache.count; ++i) {
+        const switch_us_site &s = kCache.sites[i];
+        for (unsigned j = 0; j < s.edits; ++j) {
+            const uint64_t start = AddressOf(s, s.edit[j], 0);
+            const uint64_t end = start + s.edit[j].length;
+            EXPECT_TRUE(end <= 0x2271e59c8u || start >= 0x2271e5cd8u)
+                << switch_ui_scale_sites::NameOf(s) << " overlaps _setRecents: block";
+        }
+    }
+
+    auto adrp_page = [](uint64_t pc, uint32_t w) -> uint64_t {
+        EXPECT_EQ(w & 0x9f000000u, 0x90000000u) << "expected ADRP at " << std::hex << pc;
+        const uint32_t immlo = (w >> 29) & 3u;
+        const uint32_t immhi = (w >> 5) & 0x7ffffu;
+        int64_t imm = static_cast<int64_t>((immhi << 2) | immlo);
+        if (imm & (1LL << 20))
+            imm -= (1LL << 21);
+        return (pc & ~0xfffULL) + static_cast<uint64_t>(imm << 12);
+    };
+    EXPECT_EQ(adrp_page(AddressOf(*predicate, predicate->edit[0], 20), Word(predicate->edit[0].patched + 20)),
+              0x268a87000u);
+    EXPECT_EQ(adrp_page(AddressOf(*predicate, predicate->edit[3], 0), Word(predicate->edit[3].patched)), 0x268a8d000u);
+    EXPECT_EQ(BranchTarget(AddressOf(*predicate, predicate->edit[0], 28), Word(predicate->edit[0].patched + 28)),
+              0x228058230u);
+    EXPECT_EQ(BranchTarget(AddressOf(*predicate, predicate->edit[3], 12), Word(predicate->edit[3].patched + 12)),
+              0x228058230u);
+    EXPECT_EQ(BranchTarget(AddressOf(*predicate, predicate->edit[4], 4), Word(predicate->edit[4].patched + 4)),
+              0x228058230u);
+
     EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[3], 20), Word(track->edit[3].patched + 20)), 0x22710b72cu);
     EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[2], 8), Word(track->edit[2].patched + 8)), 0x22710bc6cu);
     EXPECT_EQ(BranchTarget(AddressOf(*track, track->edit[2], 20), Word(track->edit[2].patched + 20)), 0x22710bc6cu);
