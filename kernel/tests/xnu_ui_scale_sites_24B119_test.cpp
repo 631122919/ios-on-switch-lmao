@@ -142,6 +142,7 @@ TEST(XnuUiScaleSites24B119, EachSiteIsTheOneSiteOfItsSlotInItsMapping)
 {
     switch_ui_scale_sites::ExpectEachSiteTheOneSiteOfItsSlot(kCache, kMappings);
     switch_ui_scale_sites::ExpectNoTwoSitesOfAMappingShareAPage(kCache, kMappings);
+    switch_ui_scale_sites::ExpectCrossSiteDependenciesDeclared(kCache, kMappings);
 }
 
 TEST(XnuUiScaleSites24B119, ScaleOverrideReplacesTheExternalDisplayScale)
@@ -1849,6 +1850,13 @@ TEST(XnuUiScaleSites24B119, SwitcherSteadyStateScrollTranslateFastPath)
     EXPECT_EQ(scroll_mode->slot, 17u);
     EXPECT_EQ(scroll_op->slot, 18u);
     EXPECT_EQ(scroll_helpers->slot, 19u);
+    EXPECT_EQ(translate_hook->requires_slots, (1u << 14) | (1u << 17) | (1u << 18) | (1u << 19));
+    EXPECT_EQ(arm_expose->requires_slots, (1u << 13) | (1u << 14) | (1u << 15));
+    EXPECT_EQ(expose_hook->requires_slots, (1u << 12) | (1u << 14) | (1u << 15));
+    EXPECT_EQ(expose_disp->requires_slots, (1u << 12) | (1u << 13) | (1u << 14));
+    EXPECT_EQ(scroll_mode->requires_slots, 1u << 14);
+    EXPECT_EQ(scroll_op->requires_slots, (1u << 14) | (1u << 17) | (1u << 19));
+    EXPECT_EQ(scroll_helpers->requires_slots, (1u << 14) | (1u << 17));
 
     const std::vector<const switch_us_site *> all_sites = {
         track,       will_layout, translate_hook, arm_expose, expose_hook,

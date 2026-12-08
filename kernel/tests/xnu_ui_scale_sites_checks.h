@@ -223,6 +223,62 @@ inline void ExpectNoTwoSitesOfAMappingShareAPage(const switch_us_cache &cache, c
     }
 }
 
+inline bool DecodeBranchTarget(uint64_t address, uint32_t insn, uint64_t *target)
+{
+    if ((insn & 0x7c000000u) == 0x14000000u || (insn & 0xff000010u) == 0x54000000u ||
+        (insn & 0x7e000000u) == 0x34000000u || (insn & 0x7e000000u) == 0x36000000u) {
+        *target = BranchTarget(address, insn);
+        return true;
+    }
+    return false;
+}
+
+inline void ExpectCrossSiteDependenciesDeclared(const switch_us_cache &cache, const std::vector<TextMapping> &mappings)
+{
+    for (size_t i = 0; i < cache.count; i++) {
+        const switch_us_site &site = cache.sites[i];
+        const TextMapping *mapping = MappingOf(mappings, site);
+        ASSERT_NE(mapping, nullptr);
+        SCOPED_TRACE(NameOf(site));
+        EXPECT_EQ(site.requires_slots & (1u << site.slot), 0u) << "site cannot require itself";
+        for (uint32_t deps = site.requires_slots; deps != 0; deps &= deps - 1) {
+            const unsigned dep_slot = static_cast<unsigned>(__builtin_ctz(deps));
+            const switch_us_site *dep = switch_us_site_for_slot(&cache, dep_slot, mapping->address, mapping->size, 0);
+            ASSERT_NE(dep, nullptr) << "missing required slot " << dep_slot;
+            const uint32_t transitive = dep->requires_slots & ~(1u << site.slot);
+            EXPECT_EQ(site.requires_slots & transitive, transitive)
+                << "requires_slots must be transitively closed across slot " << dep_slot;
+        }
+        for (unsigned e = 0; e < site.edits; e++) {
+            const switch_us_edit &edit = site.edit[e];
+            if (edit.kind != SWITCH_US_FIXED) {
+                continue;
+            }
+            for (unsigned off = 0; off + 4 <= edit.size; off += 4) {
+                const uint64_t pc = AddressOf(site, edit, edit.at + off);
+                uint64_t target = 0;
+                if (!DecodeBranchTarget(pc, Word(edit.patched + off), &target)) {
+                    continue;
+                }
+                for (size_t j = 0; j < cache.count; j++) {
+                    if (i == j) {
+                        continue;
+                    }
+                    const switch_us_site &other = cache.sites[j];
+                    if (MappingOf(mappings, other) != mapping) {
+                        continue;
+                    }
+                    if (target >= other.page_vmaddr && target < other.page_vmaddr + SWITCH_US_PAGE_SIZE) {
+                        EXPECT_NE(site.requires_slots & (1u << other.slot), 0u)
+                            << "branch into " << NameOf(other) << " (slot " << other.slot
+                            << ") missing from requires_slots";
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Every edit made for the scale writes something at 1.25 and at 1.6.
 inline void ExpectEditBytesAtEveryScale(const switch_us_cache &cache)
 {

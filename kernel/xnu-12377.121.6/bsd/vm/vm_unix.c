@@ -133,6 +133,9 @@
 #include <vm/switch_ui_scale.h>
 #endif
 #include <switch/cryptex_map.h>
+#if CONFIG_A64X
+#include <switch/a64x.h>
+#endif
 
 #include <sys/kern_memorystatus.h>
 #include <sys/kern_memorystatus_freeze.h>
@@ -1988,6 +1991,27 @@ switch_ui_scale_page(const void *src, void *dst, unsigned long long src_offset, 
 	return 0;
 }
 
+static bool
+switch_ui_scale_verify_site(const struct switch_us_site *site, struct vnode *vp)
+{
+	const unsigned which = (unsigned)(site - SWITCH_US_CACHE->sites);
+	for (unsigned i = 0; i < site->edits; i++) {
+		const struct switch_us_edit *edit = &site->edit[i];
+		uint8_t bytes[sizeof(edit->stock)];
+		int resid = 0;
+		int error = vn_rdwr(UIO_READ, vp, (caddr_t)bytes, edit->length, (off_t)edit->fileoff, UIO_SYSSPACE,
+		    IO_NODELOCKED, vfs_context_ucred(vfs_context_current()), &resid, current_proc());
+		if (error != 0 || resid != 0 || memcmp(bytes, edit->stock, edit->length) != 0) {
+			if (!(os_atomic_or_orig(&switch_us_logged[which], 2u, relaxed) & 2u)) {
+				printf("SwitchUIScale: %s cache bytes at 0x%llx are not the shipped ones, page left stock\n",
+				    site->name, edit->fileoff);
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
 /* The pager for one UI scale site, if this mapping holds it and the scale is not 1 (or the site is every_scale), or
  * MEMORY_OBJECT_NULL. */
 static memory_object_t
@@ -2022,6 +2046,27 @@ switch_ui_scale_pager(const struct switch_us_site *site, vm_object_t file_object
 		printf("SwitchUIScale: %s is not in the %s subcache (UUID differs), cache text left stock\n",
 		    site->name, SWITCH_US_CACHE->build);
 		return MEMORY_OBJECT_NULL;
+	}
+	bool verify_on_disk = true;
+#if CONFIG_A64X
+	verify_on_disk = a64x_cache_pretranslated(vp);
+#endif
+	if (verify_on_disk && !switch_ui_scale_verify_site(site, vp)) {
+		return MEMORY_OBJECT_NULL;
+	}
+	for (uint32_t deps = site->requires_slots; deps != 0; deps &= deps - 1) {
+		const unsigned dep_slot = (unsigned)__builtin_ctz(deps);
+		const struct switch_us_site *dep = switch_us_site_for_slot(SWITCH_US_CACHE, dep_slot, unslid_address, size,
+		    file_offset);
+		if (dep == NULL || !switch_us_site_active(dep, switch_ui_scale()) ||
+		    (verify_on_disk && !switch_ui_scale_verify_site(dep, vp))) {
+			const unsigned which = (unsigned)(site - SWITCH_US_CACHE->sites);
+			if (!(os_atomic_or_orig(&switch_us_logged[which], 4u, relaxed) & 4u)) {
+				printf("SwitchUIScale: %s skipped because required slot %u did not verify, page left stock\n",
+				    site->name, dep_slot);
+			}
+			return MEMORY_OBJECT_NULL;
+		}
 	}
 
 	struct pager_crypt_info crypt_info = {

@@ -58,6 +58,7 @@ struct switch_us_site {
 	const char *name, *applied;
 	/* applied at scale 1 too: SWITCH_US_FIXED edits, and SWITCH_US_MG_SCALE, whose 1.0 is the stock answer there */
 	bool every_scale;
+	uint32_t requires_slots;                    /* bitmask of sibling slots in the same mapping that must also verify */
 };
 
 /* One IPSW kind's cache: the build it shipped in, its header's magic and its sites. */
@@ -103,6 +104,22 @@ switch_us_site_in_mapping(const struct switch_us_site *site, uint64_t unslid_add
 	return unslid_address <= site->page_vmaddr &&
 	       site->page_vmaddr + SWITCH_US_PAGE_SIZE <= unslid_address + size &&
 	       file_offset + (site->page_vmaddr - unslid_address) == site->page_fileoff;
+}
+
+static inline bool
+switch_us_site_active(const struct switch_us_site *site, const struct switch_ui_scale *scale)
+{
+	if (switch_ui_scale_is_unit(scale) && !site->every_scale) {
+		return false;
+	}
+	for (unsigned i = 0; i < site->edits; i++) {
+		uint8_t bytes[sizeof(site->edit[0].stock)];
+		if (site->edit[i].kind != SWITCH_US_FIXED &&
+		    !switch_ui_scale_edit_bytes(site->edit[i].kind, scale, bytes, site->edit[i].size)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /* The site of the cache that slot `slot` of a cache text mapping maps, or NULL. */

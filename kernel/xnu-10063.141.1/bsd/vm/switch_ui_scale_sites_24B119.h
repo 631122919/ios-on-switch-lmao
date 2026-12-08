@@ -149,7 +149,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xd7, 0xd9, 0xcb, 0x95, 0x08, 0xe4, 0x00, 0x6f, 0x80, 0x00, 0x00, 0x37, 0xe0, 0x03, 0x1a, 0xaa,
 			    0x5f, 0xfd, 0xcf, 0x95, 0x08, 0xc0, 0x22, 0x1e, 0xe0, 0x03, 0x1a, 0xaa }, { 0 } },
 		},
-		"FrontBoardServices", "main display scale override", false,
+		"FrontBoardServices", "main display scale override", false, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.13 of 24B119 (text 0x1b0400000, file 0) */
 		{ 0xa5, 0x8c, 0x59, 0x09, 0x8b, 0xb2, 0x30, 0x14, 0xa7, 0xb5, 0x28, 0xb4, 0x36, 0x43, 0x92, 0x5e },
@@ -165,7 +165,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xe0, 0xa3, 0x0d, 0x2d },
 			  { 0xa8, 0x02, 0x80, 0x52, 0xf6, 0x57, 0x0c, 0x29, 0xf4, 0x6b, 0x00, 0xb9, 0x60, 0x02, 0x27, 0x1e } },
 		},
-		"MobileGestalt", "main-screen-scale and screen class", true,
+		"MobileGestalt", "main-screen-scale and screen class", true, 0u,
 	},
 	{   /* .15 (text 0x1b8400000, file 0) */
 		{ 0x4f, 0x44, 0xc1, 0x4a, 0x9b, 0x0b, 0x35, 0x03, 0xaa, 0x96, 0x94, 0xef, 0xd6, 0x5b, 0xca, 0x4e },
@@ -190,7 +190,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x21, 0x18, 0x00, 0x54 },
 			  { 0x08, 0x00, 0x69, 0x1e } },
 		},
-		"CoreUI", "PDF vector image row bytes and mutable asset scale", false,
+		"CoreUI", "PDF vector image row bytes and mutable asset scale", false, 0u,
 	},
 	{   /* .15 */
 		{ 0x4f, 0x44, 0xc1, 0x4a, 0x9b, 0x0b, 0x35, 0x03, 0xaa, 0x96, 0x94, 0xef, 0xd6, 0x5b, 0xca, 0x4e },
@@ -202,7 +202,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x03, 0x00, 0x79, 0x9e },
 			  { 0x03, 0x7c, 0x18, 0x9b, 0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5 } },
 		},
-		"CoreUI", "SVG vector image row bytes", false,
+		"CoreUI", "SVG vector image row bytes", false, 0u,
 	},
 	{   /* .15: -[CUICatalog _private_resolvedRenditionKeyFromThemeRef:...] */
 		{ 0x4f, 0x44, 0xc1, 0x4a, 0x9b, 0x0b, 0x35, 0x03, 0xaa, 0x96, 0x94, 0xef, 0xd6, 0x5b, 0xca, 0x4e },
@@ -214,7 +214,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xa8, 0x03, 0x59, 0xf8 },
 			  { 0x08, 0x01, 0x68, 0x9e } },
 		},
-		"CoreUI", "rendition key lookup ceiling scale", false,
+		"CoreUI", "rendition key lookup ceiling scale", false, 0u,
 	},
 	{   /* .15: +[CUICatalog bestMatchUsingImages:scaleFactor:...] block */
 		{ 0x4f, 0x44, 0xc1, 0x4a, 0x9b, 0x0b, 0x35, 0x03, 0xaa, 0x96, 0x94, 0xef, 0xd6, 0x5b, 0xca, 0x4e },
@@ -227,7 +227,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x00, 0x00, 0x78, 0x9e, 0xfd, 0x7b, 0xc1, 0xa8, 0xff, 0x23, 0x03, 0xd5 },
 			  { 0x00, 0x00, 0x68, 0x9e } },
 		},
-		"CoreUI", "best-match image selection ceiling scale", false,
+		"CoreUI", "best-match image selection ceiling scale", false, 0u,
 	},
 	{   /* .15: -[CUINamedIconLayerStack _processIconGroups:layers:forName:andScale:layerIdentifier:error:] */
 		{ 0x4f, 0x44, 0xc1, 0x4a, 0x9b, 0x0b, 0x35, 0x03, 0xaa, 0x96, 0x94, 0xef, 0xd6, 0x5b, 0xca, 0x4e },
@@ -239,7 +239,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xe0, 0x03, 0x1b, 0xaa, 0xe2, 0x03, 0x13, 0xaa },
 			  { 0x1a, 0x00, 0x68, 0x9e } },
 		},
-		"CoreUI", "icon layer stack ceiling scale", false,
+		"CoreUI", "icon layer stack ceiling scale", false, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.65 of 24B119 (text 0x2a0400000, file 0) */
 		{ 0x06, 0x08, 0xbd, 0x6b, 0xfc, 0x49, 0x35, 0x50, 0xb8, 0xcd, 0x2f, 0x1f, 0x5d, 0x11, 0xc6, 0xcc },
@@ -249,7 +249,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			{ 0x17049f8ULL, 8, 0, 8, SWITCH_US_PROGRESS_BAR,
 			  { 0x00, 0x00, 0x6f, 0x43, 0x00, 0x00, 0x80, 0x40 }, { 0 } },
 		},
-		"ProgressUI", "progress bar", false,
+		"ProgressUI", "progress bar", false, 0u,
 	},
 	{   /* .13 */
 		{ 0xa5, 0x8c, 0x59, 0x09, 0x8b, 0xb2, 0x30, 0x14, 0xa7, 0xb5, 0x28, 0xb4, 0x36, 0x43, 0x92, 0x5e },
@@ -261,7 +261,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xd9, 0xd3, 0xee, 0x94, 0xc0, 0x02, 0x00, 0x36, 0x20, 0x04, 0x80, 0x52 },
 			  { 0x1f, 0x20, 0x03, 0xd5 } },
 		},
-		"CoverSheetKit", "lock screen layout row", false,
+		"CoverSheetKit", "lock screen layout row", false, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.01 of 24B119 (text 0x180400000, file 0) */
 		{ 0xe7, 0xc1, 0xb4, 0x11, 0xdb, 0x39, 0x30, 0x4d, 0x91, 0x4a, 0x72, 0xe3, 0x1f, 0xa3, 0x1b, 0x86 },
@@ -273,7 +273,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
 			  { 0 } },
 		},
-		"UIKitCore", "keyboard class of the 10.2-inch iPad", false,
+		"UIKitCore", "keyboard class of the 10.2-inch iPad", false, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.17 of 24B119 (text 0x1c0400000, file 0) */
 		{ 0x4a, 0x4b, 0x97, 0x5a, 0xb4, 0x57, 0x33, 0x56, 0x93, 0xa8, 0x4f, 0x80, 0xc9, 0x09, 0x55, 0x7d },
@@ -288,7 +288,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x04, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
 			  { 0x03, 0x05 } },
 		},
-		"SpringBoardHome", "home screen grid 3x5", true,
+		"SpringBoardHome", "home screen grid 3x5", true, 0u,
 	},
 	{   /* .17 */
 		{ 0x4a, 0x4b, 0x97, 0x5a, 0xb4, 0x57, 0x33, 0x56, 0x93, 0xa8, 0x4f, 0x80, 0xc9, 0x09, 0x55, 0x7d },
@@ -310,6 +310,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xc0, 0x3d, 0x05, 0x94 } },
 		},
 		"SpringBoardHome", "folder prefetch budget and Today View prefetch dispatch", true,
+		(1u << 2) | (1u << 3) | (1u << 4),
 	},
 	{   /* .17: uncalled -[SBIconListView rectForIconCoordinate:] (0x1c5fa9e7c), stock prologue sets x21=self,
 	     * x20=visLoc, x19=visLen; reads self->_prefetchedGridCellIndexes.lastIndex and gridSizeForCurrentOrientation
@@ -333,6 +334,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x29, 0x05, 0x00, 0xd1, 0x21, 0x09, 0xc8, 0x9a, 0xe4, 0x03, 0x00, 0x2a, 0x86, 0xf2, 0xff, 0x97 } },
 		},
 		"SpringBoardHome", "Today View bounded prefetch row range", true,
+		(1u << 3) | (1u << 4),
 	},
 	{   /* .17: uncalled -[SBIconListView boundedGridSizeForCurrentOrientation] (0x1c5fa68f8), frameless helper that
 	     * computes outerLen = min(gridRows, max(preEndRow, visEnd + 1)) (0 if empty/OOB), builds visStart/visSize,
@@ -356,6 +358,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xe3, 0x03, 0x08, 0xaa, 0x63, 0x3e, 0x70, 0xb3, 0xe0, 0x03, 0x15, 0xaa, 0x43, 0x19, 0x00, 0x14 } },
 		},
 		"SpringBoardHome", "Today View visible and prefetch grid ranges", true,
+		(1u << 4),
 	},
 	{   /* .17: uncalled -[SBIconListView setVisibleGridRange:] (0x1c5face40), builds disjoint prefetched = [0, outerLen)
 	     * \ vis in x22 and stock visible in x19, passes both to setCellVisibility:1 and releases both in stock epilogue */
@@ -376,7 +379,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xde, 0xed, 0x84, 0x94 },
 			  { 0xe4, 0x03, 0x16, 0xaa } },
 		},
-		"SpringBoardHome", "Today View atomic visible and prefetch update", true,
+		"SpringBoardHome", "Today View atomic visible and prefetch update", true, 0u,
 	},
 	{   /* .17: -[ISImageDescriptor scale] (0x1c24c32fc) -> b -[ISImageDescriptor sanitizedScale] (0x1c2512fa4) */
 		{ 0x4a, 0x4b, 0x97, 0x5a, 0xb4, 0x57, 0x33, 0x56, 0x93, 0xa8, 0x4f, 0x80, 0xc9, 0x09, 0x55, 0x7d },
@@ -389,7 +392,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xc0, 0x03, 0x5f, 0xd6, 0x7f, 0x23, 0x03, 0xd5 },
 			  { 0x2a, 0x3f, 0x01, 0x14 } },
 		},
-		"IconServices", "integer sanitized descriptor scale", false,
+		"IconServices", "integer sanitized descriptor scale", false, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.36 of 24B119 (text 0x220400000, file 0) */
 		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
@@ -402,7 +405,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x80, 0x00, 0x00, 0x37, 0x00, 0x09, 0x69, 0x1e, 0x00, 0x40, 0x66, 0x1e, 0x00, 0x18, 0x69, 0x1e },
 			  { 0 } },
 		},
-		"SpringBoard", "app switcher landscape card scale", false,
+		"SpringBoard", "app switcher landscape card scale", false, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.03 of 24B119 (text 0x188400000, file 0) */
 		{ 0x8f, 0x50, 0x44, 0x24, 0x74, 0xa0, 0x3b, 0x04, 0xb1, 0x03, 0xe8, 0xd2, 0x5a, 0x06, 0xe3, 0x8b },
@@ -421,7 +424,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x02, 0x90, 0x62, 0x1e, 0x00, 0x08, 0x62, 0x1e, 0x3f, 0x01, 0x00, 0x71, 0x20, 0x0c, 0x60, 0x1e,
 			    0x08, 0x00, 0x00, 0x14, 0x49, 0x0b, 0x80, 0x52, 0x08, 0x7d, 0x09, 0x9b, 0x00, 0x01, 0x62, 0x9e } },
 		},
-		"WidgetKit", "placeholder and timeline batch deadlines", true,
+		"WidgetKit", "placeholder and timeline batch deadlines", true, 0u,
 	},
 	{   /* .03: WidgetExtensionSessionOperation static timeout table (0x18bdd7e80, read only by 0x18bd53340 & 0x18bd53824) */
 		{ 0x8f, 0x50, 0x44, 0x24, 0x74, 0xa0, 0x3b, 0x04, 0xb1, 0x03, 0xe8, 0xd2, 0x5a, 0x06, 0xe3, 0x8b },
@@ -444,7 +447,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3e, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3e, 0x40,
 			    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3e, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x46, 0x40 } },
 		},
-		"WidgetKit", "widget descriptor and relevance deadlines", true,
+		"WidgetKit", "widget descriptor and relevance deadlines", true, 0u,
 	},
 	{   /* .03 */
 		{ 0x8f, 0x50, 0x44, 0x24, 0x74, 0xa0, 0x3b, 0x04, 0xb1, 0x03, 0xe8, 0xd2, 0x5a, 0x06, 0xe3, 0x8b },
@@ -457,7 +460,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x6c, 0x5e, 0x0f, 0x95, 0x4a, 0x09, 0x60, 0x1e, 0xe0, 0x03, 0x14, 0xaa, 0x69, 0x5e, 0x0f, 0x95 },
 			  { 0x00, 0x10, 0x60, 0x1e, 0x4a, 0x09, 0x60, 0x1e, 0xe0, 0x03, 0x14, 0xaa, 0x00, 0x10, 0x60, 0x1e } },
 		},
-		"WidgetKit", "archived image limit of a 2x screen", true,
+		"WidgetKit", "archived image limit of a 2x screen", true, 0u,
 	},
 	{   /* .01 */
 		{ 0xe7, 0xc1, 0xb4, 0x11, 0xdb, 0x39, 0x30, 0x4d, 0x91, 0x4a, 0x72, 0xe3, 0x1f, 0xa3, 0x1b, 0x86 },
@@ -475,7 +478,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x40, 0x21, 0x60, 0x1e, 0xa1, 0x07, 0x00, 0x54 },
 			  { 0xc1, 0x02, 0x00, 0x54 } },
 		},
-		"UIKitCore", "scroll edge keyline of a 2x screen", false,
+		"UIKitCore", "scroll edge keyline of a 2x screen", false, 0u,
 	},
 	{   /* .01: reloadData uses UIKit's editing-aware allowsFocus decision; x21 is dead until 0x184c56558. */
 		{ 0xe7, 0xc1, 0xb4, 0x11, 0xdb, 0x39, 0x30, 0x4d, 0x91, 0x4a, 0x72, 0xe3, 0x1f, 0xa3, 0x1b, 0x86 },
@@ -495,7 +498,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  {
 			    0x60, 0x6a, 0x68, 0xf8, 0xa5, 0x19, 0xd1, 0x94, 0x60, 0x6a, 0x75, 0xf8, 0xcf, 0xa9, 0xd0, 0x94 } },
 		},
-		"UIKitCore", "table reload focus request only when effective focus is allowed", true,
+		"UIKitCore", "table reload focus request only when effective focus is allowed", true, 0u,
 	},
 	{   /* .01: -[UIKBScreenTraits defaultLayoutClassForScreenTraits] (0x184aa474c): keep idiom 0 compact (2) and
 	     * let idiom 1 below 730 pt fall through to < 815 pt (4, 10.2-inch iPad) to match iPadWidthFilterTable[0]. */
@@ -511,7 +514,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xc8, 0xd3, 0x00, 0x90, 0x00, 0x8d, 0x47, 0xfd, 0x20, 0x21, 0x60, 0x1e, 0x04, 0xfc, 0xff, 0x54 },
 			  { 0x1f, 0x20, 0x03, 0xd5 } },
 		},
-		"UIKitCore", "iPad keyboard layout class below 730 points", true,
+		"UIKitCore", "iPad keyboard layout class below 730 points", true, 0u,
 	},
 	{   /* .01: __UISSlotDisplayScaleFromDisplayScale (0x1849fb44c): fcvtas w8, d0 -> fcvtps w8, d0 */
 		{ 0xe7, 0xc1, 0xb4, 0x11, 0xdb, 0x39, 0x30, 0x4d, 0x91, 0x4a, 0x72, 0xe3, 0x1f, 0xa3, 0x1b, 0x86 },
@@ -522,7 +525,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x09, 0x31, 0x8a, 0x1a, 0x1f, 0x01, 0x00, 0x71 },
 			  { 0x08, 0x00, 0x68, 0x1e } },
 		},
-		"UIKitCore", "secure slot display scale ceiling", false,
+		"UIKitCore", "secure slot display scale ceiling", false, 0u,
 	},
 	{   /* .01: CA::OGL::MetalContext::get(ContextProperty) const (0x184343774), the case of property 0x29 alone */
 		{ 0xe7, 0xc1, 0xb4, 0x11, 0xdb, 0x39, 0x30, 0x4d, 0x91, 0x4a, 0x72, 0xe3, 0x1f, 0xa3, 0x1b, 0x86 },
@@ -533,7 +536,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x08, 0x2d, 0x4e, 0xb9, 0x00, 0x0d, 0x03, 0x53, 0xc0, 0x03, 0x5f, 0xd6 },
 			  { 0x20, 0x00, 0x80, 0x52 } },
 		},
-		"QuartzCore", "imageblock compute for the blur chain", true,
+		"QuartzCore", "imageblock compute for the blur chain", true, 0u,
 	},
 	{   /* .01: CA::OGL::MetalContext::create_variable_blur_mip_surface (0x1845da824) */
 		{ 0xe7, 0xc1, 0xb4, 0x11, 0xdb, 0x39, 0x30, 0x4d, 0x91, 0x4a, 0x72, 0xe3, 0x1f, 0xa3, 0x1b, 0x86 },
@@ -546,7 +549,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xa0, 0x66, 0x00, 0x54 },
 			  { 0x5f, 0x01, 0x0a, 0x6a } },
 		},
-		"QuartzCore", "variable blur mips as compute", true,
+		"QuartzCore", "variable blur mips as compute", true, 0u,
 	},
 	{   /* .30 */
 		{ 0xff, 0x9f, 0xc5, 0x5c, 0xee, 0x05, 0x3e, 0x45, 0xba, 0x2d, 0x82, 0x65, 0xba, 0xb4, 0x57, 0xee },
@@ -561,7 +564,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x48, 0xaf, 0xbc, 0x9a, 0xf2, 0xd7, 0x7a, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x60, 0xe3, 0x76, 0x41 },
 			  { 0x00, 0x00, 0x00, 0x00, 0x80, 0x4f, 0x72, 0x41 } },
 		},
-		"SampleAnalysis", "mach timebase of a 19.2 MHz counter", true,
+		"SampleAnalysis", "mach timebase of a 19.2 MHz counter", true, 0u,
 	},
 	{
 		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
@@ -573,7 +576,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xb5, 0xe8, 0x42, 0x94 },
 			  { 0xde, 0xff, 0xff, 0x17 } },
 		},
-		"SpringBoard", "iPad native canvas selection", true,
+		"SpringBoard", "iPad native canvas selection", true, 0u,
 	},
 	{
 		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
@@ -585,7 +588,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xe0, 0x03, 0x13, 0xaa },
 			  { 0x1f, 0x20, 0x03, 0xd5, 0x42, 0x00, 0x80, 0x52 } },
 		},
-		"SpringBoard", "iPad native canvas eligibility", true,
+		"SpringBoard", "iPad native canvas eligibility", true, 0u,
 	},
 	{   /* .36: -[CCUIContentModuleContainerViewController viewWillLayoutSubviews] + 0x124 */
 		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
@@ -598,7 +601,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xe0, 0x01, 0x00, 0x54 },
 			  { 0x04, 0x15, 0x6e, 0x1e, 0x64, 0xc5, 0x6f, 0x1e, 0xed, 0x01, 0x00, 0x54 } },
 		},
-		"ControlCenterUI", "non-singular module container scale", true,
+		"ControlCenterUI", "non-singular module container scale", true, 0u,
 	},
 	{   /* .36: -[CCUIStatusBar _updateMetricsIfNeeded] + 0x15c */
 		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
@@ -612,7 +615,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xc8, 0xda, 0x25, 0xd0, 0x08, 0x51, 0x84, 0xb9, 0x00, 0x10, 0x6e, 0x1e, 0x60, 0x6a, 0x28, 0xfc,
 			    0xcf, 0x00, 0x00, 0x14 } },
 		},
-		"ControlCenterUI", "defer status bar metrics until bounds are non-empty", true,
+		"ControlCenterUI", "defer status bar metrics until bounds are non-empty", true, 0u,
 	},
 	{   /* .36: -[SBApplication(DefaultImage_ManifestIngestion) _preferredImagePathByScaleInBundle:...]
 	     * route (1.0, 3.0) fractional scales to the 2x preference table while keeping <= 1.0 -> 1x and 3.0 -> 3x */
@@ -630,7 +633,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x00, 0x21, 0x60, 0x1e, 0x1b, 0x01, 0x89, 0x9a, 0x7c, 0x03, 0x40, 0xf9 },
 			  { 0x08, 0x11, 0x8a, 0x9a, 0x00, 0x21, 0x60, 0x1e, 0x1b, 0xc1, 0x89, 0x9a } },
 		},
-		"SpringBoard", "launch image 2x preference table at fractional scale", false,
+		"SpringBoard", "launch image 2x preference table at fractional scale", false, 0u,
 	},
 	{   /* .36: -[SBSCFUserNotificationGraphicIconDefinition(SBUserNotificationImageResolving) sb_resolvedImage] */
 		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
@@ -643,7 +646,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x08, 0x1c, 0xa0, 0x4e, 0xd2, 0x48, 0x35, 0x94, 0x68, 0x6d, 0x20, 0xf0 },
 			  { 0x08, 0xc0, 0x64, 0x1e } },
 		},
-		"SpringBoard", "user notification graphic icon scale ceiling", false,
+		"SpringBoard", "user notification graphic icon scale ceiling", false, 0u,
 	},
 	{   /* .11 */
 		{ 0x13, 0xd1, 0x27, 0xbc, 0x9e, 0xd2, 0x36, 0x63, 0xa6, 0x80, 0xfd, 0x90, 0x2f, 0xbb, 0xd2, 0x51 },
@@ -660,7 +663,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			{ 0x371e40ULL, 8, 0, 0, SWITCH_US_FIXED,
 			  { 0x35, 0x00, 0xc0, 0xf2, 0x49, 0x01, 0x00, 0x14 }, { 0 } },
 		},
-		"CoreMotion", "motion capabilities of J181 without its motion coprocessor", true,
+		"CoreMotion", "motion capabilities of J181 without its motion coprocessor", true, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.23 of 24B119 (text 0x1d8400000, file 0): -[FCAppleAccount contentStoreFrontID] */
 		{ 0xe7, 0x34, 0x8c, 0xb6, 0xe9, 0x43, 0x35, 0x49, 0xba, 0x20, 0x79, 0xbc, 0x7c, 0x3f, 0x94, 0xfb },
@@ -681,7 +684,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xe2, 0x03, 0x13, 0xaa, 0x2f, 0xde, 0x15, 0x94, 0xf5, 0x03, 0x00, 0xaa, 0x31, 0x3d, 0x18, 0x94,
 			    0xe0, 0x03, 0x13, 0xaa, 0xd5, 0x01, 0x00, 0x37, 0x2a, 0x3d, 0x18, 0x94, 0x08, 0x00, 0x00, 0x14 } },
 		},
-		"NewsCore", "US storefront fallback for unsupported regions", true,
+		"NewsCore", "US storefront fallback for unsupported regions", true, 0u,
 	},
 	{   /* .01: -[_UIFocusBehavior_IOS waitForFocusMovementActionToEnableFocusSystem] (0x185cc2838)
 	     * mov w0, #0 -> mov w0, #1: defer UIFocusSystem activation until real focus movement arrives */
@@ -693,7 +696,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x00, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6, 0x00, 0x00, 0x80, 0x52 },
 			  { 0x20, 0x00, 0x80, 0x52 } },
 		},
-		"UIKitCore", "defer focus system until focus movement action", true,
+		"UIKitCore", "defer focus system until focus movement action", true, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.38 of 24B119 (text 0x228400000, file 0): _CCUINumberOfRowsForGridSizeClass
 	     * rows[1..10] table at 0x228457622: class 9 (largeExtraTall) 8 -> 6 rows to fit 576 pt height */
@@ -705,7 +708,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x08, 0x00, 0x04, 0x00 },
 			  { 0x06, 0x00 } },
 		},
-		"ControlCenterUIKit", "6-row largeExtraTall Control Center pages", true,
+		"ControlCenterUIKit", "6-row largeExtraTall Control Center pages", true, 0u,
 	},
 	{   /* .15: MediaControlsModuleSessionView.sizeThatFits: (0x1be07a1a0): mov w1, #1 -> mov w1, #0 so the
 	     * Now Playing card fills all 6 largeExtraTall rows flush with Page 1 instead of centering with a top gap */
@@ -717,7 +720,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x21, 0x00, 0x80, 0x52, 0xc3, 0x00, 0x80, 0x52, 0x52, 0x00, 0x00, 0x14 },
 			  { 0x01, 0x00, 0x80, 0x52 } },
 		},
-		"MediaControls", "flush Now Playing session card height", true,
+		"MediaControls", "flush Now Playing session card height", true, 0u,
 	},
 	{   /* .15: MediaControlsModuleNowPlayingView.layoutSubviews largeExtraTall non-suggestions (0x1bdf7aba0):
 	     * reserve 196 pt below artwork (clamped >= 0) and center artwork horizontally inside the 6-row card */
@@ -740,7 +743,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x01, 0x10, 0x6c, 0x1e, 0x00, 0x20, 0x41, 0x1f, 0x21, 0x1d, 0xa9, 0x4e, 0x6c, 0xc0, 0x60, 0x1e,
 			    0xdc, 0x57, 0x83, 0x94, 0x05, 0x00, 0x00, 0x14 } },
 		},
-		"MediaControls", "centered Now Playing artwork for 6-row card", true,
+		"MediaControls", "centered Now Playing artwork for 6-row card", true, 0u,
 	},
 	{   /* .36: ControlCenterUI fluid paging velocity stretch/spread (0x226cc0ba8): cbz x21, +0x16c -> b 0x226cc0ecc
 	     * skips the per-frame C2 spring stretch/spread pair while keeping scroll offset updates at 0x226cc0f20 */
@@ -752,7 +755,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x09, 0xc1, 0x60, 0x1e, 0xe0, 0x03, 0x15, 0xaa },
 			  { 0xc9, 0x00, 0x00, 0x14 } },
 		},
-		"ControlCenterUI", "skip per-frame paging velocity stretch and spread", true,
+		"ControlCenterUI", "skip per-frame paging velocity stretch and spread", true, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.05 of 24B119 (text 0x190400000, file 0): +[TUIKeyplane layoutClassFromScreenDimensions:]
 	     * (0x1946a0aa8, double) and -[TUIKBGraphSerialization keyboardSuffixForPortraitWidth:] (0x1946a0ddc, float):
@@ -767,7 +770,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x9a, 0x99, 0x99, 0x3e, 0x0a, 0xd7, 0x23, 0x3c, 0x00, 0x80, 0x36, 0x44, 0x00, 0xc0, 0x4b, 0x44 },
 			  { 0x00, 0x80, 0xde, 0x43 } },
 		},
-		"TextInputUI", "iPad keyboard layout class below 730 points", true,
+		"TextInputUI", "iPad keyboard layout class below 730 points", true, 0u,
 	},
 	{   /* dyld_shared_cache_arm64e.69 of 24B119 (text 0x2b0400000, file 0): -[SPUISpotlightRemoteViewController
 	     * sceneSettingsFrameFromRect:] (0x2b397598c): CGRectZero prewarm reads [self displayConfiguration].bounds
@@ -781,7 +784,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xe0, 0x03, 0x13, 0xaa, 0xf4, 0x26, 0x1b, 0x95, 0x0b, 0x2f, 0x1a, 0x95, 0x0b, 0x00, 0x00, 0x14,
 			    0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5 } },
 		},
-		"SpotlightUI", "initial scene frame from display configuration", true,
+		"SpotlightUI", "initial scene frame from display configuration", true, 0u,
 	},
 	{   /* .36: -[SBSwitcherWindowingSettings windowingConfigurationForContainerBounds:...] (0x227126f38): normalize
 	     * prefersStripHidden = YES when !windowManagementContext.isAutomaticStageCreationEnabled so Windowed Apps
@@ -798,7 +801,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xf7, 0x8a, 0x41, 0xb9, 0xfa, 0x5f, 0x40, 0xf9, 0x56, 0x00, 0x00, 0x14 },
 			  { 0x4d, 0x00, 0x00, 0x14 } },
 		},
-		"SpringBoard", "windowed apps strip-hidden configuration cache", true,
+		"SpringBoard", "windowed apps strip-hidden configuration cache", true, 0u,
 	},
 	{   /* .36: _layoutSubviews_skipLayoutNotification (+0x782) and scroll anchor (+0x418) state machine in
 	     * _dispatchEventAndHandleAction:: clears +0x782 on entry; any non-scroll or phase != 0 event clears +0x418;
@@ -820,7 +823,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xd7, 0x00, 0x00, 0xb4, 0x6a, 0x0a, 0x5e, 0x39, 0x8a, 0x00, 0x00, 0x35, 0xe9, 0x1f, 0x80, 0x52,
 			    0x69, 0x0a, 0x1e, 0x39, 0x1f, 0x20, 0x03, 0xd5 } },
 		},
-		"SpringBoard", "switcher scroll event and anchor tracking", true,
+		"SpringBoard", "switcher scroll event and anchor tracking", true, 0u,
 	},
 	{   /* .36: -[SBFluidSwitcherViewController viewWillLayoutSubviews] (0x22713bed8): clear bit 0 (which suppresses the
 	     * duplicate [personality viewWillLayout]) while forwarding bit 1 to _layoutSubviews_update... */
@@ -832,7 +835,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x1f, 0x01, 0x00, 0x39 },
 			  { 0x16, 0x68, 0x68, 0x38, 0xc9, 0x02, 0x1f, 0x12, 0x09, 0x68, 0x28, 0x38 } },
 		},
-		"SpringBoard", "switcher scroll skip duplicate viewWillLayout", true,
+		"SpringBoard", "switcher scroll skip duplicate viewWillLayout", true, 0u,
 	},
 	{   /* .36: -[SBFluidSwitcherViewController _layoutSubviews_updateVisibleItemsAccessoryViewsLayoutAndStyleWithCompletion:]
 	     * (0x22713e9b0): on steady-state phase-0 scroll (flag == 2, completion == nil, anchored), translate existing
@@ -857,6 +860,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0x02, 0x00, 0x00, 0x14, 0x1e, 0x2e, 0x3e, 0x94 } },
 		},
 		"SpringBoard", "switcher scroll incremental translate layout fast path", true,
+		(1u << 14) | (1u << 17) | (1u << 18) | (1u << 19),
 	},
 	{   /* .36: -[SBWindowingSwitcherPersonality handleEvent:responseHandler:] (0x227a580f0): route layoutViewModelsIfNeeded
 	     * through slot 15 so pure steady-state Expose scroll events arm the 1-shot incremental update flag (+0xb1). */
@@ -868,6 +872,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xc9, 0x27, 0xde, 0x97 } },
 		},
 		"SpringBoard", "switcher scroll arm Expose incremental view model update", true,
+		(1u << 13) | (1u << 14) | (1u << 15),
 	},
 	{   /* .36: -[SBExposeWindowingModifier layoutViewModelsIfNeeded] (0x227a403a0): dispatch via slot 15 when 1-shot
 	     * pure-scroll flag (+0xb1) is armed; full Part 1 caches numberOfVisibleItemsPerGroup in padding +0xb4. */
@@ -886,6 +891,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x28, 0x00, 0x80, 0x52, 0x88, 0x6a, 0x35, 0x38 } },
 		},
 		"SpringBoard", "Expose incremental visible-items scroll update", true,
+		(1u << 12) | (1u << 14) | (1u << 15),
 	},
 	{   /* .36: -[SBPPTRunner _runDashBoardDismissTestWithOptions:] (0x227463494): returns SBExposeWindowingModifier* iff
 	     * personality is SBWindowingSwitcherPersonality in environmentMode 2 with no transitions/gestures/organicExpose/
@@ -924,7 +930,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x08, 0x01, 0x0a, 0xaa, 0x68, 0x00, 0x00, 0xb5, 0xe0, 0x03, 0x13, 0xaa, 0x02, 0x00, 0x00, 0x14,
 			    0x00, 0x00, 0x80, 0xd2, 0xfd, 0x7b, 0x41, 0xa9, 0xf4, 0x4f, 0xc2, 0xa8, 0xc0, 0x03, 0x5f, 0xd6 } },
 		},
-		"SpringBoard", "steady-state Expose modifier predicate helper", true,
+		"SpringBoard", "steady-state Expose modifier predicate helper", true, 0u,
 	},
 	{   /* .36: -[SBPPTRunner runTestWithName:options:] (starts past 0x2271e2010 whose local bl a64opt redirects):
 	     * - 0x2271e2014: arms Expose +0xb1 iff response == nil && event.type == 19 && phase == 0 && steady-state Expose.
@@ -964,6 +970,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xbf, 0x03, 0x15, 0xf8, 0x91, 0x7a, 0x21, 0x14, 0x28, 0xc5, 0x20, 0xb0, 0xb5, 0x78, 0x21, 0x14 } },
 		},
 		"SpringBoard", "Expose scroll layout dispatch helpers", true,
+		(1u << 12) | (1u << 13) | (1u << 14),
 	},
 	{   /* .36: -[SBMixedGridSwitcherModifier _fullScreenCardScale] (0x22744bc0c): 21H461's site. Scales double-row
 	     * full-screen App Switcher cards (0.30 -> grid_num/grid_den) in landscape while keeping 0.30 in portrait and
@@ -981,7 +988,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x00, 0xd0, 0x6a, 0x1e, 0x00, 0x21, 0x60, 0x1e, 0x44, 0x44, 0x63, 0x1e, 0x68, 0xcd, 0x68, 0x1e,
 			    0x00, 0x09, 0x62, 0x1e, 0x00, 0x40, 0x66, 0x1e, 0x09, 0x18, 0x62, 0x1e, 0x29, 0x79, 0x62, 0x1e } },
 		},
-		"SpringBoard", "mixed-grid app switcher landscape card scale", false,
+		"SpringBoard", "mixed-grid app switcher landscape card scale", false, 0u,
 	},
 	{   /* .36: -[SBPPTRunner(SiriPPTSupport) _runSiriTestWithName:options:] (0x2277f5bf0): returns 1 iff personality
 	     * is steady-state Expose (slot 14) or Full Screen Apps -> optional SBiPadOSPlatformSwitcherModifier ->
@@ -1021,7 +1028,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x20, 0x00, 0x80, 0x52, 0x02, 0x00, 0x00, 0x14, 0x00, 0x00, 0x80, 0x52, 0xfd, 0x7b, 0x41, 0xa9,
 			    0xf4, 0x4f, 0xc2, 0xa8, 0xc0, 0x03, 0x5f, 0xd6 } },
 		},
-		"SpringBoard", "steady-state Expose and MixedGrid scroll predicate helper", true,
+		"SpringBoard", "steady-state Expose and MixedGrid scroll predicate helper", true, (1u << 14),
 	},
 	{   /* .36: -[SBPPTRunner(FocusModePPTSupport) _runFocusModePresentTestWithName:options:] (0x22786e5c4):
 	     * steady_scroll_op(vc, mode): mode 1 translates visible item containers and overlay/underlay views by
@@ -1061,6 +1068,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xf4, 0x4f, 0x41, 0xa9, 0xe9, 0x23, 0xc3, 0x6c, 0xc0, 0x03, 0x5f, 0xd6 } },
 		},
 		"SpringBoard", "switcher scroll anchor and incremental translate helper", true,
+		(1u << 14) | (1u << 17) | (1u << 19),
 	},
 	{   /* .36: -[SBPPTRunner(CoverSheetPPTs) _runCoverSheetPresentTestWithOptions:] (0x2278f93dc):
 	     * - 0x2278f93dc: verifies non-translated accessory dicts are empty and tail-calls slot 17 on _personality.
@@ -1100,6 +1108,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			    0xa9, 0xe9, 0x20, 0x94, 0xfd, 0x7b, 0x41, 0xa9, 0xf4, 0x4f, 0xc2, 0xa8, 0xc0, 0x03, 0x5f, 0xd6 } },
 		},
 		"SpringBoard", "switcher scroll eligibility and view translation helpers", true,
+		(1u << 14) | (1u << 17),
 	},
 };
 

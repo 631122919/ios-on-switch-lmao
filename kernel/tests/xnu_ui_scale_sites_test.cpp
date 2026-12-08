@@ -241,6 +241,7 @@ TEST(XnuUiScaleSites, SwitcherCardsFitBetweenTheStatusBarAndTheDock)
 TEST(XnuUiScaleSites, NoTwoSitesOfAMappingShareAPage)
 {
     switch_ui_scale_sites::ExpectNoTwoSitesOfAMappingShareAPage(kCache, kMappings);
+    switch_ui_scale_sites::ExpectCrossSiteDependenciesDeclared(kCache, kMappings);
 }
 
 TEST(XnuUiScaleSites, NativeCanvasRequiresIPadSupportAndKeepsPhoneCompatibility)
@@ -390,5 +391,14 @@ TEST(XnuUiScaleSitesSource, BothTreesAndOnlyNativeCanvasAtScaleOne)
                   std::string::npos);
         EXPECT_NE(pager.find("memcmp(header, SWITCH_US_CACHE->magic, sizeof(SWITCH_US_CACHE->magic))"),
                   std::string::npos);
+        const size_t verify_self = pager.find("switch_ui_scale_verify_site(site, vp)");
+        const size_t verify_deps = pager.find("site->requires_slots");
+        const size_t verify_dep_call = pager.find("switch_ui_scale_verify_site(dep, vp)");
+        ASSERT_NE(verify_self, std::string::npos);
+        ASSERT_NE(verify_deps, std::string::npos);
+        ASSERT_NE(verify_dep_call, std::string::npos);
+        EXPECT_LT(verify_self, pager.find("apple_protect_pager_setup("));
+        EXPECT_LT(verify_deps, pager.find("apple_protect_pager_setup("));
+        EXPECT_LT(verify_dep_call, pager.find("apple_protect_pager_setup("));
     }
 }
