@@ -19,12 +19,24 @@ host_test(
 )
 
 host_test(
+    name = "armcpu_affinity_test",
+    srcs = [
+        "armcpu_affinity_test.cpp",
+        "//drivers/ArmCpu:ArmCpuAffinity.h",
+    ],
+)
+
+host_test(
     name = "armcpu_source_test",
     srcs = ["armcpu_source_test.cpp"],
     data = [
         "//drivers/ArmCpu:ArmCpu.cpp",
         "//drivers/ArmCpu:ArmCpuIdle.cpp",
         "//drivers/ArmCpu:ArmCpuTune.cpp",
+        "//kernel/xnu-10063.141.1/osfmk:arm64/cpu.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/processor.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm64/cpu.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/processor.c",
     ],
 )
 

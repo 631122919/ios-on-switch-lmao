@@ -779,7 +779,15 @@ processor_wait_for_start(processor_t processor)
 
 		wait_result_t wait_result = thread_block(THREAD_CONTINUE_NULL);
 		if (wait_result == THREAD_TIMED_OUT) {
+#if defined(SWITCH_XNU_BOARD) && SWITCH_XNU_BOARD
+			char detail[384];
+			detail[0] = '\0';
+			extern void switch_cpu_start_timeout_describe(int cpu, char *buf, size_t size);
+			switch_cpu_start_timeout_describe(processor->cpu_id, detail, sizeof(detail));
+			panic("%s>cpu %d failed to start%s\n", __FUNCTION__, processor->cpu_id, detail);
+#else
 			panic("%s>cpu %d failed to start\n", __FUNCTION__, processor->cpu_id);
+#endif
 		}
 
 		s = splsched();

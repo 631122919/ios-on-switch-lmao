@@ -1068,10 +1068,22 @@ processor_wait_for_start(processor_t processor, processor_start_kind_t start_kin
 
 		wait_result_t wait_result = thread_block(THREAD_CONTINUE_NULL);
 		if (wait_result == THREAD_TIMED_OUT) {
+#if defined(SWITCH_XNU_BOARD) && SWITCH_XNU_BOARD
+			char detail[384];
+			detail[0] = '\0';
+			extern void switch_cpu_start_timeout_describe(int cpu, char *buf, size_t size);
+			switch_cpu_start_timeout_describe(processor->cpu_id, detail, sizeof(detail));
+			panic("cpu %d failed to %s, waited %d seconds%s\n",
+			    processor->cpu_id,
+			    processor_start_panic_strings[start_kind],
+			    boot_timeout_extended,
+			    detail);
+#else
 			panic("cpu %d failed to %s, waited %d seconds\n",
 			    processor->cpu_id,
 			    processor_start_panic_strings[start_kind],
 			    boot_timeout_extended);
+#endif
 		}
 
 		s = splsched();

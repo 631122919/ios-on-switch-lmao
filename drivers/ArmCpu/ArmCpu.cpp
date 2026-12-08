@@ -17,11 +17,12 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchDMA/SwitchHwPage.h"
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
-#include "../../kits/SwitchMMIO/SwitchMMIO.h"
+#include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../diagnostics/switch/SwitchPanicSave.h"
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "../SwitchSuspend/SwitchSuspend.h"
+#include "ArmCpuAffinity.h"
 #include "ArmCpuIdle.h"
 #include "ArmCpuTune.h"
 
@@ -223,6 +224,11 @@ static uint64_t readMpidr()
     return value;
 }
 
+static uint64_t readAffinity()
+{
+    return armcpu::mpidrAffinity(readMpidr());
+}
+
 // NOLINTEND(misc-const-correctness)
 
 static bool waitClear(uintptr_t base, unsigned offset, uint32_t mask)
@@ -243,6 +249,7 @@ static OSSharedPtr<IOMemoryMap> gDistMap, gRedistMap;
 static uintptr_t gDist = 0, gFrames = 0;
 static uint64_t gDistPhys = 0;
 static constexpr uint64_t kTegra210DistPhys = 0x50041000ULL;
+static volatile uint8_t *gDiagPmc = nullptr, *gDiagFlow = nullptr, *gDiagCar = nullptr;
 static uintptr_t gV2CpuIf = 0;
 static uint8_t gV2BootTarget = 0;
 static uint32_t gV2CpuCtlr = 0;
@@ -484,7 +491,7 @@ bool ArmCpu::wakeRedistributor(bool local)
     // local: this core finds its own frame from MPIDR. Remote: the boot CPU prepares a not-yet-started core's frame
     // from the DT affinity, so the new core never needs GIC MMIO of its own.
     if (local) {
-        __asm__ volatile("mrs %0, mpidr_el1" : "=r"(affinity));
+        affinity = readAffinity();
     }
     const uint32_t target = static_cast<uint32_t>((affinity & 0xffffff) | ((affinity >> 8) & 0xff000000));
     redist = 0;
@@ -546,13 +553,13 @@ bool ArmCpu::prepareGicV2()
 
 bool ArmCpu::prepareGicV2Local()
 {
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(affinity));
-    if (logicalId >= ARMCPU_SMP_SLOTS || (secondary && (affinity & 0xff00ffffffULL) != armcpu_smp_mpidr[logicalId]) ||
-        (gNativeSmp && (affinity & 0xff00ffffffULL) != logicalId)) {
+    affinity = readAffinity();
+    if (logicalId >= ARMCPU_SMP_SLOTS || (secondary && affinity != armcpu_smp_mpidr[logicalId]) ||
+        (gNativeSmp && affinity != logicalId)) {
         return false;
     }
     if (!secondary) {
-        gBootAffinity = affinity & 0xff00ffffffULL;
+        gBootAffinity = affinity;
     }
     // The GIC target mask is hardware-defined; it need not equal MPIDR Aff0.
     const uint8_t target = gicV2TargetMask(read32(dist, 0x800));
@@ -663,7 +670,7 @@ void ArmCpu::enableGic() const
     value = 0;
     __asm__ volatile("msr icc_bpr1_el1, %0" ::"r"(value) : "memory");
     if (!secondary) {
-        gBootAffinity = affinity & 0xff00ffffffULL;
+        gBootAffinity = armcpu::mpidrAffinity(affinity);
     }
     {
         write32(redist + 0x10000, 0x100, kSgiPpiEnable);
@@ -690,8 +697,8 @@ bool ArmCpu::start(IOService *provider)
             return false;
         }
         armcpu_smp_step[logicalId] = 1;
-        affinity = physical;
-        armcpu_smp_mpidr[logicalId] = physical;
+        affinity = armcpu::mpidrAffinity(physical);
+        armcpu_smp_mpidr[logicalId] = static_cast<uint32_t>(affinity);
         cpuName = OSSymbol::withCStringNoCopy("ARM architectural secondary CPU");
         if (cpuName == nullptr) {
             return false;
@@ -709,7 +716,13 @@ bool ArmCpu::start(IOService *provider)
     if (!prepareGic() || !IOCPU::start(provider)) {
         return false;
     }
-    armcpu::tune::initBoot(gicV2 && gDistPhys == kTegra210DistPhys);
+    const bool tegraGicV2 = gicV2 && gDistPhys == kTegra210DistPhys;
+    armcpu::tune::initBoot(tegraGicV2);
+    if (tegraGicV2) {
+        gDiagPmc = switch_mmio_map(0x7000e000ULL, 0x1000);
+        gDiagFlow = switch_mmio_map(0x60007000ULL, 0x1000);
+        gDiagCar = switch_mmio_map(0x60006000ULL, 0x1000);
+    }
     cpuName = OSSymbol::withCStringNoCopy("ARM architectural boot CPU");
     if (cpuName == nullptr) {
         return false;
@@ -911,20 +924,56 @@ static const char *missingPsciFeature(int64_t *rc)
     return nullptr;
 }
 
-static bool qualifyNativePsci(uint64_t target)
+namespace {
+struct PsciQualifyDetail {
+    const char *reason = nullptr;
+    int64_t rc = 0;
+    int64_t bootAffinityState = -1;
+    int64_t targetAffinityState = -1;
+};
+}  // namespace
+
+static bool qualifyNativePsci(uint64_t target, PsciQualifyDetail *detail = nullptr)
 {
-    const uint64_t version = static_cast<uint64_t>(psciCall(false, 0x84000000, 0, 0, 0));
+    const auto fail = [detail](const char *reason, int64_t rc, int64_t bootState = -1, int64_t targetState = -1) {
+        if (detail != nullptr) {
+            detail->reason = reason;
+            detail->rc = rc;
+            detail->bootAffinityState = bootState;
+            detail->targetAffinityState = targetState;
+        }
+        return false;
+    };
+    if (!armcpu::isCanonicalAffinity(target) || !armcpu::isCanonicalAffinity(gBootAffinity)) {
+        return fail("non-canonical affinity", static_cast<int64_t>(target));
+    }
+    const int64_t rawVersion = psciCall(false, 0x84000000, 0, 0, 0);
+    const uint64_t version = static_cast<uint64_t>(rawVersion);
     const unsigned major = static_cast<unsigned>(version >> 16);
     if (version > UINT32_MAX || major > 1 || (!major && version < 2)) {
-        return false;
+        return fail("unsupported PSCI version", rawVersion);
     }
-    if (major &&
-        (psciCall(false, 0x8400000a, 0xc4000003, 0, 0) != 0 || psciCall(false, 0x8400000a, 0xc4000004, 0, 0) != 0)) {
-        return false;
+    if (major) {
+        const int64_t cpuOnFeat = psciCall(false, 0x8400000a, 0xc4000003, 0, 0);
+        if (cpuOnFeat != 0) {
+            return fail("PSCI_FEATURES(CPU_ON)", cpuOnFeat);
+        }
+        const int64_t affFeat = psciCall(false, 0x8400000a, 0xc4000004, 0, 0);
+        if (affFeat != 0) {
+            return fail("PSCI_FEATURES(AFFINITY_INFO)", affFeat);
+        }
     }
     // PSCI 0.2 mandates CPU_ON and AFFINITY_INFO. Never start an already-on or
     // transitioning core, and verify the boot affinity is online on this conduit.
-    return psciCall(false, 0xc4000004, gBootAffinity, 0, 0) == 0 && psciCall(false, 0xc4000004, target, 0, 0) == 1;
+    const int64_t bootState = psciCall(false, 0xc4000004, gBootAffinity, 0, 0);
+    if (bootState != 0) {
+        return fail("boot AFFINITY_INFO != ON", bootState, bootState, -1);
+    }
+    const int64_t targetState = psciCall(false, 0xc4000004, target, 0, 0);
+    if (targetState != 1) {
+        return fail("target AFFINITY_INFO != OFF", targetState, bootState, targetState);
+    }
+    return true;
 }
 
 static void invalidateSecondaryStatus(const switch_smp_record *record)
@@ -1153,7 +1202,7 @@ void ArmCpu::initCPU(bool boot)
         const uint64_t mpidr = readMpidr();
         armcpu_smp_seen_mpidr[logicalId] = static_cast<uint32_t>(mpidr);
         // A failure is recorded and the core parked (rather than a panic that hides the other cores' state).
-        if ((mpidr & 0xff00ffffffULL) != (affinity & 0xff00ffffffULL)) {
+        if (armcpu::mpidrAffinity(mpidr) != affinity) {
             __atomic_store_n(&armcpu_smp_fail[logicalId], 1U, __ATOMIC_RELEASE);
             for (;;) {
                 __asm__ volatile("wfe");
@@ -1430,7 +1479,7 @@ void ArmCpu::resumeCPU()
         panic("ArmCpu: CPU%u resumed, but system sleep is not enabled", logicalId);
     }
     const uint64_t mpidr = readMpidr();
-    if ((mpidr & 0xff00ffffffULL) != (affinity & 0xff00ffffffULL)) {
+    if (armcpu::mpidrAffinity(mpidr) != affinity) {
         panic("ArmCpu: CPU%u resumed on MPIDR %#llx, expected %#llx", logicalId, mpidr, affinity);
     }
     armcpu::tune::applyCore();
@@ -1676,9 +1725,16 @@ kern_return_t ArmCpu::startCPU(vm_offset_t, vm_offset_t)
     if (!secondary) {
         return KERN_NOT_SUPPORTED;
     }
+    // After system sleep the same CPU_ON brings the core back (IOCPUSleepKernel -> processor_wake/start); only a core
+    // that sleep stopped may be started a second time. cpu_start() discards startCPU()'s return value, so any failure
+    // on resume panics here instead of timing out seconds later in processor_wait_for_start().
+    const bool resume = gSystemSleep && getCPUState() == kIOCPUStateStopped;
     bool hvc = false;
     if (!psciConduit(&hvc)) {
         armcpu_smp_psci_rc[logicalId] = -1001;
+        if (resume) {
+            panic("ArmCpu: CPU%u resume start failed (-1001): no PSCI conduit", logicalId);
+        }
         return KERN_NOT_SUPPORTED;
     }
     __atomic_store_n(&armcpu_smp_conduit, hvc ? 2U : 1U, __ATOMIC_RELAXED);
@@ -1686,14 +1742,21 @@ kern_return_t ArmCpu::startCPU(vm_offset_t, vm_offset_t)
     // code selects this core's cpu_data entry by MPIDR affinity. The context id is unused by that code.
     uint64_t entry = static_cast<uint64_t>(ml_static_vtop(reinterpret_cast<vm_offset_t>(LowResetVectorBase)));
     uint64_t context = 0;
-    // After system sleep the same CPU_ON brings the core back (IOCPUSleepKernel -> processor_start); only a core
-    // that sleep stopped may be started a second time.
-    const bool resume = gSystemSleep && getCPUState() == kIOCPUStateStopped;
     if (gicV2) {
-        if (!gNativeSmp || logicalId >= SWITCH_SMP_CORE_COUNT || affinity != logicalId ||
-            (__atomic_exchange_n(&gCpuOnAttempted[logicalId], 1U, __ATOMIC_ACQ_REL) && !resume) ||
-            !qualifyNativePsci(affinity)) {
+        PsciQualifyDetail qualify;
+        const bool alreadyAttempted = __atomic_exchange_n(&gCpuOnAttempted[logicalId], 1U, __ATOMIC_ACQ_REL) != 0u;
+        const bool precheckOk =
+            gNativeSmp && logicalId < SWITCH_SMP_CORE_COUNT && affinity == logicalId && (!alreadyAttempted || resume);
+        if (!precheckOk || !qualifyNativePsci(affinity, &qualify)) {
             armcpu_smp_psci_rc[logicalId] = -1002;
+            if (resume) {
+                panic("ArmCpu: CPU%u resume start failed (-1002): native=%u affinity=%#llx reason=%s rc=%lld "
+                      "aff0=%lld affN=%lld",
+                      logicalId, gNativeSmp ? 1U : 0U, static_cast<unsigned long long>(affinity),
+                      qualify.reason != nullptr ? qualify.reason : "precheck", static_cast<long long>(qualify.rc),
+                      static_cast<long long>(qualify.bootAffinityState),
+                      static_cast<long long>(qualify.targetAffinityState));
+            }
             return KERN_NOT_SUPPORTED;
         }
         const uint64_t frequency = counterFrequency();
@@ -1707,6 +1770,11 @@ kern_return_t ArmCpu::startCPU(vm_offset_t, vm_offset_t)
             ml_vtophys(reinterpret_cast<vm_offset_t>(record)) != context ||
             ml_vtophys(reinterpret_cast<vm_offset_t>(record) + sizeof(*record) - 1) != context + sizeof(*record) - 1) {
             armcpu_smp_psci_rc[logicalId] = -1003;
+            if (resume) {
+                panic("ArmCpu: CPU%u resume start failed (-1003): cntfrq=%llu entry=%#llx reset=%#llx ctx=%#llx",
+                      logicalId, static_cast<unsigned long long>(frequency), static_cast<unsigned long long>(entry),
+                      static_cast<unsigned long long>(reset), static_cast<unsigned long long>(context));
+            }
             return KERN_FAILURE;
         }
         memset(record, 0, sizeof(*record));
@@ -1716,8 +1784,16 @@ kern_return_t ArmCpu::startCPU(vm_offset_t, vm_offset_t)
         record->cntfrq = frequency;
         record->cntvoff = 0;
         record->reset_pa = reset;
-        if ((!resume && !cleanKernelSegments()) || switch_smp_publish_cpu_state()) {
+        if (!resume && !cleanKernelSegments()) {
             armcpu_smp_psci_rc[logicalId] = -1004;
+            return KERN_FAILURE;
+        }
+        const int publishErr = switch_smp_publish_cpu_state();
+        if (publishErr != 0) {
+            armcpu_smp_psci_rc[logicalId] = -1004;
+            if (resume) {
+                panic("ArmCpu: CPU%u resume start failed (-1004): publish_cpu_state=%d", logicalId, publishErr);
+            }
             return KERN_FAILURE;
         }
         cleanToMemory(record, sizeof(*record));
@@ -1728,9 +1804,14 @@ kern_return_t ArmCpu::startCPU(vm_offset_t, vm_offset_t)
         cleanToMemory(ResetHandlerData, 0x1000);
         cleanToMemory(const_boot_args, 0x1000);
     }
-    const int64_t result = psciCall(hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, context);
+    const int64_t result = psciCall(hvc, 0xc4000003ULL, armcpu::mpidrAffinity(affinity), entry, context);
     armcpu_smp_psci_rc[logicalId] = static_cast<int32_t>(result);
     if (result != 0) {
+        if (resume) {
+            panic("ArmCpu: CPU%u resume PSCI CPU_ON failed (rc=%lld affinity=%#llx entry=%#llx ctx=%#llx)", logicalId,
+                  static_cast<long long>(result), static_cast<unsigned long long>(affinity),
+                  static_cast<unsigned long long>(entry), static_cast<unsigned long long>(context));
+        }
         return KERN_FAILURE;
     }
     // Advance step to 4 only if the newly started core has not already reached step 5+ (or step 8 on SC7 resume).
@@ -1739,6 +1820,45 @@ kern_return_t ArmCpu::startCPU(vm_offset_t, vm_offset_t)
     expected = 2U;
     __atomic_compare_exchange_n(&armcpu_smp_step[logicalId], &expected, 4U, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     return KERN_SUCCESS;
+}
+
+extern "C" void armcpu_smp_timeout_describe(unsigned int cpu, char *buffer, size_t size)
+{
+    if (buffer == nullptr || size == 0) {
+        return;
+    }
+    buffer[0] = '\0';
+    armcpu::SmpStartTimeoutSnapshot snap = {};
+    if (cpu < ARMCPU_SMP_SLOTS) {
+        snap.hasSmp = true;
+        snap.psciRc = __atomic_load_n(&armcpu_smp_psci_rc[cpu], __ATOMIC_ACQUIRE);
+        snap.step = __atomic_load_n(&armcpu_smp_step[cpu], __ATOMIC_ACQUIRE);
+        snap.fail = __atomic_load_n(&armcpu_smp_fail[cpu], __ATOMIC_ACQUIRE);
+    }
+    if (gSharedGicV2 && gNativeSmp && cpu < SWITCH_SMP_CORE_COUNT) {
+        if (__atomic_load_n(&armcpu_smp_conduit, __ATOMIC_ACQUIRE) == 1U) {
+            snap.hasAffinityInfo = true;
+            snap.affinityInfo = psciCall(false, 0xc4000004, cpu, 0, 0);
+        }
+        const switch_smp_record *record = &switch_secondary_records[cpu];
+        invalidateSecondaryStatus(record);
+        snap.hasRecord = true;
+        snap.stage = record->stage;
+        snap.error = record->error;
+        snap.esr = record->esr;
+        snap.elr = record->elr;
+        snap.far = record->far;
+        snap.sctlr = record->sctlr;
+    }
+    if (gDiagPmc != nullptr && gDiagFlow != nullptr && gDiagCar != nullptr && cpu < SWITCH_SMP_CORE_COUNT) {
+        snap.hasSoc = true;
+        snap.pmcPwrgateStatus = switch_mmio_read32(gDiagPmc, 0x438);
+        snap.flowCsr = switch_mmio_read32(gDiagFlow, armcpu::flowCtrlCpuCsrOffset(cpu));
+        snap.flowHalt = switch_mmio_read32(gDiagFlow, armcpu::flowCtrlCpuHaltOffset(cpu));
+        snap.carCpuCmplxStatus = switch_mmio_read32(gDiagCar, 0x470);
+        snap.carCclkgBurst = switch_mmio_read32(gDiagCar, 0x368);
+    }
+    armcpu::formatSmpTimeoutDetail(snap, buffer, size);
 }
 
 const OSSymbol *ArmCpu::getCPUName()

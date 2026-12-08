@@ -119,3 +119,39 @@ TEST(ArmCpuSource, Sc7EntryAbortAndXnu12377BootInvariantsHold)
     const std::string sleepEnable = Body(cpu, "extern \"C\" int armcpu_system_sleep_enable(");
     EXPECT_THAT(sleepEnable, HasSubstr("gCpuInitCompleted"));
 }
+
+TEST(ArmCpuSource, StoresCanonicalMpidrAffinityAndFailsLoudlyOnSc7Resume)
+{
+    const std::string cpu = SourceText("../ArmCpu.cpp");
+
+    EXPECT_THAT(cpu, Not(HasSubstr("\"mrs %0, mpidr_el1\" : \"=r\"(affinity)")));
+    EXPECT_THAT(Body(cpu, "bool ArmCpu::prepareGicV2Local()"), HasSubstr("affinity = readAffinity();"));
+    EXPECT_THAT(Body(cpu, "bool ArmCpu::wakeRedistributor("), HasSubstr("affinity = readAffinity();"));
+    EXPECT_THAT(Body(cpu, "bool ArmCpu::start("), HasSubstr("affinity = armcpu::mpidrAffinity(physical);"));
+    EXPECT_THAT(Body(cpu, "static bool qualifyNativePsci("), HasSubstr("armcpu::isCanonicalAffinity(target)"));
+
+    const std::string startCpu = Body(cpu, "kern_return_t ArmCpu::startCPU(");
+    EXPECT_THAT(startCpu, HasSubstr("resume start failed (-1001)"));
+    EXPECT_THAT(startCpu, HasSubstr("resume start failed (-1002)"));
+    EXPECT_THAT(startCpu, HasSubstr("resume start failed (-1003)"));
+    EXPECT_THAT(startCpu, HasSubstr("resume start failed (-1004)"));
+    EXPECT_THAT(startCpu, HasSubstr("resume PSCI CPU_ON failed"));
+}
+
+TEST(ArmCpuSource, ProcessorStartTimeoutCarriesReleaseSafeDiagnostics)
+{
+    const std::string cpu = SourceText("../ArmCpu.cpp");
+    const std::string describe = Body(cpu, "extern \"C\" void armcpu_smp_timeout_describe(");
+    EXPECT_THAT(describe, HasSubstr("invalidateSecondaryStatus(record)"));
+    EXPECT_THAT(describe, HasSubstr("armcpu::formatSmpTimeoutDetail("));
+    EXPECT_THAT(describe, HasSubstr("armcpu::flowCtrlCpuCsrOffset(cpu)"));
+
+    for (const char *tree : {"xnu-12377.121.6", "xnu-10063.141.1"}) {
+        const std::string proc = SourceText(std::string("../../../kernel/") + tree + "/osfmk/kern/processor.c");
+        const std::string armCpuC = SourceText(std::string("../../../kernel/") + tree + "/osfmk/arm64/cpu.c");
+        EXPECT_THAT(Body(proc, "processor_wait_for_start("), HasSubstr("switch_cpu_start_timeout_describe(")) << tree;
+        const std::string helper = Body(armCpuC, "switch_cpu_start_timeout_describe(");
+        EXPECT_THAT(helper, HasSubstr("armcpu_smp_timeout_describe(")) << tree;
+        EXPECT_THAT(helper, HasSubstr("cpu_sleep_token")) << tree;
+    }
+}
