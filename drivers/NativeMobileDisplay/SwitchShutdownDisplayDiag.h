@@ -4,6 +4,7 @@
 #pragma once
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
+#include "../SwitchSuspend/SwitchWake.h"
 #include "../TegraGM20B/TegraGM20BLayout.h"
 
 struct SwitchShutdownDisplayDiag {
@@ -25,7 +26,7 @@ struct SwitchShutdownDisplayDiag {
 
     static inline volatile uint32_t gBusy = 0;
     static inline SnapshotRecord gInitial = {};
-    static inline uint64_t gCleanedPages[512] = {};
+    static inline uint64_t gCleanedPages[1024] = {};
     static inline uint32_t gCleanedCount = 0;
 
     static bool markPageCleaned(uint64_t pagePa)
@@ -34,7 +35,7 @@ struct SwitchShutdownDisplayDiag {
             if (gCleanedPages[i] == pagePa)
                 return false;
         }
-        if (gCleanedCount < 512u)
+        if (gCleanedCount < 1024u)
             gCleanedPages[gCleanedCount++] = pagePa;
         return true;
     }
@@ -92,11 +93,12 @@ struct SwitchShutdownDisplayDiag {
             return out;
         if (tiled && (rowBytes & 63u) != 0u)
             return out;
-        const uint32_t patch = 256u;
-        const uint32_t x0 = bufW > patch ? (bufW - patch) / 2u : 0u;
-        const uint32_t y0 = bufH > patch ? (bufH - patch) / 2u : 0u;
-        const uint32_t x1 = x0 + (bufW > patch ? patch : bufW);
-        const uint32_t y1 = y0 + (bufH > patch ? patch : bufH);
+        const uint32_t patchW = bufW > 608u ? 608u : bufW;
+        const uint32_t patchH = bufH > 384u ? 384u : bufH;
+        const uint32_t x0 = (bufW - patchW) / 2u;
+        const uint32_t y0 = (bufH - patchH) / 2u;
+        const uint32_t x1 = x0 + patchW;
+        const uint32_t y1 = y0 + patchH;
         for (uint32_t y = y0; y < y1; ++y) {
             for (uint32_t x = x0; x < x1; ++x) {
                 const uint64_t off = tiled ? tgm_layout_offset_of(rowBytes, yLog2, x * 4u, y)
@@ -235,6 +237,15 @@ struct SwitchShutdownDisplayDiag {
         switch_power_trail("disp[%s]: box=%u,%u-%u,%u alt=%u m3=%u/%u/%u", tag, dcPatch.minX, dcPatch.minY,
                            dcPatch.maxX, dcPatch.maxY, altPatch.lit, altPatch.mod3[0], altPatch.mod3[1],
                            altPatch.mod3[2]);
+        if (strcmp(tag, "stalled") != 0) {
+            switch_power_journal("disp[%s]: A=%#x k=%#x s=%u opt=%#x ent=%d sT=%d L=%d gT=%d/%u c=%d B=%d C=%d", tag,
+                                 winAStart, winAKind, rowBytes, winAOpt, entry, slotTiled, slotLayout, gpuTiled,
+                                 gpuYLog2, gpuComp, winBOn, winCOn);
+            switch_power_journal("disp[%s]: dc=%08x(%s) lit=%u m3=%u/%u/%u box=%u,%u-%u,%u alt=%u(%u/%u/%u)", tag,
+                                 dcPatch.crc, delta, dcPatch.lit, dcPatch.mod3[0], dcPatch.mod3[1], dcPatch.mod3[2],
+                                 dcPatch.minX, dcPatch.minY, dcPatch.maxX, dcPatch.maxY, altPatch.lit, altPatch.mod3[0],
+                                 altPatch.mod3[1], altPatch.mod3[2]);
+        }
         if (summary && size) {
             (void)snprintf(summary, size,
                            "; disp A:k=%#x s=%u e=%d gT=%d(%u) B=%d C=%d %s=%08x lit=%u m3=%u/%u/%u alt=%u(%u/%u/%u)",

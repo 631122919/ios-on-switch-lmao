@@ -93,6 +93,8 @@ struct tgm_coh *tgm_coh_find_tiled_scratch_pa(uint64_t pa);
 void tgm_coh_for_each_unlocked_write(void (*fn)(struct tgm_coh *));
 void *tgm_coh_surface(const struct tgm_coh *c);
 int tgm_coh_is_block_linear(const struct tgm_coh *c);
+int tgm_coh_pitch_mapped(const struct tgm_coh *c);
+void tgm_coh_mark_pitch_mapped(struct tgm_coh *c);
 int tgm_coh_is_deferred(struct tgm_coh *c);
 int tgm_coh_is_parked(struct tgm_coh *c);
 int tgm_coh_untile_ready(struct tgm_coh *c, uint32_t caller_refs);

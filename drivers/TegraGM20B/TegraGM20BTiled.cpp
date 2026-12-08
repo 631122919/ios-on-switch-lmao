@@ -186,7 +186,7 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 		return PitchSampledFirst;
 	if (surfaceForbidden(c))
 		return PitchSampledFirst;
-	if (!tgm_coh_unshared(c) || !tgm_coh_pinned(c))
+	if (!tgm_coh_unshared(c) || !tgm_coh_pinned(c) || tgm_coh_pitch_mapped(c))
 		return PitchShared;
 	const struct switch_gpu_backing *backing = tgm_coh_backing(c);
 	// Paired with SwitchDirectSlots' SEQ_CST fence between scanout hold and layout hold so a surface already
@@ -289,8 +289,9 @@ int askLayout(struct tgm_coh *c, uint32_t width, uint32_t height, uint32_t bpp,
 			const tgm_relayout_pages pages = tgm_coh_pages(c);
 			__atomic_add_fetch(&gTiledLive, 1, __ATOMIC_ACQ_REL);
 			tgm_coh_tiled_index_add(c);
-			// Mark and publish before disconnecting PTEs so any concurrent fault sees the tiled state.
+			// Mark and publish before disconnecting PTEs so any concurrent fault or wire sees the tiled state.
 			tgm_tiled_mark_pages(pages.pas, pages.npages);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			tgm_cpu_disconnect_pages(pages.pas, pages.npages);
 		}
 		note(d, tgm_coh_surface_id(c), width, height, bpp, 8u << t->layout.y_log2);
@@ -431,6 +432,8 @@ extern "C" int tgm_tiled_untile_for_pitch(struct tgm_coh *c, uint32_t caller_ref
 			ret = -16;
 		}
 	}
+	if (!ret)
+		tgm_coh_mark_pitch_mapped(c);
 	tgm_coh_unlock(c);
 	return ret;
 }

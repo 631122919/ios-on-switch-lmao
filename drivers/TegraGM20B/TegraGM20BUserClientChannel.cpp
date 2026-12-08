@@ -15,7 +15,8 @@ void AGXDeviceUserClient::ensurePitchRowsLocked(const TegraGM20BAbiVmBind *in, u
 		if ((op.op != TegraGM20BBindMap && op.op != TegraGM20BBindMapVolatile) || op.kind)
 			continue;
 		Bo *bo = findBo(op.handle);
-		if (!bo || !bo->coh || !tgm_coh_is_block_linear(bo->coh))
+		if (!bo || !bo->coh ||
+		    (!tgm_coh_is_block_linear(bo->coh) && tgm_coh_pitch_mapped(bo->coh)))
 			continue;
 		tgm_coh *coh = bo->coh;
 		OSObject *object = bo->surface;
@@ -92,7 +93,8 @@ IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &change
 			       !bo ? "no such BO" : "past the BO's end");
 		return kIOReturnBadArgument;
 	}
-	if (!unmap && !sparse && !op.kind && bo->coh && tgm_coh_is_block_linear(bo->coh)) {
+	if (!unmap && !sparse && !op.kind && bo->coh &&
+	    (tgm_coh_is_block_linear(bo->coh) || !tgm_coh_pitch_mapped(bo->coh))) {
 		noteBind(TGM_BIND_REFUSED, op.va, op.range, bo, op.bo_offset, uint8_t(op.kind));
 		switch_refusal(
 			"vm-bind", "tiled-as-pitch",

@@ -1716,7 +1716,12 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
         "//drivers/TegraGM20B:TegraGM20BRecord.cpp",
+        "//drivers/TegraGM20B:TegraGM20BSurfaceClient.cpp",
         "//drivers/TegraGM20B:TegraGM20BSurfacePrefault.cpp",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_map.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_map.c",
     ],
 )
 

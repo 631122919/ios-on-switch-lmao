@@ -89,6 +89,7 @@ struct tgm_coh {
 	int writersLost;                   // atomic: OOM fallback only
 	int compressible;
 	uint32_t pendingKind;
+	uint32_t pitchMapped;
 };
 
 namespace
@@ -480,6 +481,17 @@ extern "C" int tgm_coh_is_block_linear(const struct tgm_coh *c)
 {
 	const tgm_tiled *t = c ? __atomic_load_n(&c->tiled, __ATOMIC_ACQUIRE) : nullptr;
 	return static_cast<int>(t && t->tiled);
+}
+
+extern "C" int tgm_coh_pitch_mapped(const struct tgm_coh *c)
+{
+	return static_cast<int>(c && __atomic_load_n(&c->pitchMapped, __ATOMIC_ACQUIRE) != 0u);
+}
+
+extern "C" void tgm_coh_mark_pitch_mapped(struct tgm_coh *c)
+{
+	if (c)
+		__atomic_store_n(&c->pitchMapped, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" int tgm_coherency_init(void)

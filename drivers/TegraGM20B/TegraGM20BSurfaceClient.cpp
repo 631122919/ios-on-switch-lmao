@@ -129,8 +129,9 @@ extern "C" int tgm_cpu_view_remap(const struct tgm_cpu_view *view, void *memory,
 	auto *md = static_cast<IOMemoryDescriptor *>(memory);
 	if (!md || md->getLength() < offset + view->length)
 		return -22;
-	const IOOptionBits options = (view->options & ~uint32_t(kIOMapAnywhere)) | kIOMapOverwrite |
-				     kIOMapUnique | (prefault ? kIOMapPrefault : 0);
+	const IOOptionBits options = (view->options & ~uint32_t(kIOMapAnywhere | kIOMapPrefault)) |
+				     kIOMapOverwrite | kIOMapUnique |
+				     (prefault ? kIOMapPrefault : 0);
 	const IOMemoryMap *map = md->createMappingInTask(
 		static_cast<task_t>(view->task), view->address, options, offset, view->length);
 	if (!map)

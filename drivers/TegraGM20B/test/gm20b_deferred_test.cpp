@@ -484,4 +484,25 @@ TEST_F(Deferred, UntileForPitchDefersWhileDisplayHoldsThenUntilesOnRelease)
 	EXPECT_EQ(record.deferred, nullptr);
 	EXPECT_TRUE(gone(p[0]));
 }
+
+TEST_F(Deferred, PitchBindPinsUndecidedSurfacePitchAgainstLaterTiling)
+{
+	const auto p = pages(0xd2a00000);
+	tgm_record record{nullptr, 320};
+	tgm_coh *c = import(p, 320, record, 1);
+	EXPECT_FALSE(tgm_coh_pitch_mapped(c));
+
+	tgm_coh_hold_asker(c);
+	EXPECT_EQ(tgm_tiled_untile_for_pitch(c, 2), 0);
+	tgm_coh_put_asker(c);
+	EXPECT_TRUE(tgm_coh_pitch_mapped(c));
+	EXPECT_FALSE(tgm_coh_is_block_linear(c));
+
+	EXPECT_EQ(ask(c), 0);
+	EXPECT_FALSE(tgm_coh_is_block_linear(c));
+	EXPECT_TRUE(gMoves.empty());
+
+	tgm_coherency_put(c);
+	EXPECT_TRUE(gone(p[0]));
+}
 }  // namespace

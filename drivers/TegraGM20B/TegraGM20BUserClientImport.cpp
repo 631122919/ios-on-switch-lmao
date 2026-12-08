@@ -247,6 +247,11 @@ IOReturn AGXDeviceUserClient::boImport(const TegraGM20BAbiBoImport *in,
 		static_cast<int>(!bo->readOnly && (in->flags & TegraGM20BImportGpuReads) == 0u);
 	bo->coh = tgm_coherency_add(bo->pas[0], in->surface_id, bo->pas, bo->npages,
 				    static_cast<int>(!bo->readOnly), gpuWrites, &covered);
+	// Paired with askLayout's SEQ_CST fence before disconnecting PTEs so a wire racing with tiling never leaves raw
+	// user PTEs exposed for block-linear pages.
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (!bo->wiring && bo->coh && tgm_coh_is_block_linear(bo->coh))
+		tgm_cpu_disconnect_pages(bo->pas, bo->npages);
 	bo->backing = switch_gpu_pin_memory(bo->pas, bo->npages, in->surface_id, bo->wired, true);
 	if (bo->surface)
 		bo->surface->retain();

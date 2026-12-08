@@ -245,6 +245,16 @@ static bool surfaceHeldUnscannable(const void *hold, addr64_t pa, bool heldTiled
         const int tiled = tegra_gm20b_surface_held_info(hold, &layout, &compressed);
         if (tiled >= 0)
             return compressed != 0 || ((tiled == 1) != heldTiled) || (tiled == 1 && layout.y_log2 != kScanBlockLog2);
+        return surfaceCompressedPa(pa);
+    }
+    if (heldTiled)
+        return true;
+    if (pa != 0u) {
+        tgm_layout layout = {};
+        int comp = 0;
+        const int tiled = tegra_gm20b_surface_query(pa & ~0xfffULL, &layout, &comp);
+        if (tiled >= 0)
+            return tiled == 1 || comp != 0;
     }
     return surfaceCompressedPa(pa);
 }

@@ -4029,9 +4029,14 @@ vm_fault_enter(
 		}
 
 
-		kr = vm_fault_pmap_enter_with_object_lock(object, pmap, vaddr,
-		    fault_page_size, fault_phys_offset, m,
-		    &prot, caller_prot, fault_type, wired, pmap_options, need_retry, object_lock_type);
+		if (__improbable(wired && pmap != PMAP_NULL && pmap != kernel_pmap &&
+		    switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m)))) {
+			*need_retry = FALSE;
+		} else {
+			kr = vm_fault_pmap_enter_with_object_lock(object, pmap, vaddr,
+			    fault_page_size, fault_phys_offset, m,
+			    &prot, caller_prot, fault_type, wired, pmap_options, need_retry, object_lock_type);
+		}
 	}
 
 	return kr;

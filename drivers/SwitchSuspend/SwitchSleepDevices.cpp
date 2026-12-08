@@ -290,6 +290,10 @@ extern "C" void switch_shutdown_paging_off(void)
         IOLockLock(lock);
         if (!__atomic_load_n(&gPagingOffDone, __ATOMIC_ACQUIRE)) {
             switch_block_paging_off();
+#if DEVELOPMENT || DEBUG
+            if (switch_display_shutdown_snapshot != nullptr)
+                switch_display_shutdown_snapshot("paging_off", nullptr, 0);
+#endif
             switch_power_journal_shutdown();
             __atomic_store_n(&gPagingOffDone, true, __ATOMIC_RELEASE);
         }

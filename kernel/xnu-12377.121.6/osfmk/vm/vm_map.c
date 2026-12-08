@@ -138,6 +138,7 @@
 #include <vm/vm_compressor_info.h>
 #endif /* DEVELOPMENT || DEBUG */
 #include <switch/prefetch_vm.h>
+#include <switch/tiled_fault.h>
 #include <switch/vm_protect.h>
 #include <switch/vm_lazy_cow.h>
 #if CONFIG_A64X
@@ -5256,6 +5257,9 @@ vm_map_enter_mem_object(
 					result = KERN_MEMORY_ERROR;
 					break;
 				}
+			} else if (__improbable(!kernel_prefault &&
+			    target_map != kernel_map && target_map->pmap != kernel_pmap &&
+			    switch_vm_tiled_page_maybe(UPL_PHYS_PAGE(page_list, i)))) {
 			} else {
 				if (object->phys_contiguous) {
 					/* no VM page to look up... */

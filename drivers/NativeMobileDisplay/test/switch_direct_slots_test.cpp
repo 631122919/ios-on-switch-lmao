@@ -77,6 +77,9 @@ bool surfaceIsCompressed, compressDuringHold;
 int heldInfoTiled = -1;
 uint32_t heldInfoYLog2 = 4;
 int heldInfoCompressed = 0;
+int surfaceQueryTiled = -1;
+int surfaceQueryCompressed = 0;
+uint32_t surfaceQueryYLog2 = 4;
 }
 
 void *tegra_gm20b_surface_hold(uint64_t, int *tiled)
@@ -105,9 +108,17 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t)
     return surfaceIsCompressed ? 1 : 0;
 }
 
-extern "C" int tegra_gm20b_surface_query(uint64_t, tgm_layout *, int *)
+extern "C" int tegra_gm20b_surface_query(uint64_t, tgm_layout *layout, int *compressed)
 {
-    return -1;
+    if (surfaceQueryTiled < 0)
+        return -1;
+    if (layout) {
+        *layout = {};
+        layout->y_log2 = surfaceQueryYLog2;
+    }
+    if (compressed)
+        *compressed = surfaceQueryCompressed;
+    return surfaceQueryTiled;
 }
 
 extern "C" int tegra_gm20b_surface_held_info(const void *, tgm_layout *layout, int *compressed)
@@ -313,6 +324,9 @@ protected:
         heldInfoTiled = -1;
         heldInfoYLog2 = 4;
         heldInfoCompressed = 0;
+        surfaceQueryTiled = -1;
+        surfaceQueryCompressed = 0;
+        surfaceQueryYLog2 = 4;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
         nextLook = {};
 #endif
@@ -726,4 +740,22 @@ TEST_F(DirectSlots, ReusedSlotRefreshesLiveLayoutWhenSurfaceUntiles)
 
     EXPECT_TRUE(Display::surfaceHeldUnscannable(nextHoldPtr, pages[0], true));
     EXPECT_FALSE(Display::surfaceHeldUnscannable(nextHoldPtr, pages[0], false));
+}
+
+TEST_F(DirectSlots, UnheldTiledSlotAndTiledQueryAreRejectedAsUnscannable)
+{
+    EXPECT_TRUE(Display::surfaceHeldUnscannable(nullptr, pages[0], true));
+    EXPECT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, true), -1);
+    EXPECT_EQ(leases, 0u);
+
+    surfaceQueryTiled = 1;
+    EXPECT_TRUE(Display::surfaceHeldUnscannable(nullptr, pages[0], false));
+    EXPECT_EQ(offer(), -1);
+    EXPECT_EQ(leases, 0u);
+
+    surfaceQueryTiled = 0;
+    surfaceQueryCompressed = 1;
+    EXPECT_TRUE(Display::surfaceHeldUnscannable(nullptr, pages[0], false));
+    surfaceQueryCompressed = 0;
+    EXPECT_FALSE(Display::surfaceHeldUnscannable(nullptr, pages[0], false));
 }

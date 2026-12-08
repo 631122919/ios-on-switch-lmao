@@ -212,3 +212,33 @@ TEST(GM20BMemSource, TheFirstImportOfASurfaceCleanedAtCreationCleansNothing)
 		"tgm_cpu_clean_inval_pages(bo->pas, bo->npages); }"));
 	EXPECT_EQ(CodeText(unit("TegraGM20BRecord.cpp")).count("__ATOMIC_SEQ_CST"), 2u);
 }
+
+TEST(GM20BMemSource, TiledPagesNeverBypassFaultHookViaPrefaultOrWire)
+{
+	const CodeText remap =
+		Block(unit("TegraGM20BSurfaceClient.cpp"), "extern \"C\" int tgm_cpu_view_remap(");
+	EXPECT_TRUE(remap.has("kIOMapAnywhere | kIOMapPrefault"));
+
+	const CodeText import = Block(unit("TegraGM20BUserClientImport.cpp"),
+				      "IOReturn AGXDeviceUserClient::boImport(");
+	EXPECT_TRUE(import.before("bo->coh = tgm_coherency_add(",
+				  "tgm_cpu_disconnect_pages(bo->pas, bo->npages)"));
+
+	const CodeText channel = Block(unit("TegraGM20BUserClientChannel.cpp"),
+				       "IOReturn AGXDeviceUserClient::bindOp(");
+	EXPECT_TRUE(channel.has("!tgm_coh_pitch_mapped(bo->coh)"));
+
+	for (const char *tree : {"xnu-10063.141.1", "xnu-12377.121.6"}) {
+		SCOPED_TRACE(tree);
+		const std::string vmMap =
+			SourceText(std::string("../../../kernel/") + tree + "/osfmk/vm/vm_map.c");
+		EXPECT_NE(vmMap.find("switch_vm_tiled_page_maybe(UPL_PHYS_PAGE(page_list, i))"),
+			  std::string::npos);
+
+		const std::string vmFault =
+			SourceText(std::string("../../../kernel/") + tree + "/osfmk/vm/vm_fault.c");
+		const CodeText enter = Block(vmFault, "vm_fault_enter(");
+		EXPECT_TRUE(enter.before("switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m))",
+					 "vm_fault_pmap_enter_with_object_lock("));
+	}
+}
