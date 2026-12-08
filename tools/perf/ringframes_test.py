@@ -80,6 +80,44 @@ class RingFramesTest(unittest.TestCase):
         self.assertEqual([f.flip for f in got], [tick(6.0), tick(22.5)])
         self.assertEqual(got[0].latch, tick(16.7))
 
+    def test_direct_scanout_frame_without_present_keeps_flip_latch_and_ticket(self):
+        events = [
+            ev(0, ktrace.VSYNC, (40,)),
+            ev(2, ktrace.SUBMIT, (CHANNEL, 10, 1)),
+            ev(4, ktrace.SWAP, (7, 99, 0, 41)),
+            ev(4.1, ktrace.FLIP, (0x10000000,)),
+            ev(16.7, ktrace.VSYNC, (41,)),
+            ev(16.75, ktrace.LATCH, (0x10000000, 1)),
+            ev(16.8, ktrace.FRAME_TICKET, (7, 99, 7, 0)),
+        ]
+        got = ringframes.frames(events)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].present, 0)
+        self.assertEqual(got[0].flip, tick(4.1))
+        self.assertEqual(got[0].latch, tick(16.75))
+        self.assertEqual(got[0].shown, tick(16.8))
+
+    def test_superseded_flip_does_not_steal_later_latch(self):
+        events = [
+            ev(0, ktrace.VSYNC, (40,)),
+            ev(4, ktrace.SWAP, (7, 99, 0, 41)),
+            ev(4.1, ktrace.PRESENT, (3, 7, 99, 1)),
+            ev(17.0, ktrace.PRESENT_DONE, (3, 0)),
+            ev(17.1, ktrace.FLIP, (0x10000000,)),
+            ev(20, ktrace.SWAP, (8, 100, 0, 42)),
+            ev(20.1, ktrace.PRESENT, (4, 8, 100, 1)),
+            ev(30.0, ktrace.PRESENT_DONE, (4, 0)),
+            ev(30.1, ktrace.FLIP, (0x10800000,)),
+            ev(33.4, ktrace.LATCH, (0x10800000, 1)),
+            ev(33.5, ktrace.FRAME_TICKET, (8, 100, 8, 4)),
+            ev(38, ktrace.SWAP, (9, 101, 0, 43)),
+            ev(38.1, ktrace.FLIP, (0x10000000,)),
+            ev(50.0, ktrace.LATCH, (0x10000000, 1)),
+            ev(50.1, ktrace.FRAME_TICKET, (9, 101, 9, 0)),
+        ]
+        got = ringframes.frames(events)
+        self.assertEqual([f.latch for f in got], [0, tick(33.4), tick(50.0)])
+
     def test_a_ring_without_the_tracepoints_says_its_kernel_had_none(self):
         ring = ktrace.Ring(0, [ev(1, ktrace.MACH_SCHED, (0, 1))])
         self.assertIn('no frame timeline or GPU job tracepoints', ringframes.lines(ring, 0, tick(5), tick(5))[0])

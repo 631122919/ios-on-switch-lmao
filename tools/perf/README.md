@@ -7,8 +7,12 @@ It reads a debug boot's lines and Apple's own signposts. Pass and fail verdicts 
 
 ```sh
 bazel run //tools/perf -- pull "$HOME/Library/Application Support/switch-ios/sessions"   # Switch plugged in
+bazel run //tools/perf -- pull --no-crashes --exact-age --age 60 "$PWD/sessions"       # fast log-only pull
 bazel run //tools/perf -- report "$PWD/boot.logarchive" --crashes "$PWD/crash" --out "$PWD/report.txt"
 bazel run //tools/perf -- report "$PWD/boot.logarchive" --crashes "$PWD/crash" --dsc "$PWD/dsc.tsv"
+bazel run //tools/perf -- hitches "$PWD/crash/Switch-recorder-15.rec" --build 24B119
+bazel run //tools/perf -- trace "$PWD/crash/Switch-recorder-15.rec" --out "$PWD/trace.json.gz" --build 24B119
+bazel run //tools/perf -- live switcher-scroll --out "$PWD/live" --period-us 1000
 bazel run //tools/perf -- symbols --build 24B119 --dsc /path/to/dyld_shared_cache_arm64e
 bazel run //tools/perf -- symbols --kernel /path/to/kernel.macho
 ```
@@ -143,4 +147,28 @@ is logging on the hot path.
    since the first launch after a boot is cold. Press Capture on the left Joy-Con right after a hitch to capture the
    seconds before it. The report lists each press with the hangs that followed it.
 3. Plug in and run `pull`. It pulls back to the end of the last pull in the same folder, and the report names any
-   stretch with no record at all.
+   stretch with no record at all. Pass `--no-crashes` and `--exact-age` for a short log-only pull.
+
+## Hitches, traces and live captures
+
+`hitches` dissects each slow or missed-deadline frame in a `.rec` dump (or a folder of dumps). It links UIKit's update
+cycle (`0x2b8701e8`), Core Animation's commit (`0x31ca0004`), render-server receive (`0x31ca0008`), compositor render
+(`0x31ca000c`), GPU PTIMER jobs, flip, latch, and `frameinfo` (`0x31ca002c`) into one frame window. For each hitch it
+reports the frame's cause (`compositor+gpu`, `compositor-cpu`, `compositor-blocked`, `gpu-bound`, `app-cpu`,
+`app-blocked`, `app-pagein-io`, `app-preempted`, `app-sfi-parked`, `dvfs-ramp`), off-CPU blocks with active syscall,
+VM fault, disk read, turnstile inheritor and waker, frame-scoped symbolized stacks with CPI, clocks, SD wire time, and
+the busiest threads on other cores. Idle low-cadence gaps where the app slept in its runloop are filtered unless
+`--include-low-cadence` is passed.
+
+`trace` exports a `.rec` or `.ktrace` dump as Chrome Trace Event JSON (gzipped when `--out` ends in `.gz`) for
+`https://ui.perfetto.dev`. Tracks cover CPU 0..3 scheduling, display frames and inter-latch intervals, per-channel GPU
+jobs, SD ops and flushes, CPU/GPU/EMC clocks, UIKit and Core Animation spans, VM faults, disk I/O, slow syscalls,
+symbolized kperf samples with CPI, and wakeup flow arrows.
+
+`live` checks device status and background CPU noise via `switch-ctl` and `top`, drives a gesture scenario
+(`switcher-scroll`, `home-swipe`, `spotlight`, `control-center`, `app-launch`, `idle`, `manual`), and captures the
+result. On a recorder boot it sets `debug.switch_recorder_period_us` if `--period-us` is passed (default 4000 us, range
+250..100000 us), triggers `debug.switch_recorder_mark=1`, pulls only the single new `.rec` file over SSH, runs
+`hitches`, and writes `trace.json.gz`. On a non-recorder debug boot it takes a `stackshot -i` burst during the gesture,
+optionally posts the `ca-passes` and `frame-weights` notifications, and pulls a short log archive for Apple's stall
+signposts.

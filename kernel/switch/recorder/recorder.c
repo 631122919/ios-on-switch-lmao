@@ -443,11 +443,26 @@ static int switch_recorder_user_trigger(__unused struct sysctl_oid *oidp, void *
     return 0;
 }
 
+static int switch_recorder_period_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+                                         struct sysctl_req *req)
+{
+    uint32_t period_us = switch_recorder_period_us_get();
+    int changed = 0;
+    const int error = sysctl_io_number(req, (long long)period_us, sizeof(period_us), &period_us, &changed);
+
+    if (error || !changed) {
+        return error;
+    }
+    return switch_recorder_period_us_set(period_us);
+}
+
 SYSCTL_PROC(_debug, OID_AUTO, switch_recorder_mark, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
             (void *)(uintptr_t)SWITCH_RECORDER_MARK, 0, switch_recorder_user_trigger, "I",
             "Mark this moment: capture the flight recorder");
 SYSCTL_PROC(_debug, OID_AUTO, switch_recorder_slow, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
             (void *)(uintptr_t)SWITCH_RECORDER_SLOW_WORK, 0, switch_recorder_user_trigger, "I",
             "Work that took this many ms (100 or more): capture the flight recorder");
+SYSCTL_PROC(_debug, OID_AUTO, switch_recorder_period_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            switch_recorder_period_sysctl, "IU", "Flight recorder kperf sample period in microseconds (250..100000)");
 
 #endif /* SWITCH_RECORDER */

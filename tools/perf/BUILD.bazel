@@ -12,11 +12,13 @@ py_library(
         "cpu.py",
         "dumps.py",
         "gpu.py",
+        "hitches.py",
         "host1x.py",
         "ips.py",
         "kprof.py",
         "kprof_fmt.py",
         "ktrace.py",
+        "live.py",
         "pacing.py",
         "perf.py",
         "recfile.py",
@@ -31,12 +33,18 @@ py_library(
         "source.py",
         "swapstage.py",
         "symbols.py",
+        "timeline.py",
+        "trace.py",
         "vm.py",
         "wakes.py",
         "windows.py",
         "work.py",
     ],
+    visibility = ["//tools/dsc:__pkg__"],
     deps = [
+        "//tools/ctl:ctl_lib",
+        "//tools/devicerun:ca_passes_lib",
+        "//tools/devicerun:frame_weights_lib",
         "//tools/devicerun:lib",
         "//tools/frames:lib",
     ],
@@ -143,6 +151,27 @@ py_test(
     name = "ringframes_test",
     size = "small",
     srcs = ["ringframes_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "hitches_test",
+    size = "small",
+    srcs = ["hitches_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "trace_test",
+    size = "small",
+    srcs = ["trace_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "live_test",
+    size = "small",
+    srcs = ["live_test.py"],
     deps = [":lib"],
 )
 

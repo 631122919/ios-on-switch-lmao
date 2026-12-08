@@ -270,6 +270,7 @@ py_test(
 py_library(
     name = "frame_weights_lib",
     srcs = ["frame_weights.py"],
+    visibility = ["//tools/perf:__pkg__"],
     deps = [
         ":lib",
         "//tools/gpu/maxwell:nakstat",
@@ -294,6 +295,7 @@ py_test(
 py_library(
     name = "ca_passes_lib",
     srcs = ["ca_passes.py"],
+    visibility = ["//tools/perf:__pkg__"],
     deps = [":lib"],
 )
 

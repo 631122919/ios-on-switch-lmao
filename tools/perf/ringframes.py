@@ -79,20 +79,39 @@ def frames(events: list[ktrace.Event]) -> list[Frame]:
         f.vsync = vsyncs[-1] if vsyncs else 0
         until = out[n + 1].swap if n + 1 < len(out) else None
         present = _first(points, ktrace.PRESENT, f.swap, lambda e, f=f: _same(e.args[1], e.args[2], f))
-        if present is None or (until is not None and present.ts > until and not f.ticket):
-            continue
-        f.present, f.gpu_sequence = present.ts, present.args[0]
-        done = _first(points, ktrace.PRESENT_DONE, present.ts, lambda e, f=f: e.args[0] == f.gpu_sequence)
-        f.present_done = done.ts if done else 0
-        flip_after = max(present.ts, prev_flip + 1) if prev_flip else present.ts
-        flip = _first(points, ktrace.FLIP, flip_after)
+        if present is not None and not (until is not None and present.ts > until and not f.ticket):
+            f.present, f.gpu_sequence = present.ts, present.args[0]
+            done = _first(points, ktrace.PRESENT_DONE, present.ts, lambda e, f=f: e.args[0] == f.gpu_sequence)
+            f.present_done = done.ts if done else 0
+            anchor = present.ts
+            flip_limit = None
+        else:
+            anchor = f.swap
+            flip_limit = until
+        shown = _first(points, ktrace.FRAME_TICKET, anchor, lambda e, f=f: _same(e.args[0], e.args[1], f))
+        if shown is not None and (until is None or f.ticket or shown.ts <= until):
+            f.shown = shown.ts
+        flip_bound = f.shown if (not f.present and f.shown) else flip_limit
+        flip_after = max(anchor, prev_flip + 1) if prev_flip else anchor
+        flip = _first(
+            points,
+            ktrace.FLIP,
+            flip_after,
+            (lambda e, hi=flip_bound: e.ts <= hi) if flip_bound is not None else None,
+        )
         f.flip = flip.ts if flip else 0
         if f.flip:
             prev_flip = f.flip
-        latch = _first(points, ktrace.LATCH, f.flip) if flip else None
-        f.latch = latch.ts if latch else 0
-        shown = _first(points, ktrace.FRAME_TICKET, present.ts, lambda e, f=f: _same(e.args[0], e.args[1], f))
-        f.shown = shown.ts if shown else 0
+            surf = flip.args[0]
+            next_flip = _first(points, ktrace.FLIP, f.flip + 1)
+            latch = _first(points, ktrace.LATCH, f.flip)
+            if (
+                latch is not None
+                and (next_flip is None or latch.ts < next_flip.ts)
+                and (not surf or not latch.args[0] or latch.args[0] == surf)
+                and (not f.shown or latch.ts <= f.shown)
+            ):
+                f.latch = latch.ts
     return out
 
 
