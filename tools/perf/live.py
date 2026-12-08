@@ -137,12 +137,11 @@ def scenario_steps(
     if name == 'switcher-scroll':
         return [
             (['button', 'home'], 0.35),
-            (['button', 'home'], 0.35),
-            (['swipe', '640', '710', '640', '420', '--ms', '380', '--steps', '28'], 0.45),
-            (['swipe', '1040', '360', '220', '360', '--ms', '260', '--steps', '20'], 0.30),
-            (['swipe', '220', '360', '1040', '360', '--ms', '260', '--steps', '20'], 0.30),
-            (['swipe', '1040', '360', '220', '360', '--ms', '260', '--steps', '20'], 0.30),
-            (['swipe', '220', '360', '1040', '360', '--ms', '260', '--steps', '20'], 0.25),
+            (['double-home'], 0.65),
+            (['swipe', '220', '360', '1040', '360', '--ms', '260', '--steps', '22'], 0.25),
+            (['swipe', '1040', '360', '220', '360', '--ms', '260', '--steps', '22'], 0.25),
+            (['swipe', '220', '360', '1040', '360', '--ms', '260', '--steps', '22'], 0.25),
+            (['swipe', '1040', '360', '220', '360', '--ms', '260', '--steps', '22'], 0.20),
         ]
     if name == 'home-swipe':
         return [
@@ -182,7 +181,10 @@ def _run_scenario(
             fired = True
             for th in on_midpoint:
                 th.start()
-        if argv is not None:
+        if argv == ['double-home']:
+            c = shlex.quote(ctl.CTL_BIN)
+            transport.run_shell(f'{c} button home; sleep 0.10; {c} button home', timeout=15)
+        elif argv is not None:
             transport.ctl(argv, timeout=15)
         if pause > 0:
             time.sleep(pause)
@@ -191,36 +193,27 @@ def _run_scenario(
             th.start()
 
 
-def _list_remote_recs(transport: ctl.DeviceTransport) -> dict[str, int]:
-    script = (
-        f'for f in {shlex.quote(CRASH_DIR)}/Switch-recorder-*.rec; do '
-        '[ -f "$f" ] || continue; '
-        'printf "%s %s\\n" "$f" "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)"; '
-        'done'
-    )
-    res = transport.run_shell(script, timeout=15)
-    out: dict[str, int] = {}
-    for line in res.stdout.decode('utf-8', 'replace').splitlines():
-        parts = line.strip().split()
-        if len(parts) == 2 and parts[1].isdigit():
-            out[parts[0]] = int(parts[1])
-    return out
+def _recorder_fields(transport: ctl.DeviceTransport) -> dict[str, str]:
+    raw = _read_sysctl(transport, 'debug.switch_recorder') or ''
+    return dict(tok.split('=', 1) for tok in raw.split() if '=' in tok)
 
 
-def _wait_new_rec(transport: ctl.DeviceTransport, before: dict[str, int], timeout_s: float = 15.0) -> str | None:
+def _wait_new_rec(transport: ctl.DeviceTransport, before: dict[str, str], timeout_s: float = 20.0) -> str | None:
+    before_dumps = int(before.get('dumps', '0') or '0')
+    before_marks = int(before.get('mark', '0') or '0')
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        after = _list_remote_recs(transport)
-        changed = sorted(
-            ((mtime, path) for path, mtime in after.items() if path not in before or mtime > before[path]),
-            reverse=True,
-        )
-        if changed:
-            cand = changed[0][1]
+        cur = _recorder_fields(transport)
+        dumps_n = int(cur.get('dumps', '0') or '0')
+        marks_n = int(cur.get('mark', '0') or '0')
+        pending = int(cur.get('pending', '0') or '0')
+        slot = cur.get('last_slot', '')
+        if dumps_n > before_dumps and marks_n > before_marks and pending == 0 and slot.isdigit():
+            cand = f'{CRASH_DIR}/Switch-recorder-{slot}.rec'
             chk = transport.run_shell(f'head -c 17 {shlex.quote(cand)} 2>/dev/null', timeout=10)
             if chk.stdout.startswith(b'SwitchRecorder 2 '):
                 return cand
-        time.sleep(0.4)
+        time.sleep(0.35)
     return None
 
 
@@ -250,7 +243,7 @@ def _capture_recorder(env: _CaptureEnv) -> str:
             )
             print(f'set debug.switch_recorder_period_us={env.opts.period_us} (was {prev_period})', file=sys.stderr)
     try:
-        before = _list_remote_recs(env.transport)
+        before = _recorder_fields(env.transport)
         _run_scenario(env.transport, env.steps)
         mark = env.transport.run_argv([SYSCTL_BIN, '-w', 'debug.switch_recorder_mark=1'], timeout=10)
         if mark.returncode != 0:
@@ -259,7 +252,7 @@ def _capture_recorder(env: _CaptureEnv) -> str:
         if not remote_rec:
             raise RuntimeError('timed out waiting for Switch-recorder-*.rec after mark')
         local_rec = env.out_dir / Path(remote_rec).name
-        pulled = env.transport.run_argv(['/bin/cat', remote_rec], timeout=30)
+        pulled = env.transport.run_argv(['cat', remote_rec], timeout=30)
         if pulled.returncode != 0 or not pulled.stdout:
             raise RuntimeError(f'failed to stream {remote_rec} over SSH')
         local_rec.write_bytes(pulled.stdout)

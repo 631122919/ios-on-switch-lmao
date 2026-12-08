@@ -91,7 +91,7 @@ def frames(events: list[ktrace.Event]) -> list[Frame]:
         shown = _first(points, ktrace.FRAME_TICKET, anchor, lambda e, f=f: _same(e.args[0], e.args[1], f))
         if shown is not None and (until is None or f.ticket or shown.ts <= until):
             f.shown = shown.ts
-        flip_bound = f.shown if (not f.present and f.shown) else flip_limit
+        flip_bound = f.shown if f.shown else flip_limit
         flip_after = max(anchor, prev_flip + 1) if prev_flip else anchor
         flip = _first(
             points,
