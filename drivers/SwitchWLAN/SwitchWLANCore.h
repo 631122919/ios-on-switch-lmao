@@ -700,6 +700,7 @@ public:
     bool wowPmSlept_ = false;
     bool wowKeepAliveSlept_ = false;
     bool srBootOk_ = false;
+    bool srRefused_ = false;
     uint8_t wowKeepAliveMask_ = 0;
     WowTcpkaSession wowTcpka_[SWLAN_TCPKA_MAX_SESSIONS] = {};
     unsigned wowTcpkaCount_ = 0;

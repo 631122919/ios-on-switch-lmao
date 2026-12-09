@@ -1216,14 +1216,17 @@ void SwitchWLAN::startRadioInit()
     setVarU32Async("wme_apsd", 0u, trackTune, reinterpret_cast<void *>(uintptr_t{1u << 0}));
     setVarU32Async("ampdu_rx_factor", 3u, trackTune, reinterpret_cast<void *>(uintptr_t{1u << 1}));
     srBootOk_ = false;
+    srRefused_ = false;
 #if DEVELOPMENT || DEBUG
     wowSrState_ = -1;
 #endif
     setVarU32Async("sr_enable", 1u,
                    [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
                        self->srBootOk_ = ok;
-                       if (!ok)
+                       if (!ok) {
+                           self->srRefused_ = true;
                            IOLog("SwitchWLAN: sr_enable=1 before WLC_UP refused: %s\n", self->why_);
+                       }
                    });
     cmdIntAsync(WLC_UP, 1, [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
         if (self->bootPhase_ != BootPhase::kRadioInit)

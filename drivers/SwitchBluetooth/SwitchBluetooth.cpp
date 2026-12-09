@@ -3997,9 +3997,16 @@ void SwitchBluetooth::linkEvent(uint8_t code, uint32_t length)
         }
         break;
     case SWITCH_BT_EV_CONNECTION_COMPLETE:
-        if (length >= 11 && !p[0]) {
-            (void)switch_bt_link_open(&links, switch_bt_le16(p + 1), SWITCH_BT_LINK_ACL, p + 3,
-                                      memcmp(p + 3, roleAddr, 6) ? static_cast<uint8_t>(SWITCH_BT_ROLE_UNKNOWN) : role);
+        if (length >= 11) {
+            const bool gamepad = switch_bt_take_accepted_gamepad(&requests, p + 3);
+            if (!p[0]) {
+                const uint16_t handle = switch_bt_le16(p + 1);
+                (void)switch_bt_link_open(&links, handle, SWITCH_BT_LINK_ACL, p + 3,
+                                          memcmp(p + 3, roleAddr, 6) ? static_cast<uint8_t>(SWITCH_BT_ROLE_UNKNOWN)
+                                                                     : role);
+                if (gamepad)
+                    switch_wake_bt_gamepad_connect(handle);
+            }
         }
         break;
     case SWITCH_BT_EV_LE_META:

@@ -1888,7 +1888,7 @@ void SwitchWLAN::armWowFinalize()
             s->setVarU32Async("wowl_gpio", 0u, logWowRefused, const_cast<char *>("wowl_gpio"));
             // wowl_gpiopol=0 sets idle LOW and wake HIGH, matching Tegra PMC wake event 8 (PH2 active-high).
             s->setVarU32Async("wowl_gpiopol", 0u, logWowRefused, const_cast<char *>("wowl_gpiopol"));
-            if (!s->srBootOk_)
+            if (!s->srBootOk_ && !s->srRefused_)
                 s->setVarU32Async("sr_enable", 1u, logWowRefused, const_cast<char *>("sr_enable"));
             if (s->wowFsm_->awdl) {
                 switch_wlan_awdl_set_wake(true, 0, 0);

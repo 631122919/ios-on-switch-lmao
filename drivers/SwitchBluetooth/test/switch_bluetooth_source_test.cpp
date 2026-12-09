@@ -542,6 +542,10 @@ TEST(SwitchBluetoothSource, WakeProbesControllerAndNotifiesClientWhenChipLost)
     const auto probeDone = switch_ios::test::Block(bt, "void SwitchBluetooth::onWakeProbeDone(");
     EXPECT_TRUE(probeDone.has("switch_bt_sleep_le_has_paused(&sleepLe)"));
     EXPECT_TRUE(probeDone.has("stepWakeRestoreOnLoop();"));
+
+    const auto linkEv = switch_ios::test::Block(bt, "void SwitchBluetooth::linkEvent(");
+    EXPECT_TRUE(linkEv.has("switch_bt_take_accepted_gamepad(&requests, p + 3)"));
+    EXPECT_TRUE(linkEv.has("switch_wake_bt_gamepad_connect(handle)"));
 }
 
 }  // namespace

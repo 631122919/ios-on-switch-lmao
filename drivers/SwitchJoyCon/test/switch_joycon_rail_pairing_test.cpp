@@ -177,4 +177,20 @@ TEST(SwitchJoyConRailPairing, RailKeysHandedToBluetoothAndSupersededRecordsSkipp
     EXPECT_THAT(plist, HasSubstr("<key>ProcessType</key>\n\t<string>Interactive</string>"));
 }
 
+TEST(SwitchJoyConRailLifecycle, DisplayOffSleepsLeftRailAndPollsRightFastEnoughForHome)
+{
+    const std::string rail = SourceText("../SwitchJoyConRail.cpp");
+    EXPECT_THAT(rail, HasSubstr("constexpr uint32_t kScreenOffPollMS = 50, kScreenOffLeewayMS = 10;"));
+
+    const std::string displayPower = Body(rail, "void SwitchJoyConRail::displayPower(");
+    ASSERT_FALSE(displayPower.empty());
+    EXPECT_THAT(displayPower, HasSubstr("sendSubcommand(*side, kSubHciState"));
+    EXPECT_THAT(displayPower, HasSubstr("uartTemt(s)"));
+    EXPECT_LT(displayPower.find("sendSubcommand(*side, kSubHciState"), displayPower.rfind("SwitchJoyConRail::pause(*side);"));
+
+    const std::string suspend = Body(rail, "void SwitchJoyConRail::suspend()");
+    EXPECT_THAT(suspend, HasSubstr("tegra_gpio_sample(s.cfg->txPin + 3"));
+    EXPECT_LT(suspend.find("SwitchJoyConRail::quiesce(*side)"), suspend.find("tegra_gpio_sample(s.cfg->txPin + 3"));
+}
+
 }  // namespace

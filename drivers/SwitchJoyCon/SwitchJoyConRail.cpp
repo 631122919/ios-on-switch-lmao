@@ -24,6 +24,7 @@
 #include <sys/sysctl.h>
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../SwitchPower/SwitchPower.h"
+#include "../SwitchSuspend/SwitchWake.h"
 #include "../TegraAPBDMA/TegraAPBDMA.h"
 #include "../TegraGPIO/TegraGPIO.h"
 #include "SwitchJoyCon.h"
@@ -270,7 +271,7 @@ constexpr uint32_t kSettleMS = 64, kHandshakeMS = 100, kCommandMS = 250, kRetryM
 constexpr uint32_t kSubcommandMS = 1000;
 constexpr uint32_t kDeliveryCheckMS = 50;
 constexpr uint32_t kQuietLeewayMS = 10;
-constexpr uint32_t kScreenOffPollMS = 250, kScreenOffLeewayMS = 100;
+constexpr uint32_t kScreenOffPollMS = 50, kScreenOffLeewayMS = 10;
 constexpr uint32_t kSilentMS = 1500, kQuietMS = 500;
 constexpr uint8_t kCalibrateMode = SWITCH_JOYCON_STICK_READS;
 constexpr uint32_t kRumbleKeepAliveMS = 50;
@@ -2520,7 +2521,7 @@ uint32_t SwitchJoyConRail::pollCadence(const Side &s, uint32_t *leewayOut)
 }
 
 // Phase-locked per-side poll timer via wakeAtTime: active 10 ms (0 leeway), quiet 30 ms (10 ms leeway),
-// screen-off Right rail 250 ms (100 ms leeway) so C7 deep idle is not blocked.
+// screen-off Right rail 50 ms (10 ms leeway) so short Home taps are not missed between polls.
 void SwitchJoyConRail::armPoll(Side &s, bool resetPhase)
 {
     if (loadPhase(s) != kRunning) {
@@ -3208,9 +3209,11 @@ void SwitchJoyConRail::suspend()
         s.loop->runAction(
             [](OSObject *, void *sideArg, void *needArg, void *sentArg, void *) -> IOReturn {
                 auto *side = static_cast<Side *>(sideArg);
-                if (side->suspended || loadPhase(*side) != kRunning)
+                const Phase phase = loadPhase(*side);
+                if (side->suspended || (phase != kRunning && phase != kPairing && phase != kCalibrating))
                     return kIOReturnSuccess;
                 side->poll->cancelTimeout();
+                side->timer->cancelTimeout();
                 if (txIdle(*side)) {
                     const uint8_t sleep = 0;
                     sendSubcommand(*side, kSubHciState, &sleep, 1);
@@ -3227,7 +3230,9 @@ void SwitchJoyConRail::suspend()
             s.loop->runAction(
                 [](OSObject *, void *sideArg, void *sentArg, void *, void *) -> IOReturn {
                     auto *side = static_cast<Side *>(sideArg);
-                    if (side->suspended || loadPhase(*side) != kRunning || !txIdle(*side))
+                    const Phase phase = loadPhase(*side);
+                    if (side->suspended || (phase != kRunning && phase != kPairing && phase != kCalibrating) ||
+                        !txIdle(*side))
                         return kIOReturnSuccess;
                     const uint8_t sleep = 0;
                     sendSubcommand(*side, kSubHciState, &sleep, 1);
@@ -3241,27 +3246,45 @@ void SwitchJoyConRail::suspend()
                 delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
         }
         bool needDmaStop = false;
+        bool rightSeated = false;
         s.loop->runAction(
-            [](OSObject *owner, void *arg, void *dmaArg, void *, void *) -> IOReturn {
-                auto *self = static_cast<SwitchJoyConRail *>(owner);
+            [](OSObject *, void *arg, void *dmaArg, void *seatedArg, void *) -> IOReturn {
                 auto *side = static_cast<Side *>(arg);
                 if (side->suspended)
                     return kIOReturnSuccess;
-                const bool rightSeated =
-                    !side->cfg->left && (loadPhase(*side) == kRunning || tegra_gpio_read(side->cfg->detectPin) == 0);
+                const Phase phase = loadPhase(*side);
+                *static_cast<bool *>(seatedArg) =
+                    !side->cfg->left &&
+                    (phase == kRunning || phase == kPairing || phase == kCalibrating ||
+                     tegra_gpio_read(side->cfg->detectPin) == 0);
                 *static_cast<bool *>(dmaArg) = SwitchJoyConRail::quiesce(*side);
-                if (!side->cfg->left) {
-                    // Arm PMC wake 6 (UART2_CTS / PG3, active low) only when a Right Joy-Con was seated and PG3 idles high.
-                    const bool wakeReady = rightSeated && tegra_gpio_sample(side->cfg->txPin + 3, nullptr) == 1;
-                    __atomic_store_n(&self->railWakeReady, wakeReady, __ATOMIC_RELEASE);
-                }
                 side->suspended = true;
                 return kIOReturnSuccess;
             },
-            this, &s, &needDmaStop);
+            this, &s, &needDmaStop, &rightSeated);
         if (needDmaStop && s.dma) {
             delay_for_interval_with_leeway(kDmaSettleUs, 4, NSEC_PER_USEC);
             tegra_apbdma_stop(s.dma);
+        }
+        if (!s.cfg->left) {
+            // Arm PMC wake 6 (UART2_CTS / PG3, active low) only when a Right Joy-Con was seated and PG3 idles high.
+            // Wait up to 30 ms for kSubHciState=0 to take effect and release PG3 high.
+            const int pg3Before = tegra_gpio_sample(s.cfg->txPin + 3, nullptr);
+            int pg3After = pg3Before;
+            unsigned waitedMs = 0;
+            if (rightSeated && sentSleep && pg3After == 0) {
+                for (; waitedMs < 30 && pg3After == 0; ++waitedMs) {
+                    delay_for_interval_with_leeway(1, 1, NSEC_PER_MSEC);
+                    pg3After = tegra_gpio_sample(s.cfg->txPin + 3, nullptr);
+                }
+            }
+            const bool wakeReady = rightSeated && pg3After == 1;
+            __atomic_store_n(&railWakeReady, wakeReady, __ATOMIC_RELEASE);
+#if DEVELOPMENT || DEBUG
+            switch_power_journal("SwitchJoyCon: sleep: R seated=%u sent=%u pg3=%d->%d (%u ms) rail_wake=%u",
+                                 rightSeated ? 1u : 0u, sentSleep ? 1u : 0u, pg3Before, pg3After, waitedMs,
+                                 wakeReady ? 1u : 0u);
+#endif
         }
         quiesceHidWork(s);
     }
@@ -3301,10 +3324,12 @@ void SwitchJoyConRail::displayPower(bool on)
     for (Side &s : sides) {
         if (!s.loop)
             continue;
+        unsigned sleepFlags = 0;  // bit 0: needPause, bit 1: needSleepCmd, bit 2: sentSleep
         s.loop->runAction(
-            [](OSObject *owner, void *sideArg, void *onArg, void *, void *) -> IOReturn {
+            [](OSObject *owner, void *sideArg, void *onArg, void *flagsArg, void *) -> IOReturn {
                 auto *self = static_cast<SwitchJoyConRail *>(owner);
                 auto *side = static_cast<Side *>(sideArg);
+                auto *flags = static_cast<unsigned *>(flagsArg);
                 const bool powerOn = onArg != nullptr;
                 if (side->displayOff == !powerOn)
                     return kIOReturnSuccess;
@@ -3318,12 +3343,60 @@ void SwitchJoyConRail::displayPower(bool on)
                 }
                 if (powerOn) {
                     self->enterDetect(*side);
+                    return kIOReturnSuccess;
+                }
+                // Put the Left Joy-Con into HCI sleep before silencing UART-C; dropping UART without
+                // kSubHciState=0 causes the Joy-Con to time out ~2.5 s later and reconnect over Bluetooth.
+                const Phase phase = loadPhase(*side);
+                if (phase == kRunning || phase == kPairing || phase == kCalibrating) {
+                    side->poll->cancelTimeout();
+                    side->timer->cancelTimeout();
+                    if (txIdle(*side)) {
+                        const uint8_t sleep = 0;
+                        sendSubcommand(*side, kSubHciState, &sleep, 1);
+                        *flags = 0x5u;
+                    } else {
+                        *flags = 0x3u;
+                    }
                 } else {
                     SwitchJoyConRail::pause(*side);
                 }
                 return kIOReturnSuccess;
             },
-            this, &s, on ? this : nullptr);
+            this, &s, on ? this : nullptr, &sleepFlags);
+        if (!(sleepFlags & 0x1u))
+            continue;
+        bool sentSleep = (sleepFlags & 0x4u) != 0u;
+        if (sleepFlags & 0x2u) {
+            for (unsigned waited = 0; waited < 20 && !txIdle(s); ++waited)
+                delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
+            s.loop->runAction(
+                [](OSObject *, void *sideArg, void *sentArg, void *, void *) -> IOReturn {
+                    auto *side = static_cast<Side *>(sideArg);
+                    const Phase phase = loadPhase(*side);
+                    if (side->suspended || !side->displayOff ||
+                        (phase != kRunning && phase != kPairing && phase != kCalibrating) || !txIdle(*side))
+                        return kIOReturnSuccess;
+                    const uint8_t sleep = 0;
+                    sendSubcommand(*side, kSubHciState, &sleep, 1);
+                    *static_cast<bool *>(sentArg) = true;
+                    return kIOReturnSuccess;
+                },
+                this, &s, &sentSleep);
+        }
+        if (sentSleep) {
+            for (unsigned waited = 0; waited < 10 && (!txIdle(s) || !uartTemt(s)); ++waited)
+                delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
+        }
+        s.loop->runAction(
+            [](OSObject *, void *sideArg, void *, void *, void *) -> IOReturn {
+                auto *side = static_cast<Side *>(sideArg);
+                if (side->suspended || !side->displayOff)
+                    return kIOReturnSuccess;
+                SwitchJoyConRail::pause(*side);
+                return kIOReturnSuccess;
+            },
+            this, &s);
     }
 }
 
