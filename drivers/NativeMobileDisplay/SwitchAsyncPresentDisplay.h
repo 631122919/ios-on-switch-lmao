@@ -154,7 +154,7 @@ void startPresentWorker()
     asyncPresent = IOMallocType(AsyncPresentState);
     if (!asyncPresent)
         panic("SwitchDisplay: cannot allocate async present state");
-    *asyncPresent = {};
+    bzero(asyncPresent, sizeof(*asyncPresent));
     asyncPresent->workerLoop = IOWorkLoop::workLoop();
     if (asyncPresent->workerLoop) {
         if (thread_t workerThread = asyncPresent->workerLoop->getThread()) {

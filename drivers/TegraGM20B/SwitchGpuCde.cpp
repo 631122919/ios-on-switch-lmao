@@ -471,13 +471,8 @@ int ensureBackingCompbits(switch_gpu_backing *backing, uint32_t needBytes, uint6
 	}
 	return 0;
 }
-}  // namespace
-
-extern "C" int switch_gpu_cde_on(void)
+__attribute__((noinline)) int initCdeSlow()
 {
-	const int cur = __atomic_load_n(&gCdeInitState, __ATOMIC_ACQUIRE);
-	if (cur != 0)
-		return cur > 0 ? 1 : 0;
 	if (switch_boot_flag("switch-no-cde")) {
 		if (!__atomic_exchange_n(&gDisabledLogged, true, __ATOMIC_RELAXED))
 			IOLog("tegra-gm20b: CDE off (switch-no-cde)\n");
@@ -494,22 +489,31 @@ extern "C" int switch_gpu_cde_on(void)
 		struct tgm_cbc_info cbc = {};
 		const void *fwData = nullptr;
 		unsigned long fwSize = 0;
-		switch_gpu_cde_image img = {};
+		memset(&gImage, 0, sizeof(gImage));
 		if (tgm_cbc_info(&cbc) == 0 && cbc.pa && cbc.bytes && cbc.num_tags > 1 &&
 		    cbc.ltc_nr && cbc.lts_nr && cbc.bytes <= (kDstBaseVa - kCbcVa) &&
 		    nvxnu_firmware_find("nvidia/gm20b/gpu2cde.bin", &fwData, &fwSize) == 0 &&
-		    switch_gpu_cde_parse(fwData, fwSize, &img) == 0) {
+		    switch_gpu_cde_parse(fwData, fwSize, &gImage) == 0) {
 			gCbc = cbc;
-			gImage = img;
 			gFwBytes = static_cast<const uint8_t *>(fwData);
 			result = 1;
 		} else {
+			memset(&gImage, 0, sizeof(gImage));
 			result = -1;
 		}
 		__atomic_store_n(&gCdeInitState, result, __ATOMIC_RELEASE);
 	}
 	IOLockUnlock(state.lock);
 	return result > 0 ? 1 : 0;
+}
+}  // namespace
+
+extern "C" int switch_gpu_cde_on(void)
+{
+	const int cur = __atomic_load_n(&gCdeInitState, __ATOMIC_ACQUIRE);
+	if (cur != 0)
+		return cur > 0 ? 1 : 0;
+	return initCdeSlow();
 }
 
 extern "C" void switch_gpu_cde_suspend(void)
