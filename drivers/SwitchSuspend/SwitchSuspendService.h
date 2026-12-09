@@ -45,6 +45,8 @@ class SwitchSuspend : public IOService {
     bool socRtcArmed = false;  // Tegra AO RTC ms-countdown alarm armed for a sub-2 s scheduled wake
 #if DEVELOPMENT || DEBUG
     bool backstopArmed = false;  // debug 180 s Tegra AO RTC backstop alarm armed
+    uint32_t dpdSampleAtWake = 0;
+    uint32_t dpdEnableAtWake = 0;
 #endif
     IOLock *wakeHoldLock = nullptr;
     switchsuspend::WakeHoldState wakeHoldState = {};

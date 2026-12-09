@@ -99,6 +99,7 @@ host_test(
         "//drivers/ArmCpu:ArmCpu.cpp",
         "//drivers/ArmGIC:ArmGIC.cpp",
         "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+        "//drivers/NativeMobileDisplay:TegraDisplayPower.cpp",
         "//drivers/SwitchAudio:SwitchAudio.cpp",
         "//drivers/SwitchAudio:SwitchAudioClocks.cpp",
         "//drivers/SwitchBrightness:SwitchBacklight.cpp",

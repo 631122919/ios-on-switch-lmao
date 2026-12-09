@@ -444,6 +444,13 @@ TEST(SwitchAudioSource, ApeGateLockHierarchyAndRefcounting)
     EXPECT_THAT(codecSleep, Not(HasSubstr("jackKnown = false")));
     EXPECT_THAT(codecSleep, Not(HasSubstr("jackIn = false")));
     EXPECT_THAT(codecSleep, Not(HasSubstr("requestedRoute =")));
+    EXPECT_THAT(codecSleep, HasSubstr("self->codecQuiesce(true);"));
+    EXPECT_THAT(codecSleep, HasSubstr("SwitchRT5639::disablePower();"));
+    EXPECT_THAT(codecSleep, HasSubstr("self->syncHeadphoneAnalog();"));
+    EXPECT_LT(codecSleep.find("self->syncHeadphoneAnalog();"), codecSleep.find("self->startCodecProbe(false);"));
+    const std::string syncHp = Between(codec, "void SwitchAudio::syncHeadphoneAnalog()", "\n}\n");
+    EXPECT_THAT(syncHp, HasSubstr("switch_audio_hp_stage_split("));
+    EXPECT_THAT(syncHp, HasSubstr("codec.setHeadphoneAnalog(hpReg, muted);"));
     EXPECT_THAT(Between(codec, "void SwitchAudio::statsFired(", "\n}\n"),
                 HasSubstr("self->gate->runAction(&SwitchAudio::captureStatsGated"));
 }

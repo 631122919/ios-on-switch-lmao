@@ -289,7 +289,7 @@ enum : uint8_t {
     ManufacturerID = 0xfe,
 };
 
-constexpr uint8_t kConfigShutdown = 0x40, kStatusOpen = 0x04;
+constexpr uint8_t kConfigAlertMask = 0x80, kConfigShutdown = 0x40, kStatusOpen = 0x04;
 constexpr uint8_t kTexasInstruments = 0x55;
 constexpr uint8_t kRateFourPerSecond = 6;
 
@@ -1689,6 +1689,8 @@ void SwitchThermal::shutdown()
         },
         this);
     drainTmpI2c();
+    uint8_t sleepCfg = kConfigAlertMask | kConfigShutdown;
+    (void)tegra_i2c_write(kBus, kSensor, ConfigWrite, &sleepCfg, 1);
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchThermal *>(owner);
@@ -1744,6 +1746,8 @@ void SwitchThermal::suspend()
         },
         this);
     drainTmpI2c();
+    uint8_t sleepCfg = kConfigAlertMask | kConfigShutdown;
+    (void)tegra_i2c_write(kBus, kSensor, ConfigWrite, &sleepCfg, 1);
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchThermal *>(owner);

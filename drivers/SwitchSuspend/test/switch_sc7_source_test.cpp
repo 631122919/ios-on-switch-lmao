@@ -213,12 +213,16 @@ TEST(SwitchSc7Source, PmicProgramsSlpenAndClearWakeEn0ForSc7)
     EXPECT_TRUE(suspend.has("LDO0_CFG"));
     EXPECT_TRUE(suspend.has("LDO1_CFG"));
     EXPECT_TRUE(suspend.has("kMax77801Config1"));
+    EXPECT_TRUE(suspend.has("kMax77620SleepSdCfgRegs"));
+    EXPECT_TRUE(suspend.has("kMax77812M3Cfg"));
     const CodeText resume(Block(pmic, "extern \"C\" void switch_pmic_resume(void)"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg1"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg2"));
     EXPECT_TRUE(resume.has("gSavedLdo0"));
     EXPECT_TRUE(resume.has("gSavedLdo1"));
     EXPECT_TRUE(resume.has("gSavedMax77801Cfg1"));
+    EXPECT_TRUE(resume.has("gSavedSdCfg"));
+    EXPECT_TRUE(resume.has("gSavedMax77812M3Cfg"));
     EXPECT_TRUE(resume.has("IOSleep(1)"));
 }
 
@@ -235,8 +239,17 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
                              "__atomic_store_n(&sc7Aborted, true, __ATOMIC_RELEASE);"));
     const std::string thermal = SourceText("../../SwitchPower/SwitchThermal.cpp");
     EXPECT_TRUE(Block(thermal, "extern \"C\" void switch_thermal_suspend(void)").startsWith("switch_emc_suspend();"));
-    EXPECT_TRUE(Block(thermal, "void SwitchThermal::suspend()").before("setDrive(0);", "restoreCpu("));
-    EXPECT_TRUE(Block(thermal, "void SwitchThermal::shutdown()").before("setDrive(0);", "restoreCpu("));
+    const CodeText thermalSuspend(Block(thermal, "void SwitchThermal::suspend()"));
+    const CodeText thermalShutdown(Block(thermal, "void SwitchThermal::shutdown()"));
+    EXPECT_TRUE(thermalSuspend.before("setDrive(0);", "restoreCpu("));
+    EXPECT_TRUE(thermalShutdown.before("setDrive(0);", "restoreCpu("));
+    EXPECT_TRUE(thermalSuspend.before("drainTmpI2c();", "kConfigShutdown"));
+    EXPECT_TRUE(thermalShutdown.before("drainTmpI2c();", "kConfigShutdown"));
+
+    const CodeText dispDown(Block(SourceText("../../NativeMobileDisplay/TegraDisplayPower.cpp"),
+                                  "extern \"C\" void tegra_display_power_down(void)"));
+    EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdDsiPad)"));
+    EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdDsibPad)"));
 
     const CodeText sleepCode(Block(stripComments(suspendSrc), "void SwitchSuspend::sleepDevices()"));
     EXPECT_EQ(sleepCode.count("tegra_bpmp_sc7_suspend("), 1u);

@@ -519,6 +519,8 @@ extern "C" void tegra_display_power_down(void)
     switch_car_clock_disable(kClkDisp1);
     switch_car_rmw(PLLD_BASE, kPllEnable, 0);
     switch_car_rmw(PLLD_MISC, kPlldClkEnable, 0);
+    (void)switch_pmc_io_pad_off(kDpdDsiPad);
+    (void)switch_pmc_io_pad_off(kDpdDsibPad);
     switch_sleep_mark(SWITCH_STEP_DISPLAY_CLOCKS_OFF);
 }
 

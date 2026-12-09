@@ -62,6 +62,7 @@ void tegra_i2c_resume(void);
 #if DEVELOPMENT || DEBUG
 void switch_pmic_sleep_report(char *line, size_t size);
 void switch_pmic_rails_report(char *line, size_t size);
+void switch_pmic_rail_cfg_report(char *line, size_t size);
 #endif
 bool switch_display_power_enabled(void);  // SwitchBrightness
 }
@@ -436,6 +437,9 @@ void SwitchSuspend::sleepDevices()
         char rails[160] = "";
         switch_pmic_rails_report(rails, sizeof(rails));
         switch_power_journal("SwitchSuspend: sleep rails: %s", rails);
+        char railCfg[224] = "";
+        switch_pmic_rail_cfg_report(railCfg, sizeof(railCfg));
+        switch_power_journal("SwitchSuspend: sleep railcfg: %s", railCfg);
     }
 #endif
     const uint64_t us = switch_ns_since(start) / 1000;
@@ -529,6 +533,10 @@ void SwitchSuspend::activate()
     tegra_gpio_resume();
     // The pads held their levels in deep power-down through SC7; released as Linux tegra_pmc_resume does, once the
     // pinmux and GPIO state they come back to is in place.
+#if DEVELOPMENT || DEBUG
+    dpdSampleAtWake = rd(PMC_DPD_SAMPLE);
+    dpdEnableAtWake = rd(PMC_DPD_ENABLE);
+#endif
     wr(PMC_DPD_SAMPLE, 0);
     wr(PMC_DPD_ENABLE, 0);
     (void)rd(PMC_DPD_ENABLE);
@@ -562,10 +570,13 @@ void SwitchSuspend::wakeDevices()
     {
         char rails[160] = "";
         switch_pmic_rails_report(rails, sizeof(rails));
-        switch_power_journal("SwitchSuspend: wake sc7diag: S201 %#x PG %#x DPD %#x/%#x PDET %#x", rd(PMC_SCRATCH201),
-                             rd(PMC_PWRGATE_STATUS), rd(PMC_IO_DPD_STATUS), rd(PMC_IO_DPD2_STATUS),
-                             rd(PMC_PWR_DET_VAL));
+        switch_power_journal("SwitchSuspend: wake sc7diag: S201 %#x PG %#x DPD %#x/%#x DPDG %#x/%#x PDET %#x",
+                             rd(PMC_SCRATCH201), rd(PMC_PWRGATE_STATUS), rd(PMC_IO_DPD_STATUS), rd(PMC_IO_DPD2_STATUS),
+                             dpdSampleAtWake, dpdEnableAtWake, rd(PMC_PWR_DET_VAL));
         switch_power_journal("SwitchSuspend: wake rails: %s", rails);
+        char railCfg[224] = "";
+        switch_pmic_rail_cfg_report(railCfg, sizeof(railCfg));
+        switch_power_journal("SwitchSuspend: wake railcfg: %s", railCfg);
     }
 #endif
     switch_pmic_resume();

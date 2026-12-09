@@ -427,6 +427,17 @@ void SwitchAudio::codecRouteSync()
     applyMvcLive(false);
 }
 
+void SwitchAudio::syncHeadphoneAnalog()
+{
+    const uint32_t att = __atomic_load_n(&headphoneAttenuationMdB, __ATOMIC_RELAXED);
+    const bool muted = att > SWITCH_AUDIO_HEADPHONE_RANGE_MDB;
+    uint8_t hpReg = 8;
+    int32_t mvcMdB = 0;
+    switch_audio_hp_stage_split(att, &hpReg, &mvcMdB);
+    (void)mvcMdB;
+    codec.setHeadphoneAnalog(hpReg, muted);
+}
+
 IOReturn SwitchAudio::codecGated(OSObject *owner, void *step, void *, void *, void *)
 {
     auto *const self = static_cast<SwitchAudio *>(owner);
@@ -456,16 +467,9 @@ IOReturn SwitchAudio::codecGated(OSObject *owner, void *step, void *, void *, vo
             self->codecPowerDown(true, true);
         }
         break;
-    case kCodecHeadphoneLevel: {
-        const uint32_t att = __atomic_load_n(&self->headphoneAttenuationMdB, __ATOMIC_RELAXED);
-        const bool muted = att > SWITCH_AUDIO_HEADPHONE_RANGE_MDB;
-        uint8_t hpReg = 8;
-        int32_t mvcMdB = 0;
-        switch_audio_hp_stage_split(att, &hpReg, &mvcMdB);
-        (void)mvcMdB;
-        self->codec.setHeadphoneAnalog(hpReg, muted);
+    case kCodecHeadphoneLevel:
+        self->syncHeadphoneAnalog();
         break;
-    }
     case kCodecNoMicrophone:
         self->captureCodec(false);
         if (!self->codecProbing)
@@ -915,7 +919,8 @@ IOReturn SwitchAudio::codecSleepGated(OSObject *owner, void *entering, void *, v
         return kIOReturnSuccess;
     if (entering) {
         self->codecAsleep = true;
-        self->codecQuiesce(false);
+        self->codecQuiesce(true);
+        SwitchRT5639::disablePower();
         return kIOReturnSuccess;
     }
     self->codecAsleep = false;
@@ -932,7 +937,8 @@ IOReturn SwitchAudio::codecSleepGated(OSObject *owner, void *entering, void *, v
     self->wantUnmuted = state != 0u;
     self->wantCaptureCodec =
         (state & SwitchAudioInputRunning) != 0u && __atomic_load_n(&self->tegraCapture, __ATOMIC_ACQUIRE);
-    self->startCodecProbe(true);
+    self->syncHeadphoneAnalog();
+    self->startCodecProbe(false);
     return kIOReturnSuccess;
 }
 

@@ -469,6 +469,14 @@ host_test(
 )
 
 host_test(
+    name = "switch_pmic_sleep_test",
+    srcs = [
+        "switch_pmic_sleep_test.cpp",
+        "//drivers/SwitchPower:SwitchPmicSleep.h",
+    ],
+)
+
+host_test(
     name = "switch_power_audit_source_test",
     srcs = ["switch_power_audit_source_test.cpp"],
     data = [

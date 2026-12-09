@@ -331,6 +331,7 @@ class SwitchAudio : public IOService {
     void codecMute();
     void codecPause();
     void codecRouteSync();
+    void syncHeadphoneAnalog();
     void captureCodec(bool on);
     void codecPowerDown(bool cancelHeadset, bool releaseWhenOff);
     void codecBiasReady();

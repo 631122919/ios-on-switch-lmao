@@ -83,6 +83,7 @@
 #include "SwitchEMCGovernor.h"
 #include "SwitchMAX77620.h"
 #include "SwitchMonotonicClock.h"
+#include "SwitchPmicSleep.h"
 #include "SwitchPower.h"
 #include "SwitchRtcWake.h"
 #include "../../kits/SwitchMMIO/SwitchKernelContext.h"
@@ -465,6 +466,10 @@ namespace {
 SwitchRTC *volatile gRTC;
 uint8_t gSavedOnOffCnfg1, gSavedOnOffCnfg2, gSavedLdo0, gSavedLdo1, gSavedMax77801Cfg1;
 bool gSavedLdo0Valid, gSavedLdo1Valid, gSavedMax77801Valid;
+uint8_t gSavedSdCfg[sizeof(switch_pmic_sleep::kMax77620SleepSdCfgRegs)];
+bool gSavedSdCfgValid[sizeof(switch_pmic_sleep::kMax77620SleepSdCfgRegs)];
+uint8_t gSavedMax77812M3Cfg;
+bool gSavedMax77812M3Valid;
 bool gPmicSuspended;
 
 volatile uint8_t *mapCachedMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
@@ -902,12 +907,15 @@ extern "C" void switch_pmic_suspend(void)
     gSavedLdo0Valid = false;
     gSavedLdo1Valid = false;
     gSavedMax77801Valid = false;
+    for (bool &valid : gSavedSdCfgValid)
+        valid = false;
+    gSavedMax77812M3Valid = false;
     uint8_t ldo0 = 0;
     if (readByte(kPmic, LDO0_CFG, &ldo0) == 0) {
         gSavedLdo0 = ldo0;
         gSavedLdo0Valid = true;
-        if ((ldo0 & kLdoPowerModeMask) != 0) {
-            const uint8_t off = static_cast<uint8_t>(ldo0 & ~kLdoPowerModeMask);
+        uint8_t off = 0;
+        if (switch_pmic_sleep::clearMaskIfSet(ldo0, kLdoPowerModeMask, &off)) {
             if (const int ldoErr = writeByte(kPmic, LDO0_CFG, off))
                 IOLog("SwitchPMIC: suspend LDO0 disable failed (I2C5 %d)\n", ldoErr);
         }
@@ -916,8 +924,8 @@ extern "C" void switch_pmic_suspend(void)
     if (readByte(kPmic, LDO1_CFG, &ldo1) == 0) {
         gSavedLdo1 = ldo1;
         gSavedLdo1Valid = true;
-        if ((ldo1 & kLdoPowerModeMask) != 0) {
-            const uint8_t off = static_cast<uint8_t>(ldo1 & ~kLdoPowerModeMask);
+        uint8_t off = 0;
+        if (switch_pmic_sleep::clearMaskIfSet(ldo1, kLdoPowerModeMask, &off)) {
             if (const int ldoErr = writeByte(kPmic, LDO1_CFG, off))
                 IOLog("SwitchPMIC: suspend LDO1 disable failed (I2C5 %d)\n", ldoErr);
         }
@@ -926,10 +934,35 @@ extern "C" void switch_pmic_suspend(void)
     if (readByte(kMax77801, kMax77801Config1, &cfg1) == 0) {
         gSavedMax77801Cfg1 = cfg1;
         gSavedMax77801Valid = true;
-        if ((cfg1 & kMax77801Cfg1Fpwm) != 0) {
-            const uint8_t pfm = static_cast<uint8_t>(cfg1 & ~kMax77801Cfg1Fpwm);
+        uint8_t pfm = 0;
+        if (switch_pmic_sleep::clearMaskIfSet(cfg1, kMax77801Cfg1Fpwm, &pfm)) {
             if (const int cfgErr = writeByte(kMax77801, kMax77801Config1, pfm))
                 IOLog("SwitchPMIC: suspend MAX77801 PFM switch failed (I2C5 %d)\n", cfgErr);
+        }
+    }
+    for (size_t i = 0; i < sizeof(switch_pmic_sleep::kMax77620SleepSdCfgRegs); ++i) {
+        uint8_t sdCfg = 0;
+        const uint8_t reg = switch_pmic_sleep::kMax77620SleepSdCfgRegs[i];
+        if (readByte(kPmic, reg, &sdCfg) == 0) {
+            gSavedSdCfg[i] = sdCfg;
+            gSavedSdCfgValid[i] = true;
+            uint8_t pfm = 0;
+            if (switch_pmic_sleep::clearMaskIfSet(sdCfg, switch_pmic_sleep::kMax77620SdFpwmMask, &pfm)) {
+                if (const int sdErr = writeByte(kPmic, reg, pfm))
+                    IOLog("SwitchPMIC: suspend SD%zu PFM switch failed (I2C5 %d)\n", i + 1, sdErr);
+            }
+        }
+    }
+    uint8_t m3Cfg = 0;
+    if (readByte(switch_pmic_sleep::kMax77812Phase211, switch_pmic_sleep::kMax77812M3Cfg, &m3Cfg) == 0) {
+        gSavedMax77812M3Cfg = m3Cfg;
+        gSavedMax77812M3Valid = true;
+        uint8_t skip = 0;
+        if (switch_pmic_sleep::clearMaskIfSet(m3Cfg, switch_pmic_sleep::kMax77812FpwmMask, &skip)) {
+            if (const int m3Err =
+                    writeByte(switch_pmic_sleep::kMax77812Phase211, switch_pmic_sleep::kMax77812M3Cfg, skip)) {
+                IOLog("SwitchPMIC: suspend MAX77812 M3 skip switch failed (I2C5 %d)\n", m3Err);
+            }
         }
     }
 #if DEVELOPMENT || DEBUG
@@ -961,13 +994,29 @@ extern "C" void switch_pmic_resume(void)
         else
             ldoRestored = true;
     }
-    if (gSavedMax77801Valid && (gSavedMax77801Cfg1 & kMax77801Cfg1Fpwm) != 0) {
+    if (switch_pmic_sleep::shouldRestoreMask(gSavedMax77801Valid, gSavedMax77801Cfg1, kMax77801Cfg1Fpwm)) {
         if (const int cfgErr = writeByte(kMax77801, kMax77801Config1, gSavedMax77801Cfg1))
             IOLog("SwitchPMIC: resume MAX77801 FPWM restore failed (I2C5 %d)\n", cfgErr);
+    }
+    for (size_t i = 0; i < sizeof(switch_pmic_sleep::kMax77620SleepSdCfgRegs); ++i) {
+        if (switch_pmic_sleep::shouldRestoreMask(gSavedSdCfgValid[i], gSavedSdCfg[i],
+                                                 switch_pmic_sleep::kMax77620SdFpwmMask)) {
+            if (const int sdErr = writeByte(kPmic, switch_pmic_sleep::kMax77620SleepSdCfgRegs[i], gSavedSdCfg[i]))
+                IOLog("SwitchPMIC: resume SD%zu FPWM restore failed (I2C5 %d)\n", i + 1, sdErr);
+        }
+        gSavedSdCfgValid[i] = false;
+    }
+    if (switch_pmic_sleep::shouldRestoreMask(gSavedMax77812M3Valid, gSavedMax77812M3Cfg,
+                                             switch_pmic_sleep::kMax77812FpwmMask)) {
+        if (const int m3Err = writeByte(switch_pmic_sleep::kMax77812Phase211, switch_pmic_sleep::kMax77812M3Cfg,
+                                        gSavedMax77812M3Cfg)) {
+            IOLog("SwitchPMIC: resume MAX77812 M3 FPWM restore failed (I2C5 %d)\n", m3Err);
+        }
     }
     gSavedLdo0Valid = false;
     gSavedLdo1Valid = false;
     gSavedMax77801Valid = false;
+    gSavedMax77812M3Valid = false;
     if (ldoRestored)
         IOSleep(1);
 #if DEVELOPMENT || DEBUG
@@ -1065,6 +1114,40 @@ extern "C" void switch_pmic_rails_report(char *line, size_t size)
              "(%d/%d)",
              m812Addr, m812[0], m812[1], m812[2], m812[3], m812[4], p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
              p[8], p[9], p[10], m812Err, pmicErr);
+}
+
+extern "C" void switch_pmic_rail_cfg_report(char *line, size_t size)
+{
+    uint8_t m812Cfg[4] = {};
+    int m812Err = TEGRA_I2C_EIO;
+    for (uint8_t addr : switchclk::kMax77812Addresses) {
+        if (readByte(addr, switch_pmic_sleep::kMax77812CfgRegs[0], &m812Cfg[0]) == 0) {
+            m812Err = 0;
+            for (size_t i = 1; i < sizeof(m812Cfg) && !m812Err; ++i)
+                m812Err = readByte(addr, switch_pmic_sleep::kMax77812CfgRegs[i], &m812Cfg[i]);
+            break;
+        }
+    }
+    uint8_t sdCfg[4] = {};
+    uint8_t fpsSd[4] = {};
+    uint8_t fpsLdo[9] = {};
+    uint8_t gpioCfg[8] = {};
+    int pmicErr = 0;
+    for (size_t i = 0; i < sizeof(sdCfg) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620SdCfgRegs[i], &sdCfg[i]);
+    for (size_t i = 0; i < sizeof(fpsSd) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620FpsSdRegs[i], &fpsSd[i]);
+    for (size_t i = 0; i < sizeof(fpsLdo) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620FpsLdoRegs[i], &fpsLdo[i]);
+    for (size_t i = 0; i < sizeof(gpioCfg) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620GpioCfgRegs[i], &gpioCfg[i]);
+    snprintf(line, size,
+             "M812CFG %02x/%02x/%02x/%02x SDCFG %02x/%02x/%02x/%02x FPS_SD %02x/%02x/%02x/%02x "
+             "FPS_L %02x/%02x/%02x/%02x/%02x/%02x/%02x/%02x/%02x GPIO %02x/%02x/%02x/%02x/%02x/%02x/%02x/%02x (%d/%d)",
+             m812Cfg[0], m812Cfg[1], m812Cfg[2], m812Cfg[3], sdCfg[0], sdCfg[1], sdCfg[2], sdCfg[3], fpsSd[0], fpsSd[1],
+             fpsSd[2], fpsSd[3], fpsLdo[0], fpsLdo[1], fpsLdo[2], fpsLdo[3], fpsLdo[4], fpsLdo[5], fpsLdo[6], fpsLdo[7],
+             fpsLdo[8], gpioCfg[0], gpioCfg[1], gpioCfg[2], gpioCfg[3], gpioCfg[4], gpioCfg[5], gpioCfg[6], gpioCfg[7],
+             m812Err, pmicErr);
 }
 #endif
 
