@@ -49,6 +49,7 @@ build --strategy=AssetCatalogCompile=remote,local
 build --sandbox_default_allow_network=false
 # Reuse sandbox directory trees between actions: faster sandbox setup, the same isolation.
 build --reuse_sandbox_directories
+build --experimental_sandbox_async_tree_delete_idle_threads=auto
 # External repositories appear in runfiles once (under their own name), not also under _main/external.
 build --nolegacy_external_runfiles
 # A moved or tampered download fails instead of being used (MODULE.bazel.lock is checked, never rewritten).
@@ -138,6 +139,7 @@ build:reproducible-check --remote_download_toplevel
 build:remote --remote_upload_local_results=true
 build:remote --remote_timeout=600s
 build:remote --remote_cache_compression
+build:remote --experimental_remote_cache_compression_threshold=1024
 build:remote --experimental_remote_cache_eviction_retries=5
 # What this disk cache evicts the remote cache still holds: a hit there, and without the bytes only top-level outputs
 # come back. Every remote hit and local result is otherwise stored here a second time.
@@ -147,8 +149,11 @@ build:remote --config=rbe
 # The per-user file names the executor (`build:rbe --remote_executor=grpc://host:port`); without one the remote
 # strategy is skipped and actions build here.
 build:rbe --spawn_strategy=remote,sandboxed
+build:rbe --jobs=64
 build:rbe --strategy=AssetCatalogCompile=remote
 build:rbe --strategy=ImagePack=remote
+build:rbe --strategy=Pretranslate=remote
+build:rbe --strategy=TranslatedCryptex=remote
 # A failed remote action must not silently fall back to local execution.
 build:rbe --noremote_local_fallback
 build:rbe --remote_download_outputs=toplevel

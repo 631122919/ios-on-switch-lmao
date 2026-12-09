@@ -431,6 +431,7 @@ def ipsw_kinds():  # buildifier: disable=unnamed-macro
     string_flag(
         name = "kind",
         build_setting_default = DEFAULT_KIND,
+        scope = "target",
         values = list(IPSWS),
         visibility = ["//visibility:public"],
     )

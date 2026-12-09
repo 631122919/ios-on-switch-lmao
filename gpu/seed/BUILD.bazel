@@ -39,6 +39,7 @@ alias(
 string_flag(
     name = "depth",
     build_setting_default = "deep",
+    scope = "target",
     values = [
         "corpus",
         "wide",

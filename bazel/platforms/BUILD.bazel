@@ -91,4 +91,5 @@ platform(
 string_flag(
     name = "outer",
     build_setting_default = "",
+    scope = "target",
 )

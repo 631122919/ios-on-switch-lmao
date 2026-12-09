@@ -27,6 +27,7 @@ label_flag(
 [bool_flag(
     name = name,
     build_setting_default = False,
+    scope = "target",
 ) for name in ("logs", "harvest")]
 
 [config_setting(

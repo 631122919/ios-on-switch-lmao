@@ -40,16 +40,19 @@ py_test(
 string_flag(
     name = "path_root",
     build_setting_default = "/switch-ios",
+    scope = "target",
 )
 
 # XNU's version string date (newvers.pl reads KERNEL_BUILD_DATE): fixed, so a rebuild is bit-identical.
 string_flag(
     name = "build_date",
     build_setting_default = "Thu  1 Jan 1970 00:00:00 UTC",
+    scope = "target",
 )
 
 # XNU's version string builder (newvers.pl runs whoami; the build puts a whoami printing this first on PATH).
 string_flag(
     name = "builder",
     build_setting_default = "switch-ios",
+    scope = "target",
 )
