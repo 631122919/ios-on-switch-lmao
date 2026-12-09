@@ -10,6 +10,28 @@ load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 
 _DARWIN = {"requires-darwin": ""}
 
+def _ipsw_kind_transition_impl(_settings, attr):
+    return {"//ipsw:kind": attr.kind}
+
+_ipsw_kind_transition = transition(
+    implementation = _ipsw_kind_transition_impl,
+    inputs = [],
+    outputs = ["//ipsw:kind"],
+)
+
+def _ipsw_tool_impl(ctx):
+    return [DefaultInfo(files = depset([ctx.files.tool[0]]))]
+
+# Re-applies //ipsw:kind after cfg = "exec" clears target-scoped flags, so directpack and native-seed keep canonical
+# exec-rooted output paths across debug/release while still compiling for the selected IPSW kind.
+ipsw_tool = rule(
+    implementation = _ipsw_tool_impl,
+    attrs = {
+        "kind": attr.string(mandatory = True),
+        "tool": attr.label(mandatory = True, allow_single_file = True, cfg = _ipsw_kind_transition),
+    },
+)
+
 SeedToolsInfo = provider(
     doc = "The shader tools' files, each on its own: what a seed step runs, without the rest of the tools.",
     fields = {
@@ -53,11 +75,16 @@ def raw_tool_files(tools, names):
     return [found[n] for n in names]
 
 def _seed_tools_impl(ctx):
+    directpack = ctx.files.directpack[0]
+    native_seed = ctx.files.native_seed[0]
+    mock_iokit = ctx.files.mock_iokit[0]
+    context_state = ctx.files.context_state[0]
+
     context_log = ctx.actions.declare_file(ctx.attr.name + "_context/context.log")
     ctx.actions.run_shell(
         command = 'DYLD_LIBRARY_PATH="$(dirname "$2")" "$1" > "$3"',
-        arguments = [ctx.file.context_state.path, ctx.file.mock_iokit.path, context_log.path],
-        inputs = [ctx.file.context_state, ctx.file.mock_iokit],
+        arguments = [context_state.path, mock_iokit.path, context_log.path],
+        inputs = [context_state, mock_iokit],
         outputs = [context_log],
         mnemonic = "SeedToolsContext",
         progress_message = "Running GM20B context init through nvdec",
@@ -65,9 +92,9 @@ def _seed_tools_impl(ctx):
     )
 
     raw_items = [
-        ("directpack", ctx.file.directpack, True),
-        ("native-seed", ctx.file.native_seed, True),
-        ("libmock_iokit.dylib", ctx.file.mock_iokit, True),
+        ("directpack", directpack, True),
+        ("native-seed", native_seed, True),
+        ("libmock_iokit.dylib", mock_iokit, True),
         ("own.metallib", ctx.file.own_metallib, False),
         ("context.log", context_log, False),
     ]
@@ -136,11 +163,11 @@ seed_tools = rule(
     GM20B, own.metallib, the context init) and MANIFEST.json (the stack key), as one directory: the release ships it
     prebuilt.""",
     attrs = {
-        "directpack": attr.label(mandatory = True, allow_single_file = True),
-        "native_seed": attr.label(mandatory = True, allow_single_file = True),
-        "mock_iokit": attr.label(mandatory = True, allow_single_file = True),
-        "own_metallib": attr.label(mandatory = True, allow_single_file = True),
-        "context_state": attr.label(mandatory = True, allow_single_file = True),
+        "directpack": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "native_seed": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "mock_iokit": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "own_metallib": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "context_state": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
         "stack": attr.label(mandatory = True, allow_single_file = True, doc = "the driver's stack key"),
     },
 )

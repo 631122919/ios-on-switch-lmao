@@ -1,6 +1,7 @@
 """Bazel-native staged subcommands for iOS 27 offline arm64e pretranslation."""
 
 import argparse
+import concurrent.futures
 import json
 import os
 import shutil
@@ -52,16 +53,25 @@ def _walk_files(root: Path) -> list[Path]:
     return sorted(found, key=lambda p: p.relative_to(root))
 
 
+def _copy_files_parallel(pairs: list[tuple[Path, Path]]) -> None:
+    if len(pairs) <= 1:
+        for src, dst in pairs:
+            shutil.copyfile(src, dst)
+        return
+    workers = min(len(pairs), os.cpu_count() or 4)
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        list(pool.map(lambda pair: shutil.copyfile(*pair), pairs))
+
+
 def _extract_driverkit(volume: Path, dk_out: Path) -> None:
     dk_out.mkdir(parents=True, exist_ok=True)
     cache = volume / common.DRIVERKIT_CACHE_DIR
     if not (cache / 'dyld_shared_cache_arm64e').is_file():
         _write_json(dk_out / 'index.json', {'present': False, 'cache_dir': common.DRIVERKIT_CACHE_DIR, 'files': []})
         return
-    entries = []
-    for src in common.cache_sources(cache):
-        shutil.copyfile(src, dk_out / src.name)
-        entries.append({'name': src.name, 'cdhash_in': common.cache_cdhash_in(src)})
+    sources = common.cache_sources(cache)
+    _copy_files_parallel([(src, dk_out / src.name) for src in sources])
+    entries = [{'name': src.name, 'cdhash_in': common.cache_cdhash_in(src)} for src in sources]
     _write_json(dk_out / 'index.json', {'present': True, 'cache_dir': common.DRIVERKIT_CACHE_DIR, 'files': entries})
 
 
@@ -77,11 +87,14 @@ def _extract_main_dsc(volume: Path, dsc_shards: list[tuple[str, Path]], index_ou
         return
     sources = common.cache_sources(cache)
     buckets = common.partition_contiguous(sources, len(dsc_shards))
+    copy_jobs: list[tuple[Path, Path]] = []
+    for (_, shard_dir), bucket in zip(dsc_shards, buckets, strict=True):
+        copy_jobs.extend((src, shard_dir / src.name) for src in bucket)
+    _copy_files_parallel(copy_jobs)
     all_entries = []
     for (shard_name, shard_dir), bucket in zip(dsc_shards, buckets, strict=True):
         shard_entries = []
         for src in bucket:
-            shutil.copyfile(src, shard_dir / src.name)
             cdhash_in = common.cache_cdhash_in(src)
             shard_entries.append({'name': src.name, 'cdhash_in': cdhash_in})
             all_entries.append({'name': src.name, 'shard': shard_name, 'cdhash_in': cdhash_in})
@@ -101,15 +114,17 @@ def cmd_extract_volume(args: argparse.Namespace) -> None:
     buckets = common.partition_contiguous(machos, len(macho_shards))
     ordered_paths: list[str] = []
     shard_map: dict[str, str] = {}
+    copy_jobs: list[tuple[Path, Path]] = []
     for (shard_name, shard_dir), bucket in zip(macho_shards, buckets, strict=True):
         for src in bucket:
             rel = src.relative_to(args.volume)
             dst = shard_dir / 'files' / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
+            copy_jobs.append((src, dst))
             vol_path = '/' + rel.as_posix()
             ordered_paths.append(vol_path)
             shard_map[vol_path] = shard_name
+    _copy_files_parallel(copy_jobs)
     _write_json(args.macho_index, {'role': args.role, 'paths': ordered_paths, 'shards': shard_map})
     if args.role == 'system_cryptex':
         if args.dk_out is not None:

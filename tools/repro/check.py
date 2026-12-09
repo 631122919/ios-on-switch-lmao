@@ -133,6 +133,7 @@ def main() -> None:
             '--config=agent',
             '--spawn_strategy=remote',
             '--strategy=AssetCatalogCompile=remote',
+            '--strategy=BootstrapSources=remote',
             '--strategy=ImagePack=remote',
             '--strategy=Pretranslate=remote',
             '--strategy=TranslatedCryptex=remote',

@@ -513,6 +513,7 @@ def _metal_bundle_impl(ctx):
         outputs = [bundle, trustcache, trust_json],
         mnemonic = "MetalBundle",
         progress_message = "Signing TegraGM20BMetal.bundle and writing its trust cache",
+        execution_requirements = XCODE_EXECUTION,
     )
     return [
         DefaultInfo(files = depset([bundle, trustcache, trust_json])),

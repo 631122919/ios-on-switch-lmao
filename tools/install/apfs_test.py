@@ -71,6 +71,34 @@ class ApfsTest(unittest.TestCase):
         self.assertTrue(apfs.checksum_ok(block))
         self.assertFalse(apfs.checksum_ok(block[:100] + b'\1' + block[101:]))
 
+    def test_fletcher64_c_and_python_match_reference(self):
+        self.assertIsNotNone(apfs._FLETCHER64_C)
+
+        def reference(block: bytes) -> int:
+            words = struct.unpack_from(f'<{(len(block) - 8) // 4}I', block, 8)
+            sum1 = sum2 = 0
+            for w in words:
+                sum1 = (sum1 + w) % 0xFFFFFFFF
+                sum2 = (sum2 + sum1) % 0xFFFFFFFF
+            c1 = 0xFFFFFFFF - ((sum1 + sum2) % 0xFFFFFFFF)
+            c2 = 0xFFFFFFFF - ((sum1 + c1) % 0xFFFFFFFF)
+            return (c2 << 32) | c1
+
+        cases = [
+            ('zero_4k', bytes(4096)),
+            ('ones_4k', b'\xff' * 4096),
+            ('ones_8k', b'\xff' * 8192),
+            ('ones_16k', b'\xff' * 16384),
+            ('pattern_4k', bytes((i * 131 + 17) & 0xFF for i in range(4096))),
+            ('pattern_16k', bytes((i * 251 + 73) & 0xFF for i in range(16384))),
+            ('min_12b', b'\x00' * 8 + b'\x01\x02\x03\x04'),
+        ]
+        for label, block in cases:
+            with self.subTest(case=label):
+                want = reference(block)
+                self.assertEqual(apfs.fletcher64(block), want)
+                self.assertEqual(apfs._fletcher64_python(block), want)
+
     def test_rewrites_the_two_volume_uuids_only(self):
         system, data, preboot = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         want_data = uuid.UUID('D1B1D053-D0A6-496C-8625-A947A3DA863E')

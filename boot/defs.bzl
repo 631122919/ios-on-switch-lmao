@@ -413,7 +413,15 @@ def _boot_package_impl(ctx):
     args.add("--plan", plan)
     args.add_all(["%s=%s" % (source, f.path) for source, f in sorted(files.items())], before_each = "--file")
     args.add("--out", overlay.path)
-    _run(ctx, ctx.executable._overlay, [args], [plan] + files.values(), [overlay], "OverlayTree", "Laying out the userland overlay")
+    ctx.actions.run(
+        executable = ctx.executable._overlay,
+        arguments = [args],
+        inputs = [plan] + files.values(),
+        outputs = [overlay],
+        mnemonic = "OverlayTree",
+        progress_message = "Laying out the userland overlay",
+        execution_requirements = {"requires-darwin": ""},
+    )
 
     switchroot = {
         "bl31.bin": ctx.file.bl31,

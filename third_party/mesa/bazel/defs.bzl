@@ -382,6 +382,8 @@ def mesa_bindgen(name, header, out_rs, out_c = None, hdrs = [], bindgen_args = [
 # --- The configuration NVK builds in -----------------------------------------------------------------------------
 
 _PLATFORMS = "//command_line_option:platforms"
+_COMPILATION_MODE = "//command_line_option:compilation_mode"
+_PROFILE_FLAG = "//bazel:profile"
 _RUST = "//bazel/rust:toolchain_version"
 
 MESA_PLATFORMS = {
@@ -389,16 +391,26 @@ MESA_PLATFORMS = {
     "macos": "//bazel/platforms:macos_user_arm64",
 }
 
-def _mesa_platform_impl(_settings, attr):
-    return {_PLATFORMS: [str(Label(MESA_PLATFORMS[attr.platform]))], _RUST: "1.96.1"}
+def _mesa_platform_impl(settings, attr):
+    is_host = attr.platform == "macos"
+    return {
+        _PLATFORMS: [str(Label(MESA_PLATFORMS[attr.platform]))],
+        _RUST: "1.96.1",
+        _PROFILE_FLAG: "debug" if is_host else settings[_PROFILE_FLAG],
+        _COMPILATION_MODE: "opt" if is_host else settings[_COMPILATION_MODE],
+    }
 
-mesa_platform = transition(implementation = _mesa_platform_impl, inputs = [], outputs = [_PLATFORMS, _RUST])
+mesa_platform = transition(
+    implementation = _mesa_platform_impl,
+    inputs = [_PROFILE_FLAG, _COMPILATION_MODE],
+    outputs = [_PLATFORMS, _RUST, _PROFILE_FLAG, _COMPILATION_MODE],
+)
 
 def _mesa_files_impl(ctx):
     files = depset(transitive = [t[DefaultInfo].files for t in ctx.attr.srcs])
     return [DefaultInfo(files = files, runfiles = ctx.runfiles(transitive_files = files))]
 
-mesa_files = rule(
+_mesa_files = rule(
     implementation = _mesa_files_impl,
     doc = "`srcs` built for `platform` (ios or macos) in NVK's configuration: its files.",
     attrs = {
@@ -406,6 +418,32 @@ mesa_files = rule(
         "srcs": attr.label_list(cfg = mesa_platform, allow_files = True),
     },
 )
+
+_mesa_exec_files = rule(
+    implementation = _mesa_files_impl,
+    attrs = {
+        "srcs": attr.label_list(cfg = "exec", allow_files = True),
+    },
+)
+
+def mesa_files(name, platform, srcs, **kwargs):
+    """`srcs` built for `platform` (ios or macos) in NVK's configuration: its files."""
+    if platform == "macos":
+        inner = name + "_macos_exec"
+        tags = list(kwargs.get("tags", []))
+        if "manual" not in tags:
+            tags.append("manual")
+        _mesa_files(
+            name = inner,
+            platform = platform,
+            srcs = srcs,
+            tags = tags,
+            testonly = kwargs.get("testonly", False),
+            visibility = ["//visibility:private"],
+        )
+        _mesa_exec_files(name = name, srcs = [":" + inner], **kwargs)
+        return
+    _mesa_files(name = name, platform = platform, srcs = srcs, **kwargs)
 
 # --- Host tools ----------------------------------------------------------------------------------------------------
 

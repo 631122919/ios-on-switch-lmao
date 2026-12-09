@@ -1,5 +1,6 @@
 # The SD installer's and deploy's Python: partition table, APFS, card guards, the install itself.
 # Entry points are in //install and //deploy; this package holds the code and its unit tests.
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
@@ -47,6 +48,19 @@ py_library(
     ],
 )
 
+cc_binary(
+    name = "libapfs_fletcher.dylib",
+    srcs = ["apfs_fletcher.c"],
+    copts = [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    linkshared = True,
+)
+
 py_library(
     name = "apfs_lib",
     srcs = [
@@ -57,6 +71,7 @@ py_library(
         "owners.py",
         "room.py",
     ],
+    data = [":libapfs_fletcher.dylib"],
     imports = ["../.."],
     deps = [
         ":disks_lib",

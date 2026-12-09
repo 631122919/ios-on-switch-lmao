@@ -42,8 +42,9 @@ build --strategy=Pretranslate=remote,local
 build --strategy=TranslatedCryptex=remote,local
 build --strategy=ImagePack=remote,local
 # And rules_apple's actool (the HW Test apps' asset catalog), which asks CoreSimulator's services for its compile and is
-# marked no-sandbox.
+# marked no-sandbox, and BootstrapSources (SwiftPM runs manifests in its own macOS sandbox).
 build --strategy=AssetCatalogCompile=remote,local
+build --strategy=BootstrapSources=remote,local
 # No network inside actions (repository rules fetch; actions never do).
 build --sandbox_default_allow_network=false
 # Reuse sandbox directory trees between actions: faster sandbox setup, the same isolation.
@@ -136,7 +137,7 @@ build:reproducible-check --remote_download_toplevel
 # remote: a shared remote cache (bazel-remote, BuildBuddy, ...): the URL is per-user, so
 # put `build:remote --remote_cache=grpcs://host:port` (and credentials: --remote_header=... or --credential_helper=...) in user.bazelrc, then use --config=remote.
 build:remote --remote_upload_local_results=true
-build:remote --remote_timeout=600s
+build:remote --remote_timeout=3600s
 build:remote --remote_cache_compression
 build:remote --experimental_remote_cache_compression_threshold=1024
 build:remote --experimental_remote_cache_eviction_retries=5
@@ -150,6 +151,7 @@ build:remote --config=rbe
 build:rbe --spawn_strategy=remote,sandboxed
 build:rbe --jobs=64
 build:rbe --strategy=AssetCatalogCompile=remote
+build:rbe --strategy=BootstrapSources=remote
 build:rbe --strategy=ImagePack=remote
 build:rbe --strategy=Pretranslate=remote
 build:rbe --strategy=TranslatedCryptex=remote

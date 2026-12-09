@@ -1,8 +1,9 @@
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
+load("//ipsw:ipsw.bzl", "pinned_kinds")
 load(":defs.bzl", "metal_seed", "seed_pipeline_pack", "seed_tree", "shader_crawl")
-load(":tools.bzl", "seed_tools", "tools_archive")
+load(":tools.bzl", "ipsw_tool", "seed_tools", "tools_archive")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -47,12 +48,30 @@ string_flag(
     ],
 )
 
+[
+    ipsw_tool(
+        name = "directpack_" + kind,
+        kind = kind,
+        tool = GM20B_METAL + ":directpack",
+    )
+    for kind in pinned_kinds()
+]
+
+[
+    ipsw_tool(
+        name = "native_seed_" + kind,
+        kind = kind,
+        tool = GM20B_METAL + ":native-seed",
+    )
+    for kind in pinned_kinds()
+]
+
 seed_tools(
     name = "local_tools",
     context_state = GM20B_METAL + ":context_state",
-    directpack = GM20B_METAL + ":directpack",
+    directpack = select({"//ipsw:" + kind: ":directpack_" + kind for kind in pinned_kinds()}),
     mock_iokit = GM20B_METAL + ":libmock_iokit.dylib",
-    native_seed = GM20B_METAL + ":native-seed",
+    native_seed = select({"//ipsw:" + kind: ":native_seed_" + kind for kind in pinned_kinds()}),
     own_metallib = GM20B_METAL + ":own_metallib",
     stack = "//gpu:stack_key",
 )

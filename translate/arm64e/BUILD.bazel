@@ -17,6 +17,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
+load("@xcode//:defs.bzl", "MACOSX_SDK", "XCODE_TOOLCHAIN")
 load("//bazel/lint:defs.bzl", "lint_files")
 
 package(default_visibility = ["//visibility:public"])
@@ -312,6 +313,20 @@ py_test(
     size = "small",
     srcs = ["xnu/prelink26/shapes_test.py"],
     imports = ["xnu/prelink26"],
+    deps = [":prelink26"],
+)
+
+py_test(
+    name = "ptrauth_disc_test",
+    size = "small",
+    srcs = ["xnu/prelink26/ptrauth_disc_test.py"],
+    args = [
+        XCODE_TOOLCHAIN + "/clang",
+        MACOSX_SDK,
+    ],
+    data = ["@xcode//:identity"],
+    imports = ["xnu/prelink26"],
+    tags = ["requires-darwin"],
     deps = [":prelink26"],
 )
 

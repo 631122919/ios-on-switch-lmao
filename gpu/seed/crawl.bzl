@@ -72,6 +72,8 @@ def _shader_crawl_repository_impl(rctx):
         # edit to the crawler never crawls again on a Mac that holds an entry.
         rctx.watch(source)
         rctx.symlink(rctx.path(source), "crawler/tools/gpu/shaders/" + source.name)
+    rctx.watch(rctx.attr._inflate)
+    rctx.watch(rctx.attr._aea_decrypt)
     pending = [_start_download(rctx, role, pins[role]) for role in ("os", "system_cryptex", "app_cryptex")]
     images = [_finish_image(rctx, python, item) for item in pending]
     rctx.report_progress("crawling the images for Metal libraries")

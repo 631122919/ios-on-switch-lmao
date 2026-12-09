@@ -10,9 +10,13 @@ Layouts: Apple File System Reference (nx_superblock_t, checkpoint areas, omap_ph
 apfs_superblock_t).
 """
 
+import ctypes
+import itertools
 import os
 import struct
 import uuid
+from collections.abc import Callable
+from pathlib import Path
 
 NX_MAGIC = b'NXSB'
 APFS_MAGIC = b'APSB'
@@ -37,16 +41,37 @@ class ApfsError(Exception):
     pass
 
 
-def fletcher64(block: bytes) -> int:
-    """APFS object checksum of `block` (the first 8 bytes, the stored checksum, are excluded)."""
+def _load_fletcher64() -> Callable[[bytes, int], int] | None:
+    lib_path = Path(__file__).with_name('libapfs_fletcher.dylib')
+    if not lib_path.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+        fn = lib.switch_apfs_fletcher64
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_uint64
+    return fn
+
+
+_FLETCHER64_C = _load_fletcher64()
+
+
+def _fletcher64_python(block: bytes) -> int:
     words = struct.unpack_from(f'<{(len(block) - 8) // 4}I', block, 8)
-    sum1 = sum2 = 0
-    for w in words:
-        sum1 = (sum1 + w) % 0xFFFFFFFF
-        sum2 = (sum2 + sum1) % 0xFFFFFFFF
+    sum1 = sum(words) % 0xFFFFFFFF
+    sum2 = sum(itertools.accumulate(words)) % 0xFFFFFFFF
     c1 = 0xFFFFFFFF - ((sum1 + sum2) % 0xFFFFFFFF)
     c2 = 0xFFFFFFFF - ((sum1 + c1) % 0xFFFFFFFF)
     return (c2 << 32) | c1
+
+
+def fletcher64(block: bytes) -> int:
+    """APFS object checksum of `block` (the first 8 bytes, the stored checksum, are excluded)."""
+    if _FLETCHER64_C is not None and isinstance(block, bytes):
+        return _FLETCHER64_C(block, len(block))
+    return _fletcher64_python(block)
 
 
 def checksum_ok(block: bytes) -> bool:

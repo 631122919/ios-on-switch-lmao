@@ -11,10 +11,16 @@ The selected kind's declared sites (kits/SwitchABI/sites.py) are written into th
 checked first.
 """
 
-load("@xcode//:defs.bzl", "DEVELOPER_DIR", "MACOSX_SDK", "XCODE_TOOLCHAIN")
+load("@xcode//:defs.bzl", "DEVELOPER_DIR", "XCODE_TOOLCHAIN")
 load("//ipsw:ipsw.bzl", "IpswInfo")
 load(":common.bzl", "XCODE_EXECUTION")
 load(":kernel.bzl", "KernelObjectsInfo")
+
+_BASE_ENV = {
+    "LC_ALL": "C",
+    "PATH": "/usr/bin:/bin",
+    "TZ": "UTC",
+}
 
 def _kernel_prelink_fileset_impl(ctx):
     stem = ctx.attr.out[:-len(".macho")]
@@ -32,6 +38,7 @@ def _kernel_prelink_fileset_impl(ctx):
     cpp26 = ctx.actions.declare_file(stem + ".index.cpp26.json")
     symbols = ctx.actions.declare_file(stem + ".index.symbols.json")
     kc17_index = ctx.actions.declare_file(stem + ".index.kc17.json")
+    kc26_index = ctx.actions.declare_file(stem + ".index.kc26.json")
     index_args = ctx.actions.args()
     index_args.add("index")
     index_args.add("--kernelcache", ctx.file.kernelcache)
@@ -41,12 +48,14 @@ def _kernel_prelink_fileset_impl(ctx):
     index_args.add("--out-cpp", cpp26)
     index_args.add("--out-symbols", symbols)
     index_args.add("--out-kc17", kc17_index)
+    index_args.add("--out-kc26", kc26_index)
     ctx.actions.run(
         executable = ctx.executable._prelink,
         arguments = [index_args],
         inputs = [ctx.file.kernelcache, ctx.file.kernelcache_17] + ctx.files._signature_tree,
         tools = [ctx.executable._ipsw],
-        outputs = [cpp26, symbols, kc17_index],
+        outputs = [cpp26, symbols, kc17_index, kc26_index],
+        env = _BASE_ENV,
         mnemonic = "KernelPrelinkFilesetIndex",
         progress_message = "Indexing fileset kernelcache for %{label}",
         execution_requirements = {"requires-darwin": ""},
@@ -56,6 +65,7 @@ def _kernel_prelink_fileset_impl(ctx):
     translated_text = ctx.actions.declare_file(stem + ".translate.text.bin")
     translated_stubs = ctx.actions.declare_file(stem + ".translate.stubs.bin")
     translate_meta = ctx.actions.declare_file(stem + ".translate.meta.json")
+    translated_fixups = ctx.actions.declare_file(stem + ".translate.fixups.bin")
     translate_args = ctx.actions.args()
     translate_args.add("translate")
     translate_args.add("--kernelcache", ctx.file.kernelcache)
@@ -68,12 +78,14 @@ def _kernel_prelink_fileset_impl(ctx):
     translate_args.add("--out-text", translated_text)
     translate_args.add("--out-stubs", translated_stubs)
     translate_args.add("--out-meta", translate_meta)
+    translate_args.add("--out-fixups", translated_fixups)
     ctx.actions.run(
         executable = ctx.executable._prelink,
         arguments = [translate_args],
         inputs = [ctx.file.kernelcache] + ctx.files.sites,
         tools = [ctx.executable._arm64e],
-        outputs = [closure, translated_text, translated_stubs, translate_meta],
+        outputs = [closure, translated_text, translated_stubs, translate_meta, translated_fixups],
+        env = _BASE_ENV,
         mnemonic = "KernelPrelinkFilesetTranslate",
         progress_message = "Translating fileset kernelcache kexts for %{label}",
     )
@@ -87,10 +99,12 @@ def _kernel_prelink_fileset_impl(ctx):
     apply_args.add("--cpp", cpp26)
     apply_args.add("--symbols", symbols)
     apply_args.add("--kc17-index", kc17_index)
+    apply_args.add("--kc26-index", kc26_index)
     apply_args.add("--closure", closure)
     apply_args.add("--translated-text", translated_text)
     apply_args.add("--translated-stubs", translated_stubs)
     apply_args.add("--translate-meta", translate_meta)
+    apply_args.add("--translated-fixups", translated_fixups)
     apply_args.add("--slide=" + ctx.attr.slide)
     apply_args.add_all(roots, before_each = "--root")
     apply_args.add_all(lists.cuts, before_each = "--cut")
@@ -98,8 +112,6 @@ def _kernel_prelink_fileset_impl(ctx):
     apply_args.add("--kind=" + kind)
     apply_args.add_all(ctx.files.sites, before_each = "--sites")
     apply_args.add("--nm=" + XCODE_TOOLCHAIN + "/nm")
-    apply_args.add("--clang=" + XCODE_TOOLCHAIN + "/clang")
-    apply_args.add("--macosx-sdk=" + MACOSX_SDK)
     apply_args.add("--out", out)
     apply_args.add("--report", report)
     apply_args.add("--names", names)
@@ -113,15 +125,17 @@ def _kernel_prelink_fileset_impl(ctx):
             cpp26,
             symbols,
             kc17_index,
+            kc26_index,
             closure,
             translated_text,
             translated_stubs,
             translate_meta,
+            translated_fixups,
             ctx.file._xcode_identity,
         ] + ctx.files.sites,
         tools = [ctx.executable._arm64e],
         outputs = [out, report, names],
-        env = {"DEVELOPER_DIR": DEVELOPER_DIR},
+        env = dict(_BASE_ENV, DEVELOPER_DIR = DEVELOPER_DIR),
         mnemonic = "KernelPrelinkFilesetApply",
         progress_message = "Prelinking the fileset kernelcache's kexts into %{label}",
         execution_requirements = XCODE_EXECUTION,

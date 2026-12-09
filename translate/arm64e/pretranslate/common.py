@@ -150,9 +150,14 @@ def find_machos(volume: Path, caches: list[Path]) -> list[Path]:
 
 
 def subcache_suffixes(main_cache: Path) -> list[str]:
-    data = main_cache.read_bytes()
-    off, count = struct.unpack_from('<II', data, 0x188)
-    return [data[off + 56 * i + 24 : off + 56 * i + 56].split(b'\0')[0].decode() for i in range(count)]
+    with open(main_cache, 'rb') as f:
+        f.seek(0x188)
+        off, count = struct.unpack('<II', f.read(8))
+        if not count:
+            return []
+        f.seek(off)
+        table = f.read(56 * count)
+    return [table[56 * i + 24 : 56 * i + 56].split(b'\0')[0].decode() for i in range(count)]
 
 
 def cache_sources(cache: Path) -> list[Path]:
@@ -164,11 +169,14 @@ def cache_sources(cache: Path) -> list[Path]:
 
 def cache_cdhash_in(src: Path) -> str:
     # dsc-apply reports the new cdhash; the original is read directly for the trust-category lookup.
-    data = src.read_bytes()
-    sig_off, _sig_size = struct.unpack_from('<QQ', data, 0x28)
-    cd = data.index(b'\xfa\xde\x0c\x02', sig_off)
-    length = struct.unpack_from('>I', data, cd + 4)[0]
-    return hashlib.sha256(data[cd : cd + length]).digest()[:20].hex()
+    with open(src, 'rb') as f:
+        f.seek(0x28)
+        sig_off, sig_size = struct.unpack('<QQ', f.read(16))
+        f.seek(sig_off)
+        sig = f.read(sig_size) if sig_size else f.read()
+    cd = sig.index(b'\xfa\xde\x0c\x02')
+    length = struct.unpack_from('>I', sig, cd + 4)[0]
+    return hashlib.sha256(sig[cd : cd + length]).digest()[:20].hex()
 
 
 def tool_version(tool: str) -> str:

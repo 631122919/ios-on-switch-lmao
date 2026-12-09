@@ -32,26 +32,35 @@ def run(kc, roots, cuts, out_path=None, segs_of=None, ext=None, quiet=False):
     kt = collections.Counter()
     other = collections.Counter()
     nfix = 0
-    for site, raw, fmt in kc.fixups_all():
-        nfix += 1
-        fmts[fmt] += 1
-        o = owner(site)
-        if not o or o[2] not in sel:
-            continue
-        f = decode8(raw)
-        tgt = kc.base + f["target"]
-        t = owner(tgt)
-        if t and t[2] == o[2]:
-            kind = "self"
-        elif t and t[2] == "com.apple.kernel":
-            kind = "kernel"
-            kt[tgt] += 1
-        elif t and t[2] in sel:
-            kind = "other selected kext"
-        else:
-            kind = "unselected"
-            other[(o[2], t[2] if t else None)] += 1
-        cnt[(kind, bool(f["auth"]))] += 1
+    if quiet:
+        for site, tgt in kc.fixup_targets().items():
+            o = owner(site)
+            if not o or o[2] not in sel:
+                continue
+            t = owner(tgt)
+            if t and t[2] == "com.apple.kernel":
+                kt[tgt] += 1
+    else:
+        for site, raw, fmt in kc.fixups_all():
+            nfix += 1
+            fmts[fmt] += 1
+            o = owner(site)
+            if not o or o[2] not in sel:
+                continue
+            f = decode8(raw)
+            tgt = kc.base + f["target"]
+            t = owner(tgt)
+            if t and t[2] == o[2]:
+                kind = "self"
+            elif t and t[2] == "com.apple.kernel":
+                kind = "kernel"
+                kt[tgt] += 1
+            elif t and t[2] in sel:
+                kind = "other selected kext"
+            else:
+                kind = "unselected"
+                other[(o[2], t[2] if t else None)] += 1
+            cnt[(kind, bool(f["auth"]))] += 1
     if not quiet:
         print("closure with main's cuts:", len(sel))
         print(sorted(sel))

@@ -42,6 +42,8 @@ def parse_deferred(raw_deferred):
 
 def run_index(args):
     import kc17
+    import names as names_mod
+    from kcinfo import KC
 
     work = Path(tempfile.mkdtemp(prefix='prelink-index-'))
     try:
@@ -77,6 +79,10 @@ def run_index(args):
             kc17_idx = kc17.extract_index(str(args.kernelcache_17))
             with open(args.out_kc17, 'w') as f:
                 json.dump(kc17_idx, f, indent=0)
+            if getattr(args, 'out_kc26', None):
+                kc26_idx = names_mod.extract_kc26_index(KC(str(args.kernelcache)))
+                with open(args.out_kc26, 'w') as f:
+                    json.dump(kc26_idx, f, indent=0)
             rc_cpp = p_cpp.wait()
             rc_sym = p_sym.wait()
         if rc_cpp:
@@ -99,6 +105,7 @@ def run_translate(args):
     kc = KC(str(args.kernelcache))
     cl, segs_of, ext = classify.run(kc, args.root, cuts, quiet=True)
     pcrel.run(kc, cl, segs_of=segs_of, ext=ext, out_path=str(args.out_closure), quiet=True)
+    out_fixups = str(args.out_fixups) if getattr(args, 'out_fixups', None) else None
     emit26.translate(
         kc,
         args.root,
@@ -109,6 +116,7 @@ def run_translate(args):
         out_text=str(args.out_text),
         out_stubs=str(args.out_stubs),
         out_meta=str(args.out_meta),
+        out_fixups=out_fixups,
         segs_of=segs_of,
         ext=ext,
     )
@@ -118,6 +126,7 @@ def run_apply(args):
     import emit26
     import names as names_mod
     import verify26
+    from fileset import Fileset
     from kcinfo import KC
 
     cuts = parse_cuts(args.cut)
@@ -125,33 +134,39 @@ def run_apply(args):
     work = Path(tempfile.mkdtemp(prefix='prelink-apply-'))
     try:
         nm_cmd = [str(args.nm), str(args.kernel)] if args.nm else ['xcrun', 'nm', str(args.kernel)]
-        nm = subprocess.run(nm_cmd, check=True, capture_output=True, text=True)
-        ours_nm = work / 'ours.nm'
-        ours_nm.write_text(''.join(line + '\n' for line in nm.stdout.splitlines() if len(line.split()) == 3))
+        p_nm = subprocess.Popen(nm_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         symbolsets = work / 'symbolsets26.txt'
         symbolsets.write_text(''.join(n + '\n' for n in symbol_set_names(args.symbolsets)))
+        ours_obj = Fileset(str(args.kernel))
         kc = KC(str(args.kernelcache))
+        nm_out, nm_err = p_nm.communicate()
+        if p_nm.returncode:
+            raise subprocess.CalledProcessError(p_nm.returncode, nm_cmd, nm_out, nm_err)
+        ours_nm_lines = [line for line in nm_out.splitlines() if len(line.split()) == 3]
+        kc26_index_path = str(args.kc26_index) if getattr(args, 'kc26_index', None) else None
+        fixups_path = str(args.translated_fixups) if getattr(args, 'translated_fixups', None) else None
         names_data = names_mod.run(
             kc,
             kc_path=str(args.kernelcache),
             ours_path=str(args.kernel),
-            ours_nm_path=str(ours_nm),
+            ours_obj=ours_obj,
+            ours_nm_lines=ours_nm_lines,
             cpp_path=str(args.cpp),
             symbols_path=str(args.symbols),
             symbolsets_path=str(symbolsets),
             closure_path=str(args.closure),
             kc17_index_path=str(args.kc17_index),
+            kc26_index_path=kc26_index_path,
             out_path=str(args.names),
-            disc_cache_path=str(work / 'disc-cache.json'),
-            clang=str(args.clang) if args.clang else None,
-            macosx_sdk=str(args.macosx_sdk) if args.macosx_sdk else None,
             quiet=True,
         )
+        verify_ctx = {}
         output_bytes, report = emit26.apply(
             str(args.kernel),
             kc,
             str(args.out),
-            ours_nm_path=str(ours_nm),
+            ours_nm_lines=ours_nm_lines,
+            native_data=ours_obj.d,
             names_data=names_data,
             symbolsets_path=str(symbolsets),
             roots=args.root,
@@ -162,6 +177,8 @@ def run_apply(args):
             sites_paths=[str(p) for p in args.sites],
             kind=args.kind,
             pretranslated=(str(args.translated_text), str(args.translated_stubs), str(args.translate_meta)),
+            pretranslated_fixups_path=fixups_path,
+            verify_out=verify_ctx,
             report_path=str(args.report),
         )
         verify26.run(
@@ -170,6 +187,7 @@ def run_apply(args):
             out_bytes=output_bytes,
             report=report,
             arm64e=str(args.arm64e),
+            pretranslated_check=verify_ctx or None,
             quiet=True,
         )
         slide = report['slide']
@@ -214,6 +232,7 @@ def run_monolithic(argv):
             out_cpp=work / 'cpp26.json',
             out_symbols=work / 'symbols.json',
             out_kc17=work / 'kc17_index.json',
+            out_kc26=work / 'kc26_index.json',
         )
         run_index(idx_args)
         tr_args = argparse.Namespace(
@@ -227,6 +246,7 @@ def run_monolithic(argv):
             out_text=work / 'translated_text.bin',
             out_stubs=work / 'translated_stubs.bin',
             out_meta=work / 'translate_meta.json',
+            out_fixups=work / 'translate_fixups.bin',
         )
         run_translate(tr_args)
         ap_args = argparse.Namespace(
@@ -237,10 +257,12 @@ def run_monolithic(argv):
             cpp=idx_args.out_cpp,
             symbols=idx_args.out_symbols,
             kc17_index=idx_args.out_kc17,
+            kc26_index=idx_args.out_kc26,
             closure=tr_args.out_closure,
             translated_text=tr_args.out_text,
             translated_stubs=tr_args.out_stubs,
             translate_meta=tr_args.out_meta,
+            translated_fixups=tr_args.out_fixups,
             slide=args.slide,
             root=args.root,
             cut=args.cut,
@@ -267,11 +289,13 @@ def main():
         p_idx = sub.add_parser('index')
         for name in ('kernelcache', 'kernelcache-17', 'ipsw', 'signatures', 'out-cpp', 'out-symbols', 'out-kc17'):
             p_idx.add_argument('--' + name, required=True, type=Path)
+        p_idx.add_argument('--out-kc26', type=Path)
         p_idx.set_defaults(func=run_index)
 
         p_tr = sub.add_parser('translate')
         for name in ('kernelcache', 'arm64e', 'out-closure', 'out-text', 'out-stubs', 'out-meta'):
             p_tr.add_argument('--' + name, required=True, type=Path)
+        p_tr.add_argument('--out-fixups', type=Path)
         p_tr.add_argument('--kind', required=True)
         p_tr.add_argument('--sites', action='append', default=[], type=Path)
         p_tr.add_argument('--root', required=True, action='append')
@@ -296,6 +320,8 @@ def main():
             'names',
         ):
             p_ap.add_argument('--' + name, required=True, type=Path)
+        p_ap.add_argument('--kc26-index', type=Path)
+        p_ap.add_argument('--translated-fixups', type=Path)
         p_ap.add_argument('--slide', required=True, type=lambda v: int(v, 0))
         p_ap.add_argument('--root', required=True, action='append')
         p_ap.add_argument('--cut', action='append', default=[], type=lambda v: v.split('='))

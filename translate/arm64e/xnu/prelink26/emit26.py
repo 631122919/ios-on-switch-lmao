@@ -26,6 +26,12 @@ from kits.SwitchABI import sites as abi_sites
 
 COALESCED = {"__PRELINK_TEXT": "__TEXT", "__PLK_DATA_CONST": "__DATA_CONST", "__PLK_TEXT_EXEC": "__TEXT_EXEC",
              "__PRELINK_DATA": "__DATA"}
+_BLOB_NAMES = ("__PRELINK_TEXT", "__PLK_DATA_CONST", "__PLK_TEXT_EXEC", "__PRELINK_DATA")
+_FIXUP_KEXT = 0
+_FIXUP_KERNEL_FN = 1
+_FIXUP_KERNEL_DATA = 2
+_FIXUP_CUT = 3
+_FIXUP_STRUCT = struct.Struct("<QQII")
 M64 = (1 << 64) - 1
 PAGE = 0x4000
 
@@ -84,7 +90,7 @@ def mark_split(blob, at, vm, kc, fo, name):
     struct.pack_into("<II", blob, at + 16, ncmds + 1, sizeofcmds + 16)
 
 
-def write_fips_macs(kexts, kc, blobs, blob_at, arm64e=None):
+def write_fips_macs(kexts, kc, blobs, blob_at, arm64e=None, modified_blobs=None):
     """Give every kext with corecrypto's FIPS integrity check the MAC of its text as it now runs; the rule and the
     MAC are the pretranslation's too (translate/arm64e/macho/fips.h). Returns {kext: new MAC (hex)}."""
     tool = arm64e or paths.ARM64E
@@ -114,6 +120,8 @@ def write_fips_macs(kexts, kc, blobs, blob_at, arm64e=None):
             mac = subprocess.run([tool, "fips-mac", original, translated, was], check=True,
                                  capture_output=True, text=True).stdout.strip()
             blobs[m][mac_at:mac_at + 32] = bytes.fromhex(mac)
+            if modified_blobs is not None:
+                modified_blobs.add(m)
             if mac != was:
                 macs[b] = mac
     return macs
@@ -146,7 +154,15 @@ def _coalesced_ranges(sel, segs_of):
     return rng, text_lo, text_hi, stub_va, stub_reserve
 
 
-def _run_kext_translate(kc, sel, segs_of, ext, text_lo, text_hi, stub_va, text_blob, declared, arm64e):
+def _classify_words(tool, words):
+    if not words:
+        return []
+    r = subprocess.run([tool, "class"], input="\n".join("%08x" % w for w in words) + "\n",
+                       check=True, capture_output=True, text=True)
+    return r.stdout.splitlines()
+
+
+def _run_kext_translate(kc, sel, segs_of, ext, text_lo, text_hi, stub_va, text_blob, declared, arm64e, fixups=None):
     d = kc.d
     starts = [e[0] for e in ext]
 
@@ -157,12 +173,13 @@ def _run_kext_translate(kc, sel, segs_of, ext, text_lo, text_hi, stub_va, text_b
     declared_by_kext = collections.defaultdict(list)
     for site in declared:
         declared_by_kext[site.bundle].append(site.at)
+    if fixups is None:
+        fixups = kc.fixup_targets()
     fixup_code_targets = collections.defaultdict(set)
-    for site, raw, fmt in kc.fixups_all():
+    for site, tgt in fixups.items():
         o = owner(site)
         if not o or o[2] not in sel:
             continue
-        tgt = kc.base + decode8(raw)["target"]
         if text_lo <= tgt < text_hi:
             t_own = owner(tgt)
             if t_own and t_own[2] in sel:
@@ -242,6 +259,7 @@ def translate(
     out_text,
     out_stubs,
     out_meta,
+    out_fixups=None,
     segs_of=None,
     ext=None,
     declared=None,
@@ -253,8 +271,9 @@ def translate(
     if segs_of is None or ext is None:
         segs_of, ext = _build_extents(kc)
     rng, text_lo, text_hi, stub_va, _ = _coalesced_ranges(sel, segs_of)
+    bundles = sorted(sel)
     text_blob = bytearray(text_hi - text_lo)
-    for b in sorted(sel):
+    for b in bundles:
         for s in segs_of[b]:
             if s["name"] != "__TEXT_EXEC" or not s["filesize"]:
                 continue
@@ -271,21 +290,145 @@ def translate(
         if not any(sec["va"] <= site.at < sec["va"] + sec["size"] and sec["flags"] & 0x80000400
                    for s in segs_of[site.bundle] for sec in s["sections"]):
             raise SystemExit("%s %#x: a declared site outside its code" % (site.bundle, site.at))
+    fixups = kc.fixup_targets()
     translated_text, stubs, islands, clone_spans, xlate_raw, opt_tot = _run_kext_translate(
-        kc, sel, segs_of, ext, text_lo, text_hi, stub_va, text_blob, declared, arm64e
+        kc, sel, segs_of, ext, text_lo, text_hi, stub_va, text_blob, declared, arm64e, fixups=fixups,
     )
+    starts = [e[0] for e in ext]
+
+    def owner(a):
+        i = bisect.bisect_right(starts, a) - 1
+        return ext[i] if i >= 0 and a < ext[i][1] else None
+
+    kernel_text = [(s["va"], s["va"] + s["size"]) for s in segs_of["com.apple.kernel"] if s["initprot"] & 4]
+
+    if out_fixups is not None:
+        bundle_idx = {b: i for i, b in enumerate(bundles)}
+        cut_keys = sorted(cuts.keys())
+        cut_idx = {k: i for i, k in enumerate(cut_keys)}
+        kmod_address_sites = {(kc.plist[b]["_PrelinkKmodInfo"] & M64) + 156 for b in sel}
+        blob_ranges = [(rng[n][0], rng[n][1], i) for i, n in enumerate(_BLOB_NAMES)]
+        pack = _FIXUP_STRUCT.pack
+        buf = bytearray()
+        for site, tgt in fixups.items():
+            o = owner(site)
+            if not o or o[2] not in sel:
+                continue
+            t = owner(tgt)
+            if t and t[2] in sel:
+                fkind, aux = _FIXUP_KEXT, 0
+            elif t and t[2] == "com.apple.kernel":
+                fkind = _FIXUP_KERNEL_FN if any(lo <= tgt < hi for lo, hi in kernel_text) else _FIXUP_KERNEL_DATA
+                aux = bundle_idx[o[2]]
+            elif t and (o[2], t[2]) in cuts:
+                fkind, aux = _FIXUP_CUT, cut_idx[(o[2], t[2])]
+            else:
+                raise SystemExit("pointer from %s to unselected %s" % (o[2], t and t[2]))
+            bidx = at = None
+            for lo, hi, idx in blob_ranges:
+                if lo <= site < hi:
+                    bidx, at = idx, site - lo
+                    break
+            assert bidx is not None, hex(site)
+            is_kmod = 1 if site in kmod_address_sites else 0
+            buf.extend(pack(site, tgt, at, fkind | (bidx << 2) | (is_kmod << 4) | (aux << 8)))
+        with open(out_fixups, "wb") as f:
+            f.write(buf)
+
+    islands.sort()
+    isl_starts = [x[0] for x in islands]
+    clone_spans.sort()
+    clone_starts = [x[0] for x in clone_spans]
+
+    def in_clone(va):
+        j = bisect.bisect_right(clone_starts, va) - 1
+        return j >= 0 and va < clone_spans[j][1]
+
+    stubs_end = stub_va + len(stubs)
+    br_static = collections.Counter()
+    text_kernel_branches = []
+    all_code_words = []
+    for b in bundles:
+        for s in segs_of[b]:
+            for sec in s["sections"]:
+                if not (sec["flags"] & 0x80000400 and sec["size"]):
+                    continue
+                o0 = sec["va"] - text_lo
+                words = struct.unpack_from("<%dI" % (sec["size"] // 4), translated_text, o0)
+                all_code_words.extend(words)
+                sec_va = sec["va"]
+                for i, w in enumerate(words):
+                    if w & 0x7C000000 != 0x14000000:
+                        continue
+                    pc = sec_va + 4 * i
+                    j = bisect.bisect_right(isl_starts, pc) - 1
+                    if j >= 0 and pc < islands[j][1]:
+                        br_static["in data island, left"] += 1
+                        continue
+                    tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
+                    if stub_va <= tgt < stubs_end:
+                        br_static["a64opt clone" if in_clone(tgt) else "a64x stub"] += 1
+                        continue
+                    if any(lo <= tgt < hi for lo, hi in kernel_text):
+                        text_kernel_branches.append([pc, w, b])
+    text_cls = _classify_words(arm64e, all_code_words)
+    text_left = collections.Counter(c for c in text_cls if c != "ok")
+
+    clone_kernel_branches = []
+    clone_kernel_offs = set()
+    for c_lo, c_hi in clone_spans:
+        o0 = c_lo - stub_va
+        words = struct.unpack_from("<%dI" % ((c_hi - c_lo) // 4), stubs, o0)
+        for i, w in enumerate(words):
+            if w & 0x7C000000 != 0x14000000:
+                continue
+            pc = c_lo + 4 * i
+            tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
+            if stub_va <= tgt < stubs_end:
+                continue
+            if any(lo <= tgt < hi for lo, hi in kernel_text):
+                clone_kernel_branches.append([pc, w])
+                clone_kernel_offs.add(o0 + 4 * i)
+
+    stub_words = struct.unpack_from("<%dI" % (len(stubs) // 4), stubs, 0) if stubs else ()
+    stub_cls = _classify_words(arm64e, stub_words)
+    stub_words_not_armv80 = sum(1 for c in stub_cls if c != "ok")
+    if stub_words_not_armv80:
+        raise SystemExit("emit26.py: %d stub words not ARMv8.0 after translation" % stub_words_not_armv80)
+    stub_external_branches = []
+    stub_local_branches = 0
+    for i, w in enumerate(stub_words):
+        if w & 0x7C000000 != 0x14000000 or 4 * i in clone_kernel_offs:
+            continue
+        tgt = stub_va + 4 * i + (sx(w & 0x3FFFFFF, 26) << 2)
+        if text_lo <= tgt < stubs_end:
+            stub_local_branches += 1
+        else:
+            stub_external_branches.append([4 * i, tgt])
+
     with open(out_text, "wb") as f:
         f.write(translated_text)
     with open(out_stubs, "wb") as f:
         f.write(stubs)
     meta = {
-        "selected": sorted(sel),
+        "selected": bundles,
+        "cuts": [[c, dep, cnt] for (c, dep), cnt in sorted(cuts.items())],
         "rng": {k: [lo, hi] for k, (lo, hi) in rng.items()},
         "stub_va": stub_va,
         "islands": islands,
         "clone_spans": clone_spans,
         "xlate_raw": xlate_raw,
         "opt_tot": opt_tot,
+        "br_static_counts": dict(br_static),
+        "text_kernel_branches": text_kernel_branches,
+        "clone_kernel_branches": clone_kernel_branches,
+        "stub_external_branches": stub_external_branches,
+        "stub_local_branches": stub_local_branches,
+        "verified_text_sha256": hashlib.sha256(translated_text).hexdigest(),
+        "verified_stubs_sha256": hashlib.sha256(stubs).hexdigest(),
+        "verified_code_words": len(all_code_words),
+        "verified_stub_words_not_armv80": stub_words_not_armv80,
+        "verified_text_left": dict(text_left),
     }
     with open(out_meta, "w") as f:
         json.dump(meta, f, indent=0)
@@ -298,6 +441,8 @@ def apply(
     out_path,
     *,
     ours_nm_path=None,
+    ours_nm_lines=None,
+    native_data=None,
     names_data=None,
     names_path=None,
     symbolsets_path=None,
@@ -310,15 +455,19 @@ def apply(
     kind="",
     declared=None,
     pretranslated=None,
+    pretranslated_fixups_path=None,
+    verify_out=None,
     report_path=None,
 ):
     tool = arm64e or paths.ARM64E
-    native_data = open(our_path, "rb").read()
+    if native_data is None:
+        native_data = open(our_path, "rb").read()
     native = macho(native_data)
     nsym = {}
     for a, ns in exports(native_data, native).items():
         for n in ns: nsym.setdefault(n, a)
-    for l in open(ours_nm_path or paths.work("ours.nm")):          # local symbols too (vtable slots name some)
+    nm_lines = ours_nm_lines if ours_nm_lines is not None else open(ours_nm_path or paths.work("ours.nm"))
+    for l in nm_lines:          # local symbols too (vtable slots name some)
         a, t, n = l.split(); nsym.setdefault(n, int(a, 16))
     # every defined symbol of ours (exports() keeps external ones only; kexts bind to KPI = external)
     marker = nsym.get("_kalloc_sparse_prelink_index_version")
@@ -391,13 +540,18 @@ def apply(
             sites_paths = [p for p in os.environ.get("PRELINK_SITES", "").split(os.pathsep) if p]
             kind = os.environ.get("PRELINK_KIND", "")
         declared = abi_sites.load_all(sites_paths, kind)
+    raw_text = None
+    raw_stubs = None
+    meta = None
     if pretranslated is not None:
         text_path, stubs_path, meta_path = pretranslated
         meta = json.load(open(meta_path))
         if meta["selected"] != sorted(sel) or {k: tuple(v) for k, v in meta["rng"].items()} != rng or meta["stub_va"] != stub_va:
             raise SystemExit("emit26.py: pre-translated metadata does not match closure/ranges")
-        blobs["__PLK_TEXT_EXEC"] = bytearray(open(text_path, "rb").read())
-        stubs = bytearray(open(stubs_path, "rb").read())
+        raw_text = open(text_path, "rb").read()
+        raw_stubs = open(stubs_path, "rb").read()
+        blobs["__PLK_TEXT_EXEC"] = bytearray(raw_text)
+        stubs = bytearray(raw_stubs)
         islands = [tuple(x) for x in meta["islands"]]
         clone_spans = [tuple(x) for x in meta["clone_spans"]]
         opt_tot = collections.Counter(meta["opt_tot"])
@@ -426,14 +580,27 @@ def apply(
     static_sites = [site for site in declared if site.branch_to is None]
     branch_sites = [site for site in declared if site.branch_to is not None]
     text = blobs["__PLK_TEXT_EXEC"]
+    modified_text_offs = set()
+    modified_stub_offs = set()
+    text_exec_noncode_writes = False
     for site in declared:
         if site.bundle not in sel:
             raise SystemExit("%s: sites declared for a kext that is not prelinked" % site.bundle)
         if not any(sec["va"] <= site.at < sec["va"] + sec["size"] and sec["flags"] & 0x80000400
                    for s in segs_of[site.bundle] for sec in s["sections"]):
             raise SystemExit("%s %#x: a declared site outside its code" % (site.bundle, site.at))
-    abi_sites.apply(static_sites, lambda va: struct.unpack_from("<I", text, va - text_lo)[0],
-                lambda va, word: struct.pack_into("<I", text, va - text_lo, word))
+    static_touches_branch = False
+    for site in static_sites:
+        orig_w = struct.unpack_from("<I", text, site.at - text_lo)[0]
+        if orig_w & 0x7C000000 == 0x14000000 or site.replacement & 0x7C000000 == 0x14000000:
+            static_touches_branch = True
+
+    def _write_static(va, word):
+        off = va - text_lo
+        struct.pack_into("<I", text, off, word)
+        modified_text_offs.add(off)
+
+    abi_sites.apply(static_sites, lambda va: struct.unpack_from("<I", text, va - text_lo)[0], _write_static)
     # 3. pointers
     pointer_sites = []
     unresolved_fn, unresolved_data = collections.Counter(), collections.Counter()
@@ -442,40 +609,75 @@ def apply(
     kmod_address_sites = {(kc.plist[b]["_PrelinkKmodInfo"] & M64) + 156 for b in sel}
     kinds = collections.Counter()
     cut_sites = collections.Counter()
-    fixup_sites = set()
-    for site, raw, fmt in kc.fixups_all():
-        o = owner(site)
-        if not o or o[2] not in sel: continue
-        f = decode8(raw); tgt = kc.base + f["target"]
-        t = owner(tgt)
-        if t and t[2] in sel:
-            new = tgt + slide; kinds["kext"] += 1
-        elif t and t[2] == "com.apple.kernel":
-            n = names.get(tgt)
-            if n and n in nsym:
-                new = nsym[n]; kinds["kernel"] += 1
-            elif any(lo <= tgt < hi for lo, hi in kernel_text):
-                new = 0; unresolved_fn[tgt] += 1; kinds["kernel unresolved function"] += 1
-                unresolved_by_component[o[2]]["functions"].add(tgt)
+    kmod_fixup_sites = set()
+    cuts_spec = [[c, dep, cnt] for (c, dep), cnt in sorted(cuts.items())]
+    if pretranslated_fixups_path is not None and meta is not None and meta.get("cuts") == cuts_spec:
+        blob_list = [blobs[n] for n in _BLOB_NAMES]
+        bundles = meta["selected"]
+        cut_keys = sorted(cuts.keys())
+        pack_q = struct.Struct("<Q").pack_into
+        fixup_data = open(pretranslated_fixups_path, "rb").read()
+        for site, tgt, at, meta_word in _FIXUP_STRUCT.iter_unpack(fixup_data):
+            fkind = meta_word & 3
+            bidx = (meta_word >> 2) & 3
+            is_kmod = (meta_word >> 4) & 1
+            aux = meta_word >> 8
+            if fkind == _FIXUP_KEXT:
+                new = tgt + slide; kinds["kext"] += 1
+            elif fkind == _FIXUP_KERNEL_FN or fkind == _FIXUP_KERNEL_DATA:
+                n = names.get(tgt)
+                if n and n in nsym:
+                    new = nsym[n]; kinds["kernel"] += 1
+                elif fkind == _FIXUP_KERNEL_FN:
+                    new = 0; unresolved_fn[tgt] += 1; kinds["kernel unresolved function"] += 1
+                    unresolved_by_component[bundles[aux]]["functions"].add(tgt)
+                else:
+                    new = 0; unresolved_data[tgt] += 1; kinds["kernel unresolved data"] += 1
+                    unresolved_by_component[bundles[aux]]["data"].add(tgt)
             else:
-                new = 0; unresolved_data[tgt] += 1; kinds["kernel unresolved data"] += 1
-                unresolved_by_component[o[2]]["data"].add(tgt)
-        elif t and (o[2], t[2]) in cuts:
-            new = cut_null; kinds["cut"] += 1; cut_sites[(o[2], t[2])] += 1
-        else:
-            raise SystemExit("pointer from %s to unselected %s" % (o[2], t and t[2]))
-        n_, at = blob_at(site)
-        struct.pack_into("<Q", blobs[n_], at, new & M64)
-        fixup_sites.add(site)
-        if site in kmod_address_sites:
-            kinds["kmod_info.address (slid by OSKext, not listed)"] += 1
-        else:
-            pointer_sites.append(site + slide)
+                new = cut_null; kinds["cut"] += 1; cut_sites[cut_keys[aux]] += 1
+            pack_q(blob_list[bidx], at, new & M64)
+            if bidx == 2:
+                text_exec_noncode_writes = True
+            if is_kmod:
+                kmod_fixup_sites.add(site)
+                kinds["kmod_info.address (slid by OSKext, not listed)"] += 1
+            else:
+                pointer_sites.append(site + slide)
+    else:
+        for site, tgt in kc.fixup_targets().items():
+            o = owner(site)
+            if not o or o[2] not in sel: continue
+            t = owner(tgt)
+            if t and t[2] in sel:
+                new = tgt + slide; kinds["kext"] += 1
+            elif t and t[2] == "com.apple.kernel":
+                n = names.get(tgt)
+                if n and n in nsym:
+                    new = nsym[n]; kinds["kernel"] += 1
+                elif any(lo <= tgt < hi for lo, hi in kernel_text):
+                    new = 0; unresolved_fn[tgt] += 1; kinds["kernel unresolved function"] += 1
+                    unresolved_by_component[o[2]]["functions"].add(tgt)
+                else:
+                    new = 0; unresolved_data[tgt] += 1; kinds["kernel unresolved data"] += 1
+                    unresolved_by_component[o[2]]["data"].add(tgt)
+            elif t and (o[2], t[2]) in cuts:
+                new = cut_null; kinds["cut"] += 1; cut_sites[(o[2], t[2])] += 1
+            else:
+                raise SystemExit("pointer from %s to unselected %s" % (o[2], t and t[2]))
+            n_, at = blob_at(site)
+            struct.pack_into("<Q", blobs[n_], at, new & M64)
+            if n_ == "__PLK_TEXT_EXEC":
+                text_exec_noncode_writes = True
+            if site in kmod_address_sites:
+                kmod_fixup_sites.add(site)
+                kinds["kmod_info.address (slid by OSKext, not listed)"] += 1
+            else:
+                pointer_sites.append(site + slide)
     for cut, sites in cuts.items():
         if cut_sites[cut] != sites:
             raise SystemExit("cut %s=%s: %d pointer sites, declared %d" % (*cut, cut_sites[cut], sites))
     # 4. branches into the kernel
-    br = collections.Counter()
     islands.sort(); isl_starts = [x[0] for x in islands]
     clone_spans.sort(); clone_starts = [x[0] for x in clone_spans]
     def in_clone(va):
@@ -485,41 +687,24 @@ def apply(
     # The stub area follows the kexts' text in the kernelcache's frame, where Apple's kernel text begins: a branch a64x
     # aimed at one of its stubs is the kext's own, not a kernel call to rebind.
     stubs_end = stub_va + len(stubs)
-    for b in sorted(sel):
-        for s in segs_of[b]:
-            for sec in s["sections"]:
-                if not (sec["flags"] & 0x80000400 and sec["size"]): continue
-                o0 = sec["va"] - text_lo
-                for i in range(sec["size"] // 4):
-                    w = struct.unpack_from("<I", text, o0 + 4 * i)[0]
-                    if w & 0x7C000000 != 0x14000000: continue
-                    pc = sec["va"] + 4 * i
-                    j = bisect.bisect_right(isl_starts, pc) - 1
-                    if j >= 0 and pc < islands[j][1]: br["in data island, left"] += 1; continue
-                    tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
-                    if stub_va <= tgt < stubs_end:
-                        br["a64opt clone" if in_clone(tgt) else "a64x stub"] += 1
-                        continue
-                    if not any(lo <= tgt < hi for lo, hi in kernel_text): continue
-                    n = names.get(tgt)
-                    if n and n in nsym and in_our_text(nsym[n]):
-                        dest = nsym[n]; br["kernel"] += 1
-                    else:
-                        unresolved_fn[tgt] += 1; br["kernel unresolved"] += 1
-                        unresolved_by_component[b]["functions"].add(tgt)
-                        continue
-                    off = dest - (pc + slide)
-                    if not -(1 << 27) <= off < (1 << 27): raise SystemExit("branch out of range at %x" % pc)
-                    struct.pack_into("<I", text, o0 + 4 * i, (w & 0xFC000000) | ((off >> 2) & 0x3FFFFFF))
-    for c_lo, c_hi in clone_spans:
-        o0 = c_lo - stub_va
-        for i in range((c_hi - c_lo) // 4):
-            w = struct.unpack_from("<I", stubs, o0 + 4 * i)[0]
-            if w & 0x7C000000 != 0x14000000: continue
-            pc = c_lo + 4 * i
+    if meta is not None and "text_kernel_branches" in meta and not static_touches_branch:
+        br = collections.Counter(meta["br_static_counts"])
+        for pc, w, b in meta["text_kernel_branches"]:
             tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
-            if stub_va <= tgt < stubs_end: continue
-            if not any(lo <= tgt < hi for lo, hi in kernel_text): continue
+            n = names.get(tgt)
+            if n and n in nsym and in_our_text(nsym[n]):
+                dest = nsym[n]; br["kernel"] += 1
+            else:
+                unresolved_fn[tgt] += 1; br["kernel unresolved"] += 1
+                unresolved_by_component[b]["functions"].add(tgt)
+                continue
+            off = dest - (pc + slide)
+            if not -(1 << 27) <= off < (1 << 27): raise SystemExit("branch out of range at %x" % pc)
+            boff = pc - text_lo
+            struct.pack_into("<I", text, boff, (w & 0xFC000000) | ((off >> 2) & 0x3FFFFFF))
+            modified_text_offs.add(boff)
+        for pc, w in meta["clone_kernel_branches"]:
+            tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
             n = names.get(tgt)
             if n and n in nsym and in_our_text(nsym[n]):
                 dest = nsym[n]; br["kernel"] += 1
@@ -529,7 +714,59 @@ def apply(
                 continue
             off = dest - (pc + slide)
             if not -(1 << 27) <= off < (1 << 27): raise SystemExit("clone branch out of range at %x" % pc)
-            struct.pack_into("<I", stubs, o0 + 4 * i, (w & 0xFC000000) | ((off >> 2) & 0x3FFFFFF))
+            soff = pc - stub_va
+            struct.pack_into("<I", stubs, soff, (w & 0xFC000000) | ((off >> 2) & 0x3FFFFFF))
+            modified_stub_offs.add(soff)
+    else:
+        br = collections.Counter()
+        for b in sorted(sel):
+            for s in segs_of[b]:
+                for sec in s["sections"]:
+                    if not (sec["flags"] & 0x80000400 and sec["size"]): continue
+                    o0 = sec["va"] - text_lo
+                    words = struct.unpack_from("<%dI" % (sec["size"] // 4), text, o0)
+                    sec_va = sec["va"]
+                    for i, w in enumerate(words):
+                        if w & 0x7C000000 != 0x14000000: continue
+                        pc = sec_va + 4 * i
+                        j = bisect.bisect_right(isl_starts, pc) - 1
+                        if j >= 0 and pc < islands[j][1]: br["in data island, left"] += 1; continue
+                        tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
+                        if stub_va <= tgt < stubs_end:
+                            br["a64opt clone" if in_clone(tgt) else "a64x stub"] += 1
+                            continue
+                        if not any(lo <= tgt < hi for lo, hi in kernel_text): continue
+                        n = names.get(tgt)
+                        if n and n in nsym and in_our_text(nsym[n]):
+                            dest = nsym[n]; br["kernel"] += 1
+                        else:
+                            unresolved_fn[tgt] += 1; br["kernel unresolved"] += 1
+                            unresolved_by_component[b]["functions"].add(tgt)
+                            continue
+                        off = dest - (pc + slide)
+                        if not -(1 << 27) <= off < (1 << 27): raise SystemExit("branch out of range at %x" % pc)
+                        struct.pack_into("<I", text, o0 + 4 * i, (w & 0xFC000000) | ((off >> 2) & 0x3FFFFFF))
+                        modified_text_offs.add(o0 + 4 * i)
+        for c_lo, c_hi in clone_spans:
+            o0 = c_lo - stub_va
+            words = struct.unpack_from("<%dI" % ((c_hi - c_lo) // 4), stubs, o0)
+            for i, w in enumerate(words):
+                if w & 0x7C000000 != 0x14000000: continue
+                pc = c_lo + 4 * i
+                tgt = pc + (sx(w & 0x3FFFFFF, 26) << 2)
+                if stub_va <= tgt < stubs_end: continue
+                if not any(lo <= tgt < hi for lo, hi in kernel_text): continue
+                n = names.get(tgt)
+                if n and n in nsym and in_our_text(nsym[n]):
+                    dest = nsym[n]; br["kernel"] += 1
+                else:
+                    unresolved_fn[tgt] += 1; br["kernel unresolved"] += 1
+                    unresolved_by_component["a64opt-clone"]["functions"].add(tgt)
+                    continue
+                off = dest - (pc + slide)
+                if not -(1 << 27) <= off < (1 << 27): raise SystemExit("clone branch out of range at %x" % pc)
+                struct.pack_into("<I", stubs, o0 + 4 * i, (w & 0xFC000000) | ((off >> 2) & 0x3FFFFFF))
+                modified_stub_offs.add(o0 + 4 * i)
     stub_area = stubs
     if len(stub_area) > stub_reserve: raise SystemExit("stub area overflow")
     text.extend(bytes(stub_va - text_lo - len(text)))
@@ -553,10 +790,15 @@ def apply(
                                  % (site.bundle, site.at, site.branch_to))
             splice_writes.append((site.at, abi_sites.encode_branch(site.at + slide, dest)))
         for va, word in splice_writes:
-            struct.pack_into("<I", text, va - text_lo, word)
+            off = va - text_lo
+            struct.pack_into("<I", text, off, word)
+            modified_text_offs.add(off)
             br["declared splice"] += 1
     # 4b. FIPS integrity MACs over the final text, while the headers still hold the kernelcache's addresses
-    fips_macs = write_fips_macs(sorted(sel), kc, blobs, blob_at, arm64e=tool)
+    fips_blobs = set()
+    fips_macs = write_fips_macs(sorted(sel), kc, blobs, blob_at, arm64e=tool, modified_blobs=fips_blobs)
+    if "__PLK_TEXT_EXEC" in fips_blobs:
+        text_exec_noncode_writes = True
     # 5. kext headers: slid segment/section addresses, arm64 subtype ALL, no LINKEDIT mapping
     for b in sorted(sel):
         vm, fo = kc.entry[b]
@@ -587,7 +829,7 @@ def apply(
         n_, at = blob_at(km)
         addr = struct.unpack_from("<Q", blobs[n_], at + 156)[0]
         kmods[b] = hex(km + slide)
-        if km + 156 in fixup_sites or not addr:
+        if km + 156 in kmod_fixup_sites or not addr:
             continue                              # written in step 3 (target + slide), kept out of the KASLR list
         if (addr >> 48) != 0xffff:
             raise SystemExit("kmod_info.address of %s is not a plain address: %x" % (b, addr))
@@ -701,6 +943,16 @@ def apply(
                          "shims.py):\n" + "\n".join("  %s: functions %s, data %s" % (b, sorted(map(hex, u["functions"])),
                                                                                        sorted(map(hex, u["data"])))
                                                    for b, u in sorted(unresolved_by_component.items())))
+    if verify_out is not None and pretranslated is not None and not text_exec_noncode_writes:
+        verify_out.update({
+            "raw_text": raw_text,
+            "raw_stubs": raw_stubs,
+            "text_lo": text_lo,
+            "stub_va": stub_va,
+            "meta": meta,
+            "modified_text_offs": sorted(modified_text_offs),
+            "modified_stub_offs": sorted(modified_stub_offs),
+        })
     return output_bytes, report
 
 

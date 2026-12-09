@@ -316,6 +316,7 @@ rust_test(
     crate = ":nak_rs_rlib",
     rustc_flags = [
         "--cfg=nak_host_tests",
+        "-Cstrip=none",
         "-Clink-arg=-Wl,-undefined,dynamic_lookup",
     ],
     tags = ["manual"],

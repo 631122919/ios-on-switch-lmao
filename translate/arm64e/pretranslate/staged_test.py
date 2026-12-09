@@ -12,6 +12,7 @@ from pathlib import Path
 
 from tools.install import delta, pretranslate
 from tools.trustcache.trustcache import trust_module
+from translate.arm64e.pretranslate import common
 
 DRIVER = Path(__file__).with_name('translate_tree.py')
 MACHO = b'\xcf\xfa\xed\xfe'
@@ -708,6 +709,26 @@ class StagedEquivalenceTest(unittest.TestCase):
         )
         self.assertNotEqual(bad_edit.returncode, 0)
         self.assertIn('was not translated', bad_edit.stderr)
+
+    def test_dsc_header_helpers_use_bounded_reads(self) -> None:
+        sparse = self.dir / 'sparse_dsc'
+        sub_off = 0x200
+        sig_off = 64 << 20
+        cd_body = b'\xfa\xde\x0c\x02' + struct.pack('>I', 16) + b'\x00\x00\x00\x00test'
+        with open(sparse, 'wb') as f:
+            f.write(b'dyld_v1  arm64e\0')
+            f.seek(0x28)
+            f.write(struct.pack('<QQ', sig_off, len(cd_body)))
+            f.seek(0x188)
+            f.write(struct.pack('<II', sub_off, 2))
+            f.seek(sub_off + 24)
+            f.write(b'.01\0')
+            f.seek(sub_off + 56 + 24)
+            f.write(b'.02\0')
+            f.seek(sig_off)
+            f.write(cd_body)
+        self.assertEqual(common.subcache_suffixes(sparse), ['.01', '.02'])
+        self.assertEqual(common.cache_cdhash_in(sparse), hashlib.sha256(cd_body).digest()[:20].hex())
 
 
 if __name__ == '__main__':
