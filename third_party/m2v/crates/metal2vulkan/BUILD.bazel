@@ -104,12 +104,12 @@ rust_test(
     crate = ":metal2vulkan",
     data = [
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -133,8 +133,8 @@ rust_test(
     ],
     compile_data = glob(["tests/**"]),
     crate = ":metal2vulkan",
-    data = ["@gpu_llvm_as//:bin/llvm-as"],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
+    data = ["@llvm//:bin/llvm-as"],
+    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)"},
     deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
@@ -252,12 +252,12 @@ rust_test(
     compile_data = glob(["tests/**"]),
     crate = ":metal2vulkan",
     data = [
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -270,12 +270,12 @@ rust_test(
     compile_data = glob(["tests/**"]),
     crate = ":metal2vulkan",
     data = [
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -287,8 +287,8 @@ rust_test(
     args = ["pipeline::compile::tests::native::"],
     compile_data = glob(["tests/**"]),
     crate = ":metal2vulkan",
-    data = ["@gpu_llvm_as//:bin/llvm-as"],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
+    data = ["@llvm//:bin/llvm-as"],
+    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)"},
     deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
@@ -303,8 +303,8 @@ rust_test(
     ],
     compile_data = glob(["tests/**"]),
     crate = ":metal2vulkan",
-    data = ["@gpu_llvm_as//:bin/llvm-as"],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
+    data = ["@llvm//:bin/llvm-as"],
+    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)"},
     deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
@@ -336,9 +336,9 @@ rust_test(
     data = [
         "//third_party/m2v:fetch_test_inputs",
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
     ],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
+    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)"},
     deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
@@ -355,8 +355,8 @@ rust_test(
     ],
     compile_data = glob(["tests/**"]),
     crate = ":metal2vulkan",
-    data = ["@gpu_llvm_as//:bin/llvm-as"],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
+    data = ["@llvm//:bin/llvm-as"],
+    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)"},
     deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
@@ -369,12 +369,12 @@ rust_test(
     crate = ":metal2vulkan",
     data = [
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -390,12 +390,12 @@ rust_test(
     crate = ":metal2vulkan",
     data = [
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -410,9 +410,9 @@ rust_test(
     crate = ":metal2vulkan",
     data = [
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
     ],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
+    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)"},
     deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
@@ -424,12 +424,12 @@ rust_test(
     compile_data = glob(["tests/**"]),
     crate = ":metal2vulkan",
     data = [
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -444,12 +444,12 @@ rust_test(
     compile_data = glob(["tests/**"]),
     crate = ":metal2vulkan",
     data = [
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -463,12 +463,12 @@ rust_test(
     crate = ":metal2vulkan",
     data = [
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -512,12 +512,12 @@ rust_test(
     data = [
         "//third_party/m2v:fetch_test_inputs",
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -531,12 +531,12 @@ rust_test(
     crate = ":metal2vulkan",
     data = [
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -572,12 +572,12 @@ rust_test(
     crate = ":metal2vulkan",
     data = [
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },
@@ -594,12 +594,12 @@ rust_test(
     crate = ":metal2vulkan",
     data = [
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
+        "@llvm//:bin/llvm-as",
         "@spirv_tools//:spirv-dis",
         "@spirv_tools//:spirv-val",
     ],
     env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)",
         "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
         "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
     },

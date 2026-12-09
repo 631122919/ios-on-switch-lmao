@@ -18,9 +18,10 @@ def sha256_lines(text):
         pins.append((digest, name))
     return pins
 
-def copy_checked(rctx, source, output, sha256):
+def copy_checked(rctx, source, output, sha256, watch = True):
     """`source` (a path outside the repository) copied to `output`, checked against `sha256`."""
-    rctx.watch(source)
+    if watch:
+        rctx.watch(source)
     rctx.download(url = "file://" + str(source), output = output, sha256 = sha256)
 
 def _files_below(directory, prefix):
@@ -44,7 +45,7 @@ def _pinned_files_impl(rctx):
     pins = sha256_lines(rctx.read(sums))
     names = []
     for digest, name in pins:
-        copy_checked(rctx, root.get_child(name), name, digest)
+        copy_checked(rctx, root.get_child(name), name, digest, watch = False)
         names.append(name)
 
     # Every file of the pinned directories is listed: nothing pinned goes unchecked.
@@ -65,6 +66,7 @@ filegroup(
     srcs = {names},
 )
 """.format(names = repr(sorted(names))))
+    return rctx.repo_metadata(reproducible = True)
 
 pinned_files = repository_rule(
     implementation = _pinned_files_impl,

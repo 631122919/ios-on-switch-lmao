@@ -44,7 +44,7 @@ alias(
 
 alias(
     name = "libclang",
-    actual = "@nvk_libclang//:all",
+    actual = "@llvm//:libclang",
 )
 
 # bindgen's clang target and SDK (BINDGEN_EXTRA_CLANG_ARGS) as main's dylibs were built with, for $(BINDGEN_CLANG_ARGS).

@@ -129,6 +129,7 @@ def _ipsw_hub_impl(rctx):
         lines.append("    }),")
         lines.append(")")
     rctx.file("BUILD.bazel", "\n".join(lines) + "\n")
+    return rctx.repo_metadata(reproducible = True)
 
 _ipsw_hub = repository_rule(
     implementation = _ipsw_hub_impl,

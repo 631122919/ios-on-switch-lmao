@@ -61,11 +61,11 @@ GTEST_SYSTEM_INCLUDES = [
     _GTEST_ROOT + "/googlemock/include",
 ]
 
-def _flags(c_std, cxx_std, sanitize, copts, features):
+def _flags(c_std, cxx_std, sanitize, copts, features, gtest = False):
     return struct(
         conlyopts = ["-std=" + c_std],
-        cxxopts = ["-std=" + cxx_std] + GTEST_SYSTEM_INCLUDES,
-        copts = WARNINGS + (SANITIZERS if sanitize else []) + ["-g"] + copts,
+        cxxopts = ["-std=" + cxx_std] + (GTEST_SYSTEM_INCLUDES if gtest else []),
+        copts = WARNINGS + (SANITIZERS if sanitize else []) + ["-gline-tables-only"] + copts,
         linkopts = SANITIZERS if sanitize else [],
         # Toolchain features as well as the flags: a toolchain that knows "asan"/"ubsan" then leaves out what conflicts
         # with them (apple_support's -D_FORTIFY_SOURCE=1); one that does not ignores the names. external_include_paths
@@ -92,6 +92,7 @@ def host_library(
         c_std = "c11",
         cxx_std = "c++20",
         sanitize = True,
+        alwayslink = True,
         features = [],
         **kwargs):
     """Code under test (a driver's own .cpp/.c, a model), built for the host with the tests' flags.
@@ -107,10 +108,12 @@ def host_library(
         c_std: the C standard for .c units.
         cxx_std: the C++ standard for .cpp units.
         sanitize: build with ASan + UBSan (the test must link them too).
+        alwayslink: link units whole (default True for driver static constructors; False for pure helpers).
         features: extra toolchain features.
         **kwargs: passed to cc_library.
     """
-    flags = _flags(c_std, cxx_std, sanitize, copts + _force_includes(force_includes), features)
+    uses_gtest = any(["googletest" in str(d) for d in deps])
+    flags = _flags(c_std, cxx_std, sanitize, copts + _force_includes(force_includes), features, gtest = uses_gtest)
     cc_library(
         name = name,
         srcs = srcs + force_includes,
@@ -122,8 +125,7 @@ def host_library(
         local_defines = defines,
         features = flags.features,
         testonly = True,
-        # Units of driver code are linked whole: a model's or a driver's static constructors must not be dropped.
-        alwayslink = True,
+        alwayslink = alwayslink,
         **kwargs
     )
 
@@ -143,7 +145,7 @@ def _host_test_one(
         debug_only,
         features,
         kwargs):
-    flags = _flags(c_std, cxx_std, sanitize, copts, features)
+    flags = _flags(c_std, cxx_std, sanitize, copts, features, gtest = True)
     kw = dict(kwargs)
     if sanitize:
         # GoogleTest (and libc++'s inline code it instantiates) is not built with ASan, while the test's own units are:

@@ -6,11 +6,9 @@ sha256. Mesa itself is vendored (third_party/mesa), as are the crates of its mes
                  over it for //bazel/rust:toolchain_version = 1.96.1 (MODULE.bazel registers them).
 @nvk_bindgen_src / @nvk_cbindgen_src  bindgen-cli 0.73.2 and cbindgen 0.29.4 from crates.io, with every crate of
                  their own Cargo.lock vendored (built by //third_party/mesa/bazel:bindgen and :cbindgen).
-@nvk_libclang    libclang.dylib and clang's builtin headers from the LLVM 23.1.4 release (bindgen loads it; the archive
-                 is the one @llvm already fetched, so the repository cache holds it once).
 """
 
-load("//gpu:deps.bzl", "LLVM_RELEASE", "lock_packages")
+load("//gpu:deps.bzl", "lock_packages")
 
 _RUST_DIST = "https://static.rust-lang.org/dist/2026-06-30/"
 
@@ -173,34 +171,10 @@ cargo_tool_source = repository_rule(
     },
 )
 
-def _libclang_impl(rctx):
-    archive = "llvm.tar.xz"
-    rctx.download(url = LLVM_RELEASE["url"], output = archive, sha256 = LLVM_RELEASE["sha256"])
-    prefix = LLVM_RELEASE["prefix"]
-    result = rctx.execute([
-        "/usr/bin/tar",
-        "-xJf",
-        archive,
-        "--strip-components",
-        "1",
-        prefix + "/lib/libclang.dylib",
-        prefix + "/lib/clang/23/include",
-    ])
-    if result.return_code:
-        fail("extracting libclang: " + result.stderr)
-    rctx.delete(archive)
-    rctx.file("BUILD.bazel", _ALL_FILES)
-
-    # Pinned downloads only: the repository contents cache shares this across output bases and worktrees.
-    return rctx.repo_metadata(reproducible = True)
-
-nvk_libclang = repository_rule(implementation = _libclang_impl)
-
 def _mesa_tools_impl(module_ctx):
     nvk_rust_sysroot(name = "nvk_rust")
     for name, (crate, version, sha256) in CARGO_TOOLS.items():
         cargo_tool_source(name = name, crate = crate, version = version, sha256 = sha256)
-    nvk_libclang(name = "nvk_libclang")
     return module_ctx.extension_metadata(reproducible = True)
 
 mesa_tools = module_extension(implementation = _mesa_tools_impl)
