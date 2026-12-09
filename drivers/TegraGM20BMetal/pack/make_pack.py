@@ -524,6 +524,35 @@ def split_buckets(
     return dirs
 
 
+def split_units(
+    corpus: Path,
+    work: Path,
+    unit_names: list[str],
+    route: Callable[[str], str],
+) -> list[Path]:
+    """Write each semantic unit's corpus into work/<unit>/corpus.log using `route(line) -> unit_name`.
+
+    Empty units get an empty corpus.log so probe.py / directbucket.py fast-skip them without spawning directpack.
+    """
+    lines: dict[str, list[str]] = {name: [] for name in unit_names}
+    with open(corpus) as f:
+        for line in f:
+            if (
+                line.startswith('R ') and (' label=com.apple.coreanimation.' in line or FRAMEWORK.search(line))
+            ) or line.startswith('D ok=1 '):
+                unit = route(line)
+                if unit not in lines:
+                    raise ValueError(f'router returned unknown unit {unit!r}')
+                lines[unit].append(line)
+    dirs = []
+    for name in unit_names:
+        d = work / name
+        d.mkdir(parents=True)
+        (d / 'corpus.log').write_text(''.join(lines[name]))
+        dirs.append(d)
+    return dirs
+
+
 def state_key(line: str) -> str:
     """Give an R line's state key as its text names it: every descriptor field but the label, then its functions.
 

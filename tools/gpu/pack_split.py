@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Split a pack corpus into bucket corpora in-process (drivers/TegraGM20BMetal/pack/make_pack.py)."""
+"""Split a pack corpus into semantic library unit corpora in-process (drivers/TegraGM20BMetal/pack/make_pack.py)."""
 
 import argparse
 import importlib.util
@@ -8,6 +8,8 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+
+from tools.gpu.shaders import units
 
 _PACK_DIR = Path(importlib.util.find_spec('drivers.TegraGM20BMetal.pack.make_pack').origin).parent
 sys.path.insert(0, str(_PACK_DIR))
@@ -18,13 +20,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qc', type=Path, required=True)
     parser.add_argument('--corpus', type=Path, required=True)
+    parser.add_argument('--domains', type=Path, required=True)
     parser.add_argument('--ca-names', type=Path)
     parser.add_argument('--ca-preferences', type=Path)
     parser.add_argument('--embedded-data-dir', type=Path, action='append', default=[])
-    parser.add_argument('--with-embedded', action='store_true')
     parser.add_argument('--out', type=Path, nargs='+', required=True)
     args = parser.parse_args()
 
+    spec = units.DomainSpec.from_json(args.domains)
     embedded_shas = frozenset(
         p.stem for d in args.embedded_data_dir if d.is_dir() for p in d.glob('*.metallib') if len(p.stem) == 64
     )
@@ -34,15 +37,13 @@ def main() -> None:
         work = Path(tmp) / 'work'
         work.mkdir(parents=True)
         corpus = make_pack.ca_corpus(args.qc.resolve(), args.corpus.resolve(), work, names, preferences)
-        made = make_pack.split_buckets(
-            corpus,
-            work,
-            make_pack.BUCKETS,
-            embedded_shas=embedded_shas,
-            with_embedded=args.with_embedded,
-        )
+
+        def route(line: str) -> str:
+            return units.route_line(line, spec, units.pack_subkey(line), embedded_shas=embedded_shas)
+
+        made = make_pack.split_units(corpus, work, spec.unit_names, route)
         if len(made) != len(args.out):
-            sys.exit(f'the generator made {len(made)} buckets, the build declares {len(args.out)}')
+            sys.exit(f'the generator made {len(made)} units, the build declares {len(args.out)}')
         for bucket, out in zip(made, args.out, strict=True):
             out.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(bucket / 'corpus.log', out)

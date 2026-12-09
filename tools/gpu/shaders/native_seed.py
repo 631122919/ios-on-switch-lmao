@@ -41,12 +41,19 @@ def _link_merged_root(target: Path, roots: list[Path]) -> None:
 
 
 def store_view(
-    store: Path, root: Path, by_sha: dict[str, str], embedded: list[Path], overlay_roots: list[Path] | None = None
+    store: Path,
+    root: Path | None,
+    by_sha: dict[str, str],
+    embedded: list[Path],
+    overlay_roots: list[Path] | None = None,
 ) -> None:
     """Lay out the library store native-seed reads: root/ and data/<sha256>.metallib."""
     (store / 'data').mkdir(parents=True)
-    roots = [root, *(p for p in (overlay_roots or ()) if p.is_dir())]
-    _link_merged_root(store / 'root', roots)
+    roots = [p for p in ([root] if root is not None else []) + list(overlay_roots or ()) if p.is_dir()]
+    if roots:
+        _link_merged_root(store / 'root', roots)
+    else:
+        (store / 'root').mkdir(parents=True, exist_ok=True)
     for digest, path in by_sha.items():
         (store / 'data' / (digest + '.metallib')).symlink_to(Path(path).absolute())
     for source in embedded:
@@ -54,7 +61,9 @@ def store_view(
             library = source.read_bytes()
         else:
             text = source.read_text()
-            library = bytes(int(b, 16) for b in re.findall(r'0x([0-9a-fA-F]{2})', text[text.index('{') : text.rindex('}')]))
+            library = bytes(
+                int(b, 16) for b in re.findall(r'0x([0-9a-fA-F]{2})', text[text.index('{') : text.rindex('}')])
+            )
         (store / 'data' / (hashlib.sha256(library).hexdigest() + '.metallib')).write_bytes(library)
 
 
@@ -268,13 +277,28 @@ def coverage(manifest: dict, expected: int, root: Path, ipsw: str, tools: dict) 
     }
 
 
+def _is_empty_bucket(path: Path) -> bool:
+    manifest = json.loads((path / 'manifest.json').read_text())
+    if manifest.get('empty') is True:
+        if manifest.get('records') != []:
+            raise ValueError(f'empty native bucket {path} contains records')
+        return True
+    return False
+
+
 def bucket(args: argparse.Namespace, work: Path) -> None:
+    observed, derived = split_lines(args.lines.read_text())
+    if not observed and not derived:
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / 'manifest.json').write_text(
+            json.dumps({'schema': 1, 'empty': True, 'records': []}, sort_keys=True) + '\n'
+        )
+        return
     place(args.raw / 'native-seed', work / 'native-seed')
     place(args.raw / 'libmock_iokit.dylib', work / 'libmock_iokit.dylib')
     store_view(
         work / 'store', args.root, json.loads(args.store.read_text()), args.embedded, getattr(args, 'overlay_root', [])
     )
-    observed, derived = split_lines(args.lines.read_text())
     for name, lines in (('observed', observed), ('derived', derived)):
         (work / f'{name}.log').write_text(''.join(line + '\n' for line in lines))
     run(
@@ -305,13 +329,16 @@ def stamp(args: argparse.Namespace, work: Path) -> None:
     place(args.raw / 'native-seed', work / 'native-seed')
     place(args.raw / 'libmock_iokit.dylib', work / 'libmock_iokit.dylib')
     tools = json.loads(args.manifest.read_text())
+    non_empty = [path for path in args.bucket if not _is_empty_bucket(path)]
+    if not non_empty:
+        raise ValueError('cannot stamp native seed: all input buckets are empty')
     run(
         [
             work / 'native-seed',
             '--restamp',
             tools['stack'],
             args.out.absolute(),
-            *(path.absolute() for path in args.bucket),
+            *(path.absolute() for path in non_empty),
         ],
         work,
     )
@@ -368,7 +395,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     steps = parser.add_subparsers(dest='step', required=True)
     for step, names in (
-        ('bucket', ('raw', 'root', 'store', 'qc', 'lines', 'out')),
+        ('bucket', ('raw', 'store', 'qc', 'lines', 'out')),
         ('stamp', ('raw', 'manifest', 'out')),
         ('pack', ('seed', 'tool', 'out')),
         ('check', ('seed', 'out')),
@@ -376,6 +403,7 @@ def main() -> None:
         command = steps.add_parser(step)
         for name in names:
             command.add_argument('--' + name, type=Path, required=True)
+    steps.choices['bucket'].add_argument('--root', type=Path)
     steps.choices['bucket'].add_argument('--overlay-root', type=Path, action='append', default=[])
     steps.choices['bucket'].add_argument('--embedded', type=Path, action='append', default=[])
     steps.choices['stamp'].add_argument('--bucket', type=Path, action='append', default=[])

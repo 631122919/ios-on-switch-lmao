@@ -16,8 +16,9 @@ switching --config=ios27 on and off reuses both instead of overwriting one with 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("//ipsw:ipsw.bzl", "IpswInfo")
 load(":crawl.bzl", "QUARTZCORE")
-load(":native.bzl", "DARWIN", "named", "native_pack", "native_records", "three")
+load(":native.bzl", "DARWIN", "named", "native_pack", "native_records")
 load(":tools.bzl", "raw_tool_files", "seed_tool_files")
+load(":units.bzl", "pack_units", "pack_view", "partition_crawl_files", "seed_units", "seed_view", "write_domains_spec")
 
 _IPSW = {"ipsw": attr.label(default = "//ipsw:current", providers = [IpswInfo])}
 
@@ -25,13 +26,15 @@ def _repo_root(files):
     return files[0].owner.workspace_root
 
 CrawlInfo = provider(
-    doc = "An immutable IPSW crawl tree (base_root) plus optional tiny app and embedded overlay directories.",
+    doc = "An immutable IPSW crawl tree (base_root), per-domain crawled Files, inventory, and optional app/embedded overlays.",
     fields = {
         "files": "depset: base_files + app_files + embedded_files",
         "root": "the immutable crawled tree directory, holding root/ and data/",
         "qc": "QuartzCore's default.metallib",
+        "inventory": "the crawl's inventory.json",
         "base_files": "depset: immutable @ipsw//:crawl_tree files (no apps, no embedded)",
         "base_root": "the immutable crawled tree directory, holding root/ and data/",
+        "domain_files": "dict[str, depset]: base_files partitioned by semantic library domain",
         "app_files": "depset: tiny app-only overlay directory (empty if no applications)",
         "app_roots": "list of app overlay directories holding root/Applications/...",
         "embedded_files": "depset: tiny embedded-only overlay directory (empty if no embedded)",
@@ -53,6 +56,7 @@ def _shader_crawl_impl(ctx):
         fail("qc must be the tree's " + QUARTZCORE)
     base_root = qc.path.removesuffix("/" + QUARTZCORE)
     base_files = depset(ctx.files.tree)
+    domain_files = partition_crawl_files(ctx.files.tree, base_root)
     major = ctx.attr.ipsw[IpswInfo].version.split(".")[0]
     ipsw_build = ctx.attr.ipsw[IpswInfo].build
 
@@ -145,8 +149,10 @@ def _shader_crawl_impl(ctx):
             files = all_files,
             root = base_root,
             qc = qc,
+            inventory = ctx.file.inventory,
             base_files = base_files,
             base_root = base_root,
+            domain_files = domain_files,
             app_files = app_files,
             app_roots = app_roots,
             embedded_files = embedded_files,
@@ -170,19 +176,26 @@ shader_crawl = rule(
 )
 
 def _plan(ctx, crawl, corpus):
-    """The buckets' lines and the library views they read: base, then apps, then embedded."""
-    count = ctx.attr.buckets
-    apps = ctx.attr.app_buckets if crawl.app_roots else 0
-    has_embedded = bool(crawl.embedded_roots)
-    total = count + apps + (1 if has_embedded else 0)
+    """The semantic units' lines and minimal per-domain library views."""
+    has_apps = bool(crawl.app_roots)
+    has_embedded = bool(crawl.embedded_roots) or bool(ctx.files.embedded)
+    units = seed_units(has_apps = has_apps, has_embedded = has_embedded)
+    domains_json = write_domains_spec(
+        ctx,
+        ctx.actions.declare_file(named(ctx, "_plan/domains.json")),
+        "seed",
+        has_apps = has_apps,
+        has_embedded = has_embedded,
+    )
     input_reports = ctx.attr.crawl[OutputGroupInfo].sources.to_list()
-    buckets = [
-        ctx.actions.declare_file(named(ctx, "_plan/bucket-{}.log".format(three(i))))
-        for i in range(total)
+    unit_logs = [
+        ctx.actions.declare_file(named(ctx, "_plan/{}.log".format(u.name)))
+        for u in units
     ]
-    store = ctx.actions.declare_file(named(ctx, "_plan/store.json"))
-    base_store = ctx.actions.declare_file(named(ctx, "_plan/store-base.json")) if (apps or has_embedded) else store
-    embedded_store = ctx.actions.declare_file(named(ctx, "_plan/store-embedded.json")) if has_embedded else None
+    store_by_domain = {}
+    for u in units:
+        if u.domain not in store_by_domain:
+            store_by_domain[u.domain] = ctx.actions.declare_file(named(ctx, "_plan/store-{}.json".format(u.domain)))
     report = ctx.actions.declare_file(named(ctx, "_plan/plan.json"))
     args = ctx.actions.args()
     args.add("--corpus", corpus)
@@ -193,56 +206,29 @@ def _plan(ctx, crawl, corpus):
     for emb_root in crawl.embedded_roots:
         args.add("--embedded-data-dir", emb_root + "/data")
     args.add_all(ctx.files.device_libraries, before_each = "--data")
+    args.add("--inventory", crawl.inventory)
     args.add("--qc", crawl.qc)
     args.add("--qc-sha256", ctx.attr.ipsw[IpswInfo].derived["quartzcore_metallib_sha256"])
     args.add("--depth", ctx.attr.depth[BuildSettingInfo].value)
-    args.add("--buckets", buckets[0].dirname)
-    args.add("--count", count)
-    args.add("--store", store)
+    args.add("--domains", domains_json)
+    args.add("--buckets", unit_logs[0].dirname)
+    args.add("--store-dir", store_by_domain["quartzcore"].dirname)
     args.add("--report", report)
     args.add_all(input_reports, before_each = "--input-report")
-    if apps:
-        args.add("--apps", apps)
-    if apps or has_embedded:
-        args.add("--base-store", base_store)
-    if has_embedded:
-        args.add("--embedded-bucket")
-        args.add("--embedded-store", embedded_store)
-    outputs = buckets + [store, report]
-    if apps or has_embedded:
-        outputs.append(base_store)
-    if has_embedded:
-        outputs.append(embedded_store)
+    outputs = unit_logs + store_by_domain.values() + [report]
     ctx.actions.run(
         executable = ctx.executable._plan,
         arguments = [args],
         inputs = depset(
-            [corpus] + ctx.files.device_libraries + input_reports,
+            [corpus, domains_json, crawl.inventory] + ctx.files.device_libraries + input_reports,
             transitive = [crawl.files],
         ),
         outputs = outputs,
         mnemonic = "MetalSeedPlan",
-        progress_message = "Planning the shader seed's buckets",
+        progress_message = "Planning the shader seed's semantic units",
     )
-    base = struct(root = crawl.base_root, overlay_roots = [], files = crawl.base_files, store = base_store)
-    views = [base] * count
-    if apps:
-        app_view = struct(
-            root = crawl.base_root,
-            overlay_roots = [r + "/root" for r in crawl.app_roots],
-            files = depset(transitive = [crawl.base_files, crawl.app_files]),
-            store = store,
-        )
-        views += [app_view] * apps
-    if has_embedded:
-        emb_view = struct(
-            root = crawl.base_root,
-            overlay_roots = [],
-            files = depset(transitive = [crawl.base_files, crawl.embedded_files]),
-            store = embedded_store,
-        )
-        views.append(emb_view)
-    return buckets, views, report
+    views = [seed_view(ctx, crawl, u, store_by_domain) for u in units]
+    return unit_logs, views, report, domains_json, store_by_domain.values()
 
 def _metal_seed_impl(ctx):
     crawl = ctx.attr.crawl[CrawlInfo]
@@ -257,7 +243,7 @@ def _metal_seed_impl(ctx):
         mnemonic = "MetalSeedCorpus",
         progress_message = "Resolving the shader corpus's libraries",
     )
-    lines, views, report = _plan(ctx, crawl, corpus)
+    lines, views, report, domains_json, stores = _plan(ctx, crawl, corpus)
     native_stamped, native_checked = native_records(ctx, tools, crawl, views, lines)
 
     replies = ctx.actions.declare_directory(named(ctx, "_replies"))
@@ -298,7 +284,7 @@ def _metal_seed_impl(ctx):
         DefaultInfo(files = depset([replies, native_packed])),
         SeedInfo(replies = replies, native = native_packed),
         OutputGroupInfo(
-            plan = depset([corpus, report] + lines + [v.store for v in views]),
+            plan = depset([corpus, report, domains_json] + lines + stores),
             native = depset([native_stamped, native_checked]),
             _validation = depset([checked, native_checked]),
         ),
@@ -317,8 +303,6 @@ metal_seed = rule(
         "tools": attr.label(mandatory = True, doc = "the host tools (seed_tools, or files with MANIFEST.json)"),
         "base": attr.label(mandatory = True, doc = "the GPU bundle the seed is for (//gpu:base or the release's)"),
         "depth": attr.label(mandatory = True, providers = [BuildSettingInfo]),
-        "buckets": attr.int(default = 256, doc = "a corpus line costs its bucket's compile: a 256th of the seed"),
-        "app_buckets": attr.int(default = 2, doc = "the buckets of the apps' own lines, after the others"),
         "_libraries": attr.label(default = "//drivers/TegraGM20BMetal:libraries", executable = True, cfg = "exec"),
         "_plan": attr.label(default = "//tools/gpu/shaders:plan", executable = True, cfg = "exec"),
         "_native_seed": attr.label(default = "//tools/gpu/shaders:native_seed", executable = True, cfg = "exec"),
@@ -328,29 +312,27 @@ metal_seed = rule(
     },
 )
 
-# make_pack.py's BUCKETS: 64 shared buckets, then apps (64), driver own states (65), and embedded (66 when present).
-_METAL_BUCKETS = 64
-
 _PROBE_TOOLS = ["directpack", "libmock_iokit.dylib"]
 _OWN_TOOLS = _PROBE_TOOLS + ["own.metallib", "context.log"]
 
 def _pack_buckets(ctx, tools, corpora, views):
-    """Probe each corpus over its view of the libraries."""
+    """Probe each corpus over its minimal library view."""
     buckets = []
     for i, bucket_corpus in enumerate(corpora):
         view = views[i]
-        bucket = ctx.actions.declare_directory(named(ctx, "_work/bucket{}".format(i)))
+        bucket = ctx.actions.declare_directory(named(ctx, "_work/{}".format(view.name)))
         probe_tools = raw_tool_files(tools, _OWN_TOOLS if view.is_own else _PROBE_TOOLS)
         args = ctx.actions.args()
         args.add("--raw", tools.raw_dir)
         args.add("--qc", view.qc)
         if view.root:
             args.add("--root", view.root + "/root")
-            for overlay_root in view.overlay_roots:
-                args.add("--overlay-root", overlay_root + "/root")
-            args.add("--data-dir", view.root + "/data")
-            for emb_root in view.embedded_roots:
-                args.add("--data-dir", emb_root + "/data")
+        for overlay_root in view.overlay_roots:
+            args.add("--overlay-root", overlay_root + "/root")
+        if view.tree_data_root:
+            args.add("--data-dir", view.tree_data_root)
+        for emb_root in view.embedded_roots:
+            args.add("--data-dir", emb_root + "/data")
         if view.use_device_libraries:
             args.add_all(ctx.files.device_libraries, before_each = "--data")
         args.add("--lines", bucket_corpus)
@@ -363,7 +345,7 @@ def _pack_buckets(ctx, tools, corpora, views):
             inputs = depset(extra_inputs, transitive = [view.files]),
             outputs = [bucket],
             mnemonic = "MetalRawProbe",
-            progress_message = "Making the pack's bucket {} of {} directly".format(i + 1, len(corpora)),
+            progress_message = "Making the pack's {} unit ({}/{}) directly".format(view.name, i + 1, len(corpora)),
             execution_requirements = DARWIN,
         )
         buckets.append(bucket)
@@ -421,17 +403,24 @@ def _seed_pipeline_pack_impl(ctx):
     )
 
     has_embedded = bool(crawl.embedded_roots)
-    total_buckets = _METAL_BUCKETS + (3 if has_embedded else 2)
-    corpora = [ctx.actions.declare_file(named(ctx, "_work/split/bucket{}.log".format(i))) for i in range(total_buckets)]
+    units = pack_units(has_embedded = has_embedded)
+    domains_json = write_domains_spec(
+        ctx,
+        ctx.actions.declare_file(named(ctx, "_work/split/domains.json")),
+        "pack",
+        has_apps = True,
+        has_embedded = has_embedded,
+    )
+    corpora = [ctx.actions.declare_file(named(ctx, "_work/split/{}.log".format(u.name))) for u in units]
     names = [f for f in ctx.files.ca_names if f.basename == kind + ".txt"]
     split_tool = ctx.executable._split_24B119 if kind == "24B119" else ctx.executable._split_21H461
     args = ctx.actions.args()
     args.add("--qc", crawl.qc)
     args.add("--corpus", lines)
+    args.add("--domains", domains_json)
     args.add_all(names, before_each = "--ca-names")
     args.add("--ca-preferences", ctx.file._ca_preferences)
     if has_embedded:
-        args.add("--with-embedded")
         for emb_root in crawl.embedded_roots:
             args.add("--embedded-data-dir", emb_root + "/data")
     args.add_all("--out", corpora)
@@ -439,52 +428,15 @@ def _seed_pipeline_pack_impl(ctx):
         executable = split_tool,
         arguments = [args],
         inputs = depset(
-            [lines, crawl.qc, ctx.file._ca_preferences] + names,
+            [lines, domains_json, crawl.qc, ctx.file._ca_preferences] + names,
             transitive = [crawl.embedded_files],
         ),
         outputs = corpora,
         mnemonic = "MetalRawSplit",
-        progress_message = "Splitting the pack's states into buckets",
+        progress_message = "Splitting the pack's states into semantic units",
     )
 
-    base_view = struct(
-        root = crawl.base_root,
-        overlay_roots = [],
-        embedded_roots = [],
-        files = crawl.base_files,
-        qc = crawl.qc,
-        is_own = False,
-        use_device_libraries = True,
-    )
-    app_view = struct(
-        root = crawl.base_root,
-        overlay_roots = crawl.app_roots,
-        embedded_roots = [],
-        files = depset(transitive = [crawl.base_files, crawl.app_files]),
-        qc = crawl.qc,
-        is_own = False,
-        use_device_libraries = True,
-    )
-    own_view = struct(
-        root = None,
-        overlay_roots = [],
-        embedded_roots = [],
-        files = depset(),
-        qc = crawl.qc,
-        is_own = True,
-        use_device_libraries = False,
-    )
-    views = [base_view] * _METAL_BUCKETS + [app_view, own_view]
-    if has_embedded:
-        views.append(struct(
-            root = crawl.base_root,
-            overlay_roots = [],
-            embedded_roots = crawl.embedded_roots,
-            files = depset(transitive = [crawl.base_files, crawl.embedded_files]),
-            qc = crawl.qc,
-            is_own = False,
-            use_device_libraries = True,
-        ))
+    views = [pack_view(crawl, u) for u in units]
     buckets = _pack_buckets(ctx, tools, corpora, views)
     linked = _pack_link(ctx, buckets, corpus_report, archives)
 
@@ -503,13 +455,13 @@ def _seed_pipeline_pack_impl(ctx):
     )
     return [
         DefaultInfo(files = depset([out])),
-        # report: the link's pack and report, and each bucket's states (test/directcheck makes the pack's records from them)
+        # report: the link's pack and report, and each unit's states (test/directcheck makes the pack's records from them)
         OutputGroupInfo(report = depset([linked] + corpora), buckets = depset(buckets)),
     ]
 
 seed_pipeline_pack = rule(
     implementation = _seed_pipeline_pack_impl,
-    doc = "The driver's pipeline pack: Core Animation's corpus states made directly per bucket, linked, stamped.",
+    doc = "The driver's pipeline pack: Core Animation's and frameworks' corpus states made per semantic unit, linked, stamped.",
     attrs = _IPSW | {
         "tools": attr.label(mandatory = True),
         "crawl": attr.label(mandatory = True, providers = [CrawlInfo]),
@@ -544,9 +496,12 @@ def _sample_pipeline_pack_impl(ctx):
     tools = seed_tool_files(ctx.attr.tools)
     crawl = ctx.attr.crawl[CrawlInfo]
     view = struct(
+        name = "bucket0",
+        domain = "sample",
         root = crawl.base_root,
         overlay_roots = crawl.app_roots,
         embedded_roots = crawl.embedded_roots,
+        tree_data_root = crawl.base_root + "/data",
         files = crawl.files,
         qc = crawl.qc,
         is_own = True,

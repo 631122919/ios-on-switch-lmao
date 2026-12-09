@@ -38,6 +38,12 @@ def library_root(qc: Path) -> str:
     return str(qc)[: -len(QC_PATH) - 1] if str(qc).endswith(QC_PATH) else ''
 
 
+def has_state_lines(corpus: Path) -> bool:
+    """Whether `corpus` contains any render (R) or compute dispatch (D) state lines to compile."""
+    with open(corpus) as f:
+        return any(line.startswith(('R ', 'D ')) for line in f)
+
+
 def bucket(tools: Path, d: Path, qc: Path, env: dict[str, str], is_own: bool | None = None) -> str:
     """Make one bucket's records directly (directpack.mm: records.bin, its states' and its dispatch shapes' kernels).
 
@@ -45,9 +51,12 @@ def bucket(tools: Path, d: Path, qc: Path, env: dict[str, str], is_own: bool | N
     """
     if is_own is None:
         is_own = d.name == 'bucket0'
+    corpus = d / 'corpus.log'
+    if not is_own and not has_state_lines(corpus):
+        (d / 'records.bin').write_bytes(b'')
+        return f'make_pack: {d.name}: empty unit, skipped directpack'
     root = env.get('PROBE_LIB_ROOT') or library_root(qc)
     env = dict(env, PROBE_LIB_ROOT=root, PROBE_DATA_LIBS=env.get('PROBE_DATA_LIBS', str(Path(root).parent / 'data')))
-    corpus = d / 'corpus.log'
     cache = d / 'cache'
     said = []
     bridge_said = []

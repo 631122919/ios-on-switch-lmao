@@ -58,6 +58,7 @@ py_binary(
         "//drivers/TegraGM20BMetal:pack_ca_" + kind,
         "//drivers/TegraGM20BMetal:pack_core",
         "//drivers/TegraGM20BMetal:pack_rb_" + kind,
+        "//tools/gpu/shaders:units",
     ],
 ) for kind in ("21H461", "24B119")]
 

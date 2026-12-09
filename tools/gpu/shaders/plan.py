@@ -1,104 +1,123 @@
-"""Split the seed's work into buckets: the corpus's lines and, past depth `corpus`, the pipelines derive.py adds.
+"""Split the seed's work into semantic library units: the corpus's lines and, past depth `corpus`, derive.py's lines.
 
 usage: plan.py --corpus <resolved corpus.log> --root <library root> [--overlay-root <dir>]...
                [--data-dir <dir>]... [--embedded-data-dir <dir>]... [--data <sha256>.metallib]...
-               --qc <metallib> --qc-sha256 <pin> --depth <depth> --buckets <dir> --count N --store <store.json>
-               --report <plan.json> [--apps N --base-store <store.json>]
-               [--embedded-bucket --embedded-store <store.json>]
+               --qc <metallib> --qc-sha256 <pin> --depth <depth> --buckets <dir>
+               --domains <domains.json> --store-dir <dir> --report <plan.json>
+               [--inventory <inventory.json>] [--input-report <json>]...
 
-Every line goes to the bucket its program (its stages) hashes to, so a program's pipelines are made in one bucket and
-a corpus edit rewrites only the buckets of the programs it adds lines to: the others' bucket-NNN.log keep their bytes,
-and Bazel keeps their results. store.json names every library made from bytes by its sha256 (the bucket steps link
-data/<sha256>.metallib to it without reading the libraries again).
-
-Each crawled library is read and hashed once; base, app, and embedded stores are derived by filtering that single scan.
+Every line goes to the semantic library domain owning its referenced libraries (and sub-unit by its program stages),
+so each compile action stages ONLY its own library domain and its own minimal store-<domain>.json.
 """
 
 import argparse
 import hashlib
 import json
-import re
 import sys
 from collections import Counter
+from collections.abc import Mapping, Set
 from pathlib import Path
 
-from tools.gpu.shaders import derive
+from tools.gpu.shaders import derive, units
 from tools.gpu.shaders.journal import kernel_links, parse_kernel, parse_render, parse_specialization
 from tools.gpu.shaders.metallib import Function, functions
 
 DEPTHS = ('corpus', 'wide', 'deep')
 DERIVED = '# derived'
-APPLICATION = 'lib=/Applications/'
-DATA_LIB = re.compile(r'lib=data:([0-9a-f]{64})(?= |$)')
 
 
-def _scan_root(root: Path, index: dict[str, list[Function]], by_sha: dict[str, str]) -> None:
-    for path in sorted(p for p in root.rglob('*') if p.is_file()):
-        content = path.read_bytes()
-        rel = '/' + str(path.relative_to(root))
-        by_sha[hashlib.sha256(content).hexdigest()] = str(path)
-        found = functions(content)
-        if found:
-            index[rel] = found
+def _inventory_shas(path: Path | None) -> dict[str, str]:
+    if path is None or not path.is_file():
+        return {}
+    text = path.read_text().strip()
+    if not text:
+        return {}
+    data = json.loads(text)
+    return {
+        entry['where']: entry['sha256'] for entry in data.get('libraries', []) if 'where' in entry and 'sha256' in entry
+    }
 
 
-def _scan_data(paths: list[Path], index: dict[str, list[Function]], by_sha: dict[str, str]) -> set[str]:
-    shas: set[str] = set()
-    for path in paths:
-        content = path.read_bytes()
-        digest = hashlib.sha256(content).hexdigest()
-        shas.add(digest)
-        by_sha[digest] = str(path)
-        found = functions(content)
-        if found:
-            index['data:' + digest] = found
-    return shas
-
-
-def libraries(root: Path, data: list[Path]) -> tuple[dict[str, list[Function]], dict[str, str]]:
-    """Map each library's journal spelling to its functions, and each one's sha256 to its file."""
-    index: dict[str, list[Function]] = {}
-    by_sha: dict[str, str] = {}
-    _scan_root(root, index, by_sha)
-    _scan_data(data, index, by_sha)
-    return index, by_sha
-
-
-def scan_all(
+def scan_domains(
     root: Path,
     overlay_roots: list[Path],
     base_data: list[Path],
     embedded_data: list[Path],
-) -> tuple[dict[str, list[Function]], dict[str, str], dict[str, str], dict[str, str], set[str]]:
-    """Scan crawl root, overlays, base data, and embedded data once; derive base, app, and embedded stores."""
+    spec: units.DomainSpec,
+    inventory_shas: Mapping[str, str] | None = None,
+) -> tuple[
+    dict[str, list[Function]],
+    dict[str, dict[str, str]],
+    dict[str, str],
+    set[str],
+    set[str],
+    set[str],
+]:
+    """Scan crawled root, overlays, base data, and embedded data once; produce minimal per-domain stores."""
     index: dict[str, list[Function]] = {}
-    base_by_sha: dict[str, str] = {}
-    app_only_by_sha: dict[str, str] = {}
-    embedded_only_by_sha: dict[str, str] = {}
+    stores: dict[str, dict[str, str]] = {d: {} for d in spec.domain_units}
+    root_sha_to_domain: dict[str, str] = {}
+    device_data_shas: set[str] = set()
+    embedded_shas: set[str] = set()
+    app_paths: set[str] = set()
+    inv = inventory_shas or {}
 
     for path in sorted(p for p in root.rglob('*') if p.is_file()):
+        where = path.relative_to(root).as_posix()
+        rel = '/' + where
         content = path.read_bytes()
-        rel = '/' + str(path.relative_to(root))
-        digest = hashlib.sha256(content).hexdigest()
-        if rel.startswith('/Applications/'):
-            app_only_by_sha[digest] = str(path)
-        else:
-            base_by_sha[digest] = str(path)
+        digest = inv.get(where) or hashlib.sha256(content).hexdigest()
+        domain = units.classify_root_path(rel, spec)
+        if domain not in stores:
+            domain = 'cross_lib'
+        stores[domain][digest] = str(path)
+        root_sha_to_domain.setdefault(digest, domain)
         found = functions(content)
         if found:
             index[rel] = found
 
-    _scan_data(base_data, index, base_by_sha)
+    for path in base_data:
+        content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        device_data_shas.add(digest)
+        stores['device_data'][digest] = str(path)
+        found = functions(content)
+        if found:
+            index['data:' + digest] = found
 
     for overlay in overlay_roots:
-        if overlay.is_dir():
-            _scan_root(overlay, index, app_only_by_sha)
+        if not overlay.is_dir():
+            continue
+        for path in sorted(p for p in overlay.rglob('*') if p.is_file()):
+            rel = '/' + path.relative_to(overlay).as_posix()
+            content = path.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            app_paths.add(rel)
+            domain = 'apps' if 'apps' in stores else 'cross_lib'
+            stores[domain][digest] = str(path)
+            root_sha_to_domain[digest] = domain
+            found = functions(content)
+            if found:
+                index[rel] = found
 
-    embedded_shas = _scan_data(embedded_data, index, embedded_only_by_sha)
+    for path in embedded_data:
+        content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        embedded_shas.add(digest)
+        domain = 'embedded' if 'embedded' in stores else 'cross_lib'
+        stores[domain][digest] = str(path)
+        found = functions(content)
+        if found:
+            index['data:' + digest] = found
 
-    app_store = {**base_by_sha, **app_only_by_sha}
-    embedded_store = {**base_by_sha, **embedded_only_by_sha}
-    return index, base_by_sha, app_store, embedded_store, embedded_shas
+    if 'cross_lib' in stores:
+        merged: dict[str, str] = {}
+        for domain, mapping in stores.items():
+            if domain != 'cross_lib':
+                merged.update(mapping)
+        stores['cross_lib'] = merged
+
+    return index, stores, root_sha_to_domain, device_data_shas, embedded_shas, app_paths
 
 
 def lines_for(depth: str, corpus: list[str], index: dict[str, list[Function]]) -> dict[str, list[str]]:
@@ -143,22 +162,18 @@ def _program(line: str) -> str:
     return stage.text() if stage else line
 
 
-def bucket(
+def plan_units(
     tiers: dict[str, list[str]],
-    count: int,
-    apps: int = 0,
-    embedded_shas: set[str] | frozenset[str] = frozenset(),
-    embedded_bucket: bool = False,
-) -> tuple[list[list[str]], Counter]:
-    """Each distinct line once (the first tier that has it), in the bucket of its program (its stages).
-
-    With `apps`, a program with an app's library goes to one of the `apps` buckets after `count`.
-    With `embedded_bucket`, a program referencing an embedded library sha goes to the last bucket.
-    """
-    extra_embedded = 1 if embedded_bucket else 0
-    total = count + apps + extra_embedded
-    buckets: list[list[str]] = [[] for _ in range(total)]
-    derived: list[list[str]] = [[] for _ in range(total)]
+    spec: units.DomainSpec,
+    *,
+    embedded_shas: Set[str] = frozenset(),
+    root_sha_to_domain: Mapping[str, str] | None = None,
+    device_data_shas: Set[str] = frozenset(),
+    app_paths: Set[str] = frozenset(),
+) -> tuple[dict[str, list[str]], Counter]:
+    """Route each distinct line once to its semantic domain & program sub-unit, verifying domain containment."""
+    observed: dict[str, list[str]] = {u.name: [] for u in spec.units}
+    derived: dict[str, list[str]] = {u.name: [] for u in spec.units}
     seen, kept = set(), Counter()
     for tier, lines in tiers.items():
         for line in lines:
@@ -167,21 +182,21 @@ def bucket(
                 continue
             seen.add(identity)
             kept[tier, line[0]] += 1
-            program = _program(line)
-            number = int.from_bytes(hashlib.sha256(program.encode()).digest()[:4], 'little')
-            into = buckets if tier == 'corpus' else derived
-            if extra_embedded and embedded_shas and any(sha in embedded_shas for sha in DATA_LIB.findall(program)):
-                slot = count + apps
-            elif apps and APPLICATION in program:
-                slot = count + number % apps
-            else:
-                slot = number % count
-            into[slot].append(line)
-    return [[*s, DERIVED, *d] for s, d in zip(buckets, derived, strict=True)], kept
+            unit = units.route_line(
+                line,
+                spec,
+                _program(line),
+                embedded_shas=embedded_shas,
+                root_sha_to_domain=root_sha_to_domain,
+                device_data_shas=device_data_shas,
+                app_paths=app_paths,
+            )
+            (observed if tier == 'corpus' else derived)[unit].append(line)
+    return {u.name: [*observed[u.name], DERIVED, *derived[u.name]] for u in spec.units}, kept
 
 
 def main() -> None:
-    """Write the buckets, store JSONs and the plan's report."""
+    """Write per-unit logs, minimal per-domain store JSONs, and the plan's report."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--corpus', type=Path, required=True)
     parser.add_argument('--root', type=Path, required=True)
@@ -189,48 +204,48 @@ def main() -> None:
     parser.add_argument('--data', type=Path, action='append', default=[])
     parser.add_argument('--data-dir', type=Path, action='append', default=[])
     parser.add_argument('--embedded-data-dir', type=Path, action='append', default=[])
+    parser.add_argument('--inventory', type=Path)
     parser.add_argument('--qc', type=Path, required=True)
     parser.add_argument('--qc-sha256', required=True)
     parser.add_argument('--depth', choices=DEPTHS, required=True)
+    parser.add_argument('--domains', type=Path, required=True)
     parser.add_argument('--buckets', type=Path, required=True)
-    parser.add_argument('--count', type=int, required=True)
-    parser.add_argument('--store', type=Path, required=True)
+    parser.add_argument('--store-dir', type=Path, required=True)
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--input-report', type=Path, action='append', default=[])
-    parser.add_argument('--apps', type=int, default=0)
-    parser.add_argument('--base-store', type=Path)
-    parser.add_argument('--embedded-bucket', action='store_true')
-    parser.add_argument('--embedded-store', type=Path)
     args = parser.parse_args()
+
     if hashlib.sha256(args.qc.read_bytes()).hexdigest() != args.qc_sha256:
         sys.exit(f"{args.qc} is not the IPSW kind's QuartzCore default.metallib ({args.qc_sha256})")
+
+    spec = units.DomainSpec.from_json(args.domains)
+    inv_shas = _inventory_shas(args.inventory)
     base_data = args.data + sorted(p for d in args.data_dir if d.is_dir() for p in d.glob('*.metallib'))
     embedded_data = sorted(p for d in args.embedded_data_dir if d.is_dir() for p in d.glob('*.metallib'))
-    index, base_store, app_store, embedded_store, embedded_shas = scan_all(
-        args.root, args.overlay_root, base_data, embedded_data
+    index, stores, root_sha_to_domain, device_data_shas, embedded_shas, app_paths = scan_domains(
+        args.root, args.overlay_root, base_data, embedded_data, spec, inventory_shas=inv_shas
     )
     corpus = args.corpus.read_text().splitlines()
-    buckets, kept = bucket(
+    planned, kept = plan_units(
         lines_for(args.depth, corpus, index),
-        args.count,
-        args.apps,
+        spec,
         embedded_shas=embedded_shas,
-        embedded_bucket=args.embedded_bucket,
+        root_sha_to_domain=root_sha_to_domain,
+        device_data_shas=device_data_shas,
+        app_paths=app_paths,
     )
     args.buckets.mkdir(parents=True, exist_ok=True)
-    for i, lines in enumerate(buckets):
-        (args.buckets / f'bucket-{i:03d}.log').write_text(''.join(line + '\n' for line in lines))
-    args.store.write_text(json.dumps(app_store, indent=0, sort_keys=True) + '\n')
-    if args.base_store:
-        args.base_store.write_text(json.dumps(base_store, indent=0, sort_keys=True) + '\n')
-    if args.embedded_store:
-        args.embedded_store.write_text(json.dumps(embedded_store, indent=0, sort_keys=True) + '\n')
+    for unit_name, lines in planned.items():
+        (args.buckets / f'{unit_name}.log').write_text(''.join(line + '\n' for line in lines))
+    args.store_dir.mkdir(parents=True, exist_ok=True)
+    for domain, mapping in stores.items():
+        (args.store_dir / f'store-{domain}.json').write_text(json.dumps(mapping, indent=0, sort_keys=True) + '\n')
     report = {
         'depth': args.depth,
         'libraries': len(index),
         'kernels': sum(1 for fs in index.values() for f in fs if f.type == derive.KERNEL),
         'lines': {f'{tier}.{kind}': n for (tier, kind), n in sorted(kept.items())},
-        'buckets': [len(b) - 1 for b in buckets],
+        'units': {name: len(lines) - 1 for name, lines in planned.items()},
         'inputs': [json.loads(path.read_text()) for path in args.input_report],
     }
     args.report.write_text(json.dumps(report, indent=1) + '\n')

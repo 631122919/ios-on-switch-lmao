@@ -74,19 +74,21 @@ def _merged_root(target: Path, roots: list[Path]) -> Path:
 
 def probe(args: argparse.Namespace, work: Path) -> None:
     out = fresh(Path(args.out).resolve())
+    is_own: bool | None = True if args.own else (False if args.no_own else None)
+    if is_own is False and not directbucket.has_state_lines(Path(args.lines)):
+        (out / 'records.bin').write_bytes(b'')
+        print(f'make_pack: {out.name}: empty unit, skipped directpack')
+        return
     shutil.copyfile(args.lines, out / 'corpus.log')
     crawled = sorted(p for d in args.data_dir if Path(d).is_dir() for p in Path(d).glob('*.metallib'))
     data = library_view([Path(p) for p in args.data], crawled, work / 'data')
-    root_path: Path | None = None
-    if args.root:
-        roots = [Path(args.root), *(Path(p) for p in args.overlay_root if Path(p).is_dir())]
-        root_path = _merged_root(work / 'root', roots)
+    roots = [p for p in ([Path(args.root)] if args.root else []) + [Path(p) for p in args.overlay_root] if p.is_dir()]
+    root_path: Path | None = _merged_root(work / 'root', roots) if roots else None
     env = directbucket.probe_env(root=root_path, data_libs=data)
     env['PATH'] = '/usr/bin:/bin'
     env['ZERO_AR_DATE'] = '1'
     env['HOME'] = str(work / 'home')
     env['TMPDIR'] = os.environ.get('TMPDIR', str(work))
-    is_own: bool | None = True if args.own else (False if args.no_own else None)
     output = directbucket.bucket(Path(args.raw).resolve(), out, Path(args.qc).resolve(), env, is_own=is_own)
     print(output.rstrip())
     for path in out.iterdir():
