@@ -328,16 +328,78 @@ py_test(
     ],
 )
 
-py_binary(
-    name = "translate",
-    srcs = ["translate.py"],
+py_library(
+    name = "translate_log_lib",
+    srcs = ["translate_log.py"],
+    imports = ["../.."],
+    deps = [":host_lib"],
+)
+
+py_library(
+    name = "translate_extract_lib",
+    srcs = ["translate_extract.py"],
+    imports = ["../.."],
+    deps = [
+        ":disks_lib",
+        ":host_lib",
+        ":translate_log_lib",
+        "//translate/arm64e/pretranslate:extract_lib",
+    ],
+)
+
+py_library(
+    name = "translate_updates_lib",
+    srcs = ["translate_updates.py"],
+    imports = ["../.."],
+    deps = [
+        ":host_lib",
+        ":pretranslate_lib",
+        ":translate_log_lib",
+    ],
+)
+
+py_library(
+    name = "translate_cryptex_lib",
+    srcs = ["translate_cryptex.py"],
+    imports = ["../.."],
     deps = [
         ":cryptex_lib",
         ":delta_lib",
         ":disks_lib",
         ":host_lib",
-        ":pretranslate_lib",
+        ":translate_log_lib",
         "//tools/common:hashing",
+    ],
+)
+
+py_binary(
+    name = "translate_extract",
+    srcs = ["translate_extract.py"],
+    deps = [":translate_extract_lib"],
+)
+
+py_binary(
+    name = "translate_updates",
+    srcs = ["translate_updates.py"],
+    deps = [":translate_updates_lib"],
+)
+
+py_binary(
+    name = "translate_cryptex",
+    srcs = ["translate_cryptex.py"],
+    deps = [":translate_cryptex_lib"],
+)
+
+py_binary(
+    name = "translate",
+    srcs = ["translate.py"],
+    deps = [
+        ":disks_lib",
+        ":host_lib",
+        ":translate_cryptex_lib",
+        ":translate_extract_lib",
+        ":translate_log_lib",
+        ":translate_updates_lib",
     ],
 )
 

@@ -262,6 +262,53 @@ cc_binary(
     ],
 )
 
+write_file(
+    name = "arm64e_dsc_main",
+    out = "arm64e_dsc_main.c",
+    content = [
+        '#include "translate/arm64e/tools/commands.h"',
+        "#include <stdio.h>",
+        "#include <string.h>",
+        "",
+        "static const struct {",
+        "    const char *name;",
+        "    int (*run)(int, char **);",
+        "} commands[] = {",
+        '    {"plan", a64x_cmd_plan2},',
+        '    {"dsc-apply", a64x_cmd_dsc_apply},',
+        "};",
+        "",
+        "int main(int argc, char **argv)",
+        "{",
+        "    if (argc >= 2) {",
+        "        for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {",
+        "            if (!strcmp(argv[1], commands[i].name))",
+        "                return commands[i].run(argc - 1, argv + 1);",
+        "        }",
+        "    }",
+        '    fprintf(stderr, "usage: arm64e_dsc (plan|dsc-apply) ARGS...\\n");',
+        "    return 2;",
+        "}",
+        "",
+    ],
+)
+
+cc_binary(
+    name = "arm64e_dsc",
+    srcs = [
+        "tools/a64plan2.c",
+        "tools/commands.h",
+        "tools/dsc.c",
+        "tools/tool_util.h",
+        ":arm64e_dsc_main",
+    ],
+    copts = COPTS,
+    deps = [
+        ":macho",
+        "//translate/arm64e/opt:a64opt",
+    ],
+)
+
 cc_binary(
     name = "arm64e",
     srcs = glob([

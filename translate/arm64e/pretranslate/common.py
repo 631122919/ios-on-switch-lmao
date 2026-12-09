@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import re
 import struct
 import subprocess
@@ -10,12 +9,18 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from tools.common import hashing
+from translate.arm64e.pretranslate import extract_volume
 
-MAIN_CACHE_DIR = 'System/Library/Caches/com.apple.dyld'
-DRIVERKIT_CACHE_DIR = 'System/DriverKit/System/Library/dyld'
-# Each cache directory and the name its plan takes after the role's.
-CACHES = {MAIN_CACHE_DIR: '', DRIVERKIT_CACHE_DIR: '.driverkit'}
-MACHO_MAGIC = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')  # thin 64, fat BE, fat64 BE
+MAIN_CACHE_DIR = extract_volume.MAIN_CACHE_DIR
+DRIVERKIT_CACHE_DIR = extract_volume.DRIVERKIT_CACHE_DIR
+CACHES = extract_volume.CACHES
+MACHO_MAGIC = extract_volume.MACHO_MAGIC
+is_macho = extract_volume.is_macho
+find_machos = extract_volume.find_machos
+subcache_suffixes = extract_volume.subcache_suffixes
+cache_sources = extract_volume.cache_sources
+cache_cdhash_in = extract_volume.cache_cdhash_in
+partition_contiguous = extract_volume.partition_contiguous
 
 
 def key_sha256(path: Path) -> str | None:
@@ -23,14 +28,6 @@ def key_sha256(path: Path) -> str | None:
         return hashing.sha256_file(path)
     except OSError:
         return None
-
-
-def is_macho(path: Path) -> bool:
-    try:
-        with open(path, 'rb') as f:
-            return f.read(4) in MACHO_MAGIC
-    except OSError:
-        return False
 
 
 def apple_trust_entries(paths: Iterable[str]) -> dict[str, tuple[int, int]]:
@@ -137,63 +134,8 @@ def external_pairs(paths: Iterable[str]) -> list[tuple[str, str]]:
     return pairs
 
 
-def find_machos(volume: Path, caches: list[Path]) -> list[Path]:
-    machos = []
-    for root, _, names in os.walk(volume):
-        if any(os.path.abspath(root).startswith(os.path.abspath(cache)) for cache in caches):
-            continue
-        for name in names:
-            p = Path(root) / name
-            if not p.is_symlink() and is_macho(p):
-                machos.append(p)
-    return machos
-
-
-def subcache_suffixes(main_cache: Path) -> list[str]:
-    with open(main_cache, 'rb') as f:
-        f.seek(0x188)
-        off, count = struct.unpack('<II', f.read(8))
-        if not count:
-            return []
-        f.seek(off)
-        table = f.read(56 * count)
-    return [table[56 * i + 24 : 56 * i + 56].split(b'\0')[0].decode() for i in range(count)]
-
-
-def cache_sources(cache: Path) -> list[Path]:
-    main_cache = cache / 'dyld_shared_cache_arm64e'
-    suffixes = subcache_suffixes(main_cache)
-    names = ['dyld_shared_cache_arm64e'] + [f'dyld_shared_cache_arm64e{s}' for s in suffixes]
-    return [cache / n for n in names if not n.endswith(('.symbols', '.atlas')) and (cache / n).exists()]
-
-
-def cache_cdhash_in(src: Path) -> str:
-    # dsc-apply reports the new cdhash; the original is read directly for the trust-category lookup.
-    with open(src, 'rb') as f:
-        f.seek(0x28)
-        sig_off, sig_size = struct.unpack('<QQ', f.read(16))
-        f.seek(sig_off)
-        sig = f.read(sig_size) if sig_size else f.read()
-    cd = sig.index(b'\xfa\xde\x0c\x02')
-    length = struct.unpack_from('>I', sig, cd + 4)[0]
-    return hashlib.sha256(sig[cd : cd + length]).digest()[:20].hex()
-
-
 def tool_version(tool: str) -> str:
     return hashlib.sha256(Path(tool).read_bytes()).hexdigest()[:16]
-
-
-def partition_contiguous[T](items: list[T], num_shards: int) -> list[list[T]]:
-    if num_shards < 1:
-        raise ValueError(f'num_shards must be >= 1, got {num_shards}')
-    base, rem = divmod(len(items), num_shards)
-    out: list[list[T]] = []
-    pos = 0
-    for i in range(num_shards):
-        size = base + (1 if i < rem else 0)
-        out.append(items[pos : pos + size])
-        pos += size
-    return out
 
 
 def path_sort_key(vol_path: str) -> Path:

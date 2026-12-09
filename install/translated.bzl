@@ -66,11 +66,17 @@ def _extract_stage(ctx, info, work_prefix, macho_shard_names, dsc_shard_names):
     main_dsc_index = ctx.actions.declare_file(work_prefix + "extract/main_dsc_index.json") if is_system else None
 
     args = ctx.actions.args()
-    args.add("extract")
     args.add("--role", info.role)
     args.add("--image", ctx.file.image)
-    args.add("--pins", ctx.file.pins)
-    args.add("--driver", info.driver)
+    inputs = [ctx.file.image]
+    if info.role == "os":
+        if ctx.attr.volume_uuid:
+            args.add("--volume-uuid", ctx.attr.volume_uuid)
+        elif ctx.file.pins:
+            args.add("--pins", ctx.file.pins)
+            inputs.append(ctx.file.pins)
+        else:
+            fail("os pretranslated_delta requires volume_uuid or pins")
     for name, shard_dir in zip(macho_shard_names, extract_macho_shards):
         args.add("--macho-shard", name + "=" + shard_dir.path)
     args.add("--macho-index", macho_index)
@@ -85,10 +91,9 @@ def _extract_stage(ctx, info, work_prefix, macho_shard_names, dsc_shard_names):
         outputs = outputs + [extract_dk_dir, main_dsc_index] + extract_main_dsc_shards
 
     ctx.actions.run(
-        executable = ctx.executable._translate,
+        executable = ctx.executable._extract,
         arguments = [args],
-        inputs = [ctx.file.image, ctx.file.pins],
-        tools = [info.driver_run],
+        inputs = inputs,
         outputs = outputs,
         mnemonic = "Pretranslate",
         progress_message = "Extracting %s's Mach-Os and dyld caches (%%{label})" % info.role,
@@ -328,8 +333,9 @@ def _pretranslated_delta_impl(ctx):
     if pairs and not is_system:
         fail("pairs is only supported for system_cryptex")
 
-    out_prefix = ctx.label.name + "/"
-    work_prefix = ctx.label.name + "_work/"
+    base = ctx.attr.out_name or ctx.label.name
+    out_prefix = base + "/"
+    work_prefix = base + "_work/"
     macho_shard_names = [_shard_name("m", i) for i in range(_MACHO_SHARDS[info.role])]
     dsc_shard_names = [_shard_name("dsc", i) for i in range(_MAIN_DSC_SHARDS)] if is_system else []
 
@@ -382,19 +388,20 @@ pretranslated_delta = rule(
     implementation = _pretranslated_delta_impl,
     doc = "One role's delta: sharded translated files, manifest, trust module and cdhash pairs.",
     attrs = {
+        "out_name": attr.string(),
         "image": attr.label(mandatory = True, allow_single_file = True, doc = "the decrypted member"),
-        "pins": attr.label(mandatory = True, allow_single_file = True, doc = "the IPSW's pins: the System volume's UUID"),
+        "volume_uuid": attr.string(doc = "System volume UUID (os role), avoiding dependency on full ipsw.json"),
+        "pins": attr.label(allow_single_file = True, doc = "optional fallback IPSW pins JSON"),
         "translator": attr.label(mandatory = True, providers = [PretranslatedInfo]),
         "pairs": attr.label_list(providers = [DeltaInfo], doc = "the deltas whose cdhash pairs the dyld cache takes"),
-        "_translate": attr.label(default = "//tools/install:translate", executable = True, cfg = "exec"),
+        "_extract": attr.label(default = "//tools/install:translate_extract", executable = True, cfg = "exec"),
     },
 )
 
 def _pretranslated_updates_impl(ctx):
-    out = ctx.actions.declare_directory(ctx.label.name)
+    out = ctx.actions.declare_directory(ctx.attr.out_name or ctx.label.name)
     delta = ctx.attr.delta[DeltaInfo]
     args = ctx.actions.args()
-    args.add("updates")
     if delta.edited_dir and delta.edited_manifest:
         args.add("--delta", delta.edited_dir.dirname)
         args.add("--manifest", delta.edited_manifest)
@@ -406,7 +413,7 @@ def _pretranslated_updates_impl(ctx):
     args.add("--pinned", ctx.file.pinned)
     args.add("--out", out.path)
     ctx.actions.run(
-        executable = ctx.executable._translate,
+        executable = ctx.executable._updates,
         arguments = [args],
         inputs = inputs,
         outputs = [out],
@@ -420,29 +427,37 @@ pretranslated_updates = rule(
     doc = "The delta's translations of the files the pinned update list names, at their System paths, and the list: " +
           "what //deploy:sd and //install:sd place under Data's Switch/pretranslated-updates (pretranslate.py).",
     attrs = {
+        "out_name": attr.string(),
         "delta": attr.label(mandatory = True, providers = [DeltaInfo]),
         "pinned": attr.label(mandatory = True, allow_single_file = True, doc = "ipsw/pretranslated/<kind>/os.updates.json"),
-        "_translate": attr.label(default = "//tools/install:translate", executable = True, cfg = "exec"),
+        "_updates": attr.label(default = "//tools/install:translate_updates", executable = True, cfg = "exec"),
     },
 )
 
 def _translated_cryptex_impl(ctx):
-    image = ctx.actions.declare_file(ctx.label.name + "/" + ctx.file.image.basename)
-    sha256 = ctx.actions.declare_file(ctx.label.name + "/" + ctx.file.image.basename + ".sha256")
+    base = ctx.attr.out_name or ctx.label.name
+    image = ctx.actions.declare_file(base + "/" + ctx.file.image.basename)
+    sha256 = ctx.actions.declare_file(base + "/" + ctx.file.image.basename + ".sha256")
     delta = ctx.attr.delta[DeltaInfo]
     args = ctx.actions.args()
-    args.add("cryptex")
     args.add("--image", ctx.file.image)
     args.add("--delta", delta.manifest.dirname)
     args.add("--role", ctx.attr.role)
-    args.add("--pins", ctx.file.pins)
+    inputs = [ctx.file.image, delta.manifest] + delta.file_dirs
+    if ctx.attr.volume_uuid:
+        args.add("--volume-uuid", ctx.attr.volume_uuid)
+    elif ctx.file.pins:
+        args.add("--pins", ctx.file.pins)
+        inputs.append(ctx.file.pins)
+    else:
+        fail("translated_cryptex requires volume_uuid or pins")
     args.add("--apfs-tool", ctx.file.apfs_tool)
     args.add("--out", image)
     args.add("--sha256", sha256)
     ctx.actions.run(
-        executable = ctx.executable._translate,
+        executable = ctx.executable._cryptex,
         arguments = [args],
-        inputs = [ctx.file.image, ctx.file.pins, delta.manifest] + delta.file_dirs,
+        inputs = inputs,
         tools = [ctx.file.apfs_tool],
         outputs = [image, sha256],
         mnemonic = "TranslatedCryptex",
@@ -460,12 +475,40 @@ translated_cryptex = rule(
     doc = "A cryptex with its delta in place, Apple's owners, sealed and fitted, under the member's own file name; " +
           "its sha256 in TranslatedCryptexInfo and OutputGroupInfo(sha256).",
     attrs = {
+        "out_name": attr.string(),
         "image": attr.label(mandatory = True, allow_single_file = True, doc = "the decrypted member"),
         "delta": attr.label(mandatory = True, providers = [DeltaInfo], doc = "its pretranslated_delta"),
         "role": attr.string(mandatory = True, values = ["app_cryptex", "system_cryptex"]),
-        "pins": attr.label(mandatory = True, allow_single_file = True, doc = "the IPSW's pins: the cryptex's UUID"),
+        "volume_uuid": attr.string(doc = "cryptex volume UUID, avoiding dependency on full ipsw.json"),
+        "pins": attr.label(allow_single_file = True, doc = "optional fallback IPSW pins JSON"),
         "apfs_tool": attr.label(mandatory = True, cfg = "exec", allow_single_file = True),
-        "_translate": attr.label(default = "//tools/install:translate", executable = True, cfg = "exec"),
+        "_cryptex": attr.label(default = "//tools/install:translate_cryptex", executable = True, cfg = "exec"),
+    },
+)
+
+def _translated_exec_proxy_impl(ctx):
+    actual = ctx.attr.actual
+    providers = [DefaultInfo(files = actual[DefaultInfo].files)]
+    if DeltaInfo in actual:
+        providers.append(actual[DeltaInfo])
+    if TranslatedCryptexInfo in actual:
+        providers.append(actual[TranslatedCryptexInfo])
+    if OutputGroupInfo in actual:
+        groups = {}
+        for name in dir(actual[OutputGroupInfo]):
+            if not name.startswith("_") and name not in ("to_json", "to_proto"):
+                groups[name] = getattr(actual[OutputGroupInfo], name)
+        if groups:
+            providers.append(OutputGroupInfo(**groups))
+    return providers
+
+# Evaluates concrete per-kind pretranslate/cryptex targets in the canonical exec configuration so target-scoped
+# flags (//bazel:*, //ipsw:kind) and --compilation_mode (debug vs release) share 100% of action keys.
+translated_exec_proxy = rule(
+    implementation = _translated_exec_proxy_impl,
+    doc = "Forward a concrete per-kind pretranslate delta, updates, or translated cryptex from the canonical exec config.",
+    attrs = {
+        "actual": attr.label(cfg = "exec", mandatory = True),
     },
 )
 

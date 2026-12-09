@@ -239,8 +239,22 @@ _ipsw_unpinned = rule(implementation = _ipsw_unpinned_impl, attrs = {"kind": att
 def _inflate_resources(_os, _inputs):
     return {"cpu": 2, "memory": 512}
 
+def _ipsw_exec_proxy_impl(ctx):
+    return [DefaultInfo(files = ctx.attr.actual[DefaultInfo].files)]
+
+# Target-scoped flags (//bazel:*, //ipsw:kind) and --compilation_mode must not split multi-gigabyte IPSW member
+# caches across debug/release/measure configs. Concrete per-kind rules carry no select() on //ipsw:kind, so
+# cfg = "exec" gives one canonical exec_darwin_arm64-opt-exec output path across every configuration and worktree.
+_ipsw_exec_proxy = rule(
+    implementation = _ipsw_exec_proxy_impl,
+    attrs = {
+        "actual": attr.label(cfg = "exec", mandatory = True),
+    },
+)
+
 def _ipsw_inflate_impl(ctx):
-    out = ctx.actions.declare_file(ctx.label.name + "/" + ctx.attr.filename)
+    out_dir = ctx.attr.out_dir or ctx.label.name
+    out = ctx.actions.declare_file(out_dir + "/" + ctx.attr.filename)
     ctx.actions.run(
         executable = ctx.executable._inflate,
         arguments = [ctx.file.src.path, out.path, ctx.attr.content_sha256],
@@ -252,10 +266,11 @@ def _ipsw_inflate_impl(ctx):
     )
     return [DefaultInfo(files = depset([out]))]
 
-ipsw_inflate = rule(
+_ipsw_inflate = rule(
     implementation = _ipsw_inflate_impl,
-    doc = "A deflated IPSW member's content (<name>/<filename>), checked against its content sha256.",
+    doc = "A deflated IPSW member's content (<out_dir>/<filename>), checked against its content sha256.",
     attrs = {
+        "out_dir": attr.string(),
         "src": attr.label(mandatory = True, allow_single_file = True, doc = "the member's stored (deflated) bytes"),
         "filename": attr.string(mandatory = True),
         "content_sha256": attr.string(mandatory = True),
@@ -263,10 +278,37 @@ ipsw_inflate = rule(
     },
 )
 
+def ipsw_inflate(name, visibility = None, tags = None, **kwargs):
+    """A deflated IPSW member's content (<name>/<filename>), evaluated in the canonical exec configuration."""
+    impl_name = name + "_exec"
+    _ipsw_inflate(
+        name = impl_name,
+        out_dir = name,
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    _ipsw_exec_proxy(
+        name = name,
+        actual = ":" + impl_name,
+        tags = tags,
+        visibility = visibility,
+    )
+
 def _ipsw_aea_decrypt_impl(ctx):
-    out = ctx.actions.declare_file(ctx.label.name + "/" + ctx.attr.filename)
-    ctx.actions.run(
-        executable = ctx.executable._aea_decrypt,
+    out_dir = ctx.attr.out_dir or ctx.label.name
+    out = ctx.actions.declare_file(out_dir + "/" + ctx.attr.filename)
+    ctx.actions.run_shell(
+        command = """\
+set -eu
+/usr/bin/aea decrypt -i "$1" -o "$2" -key-value "$3"
+got=$(/usr/bin/openssl dgst -sha256 -r "$2" | /usr/bin/awk '{print $1}')
+if [ "$got" != "$4" ]; then
+    echo "$2: decrypted content is $got, pinned $4" >&2
+    rm -f "$2"
+    exit 1
+fi
+""",
         arguments = [ctx.file.src.path, out.path, ctx.attr.key, ctx.attr.content_sha256],
         inputs = [ctx.file.src],
         outputs = [out],
@@ -277,17 +319,34 @@ def _ipsw_aea_decrypt_impl(ctx):
     )
     return [DefaultInfo(files = depset([out]))]
 
-ipsw_aea_decrypt = rule(
+_ipsw_aea_decrypt = rule(
     implementation = _ipsw_aea_decrypt_impl,
-    doc = "An AEA member's content (<name>/<filename>), decrypted by /usr/bin/aea and checked against its content sha256.",
+    doc = "An AEA member's content (<out_dir>/<filename>), decrypted by /usr/bin/aea and checked against its content sha256.",
     attrs = {
+        "out_dir": attr.string(),
         "content_sha256": attr.string(mandatory = True),
         "filename": attr.string(mandatory = True),
         "key": attr.string(mandatory = True, doc = "aea decrypt's -key-value"),
         "src": attr.label(mandatory = True, allow_single_file = True, doc = "the member's stored archive"),
-        "_aea_decrypt": attr.label(default = "//ipsw:aea_decrypt", executable = True, cfg = "exec"),
     },
 )
+
+def ipsw_aea_decrypt(name, visibility = None, tags = None, **kwargs):
+    """An AEA member's content (<name>/<filename>), evaluated in the canonical exec configuration without Python deps."""
+    impl_name = name + "_exec"
+    _ipsw_aea_decrypt(
+        name = impl_name,
+        out_dir = name,
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    _ipsw_exec_proxy(
+        name = name,
+        actual = ":" + impl_name,
+        tags = tags,
+        visibility = visibility,
+    )
 
 def kinds_where(field, value):
     """The kinds whose pins.bzl entry has field == value.
