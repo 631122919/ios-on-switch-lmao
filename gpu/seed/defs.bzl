@@ -209,6 +209,7 @@ def _plan(ctx, crawl, corpus):
     args.add("--inventory", crawl.inventory)
     args.add("--qc", crawl.qc)
     args.add("--qc-sha256", ctx.attr.ipsw[IpswInfo].derived["quartzcore_metallib_sha256"])
+    args.add("--build", ctx.attr.ipsw[IpswInfo].build)
     args.add("--depth", ctx.attr.depth[BuildSettingInfo].value)
     args.add("--domains", domains_json)
     args.add("--buckets", unit_logs[0].dirname)

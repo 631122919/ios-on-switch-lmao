@@ -110,6 +110,23 @@ class BucketTest(unittest.TestCase):
         ]
         self.assertEqual(vk_lines, [vk_line])
 
+    def test_filter_corpus_drops_other_os_builds_and_unstaged_data(self):
+        staged = 'c' * 64
+        missing = 'd' * 64
+        lines = [
+            f'R ok=1 label=- os=21H461 samples=1 topo=0 ds=0/0 c0=80:0:0:1:0:0:1:0:0 | v a lib={LIB} | f b lib={LIB} | ',
+            f'R ok=1 label=- os=21H461,24B119 samples=1 topo=0 ds=0/0 c0=80:0:0:1:0:0:1:0:0 | v a lib={LIB} | f b lib={LIB} | ',
+            f'D ok=1 tg=32,8,1 edge=0,0,0 threads=0 os=24B119 | form=d opt=0 | k ok lib=data:{staged} | ',
+            f'D ok=1 tg=32,8,1 edge=0,0,0 threads=0 os=24B119 | form=d opt=0 | k nope lib=data:{missing} | ',
+            f'S ok=1 lib={LIB} name=f0 k=#0:53:01 | ',
+        ]
+        kept, other_builds, unstaged_data = plan.filter_corpus(
+            lines, build='24B119', staged_data_shas={staged}
+        )
+        self.assertEqual(other_builds, 1)
+        self.assertEqual(unstaged_data, 1)
+        self.assertEqual(kept, [lines[1], lines[2], lines[4]])
+
 
 if __name__ == '__main__':
     unittest.main()

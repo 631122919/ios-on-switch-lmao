@@ -13,6 +13,7 @@ so each compile action stages ONLY its own library domain and its own minimal st
 import argparse
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import Mapping, Set
@@ -24,6 +25,8 @@ from tools.gpu.shaders.metallib import Function, functions
 
 DEPTHS = ('corpus', 'wide', 'deep')
 DERIVED = '# derived'
+OS_BUILD = re.compile(r' os=(\S+)')
+DATA_LIBRARY = re.compile(r'lib=data:([0-9a-f]{64})(?= |$)')
 
 
 def _inventory_shas(path: Path | None) -> dict[str, str]:
@@ -120,6 +123,31 @@ def scan_domains(
     return index, stores, root_sha_to_domain, device_data_shas, embedded_shas, app_paths
 
 
+def filter_corpus(
+    corpus: list[str],
+    *,
+    build: str | None = None,
+    staged_data_shas: Set[str] | None = None,
+) -> tuple[list[str], int, int]:
+    """Drop corpus lines tagged for other OS builds or referencing unstaged lib=data:<sha> libraries."""
+    kept: list[str] = []
+    other_builds = 0
+    unstaged_data = 0
+    for line in corpus:
+        if build is not None:
+            tag = OS_BUILD.search(line.split(' | ', 1)[0])
+            if tag is not None and build not in tag[1].split(','):
+                other_builds += 1
+                continue
+        if staged_data_shas is not None:
+            shas = DATA_LIBRARY.findall(line)
+            if shas and not all(sha in staged_data_shas for sha in shas):
+                unstaged_data += 1
+                continue
+        kept.append(line)
+    return kept, other_builds, unstaged_data
+
+
 def lines_for(depth: str, corpus: list[str], index: dict[str, list[Function]]) -> dict[str, list[str]]:
     """Return the lines of each tier the depth takes."""
     tiers = {'corpus': [line for line in corpus if line[:2] in ('S ', 'R ', 'C ', 'D ')]}
@@ -207,6 +235,7 @@ def main() -> None:
     parser.add_argument('--inventory', type=Path)
     parser.add_argument('--qc', type=Path, required=True)
     parser.add_argument('--qc-sha256', required=True)
+    parser.add_argument('--build', help='IPSW build string (drops corpus lines tagged only for other OS builds)')
     parser.add_argument('--depth', choices=DEPTHS, required=True)
     parser.add_argument('--domains', type=Path, required=True)
     parser.add_argument('--buckets', type=Path, required=True)
@@ -225,7 +254,11 @@ def main() -> None:
     index, stores, root_sha_to_domain, device_data_shas, embedded_shas, app_paths = scan_domains(
         args.root, args.overlay_root, base_data, embedded_data, spec, inventory_shas=inv_shas
     )
-    corpus = args.corpus.read_text().splitlines()
+    raw_corpus = args.corpus.read_text().splitlines()
+    staged_data_shas = device_data_shas | embedded_shas | set(root_sha_to_domain)
+    corpus, other_builds, unstaged_data = filter_corpus(
+        raw_corpus, build=args.build, staged_data_shas=staged_data_shas
+    )
     planned, kept = plan_units(
         lines_for(args.depth, corpus, index),
         spec,
@@ -245,6 +278,7 @@ def main() -> None:
         'libraries': len(index),
         'kernels': sum(1 for fs in index.values() for f in fs if f.type == derive.KERNEL),
         'lines': {f'{tier}.{kind}': n for (tier, kind), n in sorted(kept.items())},
+        'dropped': {'other_builds': other_builds, 'unstaged_data': unstaged_data},
         'units': {name: len(lines) - 1 for name, lines in planned.items()},
         'inputs': [json.loads(path.read_text()) for path in args.input_report],
     }
