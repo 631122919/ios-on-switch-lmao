@@ -85,18 +85,21 @@ rust_test(
 )
 
 _LLVM_DATA = ["@llvm//:bin/llvm-as"]
+
 _LLVM_ENV = {"METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)"}
 
 _SPIRV_DATA = [
     "@spirv_tools//:spirv-dis",
     "@spirv_tools//:spirv-val",
 ]
+
 _SPIRV_ENV = {
     "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
     "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
 }
 
 _TOOLS_DATA = _LLVM_DATA + _SPIRV_DATA
+
 _TOOLS_ENV = _LLVM_ENV | _SPIRV_ENV
 
 # The pixel-format tables (metal::format, metal::texel_format): every format's representation, raw twin and conversion.
@@ -159,7 +162,7 @@ rust_slice_test(
     name = "kept_stages_test",
     args = ["pipeline::compile::kept::"],
     binary = ":unit_tests_bin",
-    data = _LLVM_DATA,
+    data = ["//third_party/m2v:translation_test_inputs"] + _LLVM_DATA,
     env = _LLVM_ENV,
 )
 

@@ -358,3 +358,65 @@ fn keep_compiled_stages_zero_disables_and_clears_reflection_cache() {
     assert_eq!(REFLECTION_MAKES.load(Ordering::Relaxed) - before, 6);
     assert_eq!(kept_compiled_stages(), KeptStages::default());
 }
+
+#[test]
+fn given_stage_cache_hit_skips_key_one() {
+    use crate::device::DevicePolicy;
+    use crate::lower::select::LowerInputs;
+    use crate::pipeline::compile::{InputsFrom, KEY_ONE_CALLS, compile_native_stage, compile_stage};
+    use crate::pipeline::testing::profile;
+
+    let Some(bytes) = sample_metallib() else {
+        return;
+    };
+    let _guard = fresh(16 << 20);
+    let lib = Library::from_held_metallib(Arc::new(Held(bytes)), true).expect("sealed");
+    let f = lib.function("v_main").expect("v_main");
+    let fd = FunctionDescriptor::new(f.clone());
+    let profile = profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let inputs = LowerInputs::new();
+
+    let before = KEY_ONE_CALLS.load(Ordering::Relaxed);
+    let mut cold = Meter::new(&Budget::standard());
+    let a1 = compile_stage(
+        &f,
+        &fd.constants,
+        (&fd.linked, &fd.libraries),
+        &profile,
+        InputsFrom::Given(&inputs),
+        &mut cold,
+    )
+    .expect("cold stage");
+    assert_eq!(KEY_ONE_CALLS.load(Ordering::Relaxed) - before, 1);
+
+    let mut warm = Meter::new(&Budget::standard());
+    let a2 = compile_stage(
+        &f,
+        &fd.constants,
+        (&fd.linked, &fd.libraries),
+        &profile,
+        InputsFrom::Given(&inputs),
+        &mut warm,
+    )
+    .expect("warm stage");
+    assert_eq!(KEY_ONE_CALLS.load(Ordering::Relaxed) - before, 1);
+    assert_eq!(a1.key(), a2.key());
+    assert_eq!(
+        (warm.work(), warm.ledger(), warm.ledger_peak()),
+        (cold.work(), cold.ledger(), cold.ledger_peak())
+    );
+
+    let before_native = KEY_ONE_CALLS.load(Ordering::Relaxed);
+    let mut cold_n = Meter::new(&Budget::standard());
+    let _ = compile_native_stage(&fd, &profile, InputsFrom::Given(&inputs), &mut cold_n)
+        .expect("cold native");
+    assert_eq!(KEY_ONE_CALLS.load(Ordering::Relaxed) - before_native, 1);
+    let mut warm_n = Meter::new(&Budget::standard());
+    let _ = compile_native_stage(&fd, &profile, InputsFrom::Given(&inputs), &mut warm_n)
+        .expect("warm native");
+    assert_eq!(KEY_ONE_CALLS.load(Ordering::Relaxed) - before_native, 1);
+    assert_eq!(
+        (warm_n.work(), warm_n.ledger(), warm_n.ledger_peak()),
+        (cold_n.work(), cold_n.ledger(), cold_n.ledger_peak())
+    );
+}

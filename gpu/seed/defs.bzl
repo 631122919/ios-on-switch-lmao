@@ -351,10 +351,13 @@ def _pack_buckets(ctx, tools, corpora, views):
         buckets.append(bucket)
     return buckets
 
-def _pack_link(ctx, buckets, corpus_report, archives):
+def _pack_link(ctx, buckets, corpus_report, archives, standalone_pack = False):
     linked = ctx.actions.declare_directory(named(ctx, "_work/linked"))
+    pack_bin = ctx.actions.declare_file(named(ctx, "_work/pack.bin")) if standalone_pack else None
     args = ctx.actions.args()
     args.add("--out", linked.path)
+    if pack_bin:
+        args.add("--pack-out", pack_bin)
     if corpus_report:
         args.add("--corpus-report", corpus_report)
     args.add_all(archives, before_each = "--archives")
@@ -363,11 +366,11 @@ def _pack_link(ctx, buckets, corpus_report, archives):
         executable = ctx.executable._link,
         arguments = [args],
         inputs = depset(([corpus_report] if corpus_report else []) + archives + buckets),
-        outputs = [linked],
+        outputs = [linked, pack_bin] if pack_bin else [linked],
         mnemonic = "MetalRawLink",
         progress_message = "Linking the driver's pipeline pack",
     )
-    return linked
+    return (linked, pack_bin) if standalone_pack else linked
 
 def _seed_pipeline_pack_impl(ctx):
     tools = seed_tool_files(ctx.attr.tools)
@@ -438,17 +441,17 @@ def _seed_pipeline_pack_impl(ctx):
 
     views = [pack_view(crawl, u) for u in units]
     buckets = _pack_buckets(ctx, tools, corpora, views)
-    linked = _pack_link(ctx, buckets, corpus_report, archives)
+    linked, pack_bin = _pack_link(ctx, buckets, corpus_report, archives, standalone_pack = True)
 
     out = ctx.actions.declare_directory(named(ctx, ""))
     args = ctx.actions.args()
-    args.add("--pack", linked.path + "/pack.bin")
+    args.add("--pack", pack_bin)
     args.add("--manifest", tools.manifest)
     args.add("--out", out.path)
     ctx.actions.run(
         executable = ctx.executable._stamp,
         arguments = [args],
-        inputs = [linked, tools.manifest],
+        inputs = [pack_bin, tools.manifest],
         outputs = [out],
         mnemonic = "MetalRawStamp",
         progress_message = "Stamping the pack with the tools' stack key",

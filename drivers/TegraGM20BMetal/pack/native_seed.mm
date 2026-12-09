@@ -4,10 +4,9 @@
 #include "native_seed_manifest.h"
 #include "native_seed_compute.h"
 #include "../TegraGM20BMetalOffline.h"
-#include "../compiler/compiler_stages.h"
-#include "../emit.h"
 #include "../cache_io.h"
-#include "../translate/NativeMetalTranslate.h"
+#include "../direct_stage_cache.h"
+#include "../emit.h"
 #include <cerrno>
 #include <fstream>
 #include <sys/stat.h>
@@ -98,13 +97,11 @@ int main(int argc, char **argv)
             return 1;
         precompile::gQuartzCore = argv[first];
         precompile::gDevice = (id<MTLDevice>)[GM20BOfflineDevice new];
-        constexpr size_t kHostCacheBytes = 128u << 20;
-        nmb_keep_translations(kHostCacheBytes);
-        switch_compiler::CompiledStages keptStages(kHostCacheBytes);
+        gm20b::DirectStageCache stageCache;
         gm20b::PackRules rules;
         rules.varying = gm20b::emittableMethods();
         gm20b::Direct direct(rules, true, offline::translator());
-        direct.keepStages(&keptStages);
+        stageCache.attach(direct);
         direct.makeVariants(true);
         NSMutableArray *rows = [NSMutableArray new];
         std::map<uint64_t, Compiled> compiled;

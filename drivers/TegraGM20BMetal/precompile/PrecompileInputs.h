@@ -15,6 +15,13 @@
 #include "MetallibSlice.h"
 #import "../TegraGM20BMetalPipelineKey.h"
 
+#ifndef GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+#define GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+@protocol GM20BSealedLibraryDevice <NSObject>
+- (id<MTLLibrary>)newSealedLibraryWithURL:(NSURL *)url error:(NSError **)error;
+@end
+#endif
+
 namespace precompile {
 
 static std::vector<std::string> split(const std::string &s, const std::string &by = " ")
@@ -104,7 +111,10 @@ static Library &library(const std::string &file)
     Library &l = gLibraries[file];
     NSError *error = nil;
     if (access(file.c_str(), R_OK) == 0) {
-        l.library = [gDevice newLibraryWithURL:[NSURL fileURLWithPath:@(file.c_str())] error:&error];
+        NSURL *url = [NSURL fileURLWithPath:@(file.c_str())];
+        l.library = [gDevice respondsToSelector:@selector(newSealedLibraryWithURL:error:)]
+                        ? [(id<GM20BSealedLibraryDevice>)gDevice newSealedLibraryWithURL:url error:&error]
+                        : [gDevice newLibraryWithURL:url error:&error];
         if (!l.library)
             fprintf(stderr, "library %s: %s\n", file.c_str(), error.localizedDescription.UTF8String);
         else

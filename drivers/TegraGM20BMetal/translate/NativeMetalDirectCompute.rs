@@ -74,6 +74,23 @@ impl std::ops::Deref for NativeComputePipeline {
     }
 }
 
+struct LocalVariants<'a> {
+    compile: &'a metal2vulkan::device::Device,
+    descriptor: &'a ComputePipelineDescriptor,
+    made: std::cell::RefCell<Vec<(VariantKey, Arc<NativeComputePipeline>)>>,
+}
+
+impl KernelVariants for LocalVariants<'_> {
+    fn pipeline(&self, key: &VariantKey, budget: &Budget) -> Result<Arc<NativeComputePipeline>, String> {
+        if let Some((_, found)) = self.made.borrow().iter().find(|(k, _)| k == key) {
+            return Ok(Arc::clone(found));
+        }
+        let built = Arc::new(compiled(self.compile, self.descriptor, key, budget)?);
+        self.made.borrow_mut().push((key.clone(), Arc::clone(&built)));
+        Ok(built)
+    }
+}
+
 struct Settled {
     pipeline: NativeComputePipeline,
     plan: BindingPlan,
@@ -83,16 +100,12 @@ struct Settled {
 
 fn settle(
     compile: &metal2vulkan::device::Device,
-    descriptor: &ComputePipelineDescriptor,
     (ask, state): (&NmbDirectDispatch, &BindState),
     dispatch: &Dispatch,
     budget: &Budget,
-    artifact: Option<&dyn KernelVariants>,
+    variants: &dyn KernelVariants,
 ) -> Result<Settled, String> {
-    let pipeline = |key: &VariantKey| match artifact {
-        Some(artifact) => artifact.pipeline(key, budget).map(|p| (*p).clone()),
-        None => compiled(compile, descriptor, key, budget),
-    };
+    let pipeline = |key: &VariantKey| variants.pipeline(key, budget).map(|p| (*p).clone());
     let mut base_key = VariantKey::new();
     if ask.region_mode == 2 {
         base_key.mask_grid = true;
@@ -230,29 +243,32 @@ pub fn direct(
         }
     };
     let stage_in = descriptor.stage_input.is_some();
-    let plain = settle(
+    let local = LocalVariants {
         compile,
         descriptor,
+        made: std::cell::RefCell::new(Vec::new()),
+    };
+    let variants: &dyn KernelVariants = artifact.unwrap_or(&local);
+    let plain = settle(
+        compile,
         (ask, &bind_state(Run::Bytes, ask, stage_in)?),
         &call,
         &budget,
-        artifact,
+        variants,
     )?;
     let moved = settle(
         compile,
-        descriptor,
         (ask, &bind_state(Run::Moved, ask, stage_in)?),
         &call,
         &budget,
-        artifact,
+        variants,
     )?;
     let bound = settle(
         compile,
-        descriptor,
         (ask, &bind_state(Run::Bound, ask, stage_in)?),
         &call,
         &budget,
-        artifact,
+        variants,
     )?;
     // InlineBytes have no buffer hazard entries; the moved and bound plans expose those accesses.
     let [buffer_reads, buffer_writes, texture_reads, texture_writes] =

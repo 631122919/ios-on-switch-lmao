@@ -12,6 +12,13 @@
 #include "../cubic.h"
 #include "../written_textures.h"
 
+#ifndef GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+#define GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+@protocol GM20BSealedLibraryDevice <NSObject>
+- (id<MTLLibrary>)newSealedLibraryWithURL:(NSURL *)url error:(NSError **)error;
+@end
+#endif
+
 namespace probe {
 
 inline std::vector<std::string> split(const std::string &s)
@@ -294,9 +301,10 @@ inline id<MTLLibrary> frameworkLibrary(id<MTLDevice> dev, const std::string &pat
     if (!loaded[key]) {
         const char *root = getenv("PROBE_LIB_ROOT");
         NSError *e = nil;
-        if (id<MTLLibrary> l =
-                [dev newLibraryWithURL:[NSURL fileURLWithPath:@((std::string(root ? root : "") + path).c_str())]
-                                 error:&e])
+        NSURL *url = [NSURL fileURLWithPath:@((std::string(root ? root : "") + path).c_str())];
+        if (id<MTLLibrary> l = [dev respondsToSelector:@selector(newSealedLibraryWithURL:error:)]
+                                   ? [(id<GM20BSealedLibraryDevice>)dev newSealedLibraryWithURL:url error:&e]
+                                   : [dev newLibraryWithURL:url error:&e])
             loaded[key] = l;
     }
     return loaded[key];

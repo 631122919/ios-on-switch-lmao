@@ -16,6 +16,13 @@
 #import "../TegraGM20BMetalPipelineKey.h"
 #import "../TegraGM20BMetalRenderKey.h"
 
+#ifndef GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+#define GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+@protocol GM20BSealedLibraryDevice <NSObject>
+- (id<MTLLibrary>)newSealedLibraryWithURL:(NSURL *)url error:(NSError **)error;
+@end
+#endif
+
 namespace probe {
 
 struct Shape {
@@ -304,7 +311,10 @@ inline id<MTLLibrary> library(id<MTLDevice> dev, const std::string &name)
             path = std::string(root ? root : "") + name;
         }
         NSError *e = nil;
-        if (id<MTLLibrary> l = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&e])
+        NSURL *url = [NSURL fileURLWithPath:@(path.c_str())];
+        if (id<MTLLibrary> l = [dev respondsToSelector:@selector(newSealedLibraryWithURL:error:)]
+                                   ? [(id<GM20BSealedLibraryDevice>)dev newSealedLibraryWithURL:url error:&e]
+                                   : [dev newLibraryWithURL:url error:&e])
             loaded[key] = l;
     }
     return loaded[key];

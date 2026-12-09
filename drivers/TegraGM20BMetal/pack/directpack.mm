@@ -40,11 +40,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <set>
-#include "../compiler/compiler_stages.h"
+#include "../direct_stage_cache.h"
 #include "../emit.h"
 #include "../own_states.h"
 #include "../record_parts.h"
-#include "../translate/NativeMetalTranslate.h"
 #include "../xr_pass.h"
 #include "../zeta.h"
 #include "TwoPlaneStandIn.h"
@@ -335,9 +334,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "usage: directpack <default.metallib> <corpus.log> <records.bin>\n");
             return 2;
         }
-        id<MTLDevice> libraries = (id<MTLDevice>)[GM20BOfflineDevice new];
+        GM20BOfflineDevice *offlineDevice = [GM20BOfflineDevice new];
+        id<MTLDevice> libraries = (id<MTLDevice>)offlineDevice;
         NSError *error = nil;
-        id<MTLLibrary> qc = [libraries newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
+        id<MTLLibrary> qc = [offlineDevice newSealedLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
         NSString *text = [NSString stringWithContentsOfFile:@(argv[2]) encoding:NSUTF8StringEncoding error:nil];
         Writer w = {fopen(argv[3], "wb")};
         if (!qc || !text || !w.f) {
@@ -346,7 +346,7 @@ int main(int argc, char **argv)
         }
         id<MTLLibrary> own = nil, standIn = nil;
         if (const char *path = getenv("PROBE_OWN_LIB"); path && *path) {
-            own = [libraries newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+            own = [offlineDevice newSealedLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
             dispatch_data_t data = dispatch_data_create(kTwoPlaneStandInLibrary, sizeof kTwoPlaneStandInLibrary,
                                                         nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             standIn = own ? [libraries newLibraryWithData:data error:&error] : nil;
@@ -356,13 +356,11 @@ int main(int argc, char **argv)
             }
         }
         // every register emit writes, over no baseline: directlink.py sets them over the context
-        constexpr size_t kHostCacheBytes = 128u << 20;
-        nmb_keep_translations(kHostCacheBytes);
-        switch_compiler::CompiledStages keptStages(kHostCacheBytes);
+        gm20b::DirectStageCache stageCache;
         gm20b::PackRules rules;
         rules.varying = gm20b::emittableMethods();
         gm20b::Direct direct(std::move(rules), false, offline::translator());
-        direct.keepStages(&keptStages);
+        stageCache.attach(direct);
         direct.makeVariants(true);
         direct.keepBoundDraws(true);
         Counts counts;

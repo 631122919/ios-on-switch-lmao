@@ -142,6 +142,7 @@ filegroup(
         "direct.cpp",
         "direct.h",
         "direct_abi.h",
+        "direct_stage_cache.h",
         "compiler/compiler_stages.h",
         "translate/NativeMetalTranslate.h",
         "direct_compute.cpp",

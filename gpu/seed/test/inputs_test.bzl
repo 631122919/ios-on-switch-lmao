@@ -191,6 +191,8 @@ def _pack_impl(ctx):
     asserts.equals(env, len(expected_units), len([f for f in link.inputs.to_list() if f.is_directory]), "every unit's probe runs")
     (stamp,) = _actions(env, "MetalRawStamp")
     asserts.true(env, [p for p in _names(stamp) if p.endswith("MANIFEST.json")] != [], "the stamp reads the key")
+    asserts.true(env, [p for p in _names(stamp) if p.endswith("/pack.bin")] != [], "the stamp reads standalone pack.bin")
+    asserts.equals(env, [], [f.short_path for f in stamp.inputs.to_list() if f.is_directory], "the stamp reads no linked directory")
     return analysistest.end(env)
 
 _pack_test = analysistest.make(_pack_impl)
@@ -229,6 +231,7 @@ def _pack_apps_impl(ctx):
 _pack_apps_test = analysistest.make(_pack_apps_impl)
 
 def seed_inputs_tests(name, crawl, crawl_apps, pack, pack_apps, seed, seed_apps):
+    """Registers analysis tests for shader crawl, seed, and pack inputs."""
     _crawl_test(name = name + "_crawl", target_under_test = crawl)
     _crawl_apps_test(name = name + "_crawl_apps", target_under_test = crawl_apps)
     _seed_test(name = name + "_seed", target_under_test = seed)
