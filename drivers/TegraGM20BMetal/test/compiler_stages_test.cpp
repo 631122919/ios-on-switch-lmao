@@ -11,6 +11,7 @@
 #include "../compiler/compiler_facts.h"
 #include "../compiler/compiler_libraries.h"
 #include "../compiler/compiler_stages.h"
+#include "TegraGM20BCompilerABI.h"
 #include "../TegraGM20BMetalOffline.h"
 #include "../gm20b_cache.h"
 #include "../pack.h"

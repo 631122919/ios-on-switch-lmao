@@ -87,6 +87,7 @@ struct State {
     MTLRenderPipelineDescriptor *d;
     id<MTLLibrary> library = nil;  // the library its functions are made from
     std::string framework;         // that library's framework (parseState), "" for QuartzCore's and a bundle's
+    std::string libraryPath;       // the crawl path from "@L <path>", "" for QuartzCore's and own states
     unsigned vertexBuffer = 99, vertexStride = 0;
     gm20b::CubicBinds cubic;  // a line naming the state's cubic variant (" | cubic ...", cubic.h): its binds
     // a line naming the state's sampled two-plane variant (" | xrs=<slots>", xr_pass.h): its slots, which its key

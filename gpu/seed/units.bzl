@@ -95,8 +95,11 @@ _CRAWL_DOMAINS = ROOT_DOMAINS + ["device_data"]
 
 # (domain, unit_prefix, count)
 _PACK_LAYOUT = [
-    ("quartzcore", "ca", 32),
-    ("renderbox", "rb", 8),
+    ("quartzcore_hot", "ca_hot", 4),
+    ("quartzcore_manifest", "ca_manifest", 2),
+    ("quartzcore", "ca", 128),
+    ("renderbox_hot", "rb_hot", 2),
+    ("renderbox", "rb", 32),
     ("mps_nn", "mps_nn", 1),
     ("mps_image", "mps_image", 1),
     ("mps_core", "mps_core", 1),
@@ -136,13 +139,14 @@ _SEED_LAYOUT = [
     ("device_data", "device_data", 2),
 ]
 
-def _two(i):
-    return ("0" + str(i))[-2:]
+def _pad(i, width):
+    return ("000" + str(i))[-width:]
 
 def _unit_names(prefix, count):
     if count == 1:
         return [prefix]
-    return ["{}_{}".format(prefix, _two(i)) for i in range(count)]
+    width = 3 if count >= 100 else 2
+    return ["{}_{}".format(prefix, _pad(i, width)) for i in range(count)]
 
 def _sort_letter(device_path):
     for prefix in OTHER_STRIP_PREFIXES:
@@ -307,7 +311,7 @@ def seed_view(ctx, crawl, unit, store_by_domain):
 def pack_view(crawl, unit):
     """Build the minimal per-domain library view for a seed_pipeline_pack probe unit."""
     domain = unit.domain
-    if domain == "quartzcore":
+    if domain in ("quartzcore", "quartzcore_hot", "quartzcore_manifest"):
         return struct(
             name = unit.name,
             domain = domain,
@@ -385,6 +389,7 @@ def pack_view(crawl, unit):
             is_own = False,
             use_device_libraries = True,
         )
+    crawl_domain = "renderbox" if domain == "renderbox_hot" else domain
     return struct(
         name = unit.name,
         domain = domain,
@@ -392,7 +397,7 @@ def pack_view(crawl, unit):
         overlay_roots = [],
         embedded_roots = [],
         tree_data_root = None,
-        files = depset([crawl.qc], transitive = [crawl.domain_files[domain]]),
+        files = depset([crawl.qc], transitive = [crawl.domain_files[crawl_domain]]),
         qc = crawl.qc,
         is_own = False,
         use_device_libraries = False,

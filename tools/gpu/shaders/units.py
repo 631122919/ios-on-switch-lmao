@@ -186,6 +186,13 @@ def pack_subkey(line: str) -> str:
     return line
 
 
+_UNIT_LIBRARY_DOMAIN = {
+    'quartzcore_hot': 'quartzcore',
+    'quartzcore_manifest': 'quartzcore',
+    'renderbox_hot': 'renderbox',
+}
+
+
 def verify_routing(
     line: str,
     unit_name: str,
@@ -204,9 +211,10 @@ def verify_routing(
         raise ValueError(f'corpus line routed to driver-own unit {unit_name!r}: {line[:160]}')
     if unit_domain == 'cross_lib':
         return
+    expected_domain = _UNIT_LIBRARY_DOMAIN.get(unit_domain, unit_domain)
     libs = extract_libs(line)
     if not libs:
-        if unit_domain != 'quartzcore':
+        if expected_domain != 'quartzcore':
             raise ValueError(
                 f'implicit QuartzCore line routed to unit {unit_name!r} (domain {unit_domain!r}): {line[:160]}'
             )
@@ -220,7 +228,7 @@ def verify_routing(
             device_data_shas=device_data_shas,
             app_paths=app_paths,
         )
-        if lib_domain != unit_domain:
+        if lib_domain != expected_domain:
             raise ValueError(
                 f'unit {unit_name!r} (domain {unit_domain!r}) cannot stage library {lib!r} '
                 f'(domain {lib_domain!r}): {line[:160]}'
@@ -236,6 +244,7 @@ def route_line(
     root_sha_to_domain: Mapping[str, str] | None = None,
     device_data_shas: Set[str] = frozenset(),
     app_paths: Set[str] = frozenset(),
+    domain_override: str | None = None,
 ) -> str:
     """Route `line` to its deterministic semantic unit and assert its libraries stay within that domain."""
     domain = line_domain(
@@ -246,6 +255,8 @@ def route_line(
         device_data_shas=device_data_shas,
         app_paths=app_paths,
     )
+    if domain_override is not None and domain != 'cross_lib':
+        domain = domain_override
     candidates = spec.domain_units[domain]
     if len(candidates) == 1:
         unit = candidates[0]

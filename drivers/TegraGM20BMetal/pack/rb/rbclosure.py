@@ -111,10 +111,17 @@ def for_quartzcore(directory: Path, digest: str) -> tuple[rbspec.Tables, Closure
     return None
 
 
-def made(directory: Path, digest: str, corpus: Iterable[str], key: Callable[[str], str]) -> list[str]:
-    """Give the closure's states the corpus lacks, for the IPSW whose QuartzCore library has SHA-256 `digest`."""
+def made(
+    directory: Path,
+    digest: str,
+    corpus: Iterable[str],
+    key: Callable[[str], str],
+    *,
+    include_have: bool = False,
+) -> list[str]:
+    """Give the closure's states for the IPSW whose QuartzCore library has SHA-256 `digest`."""
     found = for_quartzcore(directory, digest)
-    return lines(*found, corpus, key) if found else []
+    return lines(*found, corpus, key, include_have=include_have) if found else []
 
 
 def hot_target_keys(
@@ -144,15 +151,30 @@ def hot_made_keys(directory: Path, digest: str, corpus: Iterable[str], key: Call
     return hot_target_keys(*found, corpus, key) if found else set()
 
 
-def lines(tables: rbspec.Tables, closure: Closure, corpus: Iterable[str], key: Callable[[str], str]) -> list[str]:
-    """Give the closure's states of the corpus's RenderBox lines that the corpus lacks, each once by `key`.
+def lines(
+    tables: rbspec.Tables,
+    closure: Closure,
+    corpus: Iterable[str],
+    key: Callable[[str], str],
+    *,
+    include_have: bool = False,
+) -> list[str]:
+    """Give the closure's states of the corpus's RenderBox lines, each once by `key`.
 
-    `key` is the pack's state key of a line (make_pack.state_key): the journal spells one state several ways.
+    By default subtracts states already in `corpus`. When `include_have` is set, keeps corpus states that
+    participate in the closure (excluding exempt and unplaced lines) so harvesting a closure state does not
+    mutate the closure set.
     """
     seeds = [line.rstrip('\n') for line in corpus if rbspec.renderbox_line(line)]
-    have = {key(line) for line in seeds}
+    have = set() if include_have else {key(line) for line in seeds}
     out: dict[str, str] = {}
     for seed in seeds:
+        if include_have:
+            spec = rbspec.decode(seed)
+            if spec is None or spec.function in closure.exempt:
+                continue
+            if placed(tables, closure, list(spec.words), spec.colours) != (list(spec.words), spec.colours):
+                continue
         for line in states_of(tables, closure, seed):
             k = key(line)
             if k not in have:

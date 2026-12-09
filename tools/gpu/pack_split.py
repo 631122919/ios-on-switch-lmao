@@ -36,12 +36,25 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix='_pack_split_', dir=Path.cwd()) as tmp:
         work = Path(tmp) / 'work'
         work.mkdir(parents=True)
-        corpus = make_pack.ca_corpus(args.qc.resolve(), args.corpus.resolve(), work, names, preferences)
+        groups = make_pack.ca_corpus_groups(args.qc.resolve(), args.corpus.resolve(), work, names, preferences)
 
-        def route(line: str) -> str:
-            return units.route_line(line, spec, units.pack_subkey(line), embedded_shas=embedded_shas)
+        def route(group: str, line: str) -> str:
+            override: str | None = None if group == 'other' else group
+            if override is None:
+                base = units.line_domain(line, spec, embedded_shas=embedded_shas)
+                if base == 'quartzcore':
+                    override = 'quartzcore_hot'
+                elif base == 'renderbox':
+                    override = 'renderbox_hot'
+            return units.route_line(
+                line,
+                spec,
+                units.pack_subkey(line),
+                embedded_shas=embedded_shas,
+                domain_override=override,
+            )
 
-        made = make_pack.split_units(corpus, work, spec.unit_names, route)
+        made = make_pack.split_unit_groups(groups, work, spec.unit_names, route)
         if len(made) != len(args.out):
             sys.exit(f'the generator made {len(made)} units, the build declares {len(args.out)}')
         for bucket, out in zip(made, args.out, strict=True):

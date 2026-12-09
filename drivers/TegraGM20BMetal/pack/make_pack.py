@@ -160,18 +160,23 @@ def cold_ca_line(tables: object, tier: str, line: str) -> bool:
     return tier != 'closure' and blend not in HOT_GLASS_BLUR_BLENDS
 
 
+def _qc_tables_path(qc: Path) -> tuple[str, Path | None]:
+    digest = hashlib.sha256(qc.read_bytes()).hexdigest()
+    for path in sorted((HERE / 'ca').glob('qc-*.json')):
+        with open(path) as f:
+            if json.load(f).get('metallib_sha256') == digest:
+                return digest, path
+    return digest, None
+
+
 def ca_corpus(qc: Path, corpus: Path, work: Path, names: list[str] = (), preferences: Path = STAGER) -> Path:
     """Give the corpus with its Core Animation lines as harvested and those made from their names (ca/ tables).
 
     RenderBox's states follow the corpus's own, with the tier-1 closure rb/rbclosure.py makes of them (target-retargeted
     forms promoted to tier 0). Without this QuartzCore's tables in ca/, the corpus as it is.
     """
-    digest = hashlib.sha256(qc.read_bytes()).hexdigest()
-    for path in sorted((HERE / 'ca').glob('qc-*.json')):
-        with open(path) as f:
-            if json.load(f).get('metallib_sha256') == digest:
-                break
-    else:
+    digest, path = _qc_tables_path(qc)
+    if path is None:
         print(f"make_pack: no QuartzCore tables for default.metallib {digest[:16]}: the corpus's states as they are")
         return corpus
     out = work / 'corpus.ca.log'
@@ -197,6 +202,45 @@ def ca_corpus(qc: Path, corpus: Path, work: Path, names: list[str] = (), prefere
     return out
 
 
+def ca_corpus_groups(
+    qc: Path, corpus: Path, work: Path, names: list[str] = (), preferences: Path = STAGER
+) -> dict[str, list[str]]:
+    """Give cache-isolated pack line groups for quartzcore, renderbox, and remaining domains."""
+    del work
+    digest, path = _qc_tables_path(qc)
+    with open(corpus) as src:
+        lines = src.readlines()
+    if path is None:
+        print(f"make_pack: no QuartzCore tables for default.metallib {digest[:16]}: the corpus's states as they are")
+        return {'other': lines}
+    sys.path.insert(0, str(HERE / 'ca'))
+    import caspec  # noqa: PLC0415 (ca/ is only on the path here)
+    import deepcolour  # noqa: PLC0415
+
+    cif10 = deepcolour.cif10(preferences)
+    print(f'make_pack: CADeviceUseCIF10 as {preferences.name} leaves it: {"MobileGestalt" if cif10 is None else cif10}')
+    renderbox, why = renderbox_tagger(digest)
+    other = [renderbox(line) for line in lines if not caspec.corpus_fields(line)[0]]
+    rb_clos = renderbox_closure(digest, lines, include_have=True)
+    hot_rb = renderbox_hot_closure_keys(digest, lines)
+    rb_hot = [renderbox(line) + '\n' for line in rb_clos if state_key(line) in hot_rb]
+    rb_cold = [cold_line(renderbox(line)) + '\n' for line in rb_clos]
+    ca_groups = ca_state_groups(path, corpus, names, cif10)
+    for group_tiers in ca_groups.values():
+        for tier, made in group_tiers:
+            print(f'make_pack: Core Animation states, {tier}: {len(made)}')
+    for reason, count in sorted(why.items()):
+        print(f'make_pack: RenderBox fetching states, {reason}: {count}')
+    return {
+        'quartzcore_hot': [line + '\n' for _tier, made in ca_groups['quartzcore_hot'] for line in made],
+        'quartzcore_manifest': [line + '\n' for _tier, made in ca_groups['quartzcore_manifest'] for line in made],
+        'quartzcore': [line + '\n' for _tier, made in ca_groups['quartzcore'] for line in made],
+        'other': other,
+        'renderbox_hot': rb_hot,
+        'renderbox': rb_cold,
+    }
+
+
 def renderbox_tagger(digest: str) -> tuple[Callable[[str], str], dict[str, int]]:
     """Give the function tagging RenderBox's lines with their fetch-free forms (rb/rbfree.py), and its counts.
 
@@ -212,15 +256,15 @@ def renderbox_tagger(digest: str) -> tuple[Callable[[str], str], dict[str, int]]
     return made
 
 
-def renderbox_closure(digest: str, lines: list[str]) -> list[str]:
-    """Give the RenderBox states rb/rbclosure.py makes of the corpus's that the corpus lacks.
+def renderbox_closure(digest: str, lines: list[str], *, include_have: bool = False) -> list[str]:
+    """Give the RenderBox states rb/rbclosure.py makes of the corpus's (optionally keeping corpus closure states).
 
     For the IPSW whose QuartzCore library has SHA-256 `digest`; none where its rb/ table has no closure.
     """
     sys.path.insert(0, str(HERE / 'rb'))
     import rbclosure  # noqa: PLC0415 (rb/ is only on the path here)
 
-    made = rbclosure.made(HERE / 'rb', digest, lines, state_key)
+    made = rbclosure.made(HERE / 'rb', digest, lines, state_key, include_have=include_have)
     print(f'make_pack: RenderBox states, closure: {len(made)}')
     return made
 
@@ -234,6 +278,47 @@ def renderbox_hot_closure_keys(digest: str, lines: list[str]) -> set[str]:
     if hot:
         print(f'make_pack: RenderBox states, closure tier 0: {len(hot)}')
     return hot
+
+
+def _ca_harvested_and_named(tables: object, corpus: Path, names: list[str]) -> tuple[list[str], list[str]]:
+    import caset  # noqa: PLC0415
+    import caspec  # noqa: PLC0415
+
+    with open(corpus) as f:
+        drawn = [line.rstrip('\n') for line in f if line.startswith('R ok=1 ') and caspec.corpus_fields(line)[0]]
+    drawn = [line for line in drawn if drawn_here(line, tables.t['build'])]
+    foreign = {line for line in drawn if not caspec.made_of_name(tables, line)}
+    print(f"make_pack: Core Animation states harvested, another build's constants for their names: {len(foreign)}")
+    harvested = [line for line in drawn if line not in foreign]
+    named = caset.corpus_names(str(corpus), tables) + [n for n in names if caset.makes(tables, n)]
+    return harvested, named
+
+
+def _dedup_state_lines(lines: list[str], seen: set[str]) -> list[str]:
+    out = []
+    for line in lines:
+        key = state_key(line)
+        if key not in seen:
+            seen.add(key)
+            out.append(line)
+    return out
+
+
+def _tag_ca_tiers(
+    tables: object, tiers: list[tuple[str, list[str]]], why: dict[str, int]
+) -> list[tuple[str, list[str]]]:
+    import caset  # noqa: PLC0415
+
+    return [
+        (
+            tier,
+            [
+                (cold_line if cold_ca_line(tables, tier, line) else str)(caset.with_fetch_rung(tables, line, why))
+                for line in lines
+            ],
+        )
+        for tier, lines in tiers
+    ]
 
 
 def ca_states(
@@ -252,35 +337,56 @@ def ca_states(
     import caspec  # noqa: PLC0415
 
     tables = caspec.Tables(str(tables_path))
+    harvested, named = _ca_harvested_and_named(tables, corpus, names)
     keys: set[str] = set()
-
-    def fresh(line: str) -> bool:
-        key = state_key(line)
-        return not (key in keys or keys.add(key))
-
-    with open(corpus) as f:
-        drawn = [line.rstrip('\n') for line in f if line.startswith('R ok=1 ') and caspec.corpus_fields(line)[0]]
-    drawn = [line for line in drawn if drawn_here(line, tables.t['build'])]
-    foreign = {line for line in drawn if not caspec.made_of_name(tables, line)}
-    print(f"make_pack: Core Animation states harvested, another build's constants for their names: {len(foreign)}")
-    out = [('harvested', [line for line in drawn if line not in foreign and fresh(line)])]
-    named = caset.corpus_names(str(corpus), tables) + [n for n in names if caset.makes(tables, n)]
+    out = [('harvested', _dedup_state_lines(harvested, keys))]
     for tier, labels in caset.labels(tables, named, CA_TIERS, cif10).items():
-        out.append((tier, [line for line in (caspec.state_line(tables, n) for n in labels) if fresh(line)]))
+        out.append((tier, _dedup_state_lines([caspec.state_line(tables, n) for n in labels], keys)))
     why: dict[str, int] = {}
-    tagged = [
-        (
-            tier,
-            [
-                (cold_line if cold_ca_line(tables, tier, line) else str)(caset.with_fetch_rung(tables, line, why))
-                for line in lines
-            ],
-        )
-        for tier, lines in out
-    ]
+    tagged = _tag_ca_tiers(tables, out, why)
     for reason, count in sorted(why.items()):
         print(f'make_pack: fetching states, {reason}: {count}')
     return tagged
+
+
+def ca_state_groups(
+    tables_path: Path, corpus: Path, names: list[str] = (), cif10: bool | None = None
+) -> dict[str, list[tuple[str, list[str]]]]:
+    """Give cache-isolated Core Animation state groups: quartzcore_hot, quartzcore_manifest, and quartzcore."""
+    sys.path.insert(0, str(HERE / 'ca'))
+    import caset  # noqa: PLC0415 (ca/ is only on the path here)
+    import caspec  # noqa: PLC0415
+
+    tables = caspec.Tables(str(tables_path))
+    harvested, named = _ca_harvested_and_named(tables, corpus, names)
+    grouped = caset.label_groups(tables, named, cif10)
+
+    manifest_keys: set[str] = set()
+    manifest_tiers = [
+        (tier, _dedup_state_lines([caspec.state_line(tables, n) for n in labels], manifest_keys))
+        for tier, labels in grouped['quartzcore_manifest']
+    ]
+
+    hot_keys: set[str] = set()
+    hot_tiers = [('harvested', _dedup_state_lines(harvested, hot_keys))]
+    for tier, labels in grouped['quartzcore_hot']:
+        hot_tiers.append((tier, _dedup_state_lines([caspec.state_line(tables, n) for n in labels], hot_keys)))
+
+    closure_keys = set(manifest_keys)
+    closure_tiers = [
+        (tier, _dedup_state_lines([caspec.state_line(tables, n) for n in labels], closure_keys))
+        for tier, labels in grouped['quartzcore']
+    ]
+
+    why: dict[str, int] = {}
+    result = {
+        'quartzcore_hot': _tag_ca_tiers(tables, hot_tiers, why),
+        'quartzcore_manifest': _tag_ca_tiers(tables, manifest_tiers, why),
+        'quartzcore': _tag_ca_tiers(tables, closure_tiers, why),
+    }
+    for reason, count in sorted(why.items()):
+        print(f'make_pack: fetching states, {reason}: {count}')
+    return result
 
 
 def drawn_here(line: str, build: str) -> bool:
@@ -524,6 +630,12 @@ def split_buckets(
     return dirs
 
 
+def _is_pack_state_line(line: str) -> bool:
+    return (
+        line.startswith('R ') and (' label=com.apple.coreanimation.' in line or FRAMEWORK.search(line))
+    ) or line.startswith('D ok=1 ')
+
+
 def split_units(
     corpus: Path,
     work: Path,
@@ -534,13 +646,22 @@ def split_units(
 
     Empty units get an empty corpus.log so probe.py / directbucket.py fast-skip them without spawning directpack.
     """
-    lines: dict[str, list[str]] = {name: [] for name in unit_names}
     with open(corpus) as f:
-        for line in f:
-            if (
-                line.startswith('R ') and (' label=com.apple.coreanimation.' in line or FRAMEWORK.search(line))
-            ) or line.startswith('D ok=1 '):
-                unit = route(line)
+        return split_unit_groups({'all': f.readlines()}, work, unit_names, lambda _group, line: route(line))
+
+
+def split_unit_groups(
+    groups: dict[str, list[str]],
+    work: Path,
+    unit_names: list[str],
+    route: Callable[[str, str], str],
+) -> list[Path]:
+    """Write each semantic unit's corpus into work/<unit>/corpus.log using `route(group, line) -> unit_name`."""
+    lines: dict[str, list[str]] = {name: [] for name in unit_names}
+    for group, group_lines in groups.items():
+        for line in group_lines:
+            if _is_pack_state_line(line):
+                unit = route(group, line)
                 if unit not in lines:
                     raise ValueError(f'router returned unknown unit {unit!r}')
                 lines[unit].append(line)

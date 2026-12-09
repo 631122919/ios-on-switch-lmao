@@ -27,9 +27,9 @@ def _libs(action):
     return sorted([p for p in _names(action) if p in _ALL_LIBS])
 
 def _expected_domain_libs(domain):
-    if domain == "quartzcore":
+    if domain in ("quartzcore", "quartzcore_hot", "quartzcore_manifest"):
         return sorted([_QC])
-    if domain == "renderbox":
+    if domain in ("renderbox", "renderbox_hot"):
         return sorted([_QC, _RB, _ICON])
     if domain == "gess_mlx":
         return sorted([_QC, _GESS])

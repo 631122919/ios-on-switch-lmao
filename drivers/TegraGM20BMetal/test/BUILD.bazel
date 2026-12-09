@@ -96,38 +96,38 @@ host_library(
 host_library(
     name = "device_forms",
     srcs = DEVICE_FORMS_SRCS,
-    alwayslink = False,
     copts = METAL_DEVICE_COPTS,
     cxx_std = "c++17",
     deps = [":device_runtime"],
+    alwayslink = False,
 )
 
 host_library(
     name = "fx_host",
     srcs = FX_SRCS,
     hdrs = GM20B_ABI_HEADERS + ["//drivers/TegraGM20BMetal:gm20b_runtime_headers"],
-    alwayslink = False,
     copts = ["-Idrivers/TegraGM20B"],
     cxx_std = "c++17",
     deps = ["//kits/SwitchGM20B:classes"],
+    alwayslink = False,
 )
 
 host_library(
     name = "pack_records_host",
     srcs = PACK_RECORD_SRCS,
     hdrs = ["//drivers/TegraGM20BMetal:gm20b_runtime_headers"],
-    alwayslink = False,
     cxx_std = "c++17",
+    alwayslink = False,
 )
 
 host_library(
     name = "shader_compiler_request_host",
     srcs = SHADER_COMPILER_REQUEST_UNITS,
     hdrs = SHADER_COMPILER_REQUEST_HDRS,
-    alwayslink = False,
     copts = ["-Idrivers/TegraGM20BMetal/plugin"],
     cxx_std = "c++17",
     deps = ["//drivers/TegraGM20BMetal/abi:metal_abi"],
+    alwayslink = False,
 )
 
 host_library(
@@ -740,8 +740,8 @@ test_table(
     },
     abi_hdrs = True,
     classes = True,
-    deps = [":fx_host"],
     runtime_hdrs = True,
+    deps = [":fx_host"],
 )
 
 test_table(
@@ -878,8 +878,8 @@ test_table(
             "extra_srcs": ["//kits/SwitchGM20B:class_headers"],
         },
     },
-    deps = [":pack_records_host"],
     runtime_hdrs = True,
+    deps = [":pack_records_host"],
 )
 
 test_table(
@@ -986,9 +986,9 @@ test_table(
         "plan_completion_test": {},
         "plan_resources_test": {},
     },
-    deps = [":semantic_plan_host"],
     metal_abi = True,
     runtime_hdrs = True,
+    deps = [":semantic_plan_host"],
 )
 
 test_table(
@@ -2185,9 +2185,9 @@ host_library(
         "semantic_setters.cpp",
     ]),
     hdrs = SEMANTIC_PLAN_HDRS,
-    alwayslink = False,
     cxx_std = "c++17",
     deps = ["//drivers/TegraGM20BMetal/abi:metal_abi"],
+    alwayslink = False,
 )
 
 [host_test(
@@ -2397,6 +2397,26 @@ objc_library(
         {"SWITCH_GROUPED_METALLIB": "$(rootpath //tools/gpu/maxwell:direct_runner)/grouped-pointer.metallib"},
     ),
 ]]
+
+metal_host_test(
+    name = "reflection_memo_test",
+    size = "small",
+    data = [":compiler_stages_metallib"],
+    env = {"SWITCH_STAGES_METALLIB": "$(rootpath :compiler_stages_metallib)"},
+    extra_srcs = metal_srcs([
+        "pack/direct_states.h",
+        "pack/probe_states.h",
+        "pack/reflection_memo.h",
+    ]) + ["//gpu:translate_host"],
+    linkopts = FACADE_LINKOPTS,
+    objc = True,
+    objc_copts = ["-Wno-missing-field-initializers"],
+    sanitize = False,
+    deps = [
+        ":compiler_engine_host",
+        ":runtime_plugin_host",
+    ],
+)
 
 [metal_host_test(
     name = name,

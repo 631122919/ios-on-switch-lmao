@@ -40,15 +40,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <set>
+#include "../compiler/compiler_stages.h"
 #include "../emit.h"
 #include "../own_states.h"
 #include "../record_parts.h"
+#include "../translate/NativeMetalTranslate.h"
 #include "../xr_pass.h"
 #include "../zeta.h"
 #include "TwoPlaneStandIn.h"
 #include "direct_kernels.h"
 #include "direct_states.h"
 #include "fetch_free_make.h"
+#include "reflection_memo.h"
 #include "../TegraGM20BMetalOffline.h"
 
 namespace {
@@ -261,8 +264,8 @@ void makeFetchFree(gm20b::Direct &direct, Writer &w, const probe::State &s, cons
 // has its twin only for a debug build's probe: gpu.cpp Device::pipeline), its fetch-free form, and one per test class
 // its draws can ask for (named " | tests=<class>" after its key, as the runtime names them). A line naming a sampled
 // two-plane or a written variant (" | xrs=", " | wtex=") makes that variant's records alone, its name last.
-void makeState(gm20b::Direct &direct, Writer &w, id<MTLLibrary> qc, const std::string &line,
-               gm20b::ProbeTextures textures, const probe::State &s, Counts &n)
+gm20b::CompileOutcome makeState(gm20b::Direct &direct, Writer &w, id<MTLLibrary> qc, const std::string &line,
+                                gm20b::ProbeTextures textures, const probe::State &s, Counts &n)
 {
     const auto make = [&](const std::string &key, gm20b::PackForm form, const gm20b::ProbeTextures &t,
                           gm20b::RuntimeRecord &rec) {
@@ -306,6 +309,7 @@ void makeState(gm20b::Direct &direct, Writer &w, id<MTLLibrary> qc, const std::s
                                                  : n.failed)++;
     n.sampled += s.xrSlots && outcome == gm20b::CompileOutcome::Made;
     n.written += !s.written.empty() && outcome == gm20b::CompileOutcome::Made;
+    return outcome;
 }
 
 void kernel(Writer &w, const std::string &key, gm20b::CompileOutcome outcome, const std::string &why,
@@ -352,26 +356,33 @@ int main(int argc, char **argv)
             }
         }
         // every register emit writes, over no baseline: directlink.py sets them over the context
+        constexpr size_t kHostCacheBytes = 128u << 20;
+        nmb_keep_translations(kHostCacheBytes);
+        switch_compiler::CompiledStages keptStages(kHostCacheBytes);
         gm20b::PackRules rules;
         rules.varying = gm20b::emittableMethods();
         gm20b::Direct direct(std::move(rules), false, offline::translator());
+        direct.keepStages(&keptStages);
         direct.makeVariants(true);
         direct.keepBoundDraws(true);
         Counts counts;
         std::set<std::string> reflected;
+        probe::RenderReflectionMemo reflectionMemo;
         probe::eachState(
             libraries, qc, own, standIn, probe::corpusLines(text, own != nil),
             [&](const std::string &line, bool ours, probe::State &s) {
                 gm20b::ProbeTextures textures = probe::probeTextures(line, ours);
                 textures.cubic = s.cubic;
-                makeState(direct, w, qc, line, textures, s, counts);
+                const gm20b::CompileOutcome outcome = makeState(direct, w, qc, line, textures, s, counts);
                 const std::string state = s.key.substr(0, gm20b::variantNameAt(s.key));
                 const uint64_t keys[3] = {s.fast, gm20b::packKeyHash(state), s.tier};
                 fwrite("DFKY", 1, 4, w.f);
                 w.bytes(keys, sizeof keys);
                 if (reflected.insert(state).second) {
                     std::string blob, why;
-                    const bool made = offline::renderReflection(s.d, blob, why);
+                    const bool made = outcome == gm20b::CompileOutcome::Made
+                                          ? reflectionMemo.reflect(s, line, ours, blob, why, offline::renderReflection)
+                                          : offline::renderReflection(s.d, blob, why);
                     reflection(w, false, state, made, blob, why, counts);
                 }
             },
