@@ -161,14 +161,6 @@ xcode_host = use_repo_rule("//bazel/host:xcode.bzl", "xcode_host")
 
 xcode_host(name = "xcode")
 
-# The checked-in pins (bazel/pinned), each copied in through Bazel's sha256 check (bazel/host/files.bzl).
-pinned_files = use_repo_rule("//bazel/host:files.bzl", "pinned_files")
-
-pinned_files(
-    name = "pinned",
-    sums = "//bazel/pinned:SHA256SUMS",
-)
-
 # --- Apple open source the kernel is built with (apple-oss-distributions tags), plus our patches ------------------
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
@@ -484,7 +476,6 @@ rust.toolchain(
     edition = "2024",
     extra_target_triples = [
         "aarch64-apple-ios",
-        "aarch64-apple-darwin",
     ],
     # rustfmt from the same release (//:format, //:format_test), not rules_rust's default nightly.
     rustfmt_version = "1.98.0",
@@ -494,8 +485,6 @@ rust.toolchain(
 )
 use_repo(
     rust,
-    "rust_macos_aarch64__aarch64-apple-darwin__stable_tools",
-    "rust_macos_aarch64__aarch64-apple-ios__stable_tools",
     "rust_toolchains",
 )
 

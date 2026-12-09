@@ -457,7 +457,7 @@ apple_resource_group(
 apple_resource_group(
     name = "media_resources",
     strip_structured_resources_prefixes = ["hw_test_app"],
-    structured_resources = ["@pinned//:hw_test_app/media/" + name for name in MEDIA],
+    structured_resources = ["//bazel/pinned:hw_test_app/media/" + name for name in MEDIA],
 )
 
 # --- The apps --------------------------------------------------------------------------------------------------
