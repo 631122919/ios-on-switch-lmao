@@ -75,8 +75,8 @@ host_test(
     ],
     deps = [
         ":lift_spec",
-        "//translate/arm64e:a64x",
-        "//translate/arm64e:macho",
-        "//translate/arm64e/opt:a64opt",
+        "//translate/arm64e/opt:a64opt_host",
+        "//translate/arm64e/test:a64x",
+        "//translate/arm64e/test:macho",
     ],
 )

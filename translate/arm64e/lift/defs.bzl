@@ -1,6 +1,6 @@
 """Hermetic, Bazel-cached ARM64e -> LLVM IR -> Cortex-A57 lifting rules."""
 
-load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_exec_proxy")
 
 _ENV = {
     "LANG": "C",
@@ -8,57 +8,38 @@ _ENV = {
     "TZ": "UTC",
 }
 
+_LIFT_COMPILE_CMD = """\
+set -e
+"$1" --spec "$2" --out "$3"
+"$4" -passes="default<O3>" -mcpu=cortex-a57 -mattr=-lse,-fullfp16,-pauth "$3" -o "$5"
+"$6" -mtriple=arm64-apple-ios17.0 -mcpu=cortex-a57 -mattr=-lse,-fullfp16,-pauth -O3 -filetype=obj "$5" -o "$7"
+"""
+
 def _a64x_llvm_lift_impl(ctx):
     spec = ctx.file.spec
-    base = ctx.label.name
+    base = ctx.attr.lift_name or ctx.label.name
     ll = ctx.actions.declare_file(base + ".ll")
     opt_bc = ctx.actions.declare_file(base + ".opt.bc")
     obj = ctx.actions.declare_file(base + ".o")
 
-    ctx.actions.run(
-        executable = ctx.executable._lifter,
-        arguments = ["--spec", spec.path, "--out", ll.path],
+    args = ctx.actions.args()
+    args.add(ctx.executable._lifter)
+    args.add(spec)
+    args.add(ll)
+    args.add(ctx.executable._opt)
+    args.add(opt_bc)
+    args.add(ctx.executable._llc)
+    args.add(obj)
+
+    ctx.actions.run_shell(
+        command = _LIFT_COMPILE_CMD,
+        arguments = [args],
         inputs = [spec],
-        outputs = [ll],
+        tools = [ctx.executable._lifter, ctx.executable._opt, ctx.executable._llc],
+        outputs = [ll, opt_bc, obj],
         env = _ENV,
-        mnemonic = "A64LiftIR",
-        progress_message = "Lifting ARM64e function %{input} to LLVM IR",
-    )
-
-    ctx.actions.run(
-        executable = ctx.executable._opt,
-        arguments = [
-            "-passes=default<O3>",
-            "-mcpu=cortex-a57",
-            "-mattr=-lse,-fullfp16,-pauth",
-            ll.path,
-            "-o",
-            opt_bc.path,
-        ],
-        inputs = [ll],
-        outputs = [opt_bc],
-        env = _ENV,
-        mnemonic = "A64LiftOpt",
-        progress_message = "Optimizing lifted LLVM IR %{input} (-O3 cortex-a57)",
-    )
-
-    ctx.actions.run(
-        executable = ctx.executable._llc,
-        arguments = [
-            "-mtriple=arm64-apple-ios17.0",
-            "-mcpu=cortex-a57",
-            "-mattr=-lse,-fullfp16,-pauth",
-            "-O3",
-            "-filetype=obj",
-            opt_bc.path,
-            "-o",
-            obj.path,
-        ],
-        inputs = [opt_bc],
-        outputs = [obj],
-        env = _ENV,
-        mnemonic = "A64LiftCodegen",
-        progress_message = "Compiling lifted IR %{input} to Cortex-A57 object",
+        mnemonic = "A64LiftCompile",
+        progress_message = "Lifting and compiling ARM64e function %{input}",
     )
 
     return [
@@ -70,16 +51,32 @@ def _a64x_llvm_lift_impl(ctx):
         ),
     ]
 
-a64x_llvm_lift = rule(
+_a64x_llvm_lift = rule(
     implementation = _a64x_llvm_lift_impl,
     doc = "Lift one pinned ARM64e function spec to SSA LLVM IR, optimize with opt -O3, and emit a Cortex-A57 Mach-O .o.",
     attrs = {
+        "lift_name": attr.string(),
         "spec": attr.label(mandatory = True, allow_single_file = [".lift"]),
         "_lifter": attr.label(default = "//translate/arm64e/lift:a64lift", executable = True, cfg = "exec"),
         "_opt": attr.label(default = "@llvm//:bin/opt", allow_single_file = True, executable = True, cfg = "exec"),
         "_llc": attr.label(default = "@llvm//:bin/llc", allow_single_file = True, executable = True, cfg = "exec"),
     },
 )
+
+def a64x_llvm_lift(name, visibility = None, **kwargs):
+    """Lift and compile one pinned ARM64e function spec in the canonical exec configuration."""
+    impl_name = name + "_exec"
+    _a64x_llvm_lift(
+        name = impl_name,
+        lift_name = name,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    a64x_exec_proxy(
+        name = name,
+        actual = ":" + impl_name,
+        visibility = visibility,
+    )
 
 def a64x_llvm_lift_unit(name, functions):
     """Lift a group of same-region functions into one a64x_dsc_splice unit.

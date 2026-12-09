@@ -1,10 +1,25 @@
+load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test", "a64x_sym_entries")
+load(
+    "//translate/arm64e/native:defs.bzl",
+    "a64x_dsc_splice",
+    "a64x_dsc_splice_bundle",
+    "a64x_py_gen",
+    "a64x_splice_host_test",
+    "a64x_splice_objs",
+    "a64x_sym_entries",
+    "repo_root",
+)
 
 package(default_visibility = ["//visibility:public"])
 
 lint_files()
+
+_BROTLI_ROOT = repo_root("@brotli_src//:all")
+
+_XZ_ROOT = repo_root("@xz_src//:all")
 
 _LIBZ = "/usr/lib/libz.1.dylib"
 
@@ -14,21 +29,23 @@ _LIBCOMP = "/usr/lib/libcompression.dylib"
 
 _LIBLZMA = "/usr/lib/liblzma.5.dylib"
 
-_MEM_SRCS = [
-    "mem_ops.S",
-    "@arm_optimized_routines//:string/aarch64/memcmp.S",
-    "@arm_optimized_routines//:string/aarch64/memcpy-advsimd.S",
-    "@arm_optimized_routines//:string/aarch64/memset.S",
-    "@arm_optimized_routines//:string/aarch64/strlen.S",
-]
-
-_MEM_HDRS = [
-    "//translate/arm64e/native:memset_pattern.h",
-    "@arm_optimized_routines//:string/aarch64/asmdefs.h",
-]
+a64x_splice_objs(
+    name = "mem_ops_objs",
+    srcs = [
+        "mem_ops.S",
+        "@arm_optimized_routines//:string/aarch64/memcmp.S",
+        "@arm_optimized_routines//:string/aarch64/memcpy-advsimd.S",
+        "@arm_optimized_routines//:string/aarch64/memset.S",
+        "@arm_optimized_routines//:string/aarch64/strlen.S",
+    ],
+    hdrs = [
+        "//translate/arm64e/native:memset_pattern.h",
+        "@arm_optimized_routines//:string/aarch64/asmdefs.h",
+    ],
+    copts = ["-DWANT_GNU_PROPERTY=0"],
+)
 
 _CODEC_COPTS = [
-    "-DWANT_GNU_PROPERTY=0",
     "-mstack-probe-size=1048576",
 ]
 
@@ -60,9 +77,15 @@ _XZ_API_HDRS = [
     "@xz_src//:src/liblzma/api/lzma/vli.h",
 ]
 
+py_binary(
+    name = "zlib_ng_gen_tool",
+    srcs = ["zlib_ng_gen.py"],
+    main = "zlib_ng_gen.py",
+)
+
 # Generate zlib-ng headers (replacing @ZLIB_SYMBOL_PREFIX@) and eliminate the
 # function-pointer table in deflate.c so all rodata stays in __TEXT,__const.
-genrule(
+a64x_py_gen(
     name = "zlib_ng_gen",
     srcs = [
         "@zlib_ng//:deflate.c",
@@ -80,74 +103,12 @@ genrule(
         "zlib_gen/zlib_name_mangling.h",
         "zlib_gen/zutil.h",
     ],
-    cmd = """
-mkdir -p $(@D)/zlib_gen
-sed 's/@ZLIB_SYMBOL_PREFIX@//g' $(execpath @zlib_ng//:zlib.h.in) > $(execpath zlib_gen/zlib.h)
-sed -e 's/@ZLIB_SYMBOL_PREFIX@//g' -e 's/#ifdef Z_HAVE_UNISTD_H/#if 1/' $(execpath @zlib_ng//:zconf.h.in) > $(execpath zlib_gen/zconf.h)
-cp $(execpath @zlib_ng//:zlib_name_mangling.h.empty) $(execpath zlib_gen/zlib_name_mangling.h)
-sed -e 's/extern z_const char \\* const PREFIX(z_errmsg)\\[10\\];/extern char *switch_z_errmsg(int err);/' \
-    -e 's/#define ERR_MSG(err) .*/#define ERR_MSG(err) switch_z_errmsg(err)/' \
-    $(execpath @zlib_ng//:zutil.h) > $(execpath zlib_gen/zutil.h)
-python3 - $(execpath @zlib_ng//:deflate.c) $(execpath zlib_gen/deflate_noptr.c) $(execpath @zlib_ng//:trees.c) $(execpath zlib_gen/trees_noptr.c) <<'PY'
-import sys
-src = open(sys.argv[1]).read()
-src = src.replace("    compress_func func;\\n} config;", "    uint8_t func_id;\\n} config;")
-for idx, fn in enumerate(["deflate_stored", "deflate_quick", "deflate_fast", "deflate_medium", "deflate_slow"]):
-    src = src.replace(", " + fn + "}", f", {idx}}}")
-helper = '''
-static block_state dispatch_deflate_func(uint8_t id, deflate_state *s, int flush) {
-    switch (id) {
-    case 0: return deflate_stored(s, flush);
-    case 1: return deflate_quick(s, flush);
-    case 2: return deflate_fast(s, flush);
-    case 3: return deflate_medium(s, flush);
-    default: return deflate_slow(s, flush);
-    }
-}
-'''
-src = src.replace("/* rank Z_BLOCK", helper + "\\n/* rank Z_BLOCK", 1)
-src = src.replace("    compress_func func;\\n", "    uint8_t func;\\n")
-src = src.replace("configuration_table[s->level].func;", "configuration_table[s->level].func_id;")
-src = src.replace("func != configuration_table[level].func", "func != configuration_table[level].func_id")
-src = src.replace("(*(configuration_table[s->level].func))(s, flush)", "dispatch_deflate_func(configuration_table[s->level].func_id, s, flush)")
-open(sys.argv[2], "w").write(src)
-
-tsrc = open(sys.argv[3]).read()
-old_descs = '''static const static_tree_desc  static_l_desc =
-{static_ltree, extra_lbits, LITERALS+1, L_CODES, MAX_BITS};
-
-static const static_tree_desc  static_d_desc =
-{static_dtree, extra_dbits, 0,          D_CODES, MAX_BITS};
-
-static const static_tree_desc  static_bl_desc =
-{(const ct_data *)0, extra_blbits, 0,   BL_CODES, MAX_BL_BITS};'''
-new_descs = '''static static_tree_desc resolve_stat_desc(const static_tree_desc *tag) {
-    uintptr_t k = (uintptr_t)tag;
-    if (k == 1) return (static_tree_desc){static_ltree, extra_lbits, LITERALS+1, L_CODES, MAX_BITS};
-    if (k == 2) return (static_tree_desc){static_dtree, extra_dbits, 0, D_CODES, MAX_BITS};
-    return (static_tree_desc){(const ct_data *)0, extra_blbits, 0, BL_CODES, MAX_BL_BITS};
-}'''
-assert old_descs in tsrc
-tsrc = tsrc.replace(old_descs, new_descs, 1)
-tsrc = tsrc.replace("&static_l_desc", "(const static_tree_desc *)(uintptr_t)1")
-tsrc = tsrc.replace("&static_d_desc", "(const static_tree_desc *)(uintptr_t)2")
-tsrc = tsrc.replace("&static_bl_desc", "(const static_tree_desc *)(uintptr_t)3")
-tsrc = tsrc.replace(
-    "const ct_data *stree  = desc->stat_desc->static_tree;\\n    int elems             = desc->stat_desc->elems;",
-    "static_tree_desc sd   = resolve_stat_desc(desc->stat_desc);\\n    const ct_data *stree  = sd.static_tree;\\n    int elems             = sd.elems;"
-)
-tsrc = tsrc.replace(
-    "const ct_data *stree    = desc->stat_desc->static_tree;\\n    const int *extra        = desc->stat_desc->extra_bits;\\n    int base                = desc->stat_desc->extra_base;\\n    unsigned int max_length = desc->stat_desc->max_length;",
-    "static_tree_desc sd     = resolve_stat_desc(desc->stat_desc);\\n    const ct_data *stree    = sd.static_tree;\\n    const int *extra        = sd.extra_bits;\\n    int base                = sd.extra_base;\\n    unsigned int max_length = sd.max_length;"
-)
-open(sys.argv[4], "w").write(tsrc)
-PY
-""",
+    tool = ":zlib_ng_gen_tool",
 )
 
 a64x_dsc_splice(
     name = "zlib_full",
-    srcs = _MEM_SRCS + [
+    srcs = [
         "zlib_support.c",
         ":zlib_gen/deflate_noptr.c",
         ":zlib_gen/trees_noptr.c",
@@ -180,7 +141,7 @@ a64x_dsc_splice(
         "@zlib_ng//:insert_string_roll.c",
         "@zlib_ng//:uncompr.c",
     ],
-    hdrs = _MEM_HDRS + [
+    hdrs = [
         ":zlib_gen/zconf.h",
         ":zlib_gen/zlib.h",
         ":zlib_gen/zlib_name_mangling.h",
@@ -277,6 +238,7 @@ a64x_dsc_splice(
             "_uncompress2",
         ],
     ),
+    extra_objs = [":mem_ops_objs"],
     imports = [
         "_dsc_libz_zcalloc " + _LIBZ + " - 2c92c9040 1b017c40 0",
         "_dsc_libz_zcfree " + _LIBZ + " - 2c92c6180 aa0103e0 0",
@@ -286,34 +248,50 @@ a64x_dsc_splice(
 )
 
 # Make bzip2's 3 immutable lookup tables const so they live in __TEXT,__const (0 writable globals).
-genrule(
+expand_template(
+    name = "bzip2_gen_blocksort",
+    out = "bzip2_gen/blocksort.c",
+    substitutions = {"Int32 incs[14]": "const Int32 incs[14]"},
+    template = "@bzip2_src//:blocksort.c",
+)
+
+expand_template(
+    name = "bzip2_gen_crctable",
+    out = "bzip2_gen/crctable.c",
+    substitutions = {"UInt32 BZ2_crc32Table[256]": "const UInt32 BZ2_crc32Table[256]"},
+    template = "@bzip2_src//:crctable.c",
+)
+
+expand_template(
+    name = "bzip2_gen_randtable",
+    out = "bzip2_gen/randtable.c",
+    substitutions = {"Int32 BZ2_rNums[512]": "const Int32 BZ2_rNums[512]"},
+    template = "@bzip2_src//:randtable.c",
+)
+
+expand_template(
+    name = "bzip2_gen_bzlib_private",
+    out = "bzip2_gen/bzlib_private.h",
+    substitutions = {
+        "extern Int32 BZ2_rNums[512];": "extern const Int32 BZ2_rNums[512];",
+        "extern UInt32 BZ2_crc32Table[256];": "extern const UInt32 BZ2_crc32Table[256];",
+    },
+    template = "@bzip2_src//:bzlib_private.h",
+)
+
+filegroup(
     name = "bzip2_const_gen",
     srcs = [
-        "@bzip2_src//:blocksort.c",
-        "@bzip2_src//:bzlib_private.h",
-        "@bzip2_src//:crctable.c",
-        "@bzip2_src//:randtable.c",
+        ":bzip2_gen_blocksort",
+        ":bzip2_gen_bzlib_private",
+        ":bzip2_gen_crctable",
+        ":bzip2_gen_randtable",
     ],
-    outs = [
-        "bzip2_gen/blocksort.c",
-        "bzip2_gen/bzlib_private.h",
-        "bzip2_gen/crctable.c",
-        "bzip2_gen/randtable.c",
-    ],
-    cmd = """
-mkdir -p $(@D)/bzip2_gen
-sed 's/^Int32 incs\\[14\\]/const Int32 incs[14]/' $(execpath @bzip2_src//:blocksort.c) > $(execpath bzip2_gen/blocksort.c)
-sed 's/^UInt32 BZ2_crc32Table\\[256\\]/const UInt32 BZ2_crc32Table[256]/' $(execpath @bzip2_src//:crctable.c) > $(execpath bzip2_gen/crctable.c)
-sed 's/^Int32 BZ2_rNums\\[512\\]/const Int32 BZ2_rNums[512]/' $(execpath @bzip2_src//:randtable.c) > $(execpath bzip2_gen/randtable.c)
-sed -e 's/^extern Int32 BZ2_rNums\\[512\\];/extern const Int32 BZ2_rNums[512];/' \
-    -e 's/^extern UInt32 BZ2_crc32Table\\[256\\];/extern const UInt32 BZ2_crc32Table[256];/' \
-    $(execpath @bzip2_src//:bzlib_private.h) > $(execpath bzip2_gen/bzlib_private.h)
-""",
 )
 
 a64x_dsc_splice(
     name = "bzip2_core",
-    srcs = _MEM_SRCS + [
+    srcs = [
         "bzip2_entry.c",
         ":bzip2_gen/blocksort.c",
         ":bzip2_gen/crctable.c",
@@ -323,7 +301,7 @@ a64x_dsc_splice(
         "@bzip2_src//:decompress.c",
         "@bzip2_src//:huffman.c",
     ],
-    hdrs = _MEM_HDRS + [
+    hdrs = [
         ":bzip2_gen/bzlib_private.h",
         "@bzip2_src//:bzlib.h",
     ],
@@ -345,6 +323,7 @@ a64x_dsc_splice(
             "_BZ2_bzDecompressInit",
         ],
     ),
+    extra_objs = [":mem_ops_objs"],
     imports = [
         "_dsc_bz2_default_alloc " + _LIBBZ2 + " - 2c76fd81c 1b017c48 0",
         "_dsc_bz2_default_free " + _LIBBZ2 + " - 2c77030a0 b4000061 0",
@@ -353,7 +332,7 @@ a64x_dsc_splice(
 
 a64x_dsc_splice(
     name = "lzfse_codec",
-    srcs = _MEM_SRCS + [
+    srcs = [
         "lzfse_entry.c",
         "@lzfse//:src/lzfse_decode.c",
         "@lzfse//:src/lzfse_decode_base.c",
@@ -363,7 +342,7 @@ a64x_dsc_splice(
         "@lzfse//:src/lzvn_decode_base.c",
         "@lzfse//:src/lzvn_encode_base.c",
     ],
-    hdrs = _MEM_HDRS + [
+    hdrs = [
         "@lzfse//:src/lzfse.h",
         "@lzfse//:src/lzfse_encode_tables.h",
         "@lzfse//:src/lzfse_fse.h",
@@ -382,6 +361,7 @@ a64x_dsc_splice(
         _LIBCOMP + " - 2c7777228 7122441f _switch_lzfse_encode_get_scratch_size",
         _LIBCOMP + " - 2c7777264 d503237f _switch_lzfse_encode_buffer",
     ],
+    extra_objs = [":mem_ops_objs"],
     imports = [
         "_dsc_lzfse_decode_buffer_fallback " + _LIBCOMP + " - 2c77704b4 d503237f 4",
         "_dsc_lzfse_encode_buffer_fallback " + _LIBCOMP + " - 2c7777264 d503237f 4",
@@ -390,17 +370,16 @@ a64x_dsc_splice(
 
 a64x_dsc_splice(
     name = "lz4_codec",
-    srcs = _MEM_SRCS + [
+    srcs = [
         "lz4_entry.c",
         "@lz4//:lib/lz4.c",
     ],
-    hdrs = _MEM_HDRS + [
+    hdrs = [
         "@lz4//:lib/lz4.h",
     ],
     copts = [
         "-DLZ4_FREESTANDING=0",
         "-DLZ4LIB_VISIBILITY=__attribute__((visibility(\"hidden\")))",
-        "-DWANT_GNU_PROPERTY=0",
     ],
     entries = [
         _LIBCOMP + " - 2c776a870 d503237f _switch_lz4_encode_buffer",
@@ -408,11 +387,12 @@ a64x_dsc_splice(
         _LIBCOMP + " - 2c777bd6c d503237f _switch_lz4_decode_buffer",
         _LIBCOMP + " - 2c77a029c d503237f _switch_lz4raw_encode_buffer",
     ],
+    extra_objs = [":mem_ops_objs"],
 )
 
 a64x_dsc_splice(
     name = "brotli_codec",
-    srcs = _MEM_SRCS + [
+    srcs = [
         "brotli_entry.c",
         "@brotli_src//:c/common/constants.c",
         "@brotli_src//:c/common/context.c",
@@ -422,7 +402,7 @@ a64x_dsc_splice(
         "@brotli_src//:c/dec/huffman.c",
         "@brotli_src//:c/dec/state.c",
     ],
-    hdrs = _MEM_HDRS + _BROTLI_COMMON_HDRS + [
+    hdrs = _BROTLI_COMMON_HDRS + [
         "@brotli_src//:c/common/constants.h",
         "@brotli_src//:c/common/context.h",
         "@brotli_src//:c/common/shared_dictionary_internal.h",
@@ -444,6 +424,7 @@ a64x_dsc_splice(
         _LIBCOMP + " - 2c779c288 d503237f _BrotliDecoderDecompress",
         _LIBCOMP + " - 2c77c5c2c d503237f _switch_brotli_decode_buffer",
     ],
+    extra_objs = [":mem_ops_objs"],
     imports = [
         "_BrotliGetDictionary " + _LIBCOMP + " - 2c7770934 f0053900 0",
         "_BrotliGetTransforms " + _LIBCOMP + " - 2c77708d0 f0053900 0",
@@ -451,12 +432,12 @@ a64x_dsc_splice(
         "_dsc_brotli_default_alloc " + _LIBCOMP + " - 2c7774d88 aa0103e0 0",
         "_dsc_brotli_default_free " + _LIBCOMP + " - 2c777249c aa0103e0 0",
     ],
-    includes = ["external/+http_archive+brotli_src/c/include"],
+    includes = [_BROTLI_ROOT + "/c/include"],
 )
 
 a64x_dsc_splice(
     name = "lzma_codec",
-    srcs = _MEM_SRCS + [
+    srcs = [
         "lzma_filters.c",
         "@xz_src//:src/liblzma/check/check.c",
         "@xz_src//:src/liblzma/check/crc32_fast.c",
@@ -521,7 +502,7 @@ a64x_dsc_splice(
         "@xz_src//:src/liblzma/simple/sparc.c",
         "@xz_src//:src/liblzma/simple/x86.c",
     ],
-    hdrs = _MEM_HDRS + _XZ_API_HDRS + [
+    hdrs = [
         "lzma_config/config.h",
         "@xz_src//:src/common/mythread.h",
         "@xz_src//:src/common/sysdefs.h",
@@ -573,7 +554,7 @@ a64x_dsc_splice(
         "@xz_src//:src/liblzma/simple/simple_decoder.h",
         "@xz_src//:src/liblzma/simple/simple_encoder.h",
         "@xz_src//:src/liblzma/simple/simple_private.h",
-    ],
+    ] + _XZ_API_HDRS,
     copts = _CODEC_COPTS + [
         "-DHAVE_CONFIG_H",
         "-DLZMA_API_STATIC",
@@ -607,6 +588,7 @@ a64x_dsc_splice(
             "_lzma_stream_encoder",
         ],
     ),
+    extra_objs = [":mem_ops_objs"],
     imports = [
         "_dsc_lzma_alloc " + _LIBLZMA + " - 2c7eec7d8 f100041f 0",
         "_dsc_lzma_alloc_zero " + _LIBLZMA + " - 2c7eec808 d503237f 0",
@@ -614,15 +596,6 @@ a64x_dsc_splice(
     ],
     includes = [
         "translate/arm64e/native/compression/lzma_config",
-        "external/+http_archive+xz_src/src/common",
-        "external/+http_archive+xz_src/src/liblzma/api",
-        "external/+http_archive+xz_src/src/liblzma/check",
-        "external/+http_archive+xz_src/src/liblzma/common",
-        "external/+http_archive+xz_src/src/liblzma/delta",
-        "external/+http_archive+xz_src/src/liblzma/lz",
-        "external/+http_archive+xz_src/src/liblzma/lzma",
-        "external/+http_archive+xz_src/src/liblzma/rangecoder",
-        "external/+http_archive+xz_src/src/liblzma/simple",
     ],
 )
 
@@ -646,15 +619,15 @@ cc_library(
         "@brotli_src//:c/common/transform.c",
     ],
     hdrs = _BROTLI_COMMON_HDRS + _XZ_API_HDRS,
-    copts = ["-Iexternal/+http_archive+brotli_src/c/include"],
+    copts = ["-I" + _BROTLI_ROOT + "/c/include"],
 )
 
 a64x_splice_host_test(
     name = "compression_test",
     srcs = ["compression_test.cpp"],
     copts = [
-        "-Iexternal/+http_archive+xz_src/src/liblzma/api",
-        "-Iexternal/+http_archive+brotli_src/c/include",
+        "-I" + _XZ_ROOT + "/src/liblzma/api",
+        "-I" + _BROTLI_ROOT + "/c/include",
     ],
     data = [":compression_24B119"],
     linkopts = [

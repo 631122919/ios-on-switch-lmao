@@ -1,25 +1,45 @@
+load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
+load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test")
+load(
+    "//translate/arm64e/native:defs.bzl",
+    "a64x_dsc_splice",
+    "a64x_dsc_splice_bundle",
+    "a64x_py_gen",
+    "a64x_splice_host_test",
+    "a64x_splice_objs",
+    "repo_root",
+)
 
 package(default_visibility = ["//visibility:public"])
 
 lint_files()
 
+_LIBJPEG_ROOT = repo_root("@libjpeg_turbo_src//:all")
+
+_LIBWEBP_ROOT = repo_root("@libwebp_src//:all")
+
 _IMAGEIO = "/System/Library/Frameworks/ImageIO.framework/ImageIO"
 
 # Rewrite #include "../pngpriv.h" to #include "pngpriv.h" so upstream libpng
 # filter_neon_intrinsics.c compiles directly against png_config/pngpriv.h.
-genrule(
+expand_template(
     name = "png_filter_neon_gen",
-    srcs = ["@libpng_src//:arm/filter_neon_intrinsics.c"],
-    outs = ["png_gen/filter_neon_intrinsics.c"],
-    cmd = "sed 's|#include \"../pngpriv.h\"|#include \"pngpriv.h\"|' $< > $@",
+    out = "png_gen/filter_neon_intrinsics.c",
+    substitutions = {'#include "../pngpriv.h"': '#include "pngpriv.h"'},
+    template = "@libpng_src//:arm/filter_neon_intrinsics.c",
+)
+
+py_binary(
+    name = "webp_clean_gen_tool",
+    srcs = ["webp_clean_gen.py"],
+    main = "webp_clean_gen.py",
 )
 
 # Strip InitNEON global-table registration from upstream libwebp NEON DSP files
 # and replace VP8LPredictorsAdd_C[k] function-pointer table indexing with a
 # direct switch call so zero writable or pointer-table data sections exist.
-genrule(
+a64x_py_gen(
     name = "webp_clean_gen",
     srcs = [
         "@libwebp_src//:src/dsp/alpha_processing_neon.c",
@@ -39,23 +59,7 @@ genrule(
         "webp_clean/upsampling_neon_clean.c",
         "webp_clean/yuv_neon_clean.c",
     ],
-    cmd = """python3 -c '
-import os, re, sys
-srcs = sys.argv[1:8]
-outs = sys.argv[8:15]
-pat = re.compile(r"\\nextern void (?:WebP|VP8)\\w*Init\\w*NEON\\(void\\);")
-pred_pat = re.compile(r"VP8LPredictorsAdd_C\\[([^\\]]+)\\]\\(")
-for sp, op in zip(srcs, outs):
-    s = open(sp).read()
-    m = pat.search(s)
-    if not m:
-        raise SystemExit("InitNEON not found in " + sp)
-    s = s[:m.start()] + ("\\n#endif\\n#endif\\n" if sp.endswith("upsampling_neon.c") else "\\n#endif\\n")
-    if sp.endswith("lossless_neon.c"):
-        s = pred_pat.sub(r"switch_vp8l_pred_add_c(\\1, ", s)
-    os.makedirs(os.path.dirname(op), exist_ok=True)
-    open(op, "w").write(s)
-' $(SRCS) $(OUTS)""",
+    tool = ":webp_clean_gen_tool",
 )
 
 a64x_dsc_splice(
@@ -93,11 +97,13 @@ a64x_dsc_splice(
     ],
 )
 
-_MEM_HDRS = [
-    "//translate/arm64e/native:memset_pattern.h",
-]
+a64x_splice_objs(
+    name = "mem_ops_objs",
+    srcs = ["mem_ops.S"],
+    hdrs = ["//translate/arm64e/native:memset_pattern.h"],
+)
 
-_JPEG_HDRS = _MEM_HDRS + [
+_JPEG_HDRS = [
     "jpeg_config/jconfig.h",
     "jpeg_config/jconfigint.h",
     "jpeg_config/neon-compat.h",
@@ -122,7 +128,6 @@ _JPEG_HDRS = _MEM_HDRS + [
 _JPEG_SRCS = [
     "jpeg_color_neon.c",
     "jpeg_entry.c",
-    "mem_ops.S",
     "@libjpeg_turbo_src//:simd/arm/jcsample-neon.c",
     "@libjpeg_turbo_src//:simd/arm/jfdctfst-neon.c",
     "@libjpeg_turbo_src//:simd/arm/jfdctint-neon.c",
@@ -160,21 +165,44 @@ a64x_dsc_splice(
         _IMAGEIO + " - 187a0a13c d503237f _switch_jpeg_h2v1_downsample",
         _IMAGEIO + " - 187a0a4ac d503237f _switch_jpeg_h2v2_downsample",
     ],
+    extra_objs = [":mem_ops_objs"],
     includes = [
         "translate/arm64e/native/imageio/jpeg_config",
-        "external/+http_archive+libjpeg_turbo_src",
+        _LIBJPEG_ROOT,
     ],
 )
 
-_WEBP_HDRS = _MEM_HDRS + [
+_WEBP_HDRS = [
     ":webp_clean_gen",
-    "@libwebp_src//:all",
+    "@libwebp_src//:src/dec/common_dec.h",
+    "@libwebp_src//:src/dec/vp8_dec.h",
+    "@libwebp_src//:src/dec/vp8i_dec.h",
+    "@libwebp_src//:src/dec/vp8li_dec.h",
+    "@libwebp_src//:src/dec/webpi_dec.h",
+    "@libwebp_src//:src/dsp/cpu.h",
+    "@libwebp_src//:src/dsp/dsp.h",
+    "@libwebp_src//:src/dsp/lossless.h",
+    "@libwebp_src//:src/dsp/lossless_common.h",
+    "@libwebp_src//:src/dsp/neon.h",
+    "@libwebp_src//:src/dsp/yuv.h",
+    "@libwebp_src//:src/enc/backward_references_enc.h",
+    "@libwebp_src//:src/enc/histogram_enc.h",
+    "@libwebp_src//:src/utils/bit_reader_utils.h",
+    "@libwebp_src//:src/utils/color_cache_utils.h",
+    "@libwebp_src//:src/utils/huffman_utils.h",
+    "@libwebp_src//:src/utils/random_utils.h",
+    "@libwebp_src//:src/utils/rescaler_utils.h",
+    "@libwebp_src//:src/utils/thread_utils.h",
+    "@libwebp_src//:src/utils/utils.h",
+    "@libwebp_src//:src/webp/decode.h",
+    "@libwebp_src//:src/webp/encode.h",
+    "@libwebp_src//:src/webp/format_constants.h",
+    "@libwebp_src//:src/webp/types.h",
 ]
 
 a64x_dsc_splice(
     name = "imageio_webp",
     srcs = [
-        "mem_ops.S",
         "webp_dec_entry.c",
         "webp_lossless_entry.c",
         "webp_misc_entry.c",
@@ -279,18 +307,15 @@ a64x_dsc_splice(
         _IMAGEIO + " - 187cce1d0 d503237f _switch_webp_vert_filter",
         _IMAGEIO + " - 187cce2ac d503237f _switch_webp_grad_filter",
     ],
-    includes = [
-        "external/+http_archive+libwebp_src",
-    ],
+    extra_objs = [":mem_ops_objs"],
+    includes = [_LIBWEBP_ROOT],
 )
 
 a64x_dsc_splice(
     name = "imageio_tiff",
     srcs = [
-        "mem_ops.S",
         "tiff_entry.c",
     ],
-    hdrs = _MEM_HDRS,
     copts = [
         "-fno-math-errno",
     ],
@@ -316,6 +341,7 @@ a64x_dsc_splice(
         _IMAGEIO + " - 187a9b234 f100243f _switch_tiff_reverse_bits",
         _IMAGEIO + " - 187a55374 d503237f _switch_tiff_packbits_decode",
     ],
+    extra_objs = [":mem_ops_objs"],
     imports = [
         "_switch_tiff_error_ext_r " + _IMAGEIO + " - 187a2dc40 d503237f 0",
         "_switch_tiff_warning_ext_r " + _IMAGEIO + " - 187a540f8 d503237f 0",
@@ -326,9 +352,7 @@ a64x_dsc_splice(
     name = "imageio_gif",
     srcs = [
         "gif_entry.c",
-        "mem_ops.S",
     ],
-    hdrs = _MEM_HDRS,
     copts = [
         "-fno-math-errno",
     ],
@@ -341,6 +365,7 @@ a64x_dsc_splice(
         _IMAGEIO + " - 187938acc 4a413029 _switch_gif_insert_hash_table",
         _IMAGEIO + " - 187938b14 4a413029 _switch_gif_exists_hash_table",
     ],
+    extra_objs = [":mem_ops_objs"],
     imports = [
         "_switch_gif_internal_read " + _IMAGEIO + " - 187938000 f9403808 0",
         "_switch_gif_buffered_output " + _IMAGEIO + " - 187937408 d503237f 0",

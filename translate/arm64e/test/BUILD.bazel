@@ -30,6 +30,7 @@ host_library(
         "//translate/arm64e:a64x/a64x_vlive.h",
     ],
     hdrs = ["//translate/arm64e:a64x/a64x.h"],
+    alwayslink = False,
 )
 
 host_library(
@@ -62,8 +63,9 @@ host_library(
     ],
     deps = [
         ":a64x",
-        "//translate/arm64e/opt:a64opt",
+        "//translate/arm64e/opt:a64opt_host",
     ],
+    alwayslink = False,
 )
 
 host_test(
@@ -168,7 +170,7 @@ host_test(
     ],
     deps = [
         ":macho",
-        "//translate/arm64e/opt:a64opt",
+        "//translate/arm64e/opt:a64opt_host",
     ],
 )
 
@@ -181,6 +183,6 @@ host_test(
     deps = [
         ":a64x",
         ":macho",
-        "//translate/arm64e/opt:a64opt",
+        "//translate/arm64e/opt:a64opt_host",
     ],
 )
