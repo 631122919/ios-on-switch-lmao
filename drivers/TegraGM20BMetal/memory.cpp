@@ -883,7 +883,7 @@ uint64_t Device::blPitchVa(const Span &s)
             if (k_.bindAlias(bo, va, kPteKindPitch)) {
                 Bo view = bo;
                 view.va = view.vaBase = va;
-                set_.add(k_, view, TegraGM20BSurfaceWrite);
+                set_.addAlias(k_, view, TegraGM20BSurfaceWrite);
                 ok = true;
             } else {
                 k_.releaseVa(va, bytes);
@@ -1073,8 +1073,12 @@ bool Device::wcPoolAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &
         ++offLockChunkOps_;
         l.unlock();
         const bool made = k_.alloc(size, true, ch.bo, 0, 0x10000, gpuVolatile);
-        if (made)
-            set_.add(k_, ch.bo, memberAccess);
+        if (made) {
+            if (dedicated)
+                set_.addLater({{&ch.bo, memberAccess}});
+            else
+                set_.add(k_, ch.bo, memberAccess);
+        }
         l.lock();
         if (!made) {
             if (--offLockChunkOps_ == 0)

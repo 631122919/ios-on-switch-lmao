@@ -125,8 +125,7 @@ void SetView::UseCache::save(uint32_t ch, uint32_t setId, bool isAdmitted, const
 // A registration by syncLock_'s owner, lock_ held through `l`: at its end, one more round for what joined during it
 class ResourceSet::SyncGuard {
 public:
-    SyncGuard(ResourceSet &set, std::unique_lock<gm20b::UnfairMutex> &own, std::unique_lock<gm20b::Mutex> &l,
-              Kernel &k)
+    SyncGuard(ResourceSet &set, std::unique_lock<gm20b::UnfairMutex> &own, std::unique_lock<gm20b::Mutex> &l, Kernel &k)
         : set_(set), own_(own), l_(l), k_(k)
     {
         set_.syncing_ = true;
@@ -500,12 +499,55 @@ bool ResourceSet::add(Kernel &k, std::initializer_list<Candidate> candidates, bo
     return addSyncLocked(l, k, candidates.begin(), candidates.end(), always, "for a new member");
 }
 
+bool ResourceSet::addAlias(Kernel &k, const Bo &bo, uint32_t access)
+{
+    if (bo.handle) {
+        std::lock_guard<gm20b::Mutex> l(lock_);
+        if (set_ && !syncing_) {
+            uint32_t haveAccess = 0;
+            bool found = false;
+            for (const SetMember &m : members_)
+                if (m.handle == bo.handle) {
+                    found = true;
+                    haveAccess |= m.access;
+                }
+            if (found && (haveAccess & access) == access) {
+                insertInto(members_, bo, access, false);
+                version_.fetch_add(1, std::memory_order_release);
+                return true;
+            }
+        }
+        const bool inMembersOrJoined = std::any_of(members_.begin(), members_.end(),
+                                                   [&](const SetMember &m) {
+                                                       return m.handle == bo.handle;
+                                                   }) ||
+                                       std::any_of(joined_.begin(), joined_.end(), [&](const SetMember &m) {
+                                           return m.handle == bo.handle;
+                                       });
+        if (!inMembersOrJoined && std::any_of(pending_.begin(), pending_.end(), [&](const std::pair<Bo, uint32_t> &p) {
+                return p.first.handle == bo.handle;
+            })) {
+            pending_.push_back({bo, access});
+            hasPending_.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+    return add(k, bo, access);
+}
+
+void ResourceSet::addLater(const Candidate *first, const Candidate *last)
+{
+    if (first == last)
+        return;
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    for (const Candidate *c = first; c != last; ++c)
+        pending_.push_back({*c->bo, c->access});
+    hasPending_.store(true, std::memory_order_release);
+}
+
 void ResourceSet::addLater(std::initializer_list<Candidate> candidates)
 {
-    std::lock_guard<gm20b::Mutex> l(lock_);
-    for (const Candidate &c : candidates)
-        pending_.push_back({*c.bo, c.access});
-    hasPending_.store(true, std::memory_order_release);
+    addLater(candidates.begin(), candidates.end());
 }
 
 void ResourceSet::addPending(Kernel &k)

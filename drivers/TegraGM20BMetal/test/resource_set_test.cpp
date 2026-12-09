@@ -760,4 +760,41 @@ TEST_F(ResourceSetTest, LeftReleasesEmptyKernelSetWhenLastMemberLeaves)
     EXPECT_FALSE(model.sets[setId - 1].live) << "empty resource set remained live in the kernel after last BO freed";
 }
 
+TEST_F(ResourceSetTest, AddAliasOfRegisteredBoSkipsKernelCreateAndKeepsGeneration)
+{
+    gm20b::Bo tiled;
+    ASSERT_TRUE(kernel.alloc(0x10000, false, tiled));
+    ASSERT_TRUE(set.add(kernel, tiled, kWrite));
+    set.view(view);
+    ASSERT_NE(view.set, 0u);
+    const uint32_t genBefore = model.sets[view.set - 1].generation;
+    const uint32_t verBefore = view.version;
+
+    gm20b::Bo pitchAlias = tiled;
+    pitchAlias.va = pitchAlias.vaBase = tiled.va + 0x200000;
+    model.refuseSets = 1;
+    ASSERT_TRUE(set.addAlias(kernel, pitchAlias, kWrite));
+    EXPECT_EQ(model.refuseSets, 1u) << "addAlias issued an unnecessary ResourceSetCreate";
+    EXPECT_EQ(model.sets[view.set - 1].generation, genBefore);
+    set.view(view);
+    EXPECT_NE(view.version, verBefore);
+    EXPECT_TRUE(view.holds(tiled));
+    EXPECT_TRUE(view.holds(pitchAlias));
+    model.refuseSets = 0;
+
+    gm20b::Bo deferred;
+    ASSERT_TRUE(kernel.alloc(0x10000, false, deferred));
+    set.addLater({{&deferred, kWrite}});
+    gm20b::Bo deferredAlias = deferred;
+    deferredAlias.va = deferredAlias.vaBase = deferred.va + 0x300000;
+    model.refuseSets = 1;
+    ASSERT_TRUE(set.addAlias(kernel, deferredAlias, kWrite));
+    EXPECT_EQ(model.refuseSets, 1u) << "addAlias of a pending BO issued an immediate ResourceSetCreate";
+    model.refuseSets = 0;
+    set.addPending(kernel);
+    set.view(view);
+    EXPECT_TRUE(view.holds(deferred));
+    EXPECT_TRUE(view.holds(deferredAlias));
+}
+
 }  // namespace

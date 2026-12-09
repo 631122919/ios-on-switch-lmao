@@ -95,9 +95,10 @@ TEST_F(ClientRetirement, MultipleBindingsKeepTheirBoUntilLastRetirement)
 {
 	auto *bo = client.add(4);
 	auto *record = new AGXDeviceUserClient::RetiredBinding{
-		nullptr, 0x20000, 4096,  bo,   new switch_gpu_mapping{5, 0x20000, 4096},
-		{},      0,       0,     0,    0,
-		0,       false,   false, false};
+		nullptr, 0x20000, 4096,  bo,    new switch_gpu_mapping{5, 0x20000, 4096},
+		{},      0,       0,     0,     0,
+		0,       false,   false, false, 0,
+		0};
 	client.binds_[client.nbinds_++] = {0x20000, 4096, bo, 0, record};
 	++bo->bindings;
 	free(4);
@@ -944,4 +945,43 @@ TEST_F(ClientRetirement, CutOverlapsReplaceDefersL2FlushToRetireBatchBeforeBoRel
 	EXPECT_EQ(unmapFlushes.load(), 1u);
 	EXPECT_EQ(releasesAtFlush, 0u);
 	EXPECT_EQ(client.releases.load(), 2u);
+}
+
+TEST_F(ClientRetirement, TakeRetiredOverlapsSkipsUnmapLockForDisjointUnmapping)
+{
+	client.add(101, 0x110000, 0x4000);
+	free(101);
+	chan.completed = chan.submitted;
+
+	std::atomic<bool> inUnmap{false};
+	std::atomic<bool> releaseUnmap{false};
+	std::atomic<bool> disjointDone{false};
+	onUnmap = [&](switch_gpu_mapping *) {
+		inUnmap.store(true, std::memory_order_release);
+		while (!releaseUnmap.load(std::memory_order_acquire))
+			std::this_thread::yield();
+	};
+	std::thread retiring([&] {
+		client.retireBatch();
+	});
+	while (!inUnmap.load(std::memory_order_acquire))
+		std::this_thread::yield();
+
+	std::thread binder([&] {
+		IOLockLock(client.lock_);
+		client.takeRetiredOverlaps(0x200000, 0x4000);
+		IOLockUnlock(client.lock_);
+		disjointDone.store(true, std::memory_order_release);
+	});
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	while (!disjointDone.load(std::memory_order_acquire) &&
+	       std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	EXPECT_TRUE(disjointDone.load(std::memory_order_acquire))
+		<< "disjoint takeRetiredOverlaps blocked on unmapLock_ held by retireBatch";
+
+	releaseUnmap.store(true, std::memory_order_release);
+	binder.join();
+	retiring.join();
+	EXPECT_EQ(client.releases.load(), 1u);
 }

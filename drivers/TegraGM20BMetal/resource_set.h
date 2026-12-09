@@ -130,10 +130,15 @@ public:
         return add(k, {{&bo, access}}, always);
     }
 
+    // Registers an additional VA alias of an existing BO without a kernel round-trip when its handle is already
+    // registered with at least `access` (or still waiting in `pending_` from addLater).
+    bool addAlias(Kernel &k, const Bo &bo, uint32_t access);
+
     // As add, made at the encoding thread's next Device::begin (addPending) instead of on the caller: a set made again on
     // another thread mid-frame ends its generation under an open command buffer, and the ResourceSetCreate is what an
     // unpark paid on the caller. Until then each BO is named per job by address, as any BO outside the set is.
     void addLater(std::initializer_list<Candidate> candidates);
+    void addLater(const Candidate *first, const Candidate *last);
     // The adds addLater kept, as one add: the encoding thread's, between command buffers
     void addPending(Kernel &k);
 

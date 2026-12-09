@@ -54,8 +54,9 @@ IOReturn AGXDeviceUserClient::cutOverlaps(uint64_t va, uint64_t range, bool now,
 				return nullptr;
 			auto *kept = *spare;
 			*spare++ = nullptr;
-			*kept = {nullptr,     from, bytes, b.bo, part,  {},    record->kind,
-				 record->vol, 0,    0,     0,    false, false, false};
+			*kept = {nullptr,      from,        bytes, b.bo, part, {},
+				 record->kind, record->vol, 0,     0,    0,    false,
+				 false,        false,       0,     0};
 			if (b.bo)
 				++b.bo->bindings;
 			const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, from);
@@ -124,8 +125,8 @@ IOReturn AGXDeviceUserClient::mapRange(const TegraGM20BAbiBindOp &op, Bo *bo,
 		IODelete(record, RetiredBinding, 1);
 		return ioreturn(err);
 	}
-	*record = {nullptr, op.va, op.range, bo, mapping, {},    kind,
-		   vol,     0,     0,        0,  false,   false, false};
+	*record = {nullptr, op.va, op.range, bo,    mapping, {},    kind, vol,
+		   0,       0,     0,        false, false,   false, 0,    0};
 	if (bo)
 		++bo->bindings;
 	const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, op.va);
@@ -173,9 +174,17 @@ bool AGXDeviceUserClient::workQueued(uint64_t va, uint64_t range) const
 	};
 	held = held || holds(retired_);
 	if (!held && unmapping_) {
-		IOLockLock(unmapLock_);
-		held = holds(unmapping_);
-		IOLockUnlock(unmapLock_);
+		bool mayOverlap = false;
+		for (const auto *record = unmapping_; record; record = record->next)
+			if (record->mapFrom < va + range && va < record->mapEnd) {
+				mayOverlap = true;
+				break;
+			}
+		if (mayOverlap) {
+			IOLockLock(unmapLock_);
+			held = holds(unmapping_);
+			IOLockUnlock(unmapLock_);
+		}
 	}
 	if (!held)
 		return false;

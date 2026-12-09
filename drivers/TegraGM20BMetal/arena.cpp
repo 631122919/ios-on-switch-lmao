@@ -57,6 +57,27 @@ void addAlias(ResourceSet &set, Kernel &k, const Bo &bo, uint64_t va)
     alias.va = alias.vaBase = va;
     set.add(k, alias, TegraGM20BSurfaceRead);
 }
+
+template <typename Views>
+void addArenaLater(ResourceSet &set, const Bo &bo, uint64_t bufferVa, const Views &views, uint64_t offset = 0)
+{
+    std::vector<Bo> aliases;
+    aliases.reserve(2 + views.size());
+    aliases.push_back(bo);
+    Bo buf = bo;
+    buf.va = buf.vaBase = bufferVa;
+    aliases.push_back(buf);
+    for (const auto &v : views) {
+        Bo view = bo;
+        view.va = view.vaBase = v.va + offset;
+        aliases.push_back(view);
+    }
+    std::vector<ResourceSet::Candidate> candidates;
+    candidates.reserve(aliases.size());
+    for (const Bo &item : aliases)
+        candidates.push_back({&item, TegraGM20BSurfaceRead});
+    set.addLater(candidates.data(), candidates.data() + candidates.size());
+}
 }  // namespace
 
 bool Device::arenaFootprint(uint32_t width, uint32_t height, uint32_t format, bool blockLinear, uint64_t &bytes,
@@ -111,11 +132,7 @@ bool Device::restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t inde
         if (!bound) {
             k_.free(bo);
         } else if (!wc) {
-            Bo alias = bo;
-            alias.va = alias.vaBase = bufferVa;
-            set_.add(k_, {{&bo, TegraGM20BSurfaceRead}, {&alias, TegraGM20BSurfaceRead}});
-            for (const Arena::View &v : views)
-                addAlias(set_, k_, bo, v.va);
+            addArenaLater(set_, bo, bufferVa, views);
         }
     }
     l.lock();
@@ -867,13 +884,8 @@ bool Device::backPlacement(std::unique_lock<gm20b::Mutex> &l, uint32_t index, ui
             failedAt = i;
             break;
         }
-        if (!wc) {
-            Bo alias = part;
-            alias.va = alias.vaBase = bufferVaBase + taken[i].offset;
-            set_.add(k_, {{&part, TegraGM20BSurfaceRead}, {&alias, TegraGM20BSurfaceRead}});
-            for (const Arena::View &v : views)
-                addAlias(set_, k_, part, v.va + taken[i].offset);
-        }
+        if (!wc)
+            addArenaLater(set_, part, bufferVaBase + taken[i].offset, views, taken[i].offset);
         boundParts.emplace_back(taken[i].offset, part);
     }
     l.lock();

@@ -286,6 +286,15 @@ void AGXDeviceUserClient::retireBatch()
 		if (bindingIdle(record)) {
 			--retiredCount_;
 			clean[readyCount++] = bindingExternal(record);
+			uint64_t from = 0, span = 0;
+			if (record->mapping &&
+			    !switch_gpu_mapping_span(record->mapping, &from, &span)) {
+				record->mapFrom = from;
+				record->mapEnd = from + span;
+			} else {
+				record->mapFrom = record->va;
+				record->mapEnd = record->va + record->range;
+			}
 			record->next = unmapping_;
 			unmapping_ = record;
 		} else {
@@ -301,17 +310,22 @@ void AGXDeviceUserClient::retireBatch()
 	uint32_t idx = readyCount;
 #ifdef KERNEL
 	bool needsL2Flush = false;
-	IOLockLock(unmapLock_);
 	for (auto *record = ready; record; record = record->next) {
 		const bool external = idx ? clean[--idx] : false;
-		if (external)
-			switch_gpu_mapping_mark_l2_clean(record->mapping);
-		if (record->needsL2Flush || switch_gpu_mapping_needs_ltc_flush(record->mapping))
+		IOLockLock(unmapLock_);
+		if (record->mapping) {
+			if (external)
+				switch_gpu_mapping_mark_l2_clean(record->mapping);
+			if (record->needsL2Flush ||
+			    switch_gpu_mapping_needs_ltc_flush(record->mapping))
+				needsL2Flush = true;
+			switch_gpu_mapping_mark_l2_flushed(record->mapping);
+			switch_gpu_vm_unmap(vm_, &record->mapping);
+		} else if (record->needsL2Flush) {
 			needsL2Flush = true;
-		switch_gpu_mapping_mark_l2_flushed(record->mapping);
-		switch_gpu_vm_unmap(vm_, &record->mapping);
+		}
+		IOLockUnlock(unmapLock_);
 	}
-	IOLockUnlock(unmapLock_);
 	bool deferredFlush = false;
 	if (needsL2Flush && ready) {
 		auto *flushBatch = IONew(L2FlushBatch, 1);
@@ -339,17 +353,22 @@ void AGXDeviceUserClient::retireBatch()
 		finishRetiredLocked(ready);
 #else
 	bool needsL2Flush = false;
-	IOLockLock(unmapLock_);
 	for (auto *record = ready; record; record = record->next) {
 		const bool external = idx ? clean[--idx] : false;
-		if (external)
-			switch_gpu_mapping_mark_l2_clean(record->mapping);
-		if (record->needsL2Flush || switch_gpu_mapping_needs_ltc_flush(record->mapping))
+		IOLockLock(unmapLock_);
+		if (record->mapping) {
+			if (external)
+				switch_gpu_mapping_mark_l2_clean(record->mapping);
+			if (record->needsL2Flush ||
+			    switch_gpu_mapping_needs_ltc_flush(record->mapping))
+				needsL2Flush = true;
+			switch_gpu_mapping_mark_l2_flushed(record->mapping);
+			switch_gpu_vm_unmap(vm_, &record->mapping);
+		} else if (record->needsL2Flush) {
 			needsL2Flush = true;
-		switch_gpu_mapping_mark_l2_flushed(record->mapping);
-		switch_gpu_vm_unmap(vm_, &record->mapping);
+		}
+		IOLockUnlock(unmapLock_);
 	}
-	IOLockUnlock(unmapLock_);
 	if (needsL2Flush)
 		tgm_ltc_flush();
 	IOLockLock(lock_);
@@ -510,23 +529,34 @@ void AGXDeviceUserClient::publishBindings(BindingTable::Snapshot *made)
 // the GPU.
 void AGXDeviceUserClient::takeRetiredOverlaps(uint64_t va, uint64_t bytes)
 {
+	const uint64_t end = va + bytes;
 	const auto overlaps = [=](const RetiredBinding *record) {
 		uint64_t from = 0, span = 0;
-		return !switch_gpu_mapping_span(record->mapping, &from, &span) &&
-		       from < va + bytes && va < from + span;
+		return !switch_gpu_mapping_span(record->mapping, &from, &span) && from < end &&
+		       va < from + span;
 	};
-	RetiredBinding *const lists[] = {retired_, unmapping_};
+	const auto unmapRecord = [&](RetiredBinding *record) {
+		if (switch_gpu_mapping_needs_ltc_flush(record->mapping))
+			record->needsL2Flush = true;
+		switch_gpu_mapping_mark_l2_flushed(record->mapping);
+		switch_gpu_vm_unmap(vm_, &record->mapping);
+		noteBind(TGM_BIND_GONE, record->va, record->range, record->bo, 0, record->kind);
+	};
+	for (auto *record = retired_; record; record = record->next)
+		if (record->mapping && overlaps(record))
+			unmapRecord(record);
+	bool unmappingOverlap = false;
+	for (const auto *record = unmapping_; record; record = record->next)
+		if (record->mapFrom < end && va < record->mapEnd) {
+			unmappingOverlap = true;
+			break;
+		}
+	if (!unmappingOverlap)
+		return;
 	IOLockLock(unmapLock_);
-	for (auto *list : lists)
-		for (auto *record = list; record; record = record->next)
-			if (record->mapping && overlaps(record)) {
-				if (switch_gpu_mapping_needs_ltc_flush(record->mapping))
-					record->needsL2Flush = true;
-				switch_gpu_mapping_mark_l2_flushed(record->mapping);
-				switch_gpu_vm_unmap(vm_, &record->mapping);
-				noteBind(TGM_BIND_GONE, record->va, record->range, record->bo, 0,
-					 record->kind);
-			}
+	for (auto *record = unmapping_; record; record = record->next)
+		if (record->mapping && overlaps(record))
+			unmapRecord(record);
 	IOLockUnlock(unmapLock_);
 }
 

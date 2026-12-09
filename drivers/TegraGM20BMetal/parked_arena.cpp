@@ -14,7 +14,7 @@ void addAlias(ResourceSet &set, Kernel &k, const Bo &bo, uint64_t va)
 {
     Bo alias = bo;
     alias.va = alias.vaBase = va;
-    set.add(k, alias, TegraGM20BSurfaceRead);
+    set.addAlias(k, alias, TegraGM20BSurfaceRead);
 }
 }  // namespace
 

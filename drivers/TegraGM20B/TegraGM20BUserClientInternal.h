@@ -378,6 +378,8 @@ class AGXDeviceUserClient : public IOUserClient
 		bool unmapped;  // its install failed: logged once, tried again at each retirement
 		bool unsealed;
 		bool needsL2Flush;
+		uint64_t mapFrom;
+		uint64_t mapEnd;
 	};
 
 	struct Binding {

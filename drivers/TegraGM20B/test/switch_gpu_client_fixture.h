@@ -459,6 +459,8 @@ public:
 		bool unmapped;
 		bool unsealed;
 		bool needsL2Flush;
+		uint64_t mapFrom;
+		uint64_t mapEnd;
 	};
 
 	struct Binding {
@@ -692,8 +694,8 @@ public:
 		bos_ = bo;
 		auto *mapping = new switch_gpu_mapping{id, va, bytes, buffer, 0, false, big};
 		installPtes(mapping);
-		auto *record = new RetiredBinding{nullptr, va, bytes, bo, mapping, {},    0,
-						  0,       0,  0,     0,  false,   false, false};
+		auto *record = new RetiredBinding{nullptr, va, bytes, bo,    mapping, {},    0, 0,
+						  0,       0,  0,     false, false,   false, 0, 0};
 		const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, va);
 		memmove(&binds_[at + 1], &binds_[at], sizeof(Binding) * (nbinds_ - at));
 		binds_[at] = {va, bytes, bo, 0, record};
