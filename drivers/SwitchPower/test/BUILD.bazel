@@ -175,12 +175,6 @@ host_library(
         ],
     ),
     (
-        "switch_thermal_rung_gate_test",
-        [SP + "SwitchThermalRungGate.h"],
-        [],
-        [],
-    ),
-    (
         "switch_thermal_dfll_test",
         [
             SP + "SwitchThermalDfll.h",

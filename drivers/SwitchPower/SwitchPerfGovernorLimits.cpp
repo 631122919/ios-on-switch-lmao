@@ -2,8 +2,7 @@
 // The CPU governor's thread side: SwitchThermal's DFLL floor and caps and its power budget (its work loop),
 // thermalmonitord's ceiling (its own thread), Low Power Mode and the boot window (System Boot Complete on
 // IOPMrootDomain's thread, or the owner's fallback). They share gThreadLock, which no callout and no interrupt filter
-// takes, and publish what the callouts need as one limits word (gLimits: the sustained range and whether the
-// interaction rung is open) and one deadline (gBootUntil).
+// takes, and publish what the callouts need as one limits word (gLimits) and one deadline (gBootUntil).
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include "SwitchEMC.h"
@@ -26,7 +25,6 @@ constexpr uint64_t kBootSettleUs = 15000000ULL;  // quiet-gated post-boot SFI se
 constexpr uint32_t kLpmCpuMaxKhz = 1224000u;
 
 uint32_t gFloorMv, gCapMv;  // the DFLL's thermal floor and cap last given to limits() (0: none)
-bool gRungThermal;          // SwitchThermal's rung gate (SwitchThermalRungGate.h) open
 uint32_t gCltm = 0x10000u;  // thermalmonitord's CPU ceiling, a 16.16 share of the top clock (atomic: set before start)
 uint32_t gBudgetKhz;        // unified sustained thermal budget ceiling in kHz (0: none)
 bool gClipNoted;            // a thermal limit clipped the boot window: one line
@@ -37,14 +35,12 @@ struct Clip {
 };
 
 // Under gThreadLock: the limits from the DFLL's thermal floor/cap, thermalmonitord's ceiling, the budget and Low Power
-// Mode, published in one store. Every limit is over the sustained points (a share of the sustained top for
-// thermalmonitord); the interaction rung is open only with none of them in force and a budget that allows the sustained
-// top. Returns the boot window's clip to log (khz 0: none).
+// Mode, published in one store. Returns the boot window's clip to log (khz 0: none).
 Clip publishLimits(uint64_t now)
 {
     const switchperf::Config &in = switchperf::config();
     const unsigned top = in.top;
-    const unsigned points = top + 1;
+    const unsigned points = in.count;
     const unsigned lo = switch_gov_index_at_mv(in.mv, points, gFloorMv);
     unsigned hi = gCapMv ? switch_gov_index_at_mv(in.mv, points, gCapMv) : top;
     const bool capped = hi < top;  // the DFLL's cap binds (with none in force it reports the LUT's top voltage)
@@ -64,15 +60,13 @@ Clip publishLimits(uint64_t now)
         if (budgetIdx < hi)
             hi = budgetIdx;
     }
-    const bool rungOpen =
-        in.rung != top && hi == top && gRungThermal && !lpm && share >= 0x10000u && budgetKhz >= in.khz[top];
     Clip clip = {};
     if (hi < top && now < __atomic_load_n(&switchperf::gBootUntil, __ATOMIC_RELAXED) && !gClipNoted) {
         gClipNoted = true;
         clip = {in.khz[hi], capped ? gCapMv : 0, share, now};
     }
     // A cap below the floor keeps the cap, as the DFLL's own voltage cap does.
-    __atomic_store_n(&switchperf::gLimits, switchperf::packLimits(lo > hi ? hi : lo, hi, rungOpen), __ATOMIC_RELEASE);
+    __atomic_store_n(&switchperf::gLimits, switchperf::packLimits(lo > hi ? hi : lo, hi), __ATOMIC_RELEASE);
     return clip;
 }
 
@@ -116,7 +110,6 @@ void switchperf::startLimits(IOLock *lock, uint64_t now)
     __atomic_store_n(&gThreadLock, lock, __ATOMIC_SEQ_CST);
     IOLockLock(lock);
     gFloorMv = gCapMv = 0;
-    gRungThermal = false;  // until SwitchThermal's first limits(): closed while its temperatures are unknown
     // The boot window, once per boot: up to System Boot Complete, at most to kBootFallbackUs of uptime.
     __atomic_store_n(&gBootUntil,
                      __atomic_load_n(&gBootDone, __ATOMIC_SEQ_CST) ? 0 : switch_abs_from_us(kBootFallbackUs),
@@ -144,7 +137,7 @@ bool switchperf::closeBootWindow(uint64_t now)
     return false;
 }
 
-void switchperf::limits(unsigned floorMv, unsigned capMv, bool rungThermal)
+void switchperf::limits(unsigned floorMv, unsigned capMv)
 {
     if (!running())
         return;
@@ -152,7 +145,6 @@ void switchperf::limits(unsigned floorMv, unsigned capMv, bool rungThermal)
     IOLockLock(gThreadLock);
     gFloorMv = floorMv;
     gCapMv = capMv;
-    gRungThermal = rungThermal;
     const Clip clip = publishLimits(now);
     IOLockUnlock(gThreadLock);
     wakeIfMoved(now);

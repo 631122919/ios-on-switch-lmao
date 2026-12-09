@@ -60,9 +60,6 @@ void switch_perf_hint(unsigned int hint);
 // no exec marks. That is a FOREGROUND hint.
 void switch_perf_role(bool foreground);
 
-// SwitchTouch's work loop, after an interrupt whose report put a contact down, moved one or lifted one (its stamp in
-// switch_touch_last_contact_change): wakes the governor's owner if that opens the interaction rung. A few loads; a
-// signal only when the rung opens.
 void switch_perf_contact(void);
 
 // The CPU clock the governor last applied, in kHz; 0 when the CPU is not governed (PLL or fixed DFLL mode). Any
