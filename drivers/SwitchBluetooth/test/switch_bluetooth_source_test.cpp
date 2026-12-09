@@ -535,6 +535,13 @@ TEST(SwitchBluetoothSource, WakeProbesControllerAndNotifiesClientWhenChipLost)
 
     const auto advSleep = switch_ios::test::Block(bt, "void SwitchBluetooth::advanceSleepOnLoop(");
     EXPECT_TRUE(advSleep.has("switch_wake_bt_gone(sleepHandles[i]);"));
+    EXPECT_TRUE(advSleep.has("switch_bt_sleep_le_begin_pause(&sleepLe);"));
+    EXPECT_TRUE(advSleep.has("switch_bt_sleep_le_next_pause(&sleepLe, &cmd)"));
+    EXPECT_FALSE(advSleep.has("0x0c1a"));
+
+    const auto probeDone = switch_ios::test::Block(bt, "void SwitchBluetooth::onWakeProbeDone(");
+    EXPECT_TRUE(probeDone.has("switch_bt_sleep_le_has_paused(&sleepLe)"));
+    EXPECT_TRUE(probeDone.has("stepWakeRestoreOnLoop();"));
 }
 
 }  // namespace
