@@ -15,6 +15,7 @@ PretranslatedInfo = provider(
         "splices": "optional native arm64 DSC splice bundle (File or None)",
         "bolt_profile": "optional BOLT call-graph / sample profile for the main dyld cache (File or None)",
         "opt_kb": "optional a64opt out-of-place function cloning budget in KiB (int)",
+        "macho_opt": "whether standalone Mach-O pretranslation runs a64opt (bool)",
     },
 )
 
@@ -39,6 +40,7 @@ def _pretranslate_role_impl(ctx):
             splices = ctx.file.splices,
             bolt_profile = ctx.file.bolt_profile,
             opt_kb = ctx.attr.opt_kb,
+            macho_opt = ctx.attr.macho_opt,
         ),
     ]
 
@@ -55,5 +57,6 @@ pretranslate_role = rule(
         "splices": attr.label(allow_single_file = True),
         "bolt_profile": attr.label(allow_single_file = True),
         "opt_kb": attr.int(default = 0),
+        "macho_opt": attr.bool(default = True),
     },
 )

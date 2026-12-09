@@ -120,6 +120,8 @@ def _macho_shard_action(ctx, info, out_prefix, work_prefix, name, src_dir, edits
     args.add("--out-dir", out_dir.path)
     args.add("--shard-name", name)
     args.add("--report", report)
+    if not info.macho_opt:
+        args.add("--no-opt")
     if edits:
         args.add("--edits", edits)
         args.add("--manifest-out", manifest)

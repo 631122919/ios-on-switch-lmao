@@ -962,4 +962,15 @@ TEST(A64Opt, KeepsPacgaOperandsAndExpandsInline)
 }
 #endif
 
+TEST(A64Opt, RejectsOversizedBasicBlockWithoutOom)
+{
+    std::vector<uint32_t> fn(2100, 0xD503201Fu);  // nop
+    fn[0] = 0xD503237Fu;                          // pacibsp
+    fn.back() = 0xD65F0FFFu;                      // retab
+    a64opt_fn_in in = MakeOptIn(fn.data(), static_cast<uint32_t>(fn.size()), 0x100004000ull, 0x100004000ull, false);
+    a64opt_fn_out out = {};
+    EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_REJECT_UNSAFE);
+    a64opt_fn_out_free(&out);
+}
+
 }  // namespace

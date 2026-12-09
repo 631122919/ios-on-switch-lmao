@@ -119,9 +119,11 @@ def edit_args(edits: list[dict]) -> list[str]:
     return args
 
 
-def pretranslate_file(tool: str, src: Path, out_path: Path, report_path: Path, edits: list[dict] = ()) -> dict:
+def pretranslate_file(
+    tool: str, src: Path, out_path: Path, report_path: Path, extra_args: Iterable[str] = ()
+) -> dict:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    run_tool(tool, 'pretranslate', '-r', str(report_path), *edit_args(list(edits)), str(src), str(out_path))
+    run_tool(tool, 'pretranslate', *extra_args, '-r', str(report_path), str(src), str(out_path))
     return json.loads(report_path.read_text())
 
 

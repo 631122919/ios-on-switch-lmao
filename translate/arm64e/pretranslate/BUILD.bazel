@@ -122,12 +122,15 @@ _PRETRANSLATED_KINDS = sorted([
 
 # Concrete per-kind translator bundles carry no select() on //ipsw:kind so install/translated.bzl can evaluate
 # them in the canonical exec configuration and share caches across debug/release/measure and worktrees.
+# Keep standalone Mach-O a64opt on system_cryptex only: //deploy:sd updates system_cryptex in place, whereas
+# changing os or app_cryptex CDHashes invalidates existing cards' Data trees and forces --reinstall-container.
 [pretranslate_role(
     name = "{}_{}".format(kind, role),
     apple_trustcaches = ["//ipsw:{}_{}".format(kind, tc) for tc in trustcaches],
     bolt_profile = _KIND_CONFIG[kind]["bolt_profile"] if role == "system_cryptex" else None,
     driver = ":translate_tree",
     edits = _KIND_CONFIG[kind]["edits"] if role == "os" else None,
+    macho_opt = role == "system_cryptex",
     macho_tool = "//translate/arm64e:arm64e_macho",
     opt_kb = _KIND_CONFIG[kind]["opt_kb"] if role == "system_cryptex" else 0,
     role = role,

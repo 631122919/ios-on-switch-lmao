@@ -79,7 +79,8 @@ def cmd_macho_shard(args: argparse.Namespace) -> None:
             vol_path = '/' + rel.as_posix()
             tmp_out = work / f'{idx}.out'
             record = work / f'{idx}.report.json'
-            r = common.pretranslate_file(args.tool, src, tmp_out, record, edits_by_path.get(vol_path, []))
+            extra_args = (['--no-opt'] if args.no_opt else []) + common.edit_args(edits_by_path.get(vol_path, []))
+            r = common.pretranslate_file(args.tool, src, tmp_out, record, extra_args)
             fallbacks.extend(
                 {'path': vol_path, 'why': s.get('why', 'unknown')} for s in r['slices'] if s['status'] == 'fallback'
             )
@@ -387,6 +388,7 @@ def _parser() -> argparse.ArgumentParser:
     ms.add_argument('--report', required=True, type=Path)
     ms.add_argument('--edits', type=Path)
     ms.add_argument('--manifest-out', type=Path)
+    ms.add_argument('--no-opt', action='store_true')
 
     ek = sub.add_parser('edit-keys')
     ek.add_argument('--edits', required=True, type=Path)

@@ -143,6 +143,41 @@ class ApfsTest(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    def test_skips_reclaimed_older_checkpoint_omap(self):
+        vol = uuid.uuid4()
+        want = uuid.UUID('ADB8FD34-DA7E-4538-9AAF-4F05EBB09057')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'c.img')
+            container(path, [(vol, 1)], checkpoints=2)
+            fd = os.open(path, os.O_RDWR)
+            try:
+                c = apfs.Container(fd)
+                # Repoint the older checkpoint (block 1, xid 4) at an overwritten non-omap block (block 50).
+                old_nx = bytearray(c.read(1))
+                struct.pack_into('<Q', old_nx, 160, 50)
+                c.write(1, apfs.with_checksum(bytes(old_nx)))
+                c.write(50, b'\xaa' * BS)
+                patched = c.set_volume_uuids({vol: want})
+                self.assertEqual(patched, [(20, vol, want)])
+                self.assertEqual([u for u, _, _ in c.volumes()], [want])
+            finally:
+                os.close(fd)
+
+    def test_rejects_corrupt_newest_checkpoint_omap(self):
+        vol = uuid.uuid4()
+        want = uuid.UUID('ADB8FD34-DA7E-4538-9AAF-4F05EBB09057')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'c.img')
+            container(path, [(vol, 1)], checkpoints=2)
+            fd = os.open(path, os.O_RDWR)
+            try:
+                c = apfs.Container(fd)
+                c.write(10, b'\xbb' * BS)
+                with self.assertRaises(apfs.ApfsError):
+                    c.set_volume_uuids({vol: want})
+            finally:
+                os.close(fd)
+
 
 if __name__ == '__main__':
     unittest.main()

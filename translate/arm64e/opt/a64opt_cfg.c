@@ -232,7 +232,7 @@ enum a64opt_rc a64opt_build_cfg(const struct a64opt_fn_in *in, struct a64opt_fun
         if (is_leader[i]) {
             cur_blk = a64opt_func_add_blk(fn);
             if (cur_blk < 0) {
-                rc = A64OPT_REJECT_UNSAFE;
+                rc = fn->nblks >= A64OPT_MAX_BLOCKS ? A64OPT_REJECT_UNSAFE : A64OPT_ERR_OOM;
                 goto cleanup;
             }
         }
@@ -269,7 +269,7 @@ enum a64opt_rc a64opt_build_cfg(const struct a64opt_fn_in *in, struct a64opt_fun
             }
             ir.kind = IR_DELETED;
             if (!a64opt_blk_push(b, &ir)) {
-                rc = A64OPT_ERR_OOM;
+                rc = b->ninsns >= A64OPT_MAX_IR_PER_BLK ? A64OPT_REJECT_UNSAFE : A64OPT_ERR_OOM;
                 goto cleanup;
             }
             continue;
@@ -303,7 +303,7 @@ enum a64opt_rc a64opt_build_cfg(const struct a64opt_fn_in *in, struct a64opt_fun
         }
 
         if (!a64opt_blk_push(b, &ir)) {
-            rc = A64OPT_ERR_OOM;
+            rc = b->ninsns >= A64OPT_MAX_IR_PER_BLK ? A64OPT_REJECT_UNSAFE : A64OPT_ERR_OOM;
             goto cleanup;
         }
     }

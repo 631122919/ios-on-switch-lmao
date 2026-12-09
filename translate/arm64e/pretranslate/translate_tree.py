@@ -168,6 +168,7 @@ def main(argv: list[str] | None = None) -> None:
             dst = out / 'files' / rel
             record = work / (str(rel).replace('/', '_') + '.report.json')
             file_edits = edits_by_path.get('/' + str(rel), [])
+            edit_flags = common.edit_args(file_edits)
             if memo:
                 in_sha = hashing.sha256_file(src)
                 edit_sha = _edit_sha(file_edits)
@@ -177,10 +178,10 @@ def main(argv: list[str] | None = None) -> None:
                 r = memo.run(
                     parts,
                     dst,
-                    lambda: common.pretranslate_file(translator.tool, src, dst, record, file_edits),
+                    lambda: common.pretranslate_file(translator.tool, src, dst, record, edit_flags),
                 )
             else:
-                r = common.pretranslate_file(translator.tool, src, dst, record, file_edits)
+                r = common.pretranslate_file(translator.tool, src, dst, record, edit_flags)
                 in_sha = hashing.sha256_file(src) if any(s['status'] == 'translated' for s in r['slices']) else None
             return rel, dst, in_sha, r
 
