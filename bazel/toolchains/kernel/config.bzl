@@ -94,7 +94,7 @@ _DEFAULTS = ["iokit_cxx", "osfmk_c"]
 # because TegraGM20B_cc's C objects are passed to //drivers/TegraVIC:original_bindings (Mach-O SwitchABI parser).
 _RELEASE_LTO_RECIPES = ("bsd_c", "mockfs_c")
 
-_RELEASE_FORBIDDEN_DEFINES = ("IOMATCHDEBUG", "IOALLOCDEBUG")
+_RELEASE_FORBIDDEN_DEFINES = ("IOMATCHDEBUG", "IOALLOCDEBUG", "OSALLOCDEBUG")
 
 def _flags(values):
     return [flag_group(flags = values)] if values else []

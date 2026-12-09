@@ -118,7 +118,10 @@ cc_binary(
 host_test(
     name = "run_translated_test",
     srcs = ["run_translated_test.cpp"],
-    data = [":translated_target"],
+    data = [
+        ":translated_target",
+        "//translate/arm64e:arm64e_macho",
+    ],
     deps = [":macho"],
 )
 

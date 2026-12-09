@@ -12,6 +12,7 @@ lint_files()
 exports_files(["bolt_profile_24B119.txt"])
 
 COPTS = [
+    "-O2",
     "-std=c11",
     "-Wall",
     "-Wextra",

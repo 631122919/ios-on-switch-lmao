@@ -1509,6 +1509,14 @@ int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const stru
     return pretranslate_impl(m, out, edits, nedits, &opts, r, err, errlen);
 }
 
+int a64x_pretranslate_edits_opts(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits,
+                                 size_t nedits, const struct a64x_pt_opts *opts, struct a64x_pt_result *r, char *err,
+                                 size_t errlen)
+{
+    struct a64x_pt_opts def = {.optimize = false, .require_adhoc_cs = true, .clone_budget_bytes = 0};
+    return pretranslate_impl(m, out, edits, nedits, opts ? opts : &def, r, err, errlen);
+}
+
 int a64x_pretranslate(const struct a64x_macho *m, uint8_t *out, struct a64x_pt_result *r, char *err, size_t errlen)
 {
     struct a64x_pt_opts opts = {.optimize = false, .require_adhoc_cs = true, .clone_budget_bytes = 0};

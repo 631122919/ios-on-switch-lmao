@@ -75,7 +75,24 @@ _XNU_VERSIONS = {
 # XNU_<version>, which kernel/switch's code and hook headers test.)
 _DRIVER_FEATURES = ["kernel_iokit_cxx", "kernel_osfmk_c", "kernel_warnings", "kernel_plain_asm"]
 
+_RELEASE_FORBIDDEN_DEFINES = ("IOMATCHDEBUG", "IOALLOCDEBUG", "OSALLOCDEBUG")
+
 _LANG = {"c": "c", "cpp": "cxx", "s": "asm", "S": "asm"}
+
+def _drop_defines(values, names):
+    out = []
+    skip = False
+    for i, value in enumerate(values):
+        if skip:
+            skip = False
+            continue
+        if value == "-D" and i + 1 < len(values) and values[i + 1].partition("=")[0] in names:
+            skip = True
+            continue
+        if value.startswith("-D") and len(value) > 2 and value[2:].partition("=")[0] in names:
+            continue
+        out.append(value)
+    return out
 
 def _one(target):
     if type(target) == "list":
@@ -125,8 +142,10 @@ _ASSYM_SED = [
     "s/^[[:space:]]*#define \\([A-Za-z0-9_]*\\)[[:space:]]*[\\$#]*\\([-0-9]*\\).*$/#define \\1_NUM \\2/",
 ]
 
-def _genassym(ctx, feature_configuration, cc_toolchain, recipe, places, maps, compilation_context, ignorelists):
+def _genassym(ctx, feature_configuration, cc_toolchain, config, recipe, places, maps, compilation_context, ignorelists):
     flags = [f for f in _expand(recipe.flags, places) if f != "-c"]
+    if config == "RELEASE":
+        flags = _drop_defines(flags, _RELEASE_FORBIDDEN_DEFINES)
     if [f for f in flags if f.startswith("-flto")]:
         flags.append("-fno-lto")
     flags += ["-fno-integrated-as", "-S"] + _expand(recipe.includes, places) + maps
@@ -258,6 +277,7 @@ def _xnu_objects_impl(ctx):
             ctx,
             feature_configuration,
             cc_toolchain,
+            config,
             recipes["{}_c".format(comp)],
             places,
             maps,
@@ -311,9 +331,14 @@ def _xnu_objects_impl(ctx):
             includes = includes[:at] + asm_includes + includes[at:]
         raw_entry_copts = ctx.attr.copts.get(entry, [])
         uses_owner = any(["{owner_header}" in f for f in raw_entry_copts])
+        recipe_flags = _expand(recipe.flags, places)
+        entry_copts = _expand(raw_entry_copts, places)
+        if config == "RELEASE":
+            recipe_flags = _drop_defines(recipe_flags, _RELEASE_FORBIDDEN_DEFINES)
+            entry_copts = _drop_defines(entry_copts, _RELEASE_FORBIDDEN_DEFINES)
         flags = (
-            _expand(recipe.flags, places) +
-            _expand(raw_entry_copts, places) +
+            recipe_flags +
+            entry_copts +
             stats_extra.get(entry, []) +
             includes +
             _expand(ctx.attr.includes.get(entry, []), places) +

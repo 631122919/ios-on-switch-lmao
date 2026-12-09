@@ -16,6 +16,7 @@ _KERNEL_VIRT_BASE = "-DSWITCH_KERNEL_VIRT_BASE={kernel_virt_base}"
 SWITCH_APPLE_COPTS = {
     "osfmk": {
         "osfmk/arm64/start.s": [_KERNEL_VIRT_BASE],
+        "osfmk/vm/vm_shared_region.c": ["-include", "{owner_header}"],
     },
 }
 

@@ -58,6 +58,9 @@ int a64x_pretranslate_opts(const struct a64x_macho *m, uint8_t *out, const struc
                            struct a64x_pt_result *r, char *err, size_t errlen);
 int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits, size_t nedits,
                             struct a64x_pt_result *r, char *err, size_t errlen);
+int a64x_pretranslate_edits_opts(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits,
+                                 size_t nedits, const struct a64x_pt_opts *opts, struct a64x_pt_result *r, char *err,
+                                 size_t errlen);
 
 /*
  * A translated slice against its original, from the bytes: only the executable segment's code words, its tail,

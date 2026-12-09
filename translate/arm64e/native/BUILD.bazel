@@ -29,6 +29,7 @@ cc_binary(
         "splice_pack_io.h",
     ],
     copts = [
+        "-O2",
         "-std=c11",
         "-Wall",
         "-Wextra",

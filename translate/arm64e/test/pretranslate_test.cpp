@@ -1294,4 +1294,64 @@ TEST(Pretranslate, OptCloneBudgetCapAndExternalEntryGuardAndZeroTailRetry)
     }
 }
 
+TEST(Pretranslate, CheckedEditsWithOptOptimizeNonEditedFunctionsAndVerify)
+{
+    Spec s;
+    s.code = {
+        kPacibsp,
+        kPacda,
+        kAutda,
+        kAdd,
+        kAutibsp,
+        kRetab,
+        kLdaddal,
+        kAdd,
+        kRet,
+        kStpFp,
+        0x94000000u | (static_cast<uint32_t>(6 - 10) & 0x3FFFFFFu),  // bl f1
+        kLdpFp,
+        kRet,
+    };
+    const uint32_t edit_base = static_cast<uint32_t>(s.code.size());
+    // Edited function with PAC words + a patched range and a check-only suffix: a64opt must skip it.
+    const std::vector<uint32_t> edited_fn = {
+        kPacibsp,    0xD2800013u, 0xD2917E55u, 0xF2A28C35u, 0xF2C00275u, 0x14000005u,
+        0xD2800013u, 0xD2800255u, 0xD503201Fu, 0xF2C00035u, kRet,
+    };
+    s.code.insert(s.code.end(), edited_fn.begin(), edited_fn.end());
+    s.starts = {0, 6, 9, edit_base};
+
+    const uint8_t stock0[20] = {0x13, 0x00, 0x80, 0xd2, 0x55, 0x7e, 0x91, 0xd2, 0x35, 0x8c,
+                                0xa2, 0xf2, 0x75, 0x02, 0xc0, 0xf2, 0x05, 0x00, 0x00, 0x14};
+    const uint8_t patched0[12] = {0x15, 0x20, 0x80, 0xd2, 0x15, 0x04, 0xa2, 0xf2, 0x05, 0x00, 0x00, 0x14};
+    const uint8_t stock1[8] = {0x35, 0x00, 0xc0, 0xf2, 0xc0, 0x03, 0x5f, 0xd6};
+    const uint64_t off0 = kTextOff + 4ull * (edit_base + 1);
+    const a64x_pt_edit edits[2] = {
+        {off0, stock0, sizeof(stock0), 0, patched0, sizeof(patched0)},
+        {off0 + 0x20, stock1, sizeof(stock1), 0, nullptr, 0},
+    };
+
+    Result x;
+    x.in = build(s);
+    x.out.assign(x.in.size(), 0);
+    ASSERT_EQ(a64x_macho_parse(x.in.data(), x.in.size(), &x.m, x.err, sizeof(x.err)), 0) << x.err;
+    const a64x_pt_opts opts = {.optimize = true, .require_adhoc_cs = true, .clone_budget_bytes = 0};
+    ASSERT_EQ(a64x_pretranslate_edits_opts(&x.m, x.out.data(), edits, 2, &opts, &x.r, x.err, sizeof(x.err)), 0)
+        << x.err;
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    EXPECT_EQ(x.r.opt_fns, 2u);
+    EXPECT_EQ(x.r.opt_inplace_fns, 1u);
+    EXPECT_EQ(x.r.opt_clone_fns, 1u);
+    EXPECT_EQ(x.r.opt_callers_redirected, 1u);
+    EXPECT_EQ(text(x, edit_base), kPacibsp) << "a64opt must skip functions overlapping edits";
+    EXPECT_EQ(memcmp(x.out.data() + off0, patched0, sizeof(patched0)), 0);
+    EXPECT_EQ(memcmp(x.out.data() + off0 + 0x20, stock1, sizeof(stock1)), 0);
+
+    a64x_pt_check v{};
+    EXPECT_EQ(a64x_pt_verify_edits(&x.m, x.out.data(), edits, 2, &v, x.err, sizeof(x.err)), 1) << x.err;
+    EXPECT_EQ(v.opt_fns, 2u);
+    EXPECT_EQ(v.left_baseline, 0u);
+    EXPECT_EQ(v.entered_stub_words, 0u);
+}
+
 }  // namespace

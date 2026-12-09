@@ -12,6 +12,7 @@ load(
     "xnu_harness_lib",
     "xnu_test",
 )
+load(":xnu_objects_flags_test.bzl", "xnu_objects_flags_tests")
 
 lint_files()
 
@@ -2187,3 +2188,5 @@ xnu_test(
         "osfmk:vm/vm_shared_region.c",
     ],
 )
+
+xnu_objects_flags_tests(name = "xnu_objects_flags_test")

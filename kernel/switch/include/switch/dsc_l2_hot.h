@@ -13,6 +13,8 @@ struct switch_dsc_l2_hot_table {
 #if defined(SWITCH_IPSW_KIND_24B119)
 #include "dsc_l2_hot_24B119.h"
 #define SWITCH_DSC_L2_HOT_TABLES switch_dsc_l2_hot_24B119
+#elif defined(KERNEL) && !defined(SWITCH_IPSW_KIND_21H461)
+#error "dsc_l2_hot.h: missing owner_header / SWITCH_IPSW_KIND_*"
 #endif
 
 static inline const struct switch_dsc_l2_hot_table *

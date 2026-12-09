@@ -89,6 +89,7 @@ RECIPES = [
     "--recipe=freestanding_c=osfmk/arm/arm_init.c:strip_includes",
     "--release-drop-define=IOMATCHDEBUG",
     "--release-drop-define=IOALLOCDEBUG",
+    "--release-drop-define=OSALLOCDEBUG",
 ]
 
 RECIPE_TABLES = [

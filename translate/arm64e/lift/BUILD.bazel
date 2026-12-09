@@ -10,6 +10,7 @@ package(default_visibility = ["//visibility:public"])
 lint_files()
 
 COPTS = [
+    "-O2",
     "-std=c11",
     "-Wall",
     "-Wextra",
