@@ -38,7 +38,6 @@ _TOOL_DEPS = {
         "//tools/common:macho",
     ],
     "firehose": [":common"],
-    "host_c_binary": [":common"],
     "im4p": [],
     "ios_sign": [],
     "libpthread": [

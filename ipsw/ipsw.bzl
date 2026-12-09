@@ -23,15 +23,12 @@ them, so building it never needs the OS image or the cryptexes.
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo", "string_flag")
 load("//gpu/seed:crawl.bzl", "QUARTZCORE", "shader_crawl_repository")
+load(":member.bzl", "ipsw_member")
 load(":os_files.bzl", "os_files_repository")
 load(":pins.bzl", "DEFAULT_KIND", "IPSWS")
 
 # Members above this are inflated only on demand (the SD install): they stay out of `bazel build //...`.
 _LARGE = 256 << 20
-
-_STORED_BUILD = """\
-exports_files([{name}], visibility = ["//visibility:public"])
-"""
 
 # The members a crawl reads, and what the hub names of a crawl repository.
 _CRAWLED = ("os", "system_cryptex", "app_cryptex")
@@ -55,33 +52,6 @@ def pinned_kinds():
 
 def _filename(pin):
     return pin["member"].split("/")[-1]
-
-def _ipsw_member_impl(rctx):
-    first, last = rctx.attr.byte_range.split("-")
-    rctx.report_progress("{} (bytes {})".format(rctx.attr.member, rctx.attr.byte_range))
-    rctx.download(
-        url = rctx.attr.url,
-        output = rctx.attr.output,
-        sha256 = rctx.attr.sha256,
-        headers = {"Range": ["bytes={}-{}".format(first, last)]},
-    )
-    rctx.file("BUILD.bazel", _STORED_BUILD.format(name = repr(rctx.attr.output)))
-
-    # download() copies the cached member into the repository (only download_and_extract hardlinks). On APFS the copy is
-    # a clone, but a clone per output base stops sharing blocks once its repository cache entry is replaced; the
-    # contents cache holds one clone, and every output base links to it.
-    return rctx.repo_metadata(reproducible = True)
-
-ipsw_member = repository_rule(
-    implementation = _ipsw_member_impl,
-    attrs = {
-        "url": attr.string(mandatory = True),
-        "member": attr.string(mandatory = True),
-        "byte_range": attr.string(mandatory = True, doc = "first-last byte of the stored member in the IPSW"),
-        "output": attr.string(mandatory = True, doc = "the member's file name, or stored.deflate"),
-        "sha256": attr.string(mandatory = True, doc = "of the stored bytes"),
-    },
-)
 
 def _ipsw_hub_impl(rctx):
     lines = ['package(default_visibility = ["//visibility:public"])', ""]
