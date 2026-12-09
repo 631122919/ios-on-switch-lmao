@@ -122,6 +122,7 @@ static void commandBufferDropped(void *object)
     if (b->_queuedCounted.exchange(false, std::memory_order_acq_rel) && b->_queue)
         b->_queue->_queuedOnSubmit.fetch_sub(1, std::memory_order_release);
     if (!completed) {
+        b->_submitOwners.clear();
         b->_deferredPresents.clear();
         b->_scheduledPresents.clear();
         b->_hasDeferredPresents.store(false, std::memory_order_relaxed);
@@ -700,11 +701,13 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         if (!_scheduledSent) {
             _scheduledHandlers.push_back([block copy]);
         } else {
+            _pendingScheduled.fetch_add(1, std::memory_order_acq_rel);
             _handlersQueued = true;
             MTLCommandBufferHandler copy = [block copy];
             _queue->_handlerExec.enqueue([self, copy] {
                 @autoreleasepool {
                     copy((id<MTLCommandBuffer>)self);
+                    self->_pendingScheduled.fetch_sub(1, std::memory_order_release);
                 }
             });
         }
@@ -765,11 +768,16 @@ static void deferPresent(SwitchMetalCommandBuffer *cb, id<MTLDrawable> drawable,
     if (wake)
         gRM->inflight.wake();
     else if (completed && !failed) {
-        dispatch_queue_t q = cb->_queue->_completionQueue;
         SwitchMetalDeferredPresent p{drawable, kind, value};
-        dispatch_async(q ?: followingRootQueue(), ^{
-            gm20bRunDeferredPresent(p);
-        });
+        if (dispatch_queue_t q = cb->_queue->_completionQueue) {
+            dispatch_async(q, ^{
+                gm20bRunDeferredPresent(p);
+            });
+        } else {
+            cb->_queue->_completionExec.enqueue([p] {
+                gm20bRunDeferredPresent(p);
+            });
+        }
     }
 }
 
@@ -1095,15 +1103,21 @@ void gm20bBackdropMemoInvalidateTexture(uint64_t textureId)
 - (instancetype)init
 {
     if ((self = [super init])) {
-        queuePriorityAdd(self);
-        backdropMemoQueueAdd(self);
         int err = 0;
-        if (!_handlerExec.start(err)) {
-            backdropMemoQueueRemove(self);
+        if (!_handlerExec.start(err, "com.brunostjohn.switch.gm20b.handlers")) {
             os_log_error(gm20bLog(), "SwitchMetal: %{public}s: no command queue made: its handler thread: %{public}s",
                          getprogname(), strerror(err));
             return nil;
         }
+        if (!_completionExec.start(err, "com.brunostjohn.switch.gm20b.completed")) {
+            _handlerExec.stop();
+            os_log_error(gm20bLog(),
+                         "SwitchMetal: %{public}s: no command queue made: its completion thread: %{public}s",
+                         getprogname(), strerror(err));
+            return nil;
+        }
+        queuePriorityAdd(self);
+        backdropMemoQueueAdd(self);
     }
     return self;
 }
@@ -1115,6 +1129,7 @@ void gm20bBackdropMemoInvalidateTexture(uint64_t textureId)
     for (uint32_t i = 0; i < gm20b::kBackdropMemoSlots; ++i)
         _backdropMemoCopies[i] = nil;
     _handlerExec.stop();
+    _completionExec.stop();
     queuePriorityRemove(self);
 }
 

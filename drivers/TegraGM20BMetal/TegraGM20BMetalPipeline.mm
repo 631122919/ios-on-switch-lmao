@@ -12,14 +12,36 @@ namespace {
 constexpr uint32_t kHandOff = 24;
 constexpr uint32_t kReHandOff = 48;
 constexpr uint64_t kHandOffDelayNs = 250000;
+constexpr uint32_t kPrefixMinEncoders = 4;
+constexpr uint8_t kMaxPrefixFlushes = 2;
+constexpr uint64_t kPrefixMinDelayNs = 2000000;
+constexpr uint64_t kPrefixRepeatDelayNs = 3000000;
+
+uint64_t nsToTicks(uint64_t ns)
+{
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    return tb.numer ? (ns * tb.denom + tb.numer - 1) / tb.numer : ns;
+}
 
 uint64_t handOffDelayTicks()
 {
-    static const uint64_t ticks = [] {
-        mach_timebase_info_data_t tb{};
-        mach_timebase_info(&tb);
-        return tb.numer ? (kHandOffDelayNs * tb.denom + tb.numer - 1) / tb.numer : kHandOffDelayNs;
-    }();
+    static const uint64_t ticks = nsToTicks(kHandOffDelayNs);
+    return ticks;
+}
+
+uint64_t prefixDelayTicks()
+{
+    static const uint64_t ticks = nsToTicks(kPrefixMinDelayNs);
+    return ticks;
+}
+
+uint64_t prefixRepeatTicks()
+{
+    static const uint64_t ticks = nsToTicks(kPrefixRepeatDelayNs);
     return ticks;
 }
 
@@ -185,6 +207,11 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
     cb->_endedAt = cb->_encAt;
     cb->_handedCommands += uint32_t(length - cb->_encAt);
     const uint32_t threshold = cb->_handedOnce ? kReHandOff : kHandOff;
+#if defined(__aarch64__)
+    // Drain Normal-NC (setBytes / WC buffer) writes to outer-shareable DRAM before submitLoop can flush a prefix.
+    if (gRM->raw->role() == gm20b::Device::Role::RenderServer)
+        __asm__ volatile("dsb oshst" ::: "memory");
+#endif
     if (cb->_handedCommands < threshold || cb->_pipelineVeto.load(std::memory_order_relaxed)) {
         cb->_published.store(published, std::memory_order_release);
         return;
@@ -273,7 +300,31 @@ bool gm20bPipelinePublished()
         return false;
     const size_t published = size_t(a.cb->_published.load(std::memory_order_seq_cst) >> 32);
     const size_t until = std::min(published, stopOf(a));
-    return until > (a.open ? gm20bRangeEncode().position() : 0);
+    return until > (a.open ? gm20bRangeEncode().position() : a.cb->_flushedThrough);
+}
+
+static bool mayFlushAheadPrefix(SwitchMetalCommandBuffer *cb, const SwitchMetalRangeEncode &encode)
+{
+    if (gRM->raw->role() != gm20b::Device::Role::RenderServer)
+        return false;
+    if (cb->_flushedCount >= kMaxPrefixFlushes || encode.aheadEndedEncoders() < kPrefixMinEncoders)
+        return false;
+    if (!encode.canFlushPrefix() || encode.position() <= cb->_flushedThrough)
+        return false;
+    if (cb->_enqueueState.load(std::memory_order_acquire) != 2 || cb->_committed.load(std::memory_order_acquire) ||
+        cb->_pipelineVeto.load(std::memory_order_acquire) || cb->_segError.set() ||
+        cb->_hasResidencySets.load(std::memory_order_acquire) ||
+        cb->_queue->_residencySetCount.load(std::memory_order_acquire) != 0 ||
+        cb->_queue->_directActive.load(std::memory_order_acquire) || !aheadCanOpen(cb))
+        return false;
+    if (cb->_before && !cb->_before->_submittedAll.load(std::memory_order_acquire))
+        return false;
+    if (!cb->_recordStartTicks)
+        return false;
+    const uint64_t now = mach_absolute_time();
+    if (cb->_flushedCount == 0)
+        return (now - cb->_recordStartTicks) >= prefixDelayTicks();
+    return (now - cb->_flushedTicks) >= prefixRepeatTicks();
 }
 
 bool gm20bPipelineStep()
@@ -292,7 +343,7 @@ bool gm20bPipelineStep()
     SwitchMetalRangeEncode &encode = gm20bRangeEncode();
     if (a.open && encode.position() >= until)
         return false;
-    if (!a.open && (!until || !aheadCanOpen(cb)))
+    if (!a.open && (until <= cb->_flushedThrough || !aheadCanOpen(cb)))
         return false;
     return gm20bSubmission([&] {
         if (!a.open) {
@@ -308,7 +359,7 @@ bool gm20bPipelineStep()
             // an open() that stops (VetoChannel: the kernel gave it no channel) is given back as an encode that began,
             // its reason counted; the command buffer's own encode at its turn asks for the channel again
             a.open = true;
-            if (!encode.open(cb, 0, SIZE_MAX, false, &a.why)) {
+            if (!encode.open(cb, cb->_flushedThrough, SIZE_MAX, false, &a.why)) {
                 giveBack(encode.vetoed());
                 return true;
             }
@@ -323,6 +374,29 @@ bool gm20bPipelineStep()
         cb->_aheadAt.store(encode.position(), std::memory_order_release);
         aheadChanged(cb);
 #endif
+        if (mayFlushAheadPrefix(cb, encode)) {
+            const size_t flushedFrom = cb->_flushedThrough;
+            const size_t flushTo = encode.position();
+            const uint32_t chunkEncoders = encode.aheadEndedEncoders();
+            if (encode.sealPrefix(flushTo)) {
+                retirePrefixRange(cb, flushedFrom, flushTo);
+                cb->_flushedThrough = flushTo;
+                cb->_flushedEncoders += chunkEncoders;
+                cb->_flushedGeneration = encode.generation();
+                cb->_flushedTicks = mach_absolute_time();
+                ++cb->_flushedCount;
+                SWITCH_METAL_DIAGNOSTIC(gRM->stats.raw.fetch_add(1, std::memory_order_relaxed));
+#if SWITCH_METAL_STATS
+                if (!cb->_kickedTicks)
+                    cb->_kickedTicks = cb->_flushedTicks;
+#endif
+                encode.reset();
+                gRM->committed.fetch_sub(1, std::memory_order_release);
+                a.open = false;
+            } else if (encode.abandoned()) {
+                giveBack(VetoDevice);
+            }
+        }
         return true;
     });
 }
@@ -337,7 +411,7 @@ void gm20bPipelineYield(SwitchMetalCommandBuffer *cb, size_t from, bool nativeRa
         return;
     }
     erasePending(a, cb, true);
-    if (!a.cb || (a.cb == cb && nativeRange && from == 0))
+    if (!a.cb || (a.cb == cb && nativeRange && from == cb->_flushedThrough))
         return;
     if (!a.open && a.cb != cb)
         return;
@@ -363,15 +437,42 @@ void gm20bPipelineFailed(SwitchMetalCommandBuffer *cb)
         giveBack(cb->_pipelineVeto.load(std::memory_order_acquire) ?: uint32_t(VetoFailed));
 }
 
+void gm20bPipelineCommit(SwitchMetalCommandBuffer *cb)
+{
+    const size_t flushed = cb->_flushedThrough;
+    if (!flushed || cb->_segs.empty())
+        return;
+    size_t drop = 0;
+    while (drop < cb->_segs.size() && cb->_segs[drop].to <= flushed)
+        ++drop;
+    if (drop)
+        cb->_segs.erase(cb->_segs.begin(), cb->_segs.begin() + ptrdiff_t(drop));
+    if (!cb->_segs.empty()) {
+        SwitchMetalSegment &first = cb->_segs[0];
+        if (!first.event && !first.held && first.from < flushed)
+            first.from = uint32_t(flushed);
+    }
+}
+
 bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
 {
     Ahead &a = ahead();
     erasePending(a, cb, true);
-    if (a.cb != cb || from)
+    if (a.cb != cb || from != cb->_flushedThrough) {
+#if SWITCH_METAL_DIAGNOSTICS
+        if (cb->_flushedEncoders && !cb->_pipelinedEncoders)
+            cb->_pipelinedEncoders = cb->_flushedEncoders;
+#endif
         return false;
+    }
     if (!a.open) {
-        SWITCH_METAL_STAT(
-            cb->_scheduleNotes.aheadLost.store(uint8_t(gm20b::AheadLost::Late), std::memory_order_relaxed));
+#if SWITCH_METAL_DIAGNOSTICS
+        if (cb->_flushedEncoders)
+            cb->_pipelinedEncoders = cb->_flushedEncoders;
+#endif
+        if (!cb->_flushedThrough)
+            SWITCH_METAL_STAT(
+                cb->_scheduleNotes.aheadLost.store(uint8_t(gm20b::AheadLost::Late), std::memory_order_relaxed));
         giveBack(0);
         return false;
     }
@@ -400,7 +501,7 @@ bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
 
 void gm20bPipelineAbandoned(SwitchMetalCommandBuffer *cb, uint32_t veto)
 {
-    cb->_pipelinedEncoders = 0;
+    cb->_pipelinedEncoders = cb->_flushedEncoders;
     if (!veto)
         return;
     cb->_pipelineAbandons++;
@@ -425,7 +526,7 @@ void gm20bPipelineOrphans(bool yieldOpen)
         return;
     if (CFGetRetainCount((__bridge CFTypeRef)a.cb) == 1)
         giveBack(VetoOtherWork);
-    else if (yieldOpen)
+    else if (yieldOpen && a.open)
         giveBack(VetoDevice);
 }
 
@@ -514,7 +615,8 @@ static bool mayFusePasses(SwitchMetalCommandBuffer *cb, size_t first, size_t sec
 static size_t aheadSplitPoint(SwitchMetalCommandBuffer *cb, const SwitchMetalSegment &range)
 {
     const Ahead &a = ahead();
-    if (a.cb != cb || !a.open || range.from || range.event || range.held || range.from >= range.to)
+    if (a.cb != cb || !a.open || range.from != cb->_flushedThrough || range.event || range.held ||
+        range.from >= range.to)
         return 0;
     const SwitchMetalRangeEncode &encode = gm20bRangeEncode();
     if (cb->_pipelineVeto.load(std::memory_order_acquire) || !gRM->raw->channelCurrent(encode.generation()))
@@ -524,7 +626,25 @@ static size_t aheadSplitPoint(SwitchMetalCommandBuffer *cb, const SwitchMetalSeg
         return stop > range.from && stop < range.to ? stop : 0;
     if (encode.betweenEncoders()) {
         const size_t at = encode.position();
-        return at > range.from && at < range.to ? at : 0;
+        if (at <= range.from || at >= range.to)
+            return 0;
+        // When a pre-commit prefix already started GPU execution, finish a short tail into the open range in one job.
+        if (cb->_flushedThrough) {
+            const SwitchMetalCommandPlan &plan = cb->_plan;
+            size_t tailEncoders = 0;
+            for (size_t cur = at; cur < range.to && tailEncoders <= 4;) {
+                if (!SwitchMetalCommandPlan::isEncoderBegin(plan.operation(cur).op)) {
+                    ++cur;
+                    continue;
+                }
+                ++tailEncoders;
+                const size_t end = plan.encoderEnd(cur);
+                cur = end > cur ? end : cur + 1;
+            }
+            if (tailEncoders <= 4)
+                return 0;
+        }
+        return at;
     }
     const SwitchMetalCommandPlan &plan = cb->_plan;
     size_t cur = encode.position();
@@ -547,7 +667,7 @@ void gm20bPipelineSplit(SwitchMetalCommandBuffer *cb)
     if (range.event || range.held || range.from >= range.to)
         return;
     const Ahead &a = ahead();
-    if (a.cb == cb && a.open && !range.from) {
+    if (a.cb == cb && a.open && range.from == cb->_flushedThrough) {
         const SwitchMetalRangeEncode &encode = gm20bRangeEncode();
         if (!cb->_pipelineVeto.load(std::memory_order_acquire) && gRM->raw->channelCurrent(encode.generation())) {
             if (const size_t at = aheadSplitPoint(cb, range)) {
@@ -566,8 +686,8 @@ void gm20bPipelineSplit(SwitchMetalCommandBuffer *cb)
 
 void gm20bPipelineEarlyWork(SwitchMetalCommandBuffer *cb, uint32_t cap, uint32_t &remaining, bool &multiRange)
 {
-    multiRange = cb->_segs.size() > 1;
-    if (!cb->_segs.empty() && aheadSplitPoint(cb, cb->_segs[0]))
+    multiRange = cb->_segs.size() > 1 || cb->_flushedThrough != 0;
+    if (cb->_segNext < cb->_segs.size() && aheadSplitPoint(cb, cb->_segs[cb->_segNext]))
         multiRange = true;
     remaining = 0;
     const SwitchMetalCommandPlan &plan = cb->_plan;
@@ -581,7 +701,7 @@ void gm20bPipelineEarlyWork(SwitchMetalCommandBuffer *cb, uint32_t cap, uint32_t
         if (seg.event || seg.held)
             continue;
         size_t at = seg.from;
-        if (!s && !seg.from && aheadReady)
+        if (s == cb->_segNext && seg.from == cb->_flushedThrough && aheadReady)
             at = std::min<size_t>(encode.position(), seg.to);
         for (; at < seg.to && remaining < cap;) {
             if (!SwitchMetalCommandPlan::isEncoderBegin(plan.operation(at).op)) {

@@ -178,6 +178,7 @@ struct SwitchMetalRawRetirement {
     uint32_t loopFrom = 0, loopTo = 0;
     uint64_t frameDue = 0;  // left quiet for its frame's loud end, due by then (completion_source.h completionLook)
     uint32_t stamp = 0;
+    bool prefix = false;  // pre-commit prefix job: owns its own gRM->committed reference until retired
 };
 
 struct SwitchMetalStampEnvelopes {
@@ -664,12 +665,14 @@ void gm20bPoolEncoders();
 void gm20bPoolCommandBuffers();
 void gm20bPoolTextures();
 SwitchMetalTexture *gm20bNewTextureObject();
+
 static inline void gm20bInitTextureDesc(__unsafe_unretained SwitchMetalTexture *t,
                                         __unsafe_unretained MTLTextureDescriptor *d)
 {
     gm20bReadTexDesc(d, t->_props);
     t->_descriptor = [d copy];
 }
+
 // cb's state changed: its waiters woken, with no lock
 void gm20bChanged(SwitchMetalCommandBuffer *cb);
 void gm20bSetCompileWaits(SwitchMetalCommandBuffer *cb, std::vector<std::function<bool()>> waits);
@@ -677,9 +680,8 @@ void gm20bClearCompileWaits(SwitchMetalCommandBuffer *cb);
 void gm20bNoteCompileWaitReady(SwitchMetalCommandBuffer *cb);
 // its scheduled or completed handlers (`list`) taken, once its sent flag was exchanged: under its lock only where `added`
 // says one was added
-std::vector<MTLCommandBufferHandler> gm20bTakeHandlers(SwitchMetalCommandBuffer *cb,
-                                                       std::vector<MTLCommandBufferHandler> &list,
-                                                       std::atomic<bool> &added);
+std::vector<MTLCommandBufferHandler>
+gm20bTakeHandlers(SwitchMetalCommandBuffer *cb, std::vector<MTLCommandBufferHandler> &list, std::atomic<bool> &added);
 
 // TegraGM20BMetalFinish.mm
 extern GpuMemoryRelease &gRawRelease;
@@ -697,6 +699,7 @@ void segmentCompleted(SwitchMetalCommandBuffer *cb, NSError *error, const gm20b:
                       const std::vector<gm20b::EventTimeline::Promise> &waits = {},
                       const gm20b::CpuCompletion *cpu = nullptr, const gm20b::StampRange *stampRange = nullptr);
 void retireRawRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
+void retirePrefixRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
 void retireDirectRange(SwitchMetalCommandBuffer *cb, const gm20b::RetirementWrites *writes, gm20b::CpuCompletion &&cpu);
 const gm20b::RetirementWrites *captureWrittenRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
 void markWrittenRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);

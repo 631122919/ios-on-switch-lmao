@@ -116,6 +116,11 @@ public:
         finish();
     }
 
+    void add(__unsafe_unretained SwitchMetalTexture *owner, __unsafe_unretained SwitchMetalTexture *writer)
+    {
+        entries_.push_back({writeTargetKey(owner), writer});
+    }
+
     void collectRange(const SwitchMetalCommandPlan &plan, size_t from, size_t to)
     {
         plan.forEachResource(from, to, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
@@ -270,7 +275,7 @@ __attribute__((objc_externally_retained)) bool SwitchMetalRangeEncode::open(Swit
     if (whole && !producersOrdered())
         return false;
     // before any write the encode makes (first contents, conversions), which must mark a carried region stale
-    if (whole && from)
+    if (from)
         rc_->resumeZcull((__bridge const void *)cb, from);
     if (whole) {
         const auto savedSeg = rc_->heldSegment();
@@ -809,6 +814,8 @@ bool SwitchMetalRangeEncode::step(size_t until)
     const bool own = !ahead_;
     for (; at_ < until; ++at_) {
         const SwitchMetalPlanOperation op = own ? cb_->_plan.ownOperation(at_) : cb_->_plan.operation(at_);
+        if (ahead_ && op.op == OpSignalEvent)
+            prefixSawEvent_ = true;
         if (!whole_ && SwitchMetalCommandPlan::isEncoderBegin(op.op) && !enter(at_))
             return false;
         if (!command(at_, op))
@@ -945,6 +952,81 @@ bool SwitchMetalRangeEncode::resume(size_t to, const char **why)
     return true;
 }
 
+bool SwitchMetalRangeEncode::prefixReadyToSeal(size_t to) const
+{
+    if (!canFlushPrefix() || at_ != to || from_ >= to)
+        return false;
+    if (!rc_->nativeReadsCurrent())
+        return false;
+    const SwitchMetalCommandPlan &plan = cb_->_plan;
+    WrittenTargetIndex written;
+    bool safe = true;
+    const bool needWritten = !converted_.empty();
+    for (size_t at = from_; at < to && safe;) {
+        const Op op = plan.operation(at).op;
+        if (!SwitchMetalCommandPlan::isEncoderBegin(op)) {
+            ++at;
+            continue;
+        }
+        const size_t end = std::min(plan.encoderEnd(at), to);
+        if (end <= at)
+            break;
+        const bool cached = plan.forEachRangeResource(at, end, [&](const SwitchMetalRangeResource &use) {
+            if (!safe || !use.object)
+                return;
+            if (use.access & gm20b::ResourceUse::Write) {
+                if (use.facts.kind == SwitchMetalResourceKind::Buffer) {
+                    safe = false;
+                    return;
+                }
+                if (use.facts.kind == SwitchMetalResourceKind::Texture) {
+                    __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
+                    __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
+                    const MTLStorageMode mode = owner->_descriptor.storageMode;
+                    const bool privateOrMemoryless =
+                        !owner->_buffer && !owner->_surface &&
+                        (mode == MTLStorageModePrivate || mode == MTLStorageModeMemoryless);
+                    const bool surfaceTarget = owner->_surface != nullptr && !owner->_buffer && !owner->_raw.texelRows;
+                    if (!privateOrMemoryless && !surfaceTarget) {
+                        safe = false;
+                        return;
+                    }
+                    if (needWritten)
+                        written.add(owner, t);
+                }
+            } else if (use.facts.kind == SwitchMetalResourceKind::Buffer) {
+                __unsafe_unretained SwitchMetalBuffer *b = (__bridge SwitchMetalBuffer *)use.object;
+                if (b->_raw.hostVisible && !b->_raw.wc) {
+                    safe = false;
+                    return;
+                }
+            }
+        });
+        if (!cached)
+            return false;
+        at = end;
+    }
+    if (!safe)
+        return false;
+    if (needWritten)
+        written.finish();
+    for (const Conversion &c : converted_) {
+        uint32_t seed = 0;
+        uint64_t writes = 0, nativeGen = 0;
+        if (!convertedCurrentNow(rc_, c.t, seed, writes, nativeGen) || seed != c.seed || writes != c.writes ||
+            nativeGen != c.nativeGeneration || written.written(c.t))
+            return false;
+    }
+    for (__unsafe_unretained SwitchMetalTexture *t : fresh_)
+        if (!shadowCurrentNow(rc_, generation_, t))
+            return false;
+    if (!standInFresh_.allHolders([&](__unsafe_unretained SwitchMetalTexture *holder) {
+            return standInCurrentNow(rc_, generation_, holder);
+        }))
+        return false;
+    return true;
+}
+
 void SwitchMetalRangeEncode::reset()
 {
     if (rc_ && !abandoned_ && !sealed_)
@@ -957,6 +1039,8 @@ void SwitchMetalRangeEncode::reset()
     ended_ = halt_ = 0;
     whole_ = true;
     ahead_ = abandoned_ = sealed_ = producerPending_ = false;
+    prefixSawEvent_ = false;
+    aheadEndedEncoders_ = 0;
     veto_ = 0;
     sampledShadows_ = standIns_ = false;
     generation_ = 0;

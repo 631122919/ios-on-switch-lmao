@@ -393,7 +393,7 @@ void FreshWrites::submitted(SwitchMetalCommandBuffer *cb)
     if (gm20bCAPassCapture())
         gm20bCAPassFresh(gFresh.size(), handled_.size());
     submitted_ = true;
-    cb->_owners.insert(cb->_owners.end(), handled_.begin(), handled_.end());
+    cb->_submitOwners.insert(cb->_submitOwners.end(), handled_.begin(), handled_.end());
 }
 
 FreshWrites::~FreshWrites()
@@ -415,8 +415,7 @@ static bool takenWaiting(SwitchMetalTexture *t)
     const SwitchMetalFreshMark *mark = &t->_freshWaits;
     return !lowered(gFresh.extract([mark](const FreshEntry &e) {
                 return e.mark == mark;
-            }))
-                .empty();
+            })).empty();
 }
 
 void gm20bFreshGone(const SwitchMetalFreshMark *mark)

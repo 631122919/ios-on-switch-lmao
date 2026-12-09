@@ -449,7 +449,9 @@ struct SwitchMetalClampedSampler {
 @public
     dispatch_queue_t _completionQueue;
     gm20b::OrderedExecutor _handlerExec;  // its command buffers' scheduled handlers, in its order
-    std::atomic<void *> _last;            // the command buffer enqueued last, retained until its completed handlers ran
+    gm20b::OrderedExecutor
+        _completionExec;        // its completed handlers and deferred presents when _completionQueue is nil
+    std::atomic<void *> _last;  // the command buffer enqueued last, retained until its completed handlers ran
     // the submit worker's: the kernel's bound on the writer promises of a command buffer held behind its held head
     gm20b::EventDeadline::Time _heldBound;
     uint32_t _unscheduled;
@@ -811,12 +813,14 @@ private:
     gm20b::GrowList<uint8_t> _shadow;
     gm20b::GrowList<uint64_t> _extra;
     std::vector<id> _owners;
+    std::vector<id> _submitOwners;  // submit-worker-only retained objects (FreshWrites::submitted)
     std::vector<uint32_t> _ownerStamps;
     uint32_t _ownerEpoch;
     gm20b::PointerMap<bool> _ownerKeys;  // fallback for non-stamped objects, retained until completion
     std::vector<MTLCommandBufferHandler> _scheduledHandlers, _completedHandlers;
     std::atomic<bool>
         _handlersQueued;  // scheduled handlers went to its queue's _handlerExec: its completed ones go behind them
+    std::atomic<uint32_t> _pendingScheduled;
     SwitchMetalCommandBuffer
         *_before;  // enqueued before it on its queue, until its own completed handlers were handed on
     std::vector<SwitchMetalSubCommand>
@@ -835,6 +839,7 @@ private:
     // the residency sets it and its encoders used (useResidencySet:), snapshotted at commit and named at each range's
     // seal (gm20bSnapshotResidencySets, gm20bNameResidencySets)
     NSMutableArray *_residencySets;
+    std::atomic<bool> _hasResidencySets;
     std::vector<std::shared_ptr<const SwitchMetalResidencySnapshot>> _residencySnapshots;
     std::atomic<uint8_t> _enqueueState;  // 0: none, 1: commit claimed queue slot, 2: explicit enqueue pushed to worker
     gm20b::SubmitQueue<void *, SwitchMetalCommandBuffer *>::Reservation _reservation;
@@ -875,6 +880,12 @@ private:
     // (of how many)
     std::atomic<bool> _pipelineDeclined;
     uint32_t _pipelinedEncoders, _pipelineEncoders, _pipelineAbandons, _pipelineGivenBack;
+    // Submit-worker-owned state for RenderServer pre-commit prefix flushes.
+    size_t _flushedThrough;
+    uint32_t _flushedEncoders;
+    uint64_t _flushedGeneration;
+    uint64_t _flushedTicks;
+    uint8_t _flushedCount;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     std::atomic<size_t> _aheadAt;    // where the worker's encode ahead of it reached (switchMetalWaitAhead)
     std::atomic<size_t> _aheadHalt;  // where the worker found an encoder it cannot take ahead (0: none)

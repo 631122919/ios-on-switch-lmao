@@ -56,8 +56,27 @@ public:
         return at_ > from_ && encoder_ != SIZE_MAX && !re_ && !be_ && !ceActive_ && !continuing_;
     }
 
+    bool canFlushPrefix() const
+    {
+        return ahead_ && betweenEncoders() && !prefixSawEvent_ && vicWaits_.empty() && rc_ &&
+               rc_->zcullRegions().empty();
+    }
+
+    uint32_t aheadEndedEncoders() const
+    {
+        return aheadEndedEncoders_;
+    }
+
+    bool abandoned() const
+    {
+        return abandoned_;
+    }
+
     // An encode opened ahead goes on after its command buffer's commit, up to `to` where its range ends; false: as open()
     bool resume(size_t to, const char **why);
+    // Pre-commit prefix flush for an ahead-encoded RenderServer range [from_, to). Returns false without abandoning if
+    // a pre-flight check declines the flush; returns false with abandoned()==true if kernel submission failed.
+    bool sealPrefix(size_t to);
     // False: *why
     bool seal(size_t to);
     // What open() took that no seal() submitted goes back (the raw command buffer abandoned where it is still open)
@@ -182,6 +201,7 @@ private:
     bool closeEncoders();
     void carryZcull(size_t to);
     bool producersOrdered();
+    bool prefixReadyToSeal(size_t to) const;
 
     __unsafe_unretained SwitchMetalCommandBuffer *cb_ = nil;
     gm20b::Device *d_ = nullptr;
@@ -192,6 +212,8 @@ private:
     bool whole_ = true;
     bool ahead_ = false;  // before its commit: the recording goes on
     bool abandoned_ = false, sealed_ = false, producerPending_ = false;
+    bool prefixSawEvent_ = false;
+    uint32_t aheadEndedEncoders_ = 0;
     uint32_t veto_ = 0;
     bool sampledShadows_ = false, standIns_ = false;  // the command buffer's, as of its commit (ahead: none)
     uint64_t generation_ = 0;

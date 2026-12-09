@@ -89,7 +89,7 @@ struct Frame {
     int early = -1;  // gm20b::EarlyOutcome its queue head's try came out as
     size_t jobsRecording = 0, jobs = 0, promises = 0;
     uint64_t committerCalls = 0, otherCalls = 0, otherPromiseCalls = 0;
-    Refused refused;  // of its submissions
+    Refused refused;             // of its submissions
     uint64_t eventCalls = 0;     // event imports and event words, from its first encoder to its completion
     uint64_t sleeps = 0;         // times that call slept for another thread
     bool handlerInside = false;  // its scheduled handler ran on the committing thread, inside that call
@@ -232,17 +232,18 @@ std::string line(const char *name, bool settled, const std::vector<Frame> &made)
         row.sentKept += each.refused.sentKept;
     }
     char out[800];
-    snprintf(out, sizeof out,
-             "%-10s %-7s encoders %3d ahead %3d stopped %-8s veto %-8s given back %-8s early %-7s jobs %zu (+%zu "
-             "recording) promises %zu calls %llu committing %llu worker %llu event; over its %zu frames %u jobs on kept "
-             "uses, refused %u kept uses %u ended set; commitAndWaitUntilSubmitted %.0f "
-             "us, %.0f on a core (least %.0f; %llu sleeps), scheduled handler %s\n",
-             name, settled ? "settled" : "paced", f.encoders, f.ahead, vetoNames(f.stopped).c_str(),
-             vetoNames(f.veto).c_str(), vetoNames(f.givenBack).c_str(), f.early < 0 ? "none" : kEarly[f.early], f.jobs,
-             f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.otherCalls,
-             (unsigned long long)f.eventCalls, made.size(), row.sentKept, row.keptUses, row.endedSet,
-             median(commit), median(onCore), *std::min_element(onCore.begin(), onCore.end()),
-             (unsigned long long)f.sleeps, f.handlerInside ? "in the call" : "on another thread");
+    snprintf(
+        out, sizeof out,
+        "%-10s %-7s encoders %3d ahead %3d stopped %-8s veto %-8s given back %-8s early %-7s jobs %zu (+%zu "
+        "recording) promises %zu calls %llu committing %llu worker %llu event; over its %zu frames %u jobs on kept "
+        "uses, refused %u kept uses %u ended set; commitAndWaitUntilSubmitted %.0f "
+        "us, %.0f on a core (least %.0f; %llu sleeps), scheduled handler %s\n",
+        name, settled ? "settled" : "paced", f.encoders, f.ahead, vetoNames(f.stopped).c_str(),
+        vetoNames(f.veto).c_str(), vetoNames(f.givenBack).c_str(), f.early < 0 ? "none" : kEarly[f.early], f.jobs,
+        f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.otherCalls,
+        (unsigned long long)f.eventCalls, made.size(), row.sentKept, row.keptUses, row.endedSet, median(commit),
+        median(onCore), *std::min_element(onCore.begin(), onCore.end()), (unsigned long long)f.sleeps,
+        f.handlerInside ? "in the call" : "on another thread");
     return out;
 }
 
@@ -446,11 +447,12 @@ TEST(GM20BFacadeGlassFrame, AnEncodeAheadPastAnEventTheCommitKeepsIsGivenBack)
     uint64_t each = 0;
     for (uint32_t n = 0; n < 4; n++) {
         const bool kept = n == 3;
+        const uint64_t drawn = draws();
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         [cb enqueue];
         glass_frame::record(cb, scene, features, n, nil);
         (void)scale_frames::waitAhead(cb);
-        const uint64_t drawn = draws();
+        const bool flushedBeforeCommit = draws() > drawn;
         if (kept)
             gRM->eventWords.store(false, std::memory_order_relaxed);
         [cb commit];
@@ -466,7 +468,10 @@ TEST(GM20BFacadeGlassFrame, AnEncodeAheadPastAnEventTheCommitKeepsIsGivenBack)
         }
         EXPECT_EQ(draws() - drawn, each) << "every draw of the frame once";
         EXPECT_NE([p[@"given_back"] unsignedIntValue] & VetoOps, 0u) << [[p description] UTF8String];
-        EXPECT_EQ([p[@"pipelined"] intValue], 0) << [[p description] UTF8String];
+        if (!flushedBeforeCommit)
+            EXPECT_EQ([p[@"pipelined"] intValue], 0) << [[p description] UTF8String];
+        else
+            EXPECT_LT([p[@"pipelined"] intValue], 58) << [[p description] UTF8String];
     }
 }
 
@@ -520,6 +525,62 @@ TEST(GM20BFacadeGlassFrame, AShortFrameThatBeginsWithAReachedWaitIsOneJob)
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
     EXPECT_EQ(jobCount() - jobs, 1u);
     EXPECT_EQ(draws() - drawn, 2u);
+}
+
+TEST(GM20BFacadeGlassFrame, PreCommitPrefixFlushSubmitsBeforeCommitAndCompletesCleanly)
+{
+    withKernelEvents();
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    const Features cases[] = {
+        {.backdrop = true},
+        {.heap = true, .backdrop = true, .mips = true, .xr = true, .signal = true, .wait = true, .waitFirst = true},
+    };
+    uint32_t frameNo = 0;
+    for (const Features &features : cases) {
+        // Warm once so state creation and event leases are settled before measuring pre-commit flushes.
+        (void)frame(queue, scene, features, frameNo++, true);
+        const uint64_t drawnBefore = draws();
+        (void)frame(queue, scene, features, frameNo++, true);
+        const uint64_t expectedDraws = draws() - drawnBefore;
+
+        const uint64_t pacedDrawsBefore = draws();
+        const Frame paced = frame(queue, scene, features, frameNo++, false);
+        EXPECT_GE(paced.jobsRecording, 1u);
+        EXPECT_LE(paced.jobsRecording, 2u);
+        EXPECT_EQ(paced.early, int(gm20b::EarlyOutcome::Made));
+        EXPECT_EQ(paced.promises, 1u);
+        EXPECT_EQ(draws() - pacedDrawsBefore, expectedDraws);
+        EXPECT_EQ(gRM->committed.load(std::memory_order_acquire), 0u);
+    }
+}
+
+TEST(GM20BFacadeGlassFrame, PreCommitPrefixFlushOrphanReleasesCommitted)
+{
+    withKernelEvents();
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    const size_t jobs0 = jobCount();
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [cb enqueue];
+        for (int p = 0; p < 24; ++p) {
+            glass_frame::pass(cb, (p & 1) ? scene.offscreen : scene.levels[0], true, nil, 4, 0);
+            if (p == 10)
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        (void)scale_frames::waitAhead(cb);
+        EXPECT_GE(jobCount() - jobs0, 1u);
+    }
+    gm20bReleaseAhead(true);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(200);
+    while (gRM->committed.load(std::memory_order_acquire) != 0 && Clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(gRM->committed.load(std::memory_order_acquire), 0u);
 }
 
 }  // namespace

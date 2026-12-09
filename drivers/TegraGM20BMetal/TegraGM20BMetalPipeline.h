@@ -35,6 +35,9 @@ bool gm20bPipelineHasOpenAhead(SwitchMetalCommandBuffer *cb);
 // given back first, as gm20bPipelineYield gives it back before a range. That finish may complete `cb`, and its completion
 // returns the recording the encode reads to the pool for another command buffer to take.
 void gm20bPipelineFailed(SwitchMetalCommandBuffer *cb);
+// The worker's, when `cb`'s commit arrives on submitLoop: trims `cb->_segs` past any prefix already submitted
+// pre-commit.
+void gm20bPipelineCommit(SwitchMetalCommandBuffer *cb);
 // The worker's, in encodeRaw: the encode ahead of `cb`'s range [from, to) taken over by the commit's encode (resumed);
 // false: none, or it is no longer good (abandoned). One that reached past `to` is given back: it went on across an
 // event the commit's turn kept as a range of its own, and what it encoded past it is that range's and the next one's.

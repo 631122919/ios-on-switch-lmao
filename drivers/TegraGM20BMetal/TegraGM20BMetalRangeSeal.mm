@@ -152,6 +152,8 @@ bool SwitchMetalRangeEncode::endEncoder(size_t at)
         rc_->restoreHeldSegment(savedSeg);
     }
     counters_->ended(at);
+    if (ahead_)
+        ++aheadEndedEncoders_;
     re_ = nullptr;
     be_ = nullptr;
     return true;
@@ -233,6 +235,213 @@ bool SwitchMetalRangeEncode::closeEncoders()
         return false;
     if ((!shadowsWritten_.empty() || !standInsWritten_.empty() || !planesImaged_.empty()) && !writtenBack())
         return false;
+    return true;
+}
+
+bool SwitchMetalRangeEncode::sealPrefix(size_t to)
+{
+    if (!prefixReadyToSeal(to))
+        return false;
+    SwitchMetalCommandBuffer *cb = cb_;
+    gm20b::CommandBuffer *rc = rc_;
+    to_ = to;
+    sealed_ = true;
+    encoder_ = SIZE_MAX;
+    rc->quietEnd = true;
+    uint32_t seq = 0;
+    const bool committed = rc->commit(seq);
+    cb->_rangeQuiet = rc->quietEnd;
+    cb->_rangeHeld = false;
+    if (!committed) {
+        sealed_ = false;
+        if (rc->nativeError == kIOReturnNotReady)
+            rc->invalidateNativeReads();
+        rc->abandon();
+        abandoned_ = true;
+        return false;
+    }
+    firstContents_->submitted(cb);
+    if (rc->skips)
+        skip(cb, refusalPred(rc->skipped.id), rc->skipped.a, uint64_t(rc->skipped.b) | uint64_t(rc->skipped.c) << 32,
+             "a draw Apple's driver draws nothing defined for: skipped", rc->skips);
+#if SWITCH_METAL_PROF
+    d_->stats.slotsCompared += stateCursor_.slotsCompared;
+    d_->stats.slotsInTables += stateCursor_.slotsInTables;
+#endif
+    for (const Conversion &c : converted_) {
+        c.t->_imageSeed = c.seed;
+        c.t->_imageWrites = c.writes;
+        c.t->_imageNativeGeneration = c.nativeGeneration;
+        c.t->_imageCurrent = true;
+    }
+    const SwitchMetalCommandPlan &plan = cb->_plan;
+    const auto forEachPrefixTex = [&](auto &&visit) {
+        for (size_t at = from_; at < to;) {
+            const Op op = plan.operation(at).op;
+            if (!SwitchMetalCommandPlan::isEncoderBegin(op)) {
+                ++at;
+                continue;
+            }
+            const size_t end = std::min(plan.encoderEnd(at), to);
+            if (end <= at)
+                break;
+            plan.forEachResource(at, end, SwitchMetalResourceKind::Texture, visit);
+            at = end;
+        }
+    };
+    for (size_t at = from_; at < to;) {
+        const Op op = plan.operation(at).op;
+        if (!SwitchMetalCommandPlan::isEncoderBegin(op)) {
+            ++at;
+            continue;
+        }
+        const size_t end = std::min(plan.encoderEnd(at), to);
+        if (end <= at)
+            break;
+        noteSurfaceWrites(cb, at, end);
+        at = end;
+    }
+    for (__unsafe_unretained SwitchMetalTexture *t : planesWritten_)
+        t->_imageCurrent = false;
+    for (__unsafe_unretained SwitchMetalTexture *t : planarImagesCurrent_) {
+        if (!t->_surface || std::find(planesWritten_.begin(), planesWritten_.end(), t) != planesWritten_.end()) {
+            t->_imageCurrent = false;
+            continue;
+        }
+        t->_imageSeed = IOSurfaceGetSeed(t->_surface);
+        t->_imageWrites = surfaceWrites(t->_surfaceWrites);
+        const gm20b::Texture *luma = rc->readTexture(t->_raw.luma);
+        t->_imageNativeGeneration = luma ? luma->nativeGeneration : 0;
+        t->_imageCurrent = true;
+    }
+    {
+        const bool needWrittenTargets = !fresh_.empty() || !standInFresh_.empty();
+        std::vector<std::pair<void *, __unsafe_unretained SwitchMetalTexture *>> writtenTargets;
+        forEachPrefixTex([&](const SwitchMetalRangeResource &use) {
+            if (!(use.access & gm20b::ResourceUse::Write))
+                return;
+            __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
+            __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
+            const bool memoBypassed = !memoBypassedTargets_.empty() &&
+                                      std::find(memoBypassedTargets_.begin(), memoBypassedTargets_.end(), owner) !=
+                                          memoBypassedTargets_.end();
+            if (!memoBypassed) {
+                __atomic_add_fetch(&owner->_ownerWriteGen, uint64_t(1), __ATOMIC_RELEASE);
+                owner->_raw.noteWrite();
+                if (__builtin_expect(owner->_inBackdropMemo.load(std::memory_order_acquire), 0)) {
+                    gm20bBackdropMemoInvalidateTexture(owner->_identity);
+                    if (cb->_queue) {
+                        for (uint32_t s = 0; s < gm20b::kBackdropMemoSlots; ++s)
+                            if (cb->_queue->_backdropMemoCopies[s] == owner)
+                                cb->_queue->_backdropMemoCopies[s] = nil;
+                    }
+                }
+            }
+            if (__builtin_expect(__atomic_load_n(&t->_shadowCurrent, __ATOMIC_RELAXED), 0))
+                __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
+            if (__builtin_expect(__atomic_load_n(&owner->_shadowCurrent, __ATOMIC_RELAXED), 0))
+                __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
+            if (__builtin_expect(__atomic_load_n(&t->_standInCurrent, __ATOMIC_RELAXED), 0))
+                __atomic_store_n(&t->_standInCurrent, false, __ATOMIC_RELEASE);
+            if (__builtin_expect(__atomic_load_n(&owner->_standInCurrent, __ATOMIC_RELAXED), 0))
+                __atomic_store_n(&owner->_standInCurrent, false, __ATOMIC_RELEASE);
+            if (needWrittenTargets) {
+                void *key = owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
+                writtenTargets.emplace_back(key, t);
+            }
+        });
+        if (writtenTargets.size() > 1) {
+            std::sort(writtenTargets.begin(), writtenTargets.end(), [](const auto &a, const auto &b) {
+                return uintptr_t(a.first) < uintptr_t(b.first);
+            });
+            size_t out = 0;
+            for (size_t i = 0; i < writtenTargets.size(); ++i) {
+                if (out && writtenTargets[out - 1].first == writtenTargets[i].first) {
+                    if (writtenTargets[out - 1].second != writtenTargets[i].second)
+                        writtenTargets[out - 1].second = nil;
+                } else {
+                    writtenTargets[out++] = writtenTargets[i];
+                }
+            }
+            writtenTargets.resize(out);
+        }
+        const auto aliasedWrite = [&](__unsafe_unretained SwitchMetalTexture *owner,
+                                      __unsafe_unretained SwitchMetalTexture *self) {
+            if (writtenTargets.empty())
+                return false;
+            void *key = owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
+            const auto it =
+                std::lower_bound(writtenTargets.begin(), writtenTargets.end(), key, [](const auto &entry, void *k) {
+                    return uintptr_t(entry.first) < uintptr_t(k);
+                });
+            return it != writtenTargets.end() && it->first == key && (!it->second || it->second != self);
+        };
+        const auto nativeGen = [&](__unsafe_unretained SwitchMetalTexture *owner, bool xrPlanes) -> uint64_t {
+            if (xrPlanes) {
+                const gm20b::Texture *l = rc->readTexture(owner->_raw.luma);
+                const gm20b::Texture *c = rc->readTexture(owner->_raw.chroma);
+                const uint64_t lg = l ? l->nativeGeneration : 0;
+                const uint64_t cg = c ? c->nativeGeneration : 0;
+                return lg ^ (cg * 0x9e3779b97f4a7c15ull);
+            }
+            const gm20b::Texture *r = rc->readTexture(&owner->_raw);
+            return r ? r->nativeGeneration : 0;
+        };
+        for (__unsafe_unretained SwitchMetalTexture *t : fresh_) {
+            const gm20b::Texture &x = t->_raw;
+            if (x.surfaceView || x.texelRows || t->_kind == SwitchMetalTextureBuffer)
+                continue;
+            if (!gm20b::xrPlanesPooled(x) && !x.sampled)
+                continue;
+            const bool eligible = t->_surface != nullptr || (t->_descriptor.storageMode == MTLStorageModePrivate &&
+                                                             !t->_buffer && !t->_heap && !t->_aliasable);
+            if (!eligible || aliasedWrite(t, t))
+                continue;
+            t->_shadowChannelGen = generation_;
+            t->_shadowSeed = t->_surface ? IOSurfaceGetSeed(t->_surface) : 0;
+            t->_shadowWrites = t->_surface ? surfaceWrites(t->_surfaceWrites) : t->_ownerWriteGen;
+            t->_shadowNativeGen = nativeGen(t, gm20b::xrPlanesPooled(x));
+            __atomic_store_n(&t->_shadowCurrent, true, __ATOMIC_RELEASE);
+        }
+        if (!standInFresh_.empty()) {
+            forEachPrefixTex([&](const SwitchMetalRangeResource &use) {
+                if (!(use.access & gm20b::ResourceUse::Sample))
+                    return;
+                __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
+                __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(t);
+                if (!holder->_raw.standIn || !standInFresh_.count(holder))
+                    return;
+                __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(holder);
+                const gm20b::Texture &x = holder->_raw;
+                if (x.type == gm20b::fx::kTexOneDBuffer || x.texelRows || owner->_buffer)
+                    return;
+                const gm20b::Texture &ox = owner->_raw;
+                const bool eligible = owner->_surface != nullptr
+                                          ? (ox.converted() || ox.standIn || ox.sampled || gm20b::xrPlanesPooled(ox))
+                                          : (owner->_descriptor.storageMode == MTLStorageModePrivate && !owner->_heap &&
+                                             !owner->_aliasable);
+                if (!eligible || aliasedWrite(owner, holder))
+                    return;
+                holder->_standInChannelGen = generation_;
+                holder->_standInSeed = owner->_surface ? IOSurfaceGetSeed(owner->_surface) : 0;
+                holder->_standInWrites = owner->_surface ? surfaceWrites(owner->_surfaceWrites) : owner->_ownerWriteGen;
+                holder->_standInNativeGen = nativeGen(owner, owner->_raw.xrPlanes);
+                __atomic_store_n(&holder->_standInCurrent, true, __ATOMIC_RELEASE);
+            });
+        }
+    }
+    cb->_seqno = seq;
+    cb->_channelGeneration = generation_;
+    cb->_stamp = rc->stamp;
+#if SWITCH_METAL_DIAGNOSTICS
+    if (!cb->_firstStamp)
+        cb->_firstStamp = rc->stamp;
+#endif
+    cb->_rangeLoopStamp = 0;
+    SWITCH_METAL_DIAGNOSTIC(if (levelPasses_) d_->stats.levelPasses.fetch_add(levelPasses_, std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(if (rc->draws) gRM->stats.draws.fetch_add(rc->draws, std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(if (rc->passes) gRM->stats.passes.fetch_add(rc->passes, std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(if (rc->blits) gRM->stats.copies.fetch_add(rc->blits, std::memory_order_relaxed));
     return true;
 }
 

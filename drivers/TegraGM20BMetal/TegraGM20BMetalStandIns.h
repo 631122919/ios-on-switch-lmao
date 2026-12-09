@@ -91,6 +91,14 @@ public:
         return held_.empty();
     }
 
+    template <typename F> bool allHolders(F &&fn) const
+    {
+        for (const auto &r : held_)
+            if (!fn(r.second))
+                return false;
+        return true;
+    }
+
 private:
     std::vector<std::pair<__unsafe_unretained SwitchMetalTexture *, __unsafe_unretained SwitchMetalTexture *>> held_;
 };

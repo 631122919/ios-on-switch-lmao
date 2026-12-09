@@ -778,7 +778,7 @@ static bool tryEarlySchedule(GM20BState &r, SwitchMetalCommandBuffer *cb, bool q
 #endif
     using O = gm20b::EarlyOutcome;
     if (cb->_scheduledSent.load(std::memory_order_acquire) || cb->_held.load(std::memory_order_acquire) ||
-        cb->_segError.set() || cb->_segs.empty() || cb->_predicates.recorded())
+        cb->_segError.set() || cb->_segNext >= cb->_segs.size() || cb->_predicates.recorded())
         return refused(O::Shape);
     const bool allChecked = readyChecked && cb->_segs.size() == 1;
     const bool variantPending = (cb->_pipelineVeto.load(std::memory_order_acquire) & VetoVariant) != 0;
@@ -849,6 +849,7 @@ static void applyChange(GM20BState &r, const SwitchMetalScheduleChange &change)
         bool held = false;
         r.waiting.commit((__bridge void *)cb->_queue, cb, cb->_reservation, &held);
         if (held) {
+            gm20bPipelineCommit(cb);
             promiseWrites(cb, writtenSurfaces(cb));
             cb->_held.store(true, std::memory_order_release);
             armBound(cb, cb->_queue->_heldBound);
@@ -856,6 +857,7 @@ static void applyChange(GM20BState &r, const SwitchMetalScheduleChange &change)
             gm20bChanged(cb);
         } else {
             gm20bFoldReachedWaits(cb);
+            gm20bPipelineCommit(cb);
             const bool workerBusy = r.waiting.committed() > 1 || r.waiting.parked() != 0;
             tryEarlySchedule(r, cb, false, workerBusy, false);
         }

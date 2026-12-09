@@ -680,4 +680,42 @@ TEST(GM20BFacadeHandlers, ACommandBufferFreedAfterItsCompletionLetGoIsMadeAgainA
     semaphore_destroy(mach_task_self(), letGo);
 }
 
+TEST(GM20BFacadeHandlers, CompletedHandlersRunOnPerQueueCompletionExecutorWithPriorityOwner)
+{
+    ASSERT_TRUE(opened().device != nil && opened().state != nil);
+    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
+    const scale_frames::Shape shape{1, 6, 1};
+    const auto into = scale_frames::targets(opened().device, shape);
+
+    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    std::string threadName;
+    uint32_t handlerPort = 0;
+    std::string *const namePtr = &threadName;
+    uint32_t *const portPtr = &handlerPort;
+
+    id<MTLCommandBuffer> cb = scale_frames::record(queue, opened().state, into, shape, 0);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+        char buf[64] = "";
+        pthread_getname_np(pthread_self(), buf, sizeof buf);
+        *namePtr = buf;
+        *portPtr = uint32_t(pthread_mach_thread_np(pthread_self()));
+        dispatch_semaphore_signal(entered);
+        dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER);
+    }];
+    [cb commit];
+    ASSERT_EQ(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))), 0);
+
+    SwitchMetalCommandBuffer *raw = (SwitchMetalCommandBuffer *)cb;
+    EXPECT_EQ(threadName, "com.brunostjohn.switch.gm20b.completed");
+    EXPECT_NE(handlerPort, 0u);
+    EXPECT_EQ(raw->_submitOwner.owner(), handlerPort)
+        << "waitUntilCompleted must donate priority to the queue's completion executor";
+
+    dispatch_semaphore_signal(release);
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(raw->_submitOwner.owner(), 0u);
+}
+
 }  // namespace

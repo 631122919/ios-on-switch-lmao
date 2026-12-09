@@ -112,6 +112,69 @@ void retireDirectRange(SwitchMetalCommandBuffer *cb, const gm20b::RetirementWrit
         true);
 }
 
+extern void gm20bNoteRetirementWriters(const gm20b::RetirementWrites &writes, uint32_t seqno, uint64_t generation);
+
+void retirePrefixRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
+{
+    const uint32_t rangeStamp = std::exchange(cb->_stamp, 0u);
+    if (cb->_retired == cb->_retirements.size())
+        cb->_retirements.emplace_back();
+    gm20b::RetirementWrites &writes = cb->_retirements[cb->_retired++];
+    const SwitchMetalCommandPlan &plan = cb->_plan;
+    writes.buffers.clear();
+    writes.textures.clear();
+    for (size_t at = from; at < to;) {
+        const Op op = plan.operation(at).op;
+        if (!SwitchMetalCommandPlan::isEncoderBegin(op)) {
+            ++at;
+            continue;
+        }
+        const size_t end = std::min(plan.encoderEnd(at), to);
+        if (end <= at)
+            break;
+        plan.forEachRangeResource(at, end, [&](const SwitchMetalRangeResource &use) {
+            if (!(use.access & gm20b::ResourceUse::Write) || !use.object)
+                return;
+            if (use.facts.cpuBuffer &&
+                std::find(writes.buffers.begin(), writes.buffers.end(), use.facts.cpuBuffer) == writes.buffers.end())
+                writes.buffers.push_back(use.facts.cpuBuffer);
+            if (use.facts.kind == SwitchMetalResourceKind::Texture &&
+                std::find(writes.textures.begin(), writes.textures.end(), use.object) == writes.textures.end())
+                writes.textures.push_back(use.object);
+        });
+        at = end;
+    }
+    gm20bNoteRetirementWriters(writes, cb->_seqno, cb->_channelGeneration);
+    static thread_local std::vector<const gm20b::Buffer *> cached;
+    cached.clear();
+    for (void *object : writes.buffers) {
+        const gm20b::Buffer &buffer = ((__bridge SwitchMetalBuffer *)object)->_raw;
+        if (buffer.hostVisible && !buffer.wc && buffer.cpu)
+            cached.push_back(&buffer);
+    }
+    auto cpu = gRM->raw->captureCpuCompletion(cb->_seqno, cb->_channelGeneration, cached);
+    gm20bRangeHandedOff(cb);
+    const bool quiet = cb->_rangeQuiet;
+    const uint64_t frameDue = quiet ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + gm20b::kFrameEndNs : 0;
+    gRM->committed.fetch_add(1, std::memory_order_acq_rel);
+    gRM->inflight.push({cb,
+                        cb->_seqno,
+                        &writes,
+                        {},
+                        {},
+                        cb->_channelGeneration,
+                        std::move(cpu),
+                        quiet,
+                        0u,
+                        uint32_t(from),
+                        uint32_t(to),
+                        frameDue,
+                        rangeStamp,
+                        true},
+                       false);
+    gRM->inflight.wake();
+}
+
 void retireRawRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
 {
     const uint32_t rangeStamp = std::exchange(cb->_stamp, 0u);
@@ -181,6 +244,7 @@ static void dispatchScheduled(SwitchMetalCommandBuffer *cb, std::vector<MTLComma
         gm20bChanged(cb);
         return;
     }
+    cb->_pendingScheduled.fetch_add(1, std::memory_order_acq_rel);
     cb->_handlersQueued = true;
     // Ownership goes straight from the submit worker to the queue's handler thread, so waitUntilScheduled donates
     // priority across the handlers' queuing and run with no ownerless gap. The worker's own clears after this are
@@ -200,6 +264,7 @@ static void dispatchScheduled(SwitchMetalCommandBuffer *cb, std::vector<MTLComma
                 cb->_frame.mark(switch_frame::Scheduled);
 #endif
                 cb->_scheduledDone = true;
+                cb->_pendingScheduled.fetch_sub(1, std::memory_order_release);
                 cb->_submitOwner.clear();
                 gm20bChanged(cb);
             }
@@ -376,7 +441,7 @@ static void prepareEmptyCompletion(SwitchMetalCommandBuffer *cb)
     cb->_donePresents = takeDeferredPresents(cb, latePresent);
     if (latePresent)
         gRM->completionWaiters.fetch_sub(1, std::memory_order_relaxed);
-    cb->_doneBehindScheduled = cb->_handlersQueued;
+    cb->_doneBehindScheduled = cb->_pendingScheduled.load(std::memory_order_acquire) != 0;
     gm20bChanged(cb);
 }
 
@@ -399,6 +464,7 @@ static void completeBuffer(SwitchMetalCommandBuffer *cb)
             h((id<MTLCommandBuffer>)cur);
         handlers.clear();
         cur->_owners.clear();  // the resources may die now: no submission uses them any more (its capacity is recycled)
+        cur->_submitOwners.clear();
         cur->_residencySets = nil;
         cur->_residencySnapshots.clear();
         gm20bBytesDone(cur);
@@ -507,8 +573,16 @@ static void completeHeld(void *context)
 
 static void completeOnTarget(void *context)
 {
-    dispatch_queue_t q = ((__bridge SwitchMetalCommandBuffer *)context)->_queue->_completionQueue;
-    dispatch_async_f(q ?: followingRootQueue(), context, completeHeld);
+    SwitchMetalCommandBuffer *cb = (__bridge SwitchMetalCommandBuffer *)context;
+    if (dispatch_queue_t q = cb->_queue->_completionQueue) {
+        dispatch_async_f(q, context, completeHeld);
+        return;
+    }
+    cb->_submitOwner.setOwner(cb->_queue->_completionExec.ownerPort());
+    gm20bChanged(cb);
+    cb->_queue->_completionExec.enqueue([context] {
+        completeHeld(context);
+    });
 }
 
 // Inline where it has neither handlers nor a completion queue nor scheduled handlers queued ahead of them
@@ -521,12 +595,25 @@ static void deliverCompletion(SwitchMetalCommandBuffer *cb)
         return;
     }
     void *context = (__bridge_retained void *)cb;
-    if (cb->_doneBehindScheduled)
+    if (cb->_doneBehindScheduled) {
+        if (!q) {
+            cb->_submitOwner.setOwner(cb->_queue->_handlerExec.ownerPort());
+            gm20bChanged(cb);
+        }
         cb->_queue->_handlerExec.enqueue([context] {
             completeOnTarget(context);
         });
-    else
-        dispatch_async_f(q ?: followingRootQueue(), context, completeHeld);
+        return;
+    }
+    if (q) {
+        dispatch_async_f(q, context, completeHeld);
+        return;
+    }
+    cb->_submitOwner.setOwner(cb->_queue->_completionExec.ownerPort());
+    gm20bChanged(cb);
+    cb->_queue->_completionExec.enqueue([context] {
+        completeHeld(context);
+    });
 }
 
 // What Metal's errors of a GPU address fault carry beneath them (an M4 Max, macOS 27.2.1: a render execute whose range
@@ -649,7 +736,7 @@ static void finished(SwitchMetalCommandBuffer *cb)
         dispatchScheduled(cb, std::move(scheduledHandlers), std::move(scheduledPresents));
         finishScheduledTurn(cb);
     }
-    const bool behindScheduled = cb->_handlersQueued;
+    const bool behindScheduled = cb->_pendingScheduled.load(std::memory_order_acquire) != 0;
     gm20bClearCompileWaits(cb);
     cb->_submitOwner.clearIf(gRM->submitThread.load(std::memory_order_relaxed));
     gm20bChanged(cb);
@@ -762,6 +849,8 @@ void completionLoop()
             }
             segmentCompleted(cb, error, *retired.writes, SwitchMetalRawProgress, retired.signals, retired.waits,
                              &retired.cpu, stampRangePtr);
+            if (retired.prefix)
+                r.committed.fetch_sub(1, std::memory_order_release);
         }
     }
 }
