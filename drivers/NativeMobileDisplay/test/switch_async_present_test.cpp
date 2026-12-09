@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 
 #include "../SwitchAsyncPresent.h"
@@ -335,6 +336,30 @@ TEST(DirectSlotOwner, TheGateAndTheWorkerNeverTouchTheSlotsAtOnce)
     EXPECT_EQ(drained, posted);
     EXPECT_TRUE(owner.gateOwns());
     EXPECT_EQ(slots.live, slots.read ? 1 : 0) << "a lease leaked or was released twice";
+}
+
+TEST(AsyncPresentPipeline, ZeroedStorageResetRestoresDefaultIdleState)
+{
+    alignas(AsyncPresentPipeline<uintptr_t>) unsigned char raw[sizeof(AsyncPresentPipeline<uintptr_t>)];
+    std::memset(raw, 0, sizeof(raw));
+    auto *pipe = reinterpret_cast<AsyncPresentPipeline<uintptr_t> *>(raw);
+    pipe->reset();
+    EXPECT_TRUE(pipe->canQueuePrepare());
+    EXPECT_TRUE(pipe->canOffer());
+    EXPECT_FALSE(pipe->busy());
+    EXPECT_EQ(pipe->preparingIndex(), AsyncPresentPipeline<uintptr_t>::kNone);
+    EXPECT_EQ(pipe->inFlightIndex(), AsyncPresentPipeline<uintptr_t>::kNone);
+    EXPECT_EQ(pipe->generation(), 1u);
+    EXPECT_NE(pipe->queuePrepare(0x1000, 1, false), AsyncPresentPipeline<uintptr_t>::kNone);
+}
+
+TEST(AsyncPresentDisplaySource, StartPresentWorkerUsesInPlaceInit)
+{
+    const std::string asyncSrc = SourceText("../SwitchAsyncPresentDisplay.h");
+    const CodeText body = Block(asyncSrc, "void startPresentWorker()");
+    EXPECT_TRUE(body.has("asyncPresent->init();"));
+    EXPECT_FALSE(body.has("*asyncPresent = {}"));
+    EXPECT_FALSE(body.has("bzero(asyncPresent"));
 }
 
 }  // namespace

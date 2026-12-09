@@ -69,6 +69,17 @@ struct AsyncPresentState {
     IOWorkLoop *workerLoop = nullptr;
     IOInterruptEventSource *workerSource = nullptr;
     IOInterruptEventSource *gateDoneSource = nullptr;
+
+    void init()
+    {
+        bzero(this, sizeof(*this));
+        pipeline.reset();
+        toWorker.reset();
+        fromWorker.reset();
+        preparedResult = {};
+        activeGeneration = pipeline.generation();
+        slotOwner.reset();
+    }
 };
 
 AsyncPresentState *asyncPresent = nullptr;
@@ -154,7 +165,7 @@ void startPresentWorker()
     asyncPresent = IOMallocType(AsyncPresentState);
     if (!asyncPresent)
         panic("SwitchDisplay: cannot allocate async present state");
-    bzero(asyncPresent, sizeof(*asyncPresent));
+    asyncPresent->init();
     asyncPresent->workerLoop = IOWorkLoop::workLoop();
     if (asyncPresent->workerLoop) {
         if (thread_t workerThread = asyncPresent->workerLoop->getThread()) {
