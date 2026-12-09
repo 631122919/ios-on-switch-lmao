@@ -533,6 +533,9 @@ TEST(SwitchBluetoothSource, WakeProbesControllerAndNotifiesClientWhenChipLost)
     const auto powerFn = switch_ios::test::Block(bt, "void SwitchBluetooth::power(");
     EXPECT_TRUE(
         powerFn.has("switch_mmio_rmw32(pinmux, kPadBtRst, PM_LOW, (on ? PM_PULL_UP : PM_PULL_DOWN) | PM_INPUT);"));
+
+    const auto advSleep = switch_ios::test::Block(bt, "void SwitchBluetooth::advanceSleepOnLoop(");
+    EXPECT_TRUE(advSleep.has("switch_wake_bt_gone(sleepHandles[i]);"));
 }
 
 }  // namespace

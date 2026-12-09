@@ -131,6 +131,7 @@ enum : uint32_t {
 
 enum : uint32_t {
     PIN_PULL_DOWN = 1u << 2,
+    PIN_PULL_UP = 2u << 2,
     PIN_TRISTATE = 1u << 4,
     PIN_INPUT = 1u << 6,
     PIN_DRIVE_4X = 3u << 13,
@@ -3081,7 +3082,7 @@ void SwitchJoyConRail::initHardware(Side &s)
     pinWrite(cfg->muxTx, PIN_INPUT);
     pinWrite(cfg->muxRx, PIN_INPUT | PIN_TRISTATE);
     pinWrite(cfg->muxRts, cfg->rtsPull | PIN_INPUT);
-    pinWrite(cfg->muxCts, PIN_INPUT | PIN_TRISTATE);
+    pinWrite(cfg->muxCts, PIN_PULL_UP | PIN_INPUT | PIN_TRISTATE);
     pinWrite(cfg->muxDetect, (pinRead(cfg->muxDetect) & PIN_KEEP_FUNCTION) | PIN_INPUT | PIN_TRISTATE);
     pinWrite(cfg->muxCharge, cfg->chargeMux);
     (void)pinRead(cfg->muxCharge);

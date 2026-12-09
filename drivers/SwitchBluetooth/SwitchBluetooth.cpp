@@ -3100,6 +3100,8 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
                 onSleepCmdDone(injected ? EIO : 0);
             } else if (wasWakeProbe) {
                 onWakeProbeDone(injected ? EIO : 0);
+                if (asleep && sleepPhase == 1 && sentCount == 0u && injectOp == 0u)
+                    advanceSleepOnLoop();
             } else {
                 onInjectComplete(injected, ret, retLen);
                 if (sleepPhase == 1 && sentCount == 0u && injectOp == 0u)
@@ -6219,10 +6221,6 @@ void SwitchBluetooth::startSleepOnLoop()
     txPaused = true;
     sleepClearTx = false;
     sleepCmdUnanswered = false;
-    const bool probeWasPending = wakeProbeInject;
-    wakeProbeInject = false;
-    if (probeWasPending && injectOp == OP_READ_VERSION)
-        injectOp = 0;
     pendingBaud = 0;
     baudTimer->cancelTimeout();
     if (pendingBaudSettle) {
@@ -6287,9 +6285,8 @@ void SwitchBluetooth::startSleepOnLoop()
     sleepHandleIdx = 0;
     sleepAsked = 0;
     sleepDrained = true;
-    sleepCmdUnanswered = probeWasPending;
     sleepBoundary = mode != kClient || ((txFrame.state == 0u) && !framingLost);
-    if (sleepBoundary && !probeWasPending) {
+    if (sleepBoundary) {
         sleepHandleCount = switch_wake_bt_controllers(sleepHandles, SWITCH_BT_BUTTON_LINKS);
         sleepDiscBefore = disconnects;
         if (mode == kClient && (sentCount != 0u || injectOp != 0u)) {
@@ -6299,6 +6296,7 @@ void SwitchBluetooth::startSleepOnLoop()
         }
         sleepPhase = 2;
     } else {
+        wakeProbeInject = false;
         sleepPhase = 5;
     }
     advanceSleepOnLoop();
@@ -6309,6 +6307,11 @@ void SwitchBluetooth::advanceSleepOnLoop()
     if (sleepPhase == 1) {
         bringUpTimer->cancelTimeout();
         if (sentCount != 0u || injectOp != 0u) {
+            if (wakeProbeInject) {
+                wakeProbeInject = false;
+                if (injectOp == OP_READ_VERSION)
+                    injectOp = 0;
+            }
             setBtWake(false);
             sleepCmdUnanswered = true;
             sleepPhase = 5;
@@ -6356,6 +6359,8 @@ void SwitchBluetooth::advanceSleepOnLoop()
         if (sleepAsked != sleepHandleCount || done < sleepAsked)
             IOLog("SwitchBluetooth: sleep: %u of %u controllers disconnected (%u asked)\n", done, sleepHandleCount,
                   sleepAsked);
+        for (unsigned i = 0; i < sleepHandleCount; ++i)
+            switch_wake_bt_gone(sleepHandles[i]);
         sleepLinksDropped = done < sleepAsked ? done : sleepAsked;
         sleepPhase = 4;
     }
