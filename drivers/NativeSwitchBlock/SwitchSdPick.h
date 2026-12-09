@@ -460,6 +460,7 @@ constexpr uint64_t kSwitchSdReplayAgeNs = 20000000;  // 20 ms
 // linked into the kernel; host tests have no definition and never call it.
 extern "C" bool switch_vm_prefetch_is_replay_thread(void *thread) __attribute__((weak));
 extern "C" bool switch_sfi_should_demote_io(void *thread) __attribute__((weak));
+extern "C" bool switch_sd_should_demote_io(void *thread) __attribute__((weak));
 
 constexpr uint8_t kSwitchSdInteractiveDemoteClass = 2;
 

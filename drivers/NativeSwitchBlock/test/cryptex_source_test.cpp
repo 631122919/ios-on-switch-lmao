@@ -113,7 +113,11 @@ TEST(CryptexSource, JoinedFillsAreRaised)
 {
     const std::string read = body("IOReturn SwitchCryptexDevice::doAsyncReadWrite(");
     EXPECT_THAT(read, HasSubstr("switch_vm_prefetch_is_replay_thread(current_thread())"));
-    EXPECT_THAT(read, HasSubstr("switchSdClassOf(static_cast<uint8_t>(attributes->priority >> 6), replay) == 0"));
+    EXPECT_THAT(read, HasSubstr("switch_sd_should_demote_io(current_thread())"));
+    EXPECT_THAT(
+        read,
+        HasSubstr(
+            "!demote && attributes && switchSdClassOf(static_cast<uint8_t>(attributes->priority >> 6), replay) == 0"));
     EXPECT_LT(read.find("switchSdClassOf("), read.find("cacheRead(p, buffer, block, count, cachePriority)"));
     const std::string plan = body("bool SwitchCryptexDevice::cacheRead(");
     EXPECT_LT(plan.find("joined = p->cache.joined;"), plan.find("IOLockUnlock(gCache.lock);"));

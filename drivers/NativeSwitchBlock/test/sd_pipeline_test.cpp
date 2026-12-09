@@ -259,4 +259,29 @@ TEST(SdPipeline, FlushPendingWaitDoesNotSpinOnBlockedLowerTierWork)
     EXPECT_FALSE(switchSdAllowFlushReads(began + kSwitchSdFlushReadLimitNs, began));
     EXPECT_FALSE(switchSdAllowFlushReads(began + 2 * kSwitchSdFlushReadLimitNs, began));
 }
+
+TEST(SdPipeline, RetractsLowerPriorityPreparedReadOnlyOnNewTier0Read)
+{
+    SwitchSdPipeline<TestSlot> pipe;
+    TestSlot s1;
+    s1.write = false;
+    s1.klass = 2;
+    s1.preparedTier0Gen = 10;
+    EXPECT_FALSE(pipe.preparedPreemptible());
+    EXPECT_FALSE(pipe.canRetractForTier0(11));
+
+    pipe.prepared = &s1;
+    EXPECT_TRUE(pipe.preparedPreemptible());
+    EXPECT_FALSE(pipe.canRetractForTier0(10));
+    EXPECT_TRUE(pipe.canRetractForTier0(11));
+
+    // Tier-0 reads and writes are never preempted.
+    s1.klass = 0;
+    EXPECT_FALSE(pipe.preparedPreemptible());
+    EXPECT_FALSE(pipe.canRetractForTier0(11));
+    s1.klass = 2;
+    s1.write = true;
+    EXPECT_FALSE(pipe.preparedPreemptible());
+    EXPECT_FALSE(pipe.canRetractForTier0(11));
+}
 }  // namespace

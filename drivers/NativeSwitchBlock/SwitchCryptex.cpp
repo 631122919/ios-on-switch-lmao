@@ -797,8 +797,9 @@ IOReturn SwitchCryptexDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt6
     // card's class for it, SwitchSdPick.h): a thread that faults a page a fill has busy sleeps in vm_page_sleep and
     // never reaches cacheRead, so XNU's busy-page reprioritisation reaches doSetPriority via switch_cryptex_reprioritize.
     const bool replay = &switch_vm_prefetch_is_replay_thread && switch_vm_prefetch_is_replay_thread(current_thread());
+    const bool demote = !replay && &switch_sd_should_demote_io && switch_sd_should_demote_io(current_thread());
     const IOStoragePriority cachePriority =
-        attributes && switchSdClassOf(static_cast<uint8_t>(attributes->priority >> 6), replay) == 0
+        !demote && attributes && switchSdClassOf(static_cast<uint8_t>(attributes->priority >> 6), replay) == 0
             ? kIOStoragePriorityHigh
             : kIOStoragePriorityDefault;
     if (cacheRead(p, buffer, block, count, cachePriority))

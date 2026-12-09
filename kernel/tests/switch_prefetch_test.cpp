@@ -466,6 +466,31 @@ TEST(SwitchPrefetchPace, EnforcesInflightAndLeadBoundsAndFirstReclaimClamp)
     EXPECT_EQ(switch_pace_inflight_bytes(&drain), 0u);
 }
 
+TEST(SwitchPrefetchPace, BootHeadroomCapsLeadAndEnforcesLiveFreeFloor)
+{
+    constexpr uint64_t kMaxLeadPages = SWITCH_PREFETCH_MAX_LEAD_BYTES / 16384u;
+    constexpr uint64_t kFloor = 12000u;
+
+    EXPECT_EQ(switch_pace_boot_headroom_pages(100000u, 180000u, kFloor, kMaxLeadPages), kMaxLeadPages);
+    EXPECT_EQ(switch_pace_boot_headroom_pages(100000u, kFloor + 500u, kFloor, kMaxLeadPages), 500u);
+    EXPECT_EQ(switch_pace_boot_headroom_pages(300u, 180000u, kFloor, kMaxLeadPages), 300u);
+    EXPECT_EQ(switch_pace_boot_headroom_pages(100000u, kFloor, kFloor, kMaxLeadPages), 0u);
+    EXPECT_EQ(switch_pace_boot_headroom_pages(0u, 180000u, kFloor, kMaxLeadPages), 0u);
+
+    struct switch_prefetch_pace p = {};
+    switch_pace_init(&p, 100000u, kMaxLeadPages, SWITCH_PREFETCH_INFLIGHT_LIMIT);
+    EXPECT_TRUE(switch_pace_can_issue_live(&p, kFloor + 1u, kFloor, 1000u));
+    EXPECT_FALSE(switch_pace_can_issue_live(&p, kFloor, kFloor, 1000u));
+    EXPECT_FALSE(switch_pace_can_issue_live(&p, kFloor + 5000u, kFloor, 0u));
+    switch_pace_committed(&p, kMaxLeadPages);
+    EXPECT_FALSE(switch_pace_can_issue_live(&p, kFloor + 5000u, kFloor, 1000u));
+
+    const std::string vm = SourceText("../switch/vm/prefetch_vm.c");
+    EXPECT_THAT(bodyOf(vm, "switch_vm_prefetch_begin("), HasSubstr("switch_pace_boot_headroom_pages("));
+    EXPECT_THAT(bodyOf(vm, "switch_vm_prefetch_can_issue_now("), HasSubstr("switch_pace_can_issue_live("));
+    EXPECT_THAT(bodyOf(vm, "switch_vm_prefetch_wait_can_issue("), HasSubstr("switch_vm_prefetch_can_issue_now()"));
+}
+
 // A run waits until this boot is within SWITCH_PREFETCH_LOOKAHEAD_S of its recorded first use; unknown and early runs go
 // at once.
 TEST(SwitchPrefetchPace, RunsWaitUntilTheirRecordedUseIsNear)

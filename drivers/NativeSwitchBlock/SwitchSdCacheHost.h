@@ -18,6 +18,7 @@ constexpr uint32_t kSwitchSdCacheMaxCopySectors = kSwitchSdCacheMaxCopyBytes / k
 constexpr uint32_t kSwitchSdCacheMaxIngestBytes = 16u * 1024u;
 constexpr uint32_t kSwitchSdCacheMaxIngestSectors = kSwitchSdCacheMaxIngestBytes / kSwitchCacheSectorBytes;
 constexpr uint32_t kSwitchSdCacheMaxFlushRuns = 32u;
+constexpr uint32_t kSwitchSdCacheUrgentBurstRuns = 4u;
 constexpr uint32_t kSwitchSdCacheMaxFlushSlots = 1024u;
 constexpr uint32_t kSwitchSdCacheBgFlushSlots = 256u;
 constexpr uint32_t kSwitchSdCacheMaxDirectWrites = 32u;
@@ -494,13 +495,14 @@ public:
     }
 
     uint32_t extractFlushBatch(uint32_t maxWriteSectors, uint32_t auSectors, bool urgent,
-                               SwitchCacheFlushBatch *outBatch)
+                               SwitchCacheFlushBatch *outBatch, bool allowMultiRun = true)
     {
         IOLockLock(lock);
         outBatch->runs = flushRuns;
-        outBatch->runCapacity = urgent ? kSwitchSdCacheMaxFlushRuns : 1u;
+        const bool multiRun = urgent && allowMultiRun;
+        outBatch->runCapacity = multiRun ? kSwitchSdCacheUrgentBurstRuns : 1u;
         outBatch->slots = flushSlots;
-        outBatch->slotCapacity = urgent ? kSwitchSdCacheMaxFlushSlots : kSwitchSdCacheBgFlushSlots;
+        outBatch->slotCapacity = multiRun ? kSwitchSdCacheMaxFlushSlots : kSwitchSdCacheBgFlushSlots;
         const uint32_t capSect = outBatch->slotCapacity * kSwitchCacheBlockSectors;
         const uint32_t maxSect = maxWriteSectors < capSect ? maxWriteSectors : capSect;
         const uint32_t runs = cache.extractFlushRuns(outBatch, maxSect, auSectors);

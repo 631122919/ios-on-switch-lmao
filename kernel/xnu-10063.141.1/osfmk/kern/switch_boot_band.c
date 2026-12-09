@@ -33,7 +33,7 @@ int switch_boot_band_classify(const char *path);
 void switch_boot_band_spawned(task_t task, int band_class);
 void switch_boot_band_lift(const char *why);
 
-#define BAND_MAX        128
+#define BAND_MAX        192
 #define BAND_NONE       0       /* image_params.ip_switch_band (zeroed with the exec's data) */
 #define BAND_WAVE0      1
 #define BAND_WAVE1      2
@@ -72,6 +72,13 @@ static const struct band_rule band_names[] = {
 	{"gamed", BAND_WAVE1},
 	{"tipsd", BAND_WAVE1},
 	{"linkd", BAND_WAVE1},
+	{"locationd", BAND_WAVE1},
+	{"cameracaptured", BAND_WAVE1},
+	{"callservicesd", BAND_WAVE1},
+	{"CommCenter", BAND_WAVE1},
+	{"mediaremoted", BAND_WAVE1},
+	{"assetsd", BAND_WAVE1},
+	{"akd", BAND_WAVE1},
 	{"mobileassetd", BAND_WAVE2},
 	{"axassetsd", BAND_WAVE2},
 	{"languageassetd", BAND_WAVE2},
@@ -123,6 +130,24 @@ static const struct band_rule band_names[] = {
 	{"UsageTrackingAgent", BAND_WAVE2},
 	{"TrialArchivingService", BAND_WAVE2},
 	{"mmaintenanced", BAND_WAVE2},
+	{"bookdatastored", BAND_WAVE2},
+	{"syncdefaultsd", BAND_WAVE2},
+	{"sociallayerd", BAND_WAVE2},
+	{"watchlistd", BAND_WAVE2},
+	{"avatarsd", BAND_WAVE2},
+	{"ospredictiond", BAND_WAVE2},
+	{"asd", BAND_WAVE2},
+	{"managedassetsd", BAND_WAVE2},
+	{"symptomsd-diag", BAND_WAVE2},
+	{"transparencyd", BAND_WAVE2},
+	{"appleaccounttransparencyd", BAND_WAVE2},
+	{"coreidvd", BAND_WAVE2},
+	{"icloudmailagent", BAND_WAVE2},
+	{"mediasetupd", BAND_WAVE2},
+	{"momentslited", BAND_WAVE2},
+	{"FamilyControlsAgent", BAND_WAVE2},
+	{"ndoagent", BAND_WAVE2},
+	{"parsec-fbf", BAND_WAVE2},
 };
 
 static const uint64_t band_wave_delay_ns[BAND_WAVES] = {

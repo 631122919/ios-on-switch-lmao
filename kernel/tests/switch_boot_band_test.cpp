@@ -67,6 +67,8 @@ TEST(SwitchBootBand, NeverThrottlesSpringBoardBootDependencies)
         EXPECT_THAT(names, Not(Contains("chronod")));
         EXPECT_THAT(names, Not(Contains("SpringBoard")));
         EXPECT_THAT(names, Not(Contains("backboardd")));
+        EXPECT_THAT(names, Not(Contains("SwitchShaderCompiler")));
+        EXPECT_THAT(names, Not(Contains("installd")));
         EXPECT_THAT(names, Contains("mobileassetd"));
         EXPECT_THAT(names, Contains("analyticsd"));
     }
@@ -113,6 +115,13 @@ TEST(SwitchBootBand, ClassifiesDaemonsIntoStaggeredReleaseWaves)
         "gamed",
         "tipsd",
         "linkd",
+        "locationd",
+        "cameracaptured",
+        "callservicesd",
+        "CommCenter",
+        "mediaremoted",
+        "assetsd",
+        "akd",
     };
     const std::vector<std::string> wave2 = {
         "mobileassetd",
@@ -153,6 +162,24 @@ TEST(SwitchBootBand, ClassifiesDaemonsIntoStaggeredReleaseWaves)
         "UsageTrackingAgent",
         "TrialArchivingService",
         "mmaintenanced",
+        "bookdatastored",
+        "syncdefaultsd",
+        "sociallayerd",
+        "watchlistd",
+        "avatarsd",
+        "ospredictiond",
+        "asd",
+        "managedassetsd",
+        "symptomsd-diag",
+        "transparencyd",
+        "appleaccounttransparencyd",
+        "coreidvd",
+        "icloudmailagent",
+        "mediasetupd",
+        "momentslited",
+        "FamilyControlsAgent",
+        "ndoagent",
+        "parsec-fbf",
     };
 
     for (const char *tree : kTrees) {

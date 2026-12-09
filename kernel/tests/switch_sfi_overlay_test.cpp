@@ -334,6 +334,28 @@ TEST(SwitchSfiOverlay, DiskDemotionIsRefusedForARaisedTierAPromotionAFixedThread
     EXPECT_FALSE(switch_sfi_demote_io(SWITCH_WAIT_TOUCH, &utility));
 }
 
+TEST(SwitchSfiOverlay, SdQueueDemotionCoversLowpriBootBandTasksWithoutBlockingPromotions)
+{
+    for (const uint32_t windows : {0u, unsigned{SWITCH_WAIT_BOOT}, unsigned{SWITCH_WAIT_LAUNCH},
+                                   unsigned{SWITCH_WAIT_TOUCH}, unsigned{SWITCH_WAIT_ALL}}) {
+        for (uint32_t classId = 0; classId < kMaxClass; ++classId) {
+            for (const bool lowpri : {false, true}) {
+                for (unsigned bits = 0; bits < 16; ++bits) {
+                    const switch_sfi_io io = {classId, (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0,
+                                              (bits & 8) != 0};
+                    const bool expected = bits == 0 && (lowpri || switch_sfi_demotes_io(windows, classId));
+                    ASSERT_EQ(switch_sd_demote_io(windows, lowpri, &io), expected)
+                        << "windows " << windows << " class " << classId << " lowpri " << lowpri << " bits " << bits;
+                }
+            }
+        }
+    }
+    const switch_sfi_io bg = {SWITCH_SFI_CLASS_DEFAULT_NONFOCAL, false, false, false, false};
+    EXPECT_FALSE(switch_sfi_demote_io(SWITCH_WAIT_BOOT, &bg));
+    EXPECT_TRUE(switch_sd_demote_io(SWITCH_WAIT_BOOT, true, &bg));
+    EXPECT_FALSE(switch_sd_demote_io(SWITCH_WAIT_BOOT, false, &bg));
+}
+
 TEST(SwitchSfiOverlay, AThreadIsAdoptedOnlyOnAnotherGroupThatIsMarkedOrFocal)
 {
     for (unsigned bits = 0; bits < 8; ++bits) {
@@ -412,6 +434,7 @@ TEST(SwitchSfiOverlay, BothKernelsClassifyThroughTheHeaderAndGuardPromotions)
 
         EXPECT_THAT(sfiH, HasSubstr("void switch_sfi_set_windows(uint32_t windows);")) << tree;
         EXPECT_THAT(sfiH, HasSubstr("bool switch_sfi_should_demote_io(void *thread);")) << tree;
+        EXPECT_THAT(sfiH, HasSubstr("bool switch_sd_should_demote_io(void *thread);")) << tree;
         EXPECT_THAT(sfiC, HasSubstr("static_assert(SWITCH_SFI_QOS_UTILITY == THREAD_QOS_UTILITY")) << tree;
         EXPECT_THAT(sfiC, HasSubstr("static_assert(SWITCH_SFI_ROLE_NONUI == TASK_NONUI_APPLICATION")) << tree;
 
@@ -480,7 +503,28 @@ TEST(SwitchSfiOverlay, BothKernelsClassifyThroughTheHeaderAndGuardPromotions)
         const std::string getEff = Body(tpC, "\nproc_get_effective_thread_policy(");
         ASSERT_FALSE(getEff.empty()) << tree;
         EXPECT_THAT(getEff, HasSubstr("switch_sfi_should_demote_io(thread)")) << tree;
+        EXPECT_THAT(getEff, Not(HasSubstr("switch_sd_should_demote_io"))) << tree;
         EXPECT_THAT(getEff, HasSubstr("value = THROTTLE_LEVEL_TIER2;")) << tree;
+
+        const std::string sdDemote = Body(sfiC, "\nswitch_sd_should_demote_io(");
+        ASSERT_FALSE(sdDemote.empty()) << tree;
+        EXPECT_THAT(sdDemote, HasSubstr("tep_lowpri_cpu")) << tree;
+        EXPECT_THAT(sdDemote, HasSubstr("return switch_sd_demote_io(windows, task_lowpri_cpu, &io);")) << tree;
+
+        const std::string vmBase = std::string("../") + tree + "/osfmk/vm/";
+        const std::string pageoutH =
+            SourceText(vmBase + (std::string(tree) == "xnu-12377.121.6" ? "vm_pageout_xnu.h" : "vm_pageout.h"));
+        const std::string pageoutC = SourceText(vmBase + "vm_pageout.c");
+        const std::string objectC = SourceText(vmBase + "vm_object.c");
+        EXPECT_THAT(pageoutH, HasSubstr("#define UPL_SWITCH_SD_DEMOTED")) << tree;
+        const std::string uplCreate = Body(pageoutC, "\nupl_create(");
+        ASSERT_FALSE(uplCreate.empty()) << tree;
+        EXPECT_THAT(uplCreate, HasSubstr("switch_sd_should_demote_io(curthread)")) << tree;
+        EXPECT_THAT(uplCreate, HasSubstr("upl->flags |= UPL_SWITCH_SD_DEMOTED;")) << tree;
+        const std::string belowWaiter = Body(objectC, "\nswitch_upl_below_waiter(");
+        ASSERT_FALSE(belowWaiter.empty()) << tree;
+        EXPECT_THAT(belowWaiter, HasSubstr("(upl->flags & UPL_SWITCH_SD_DEMOTED) != 0")) << tree;
+        EXPECT_THAT(belowWaiter, HasSubstr("!switch_sd_should_demote_io(current_thread())")) << tree;
     }
 }
 }  // namespace

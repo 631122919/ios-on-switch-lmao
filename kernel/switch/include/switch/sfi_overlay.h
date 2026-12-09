@@ -286,6 +286,18 @@ static inline bool switch_sfi_demote_io(uint32_t windows, const struct switch_sf
 }
 
 /*
+ * SD queue-only demotion: demotes SwitchBootBand tasks (task_lowpri_cpu) during boot without invoking XNU's starving
+ * throttle_lowpri_io() software throttle, in addition to launch/touch SFI I/O demotion.
+ */
+static inline bool switch_sd_demote_io(uint32_t windows, bool task_lowpri_cpu, const struct switch_sfi_io *io)
+{
+    if (io->fixed || io->promoted || io->terminated || io->tier_raised) {
+        return false;
+    }
+    return task_lowpri_cpu || switch_sfi_demotes_io(windows, io->class_id);
+}
+
+/*
  * Composes external (sfi_ctl / thermalmonitord) SFI settings with the wait windows' holds. External class offtimes
  * only apply once ext_window_usecs > 0, matching stock SFI where a missing window leaves SFI disabled. When both are
  * active, the holds scale proportionally into ext_window_usecs and stay strictly below it so threads always make

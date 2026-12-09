@@ -2171,6 +2171,10 @@ switch_dsc_wire_l2_chunk(
 		return false;
 	}
 
+	vm_map_offset_t target_address = (vm_map_offset_t)(slid_va - sr_base_address);
+	(void)vm_map_behavior_set(sr_map, target_address, target_address + SWITCH_PMAP_L2_BLOCK_SIZE,
+	    VM_BEHAVIOR_SEQUENTIAL);
+
 	for (vm_size_t copy_off = 0; copy_off < SWITCH_PMAP_L2_BLOCK_SIZE; copy_off += PAGE_SIZE) {
 		const pmap_paddr_t pa = base_pa + copy_off;
 		if (copyin((user_addr_t)(slid_va + copy_off), (void *)phystokv(pa), PAGE_SIZE) != 0) {
@@ -2182,7 +2186,9 @@ switch_dsc_wire_l2_chunk(
 		}
 	}
 
-	vm_map_offset_t target_address = (vm_map_offset_t)(slid_va - sr_base_address);
+	(void)vm_map_msync(sr_map, target_address, SWITCH_PMAP_L2_BLOCK_SIZE,
+	    VM_SYNC_INVALIDATE | VM_SYNC_CONTIGUOUS);
+
 	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
 	vmk_flags.vmkf_overwrite_immutable = true;
 	vmk_flags.vmkf_no_copy_on_read = 1;

@@ -25,6 +25,25 @@ extern "C" {
  * pages before use so they were read twice (853 in its 33-43 s window). */
 #define SWITCH_PREFETCH_LOOKAHEAD_S 15u
 
+/* Cap boot replay lead and reserve real free pages above vm_page_free_target so replay never exhausts free pages
+ * (AVAILABLE_NON_COMPRESSED_MEMORY includes speculative/inactive file pages and stays high until pageout wakes). */
+#define SWITCH_PREFETCH_MAX_LEAD_BYTES     (256ULL << 20)
+#define SWITCH_PREFETCH_FREE_RESERVE_BYTES (128ULL << 20)
+
+static inline uint64_t switch_pace_boot_headroom_pages(uint64_t headroom_pages, uint64_t free_pages,
+                                                       uint64_t free_floor_pages, uint64_t max_lead_pages)
+{
+    if (headroom_pages == 0u || free_pages <= free_floor_pages) {
+        return 0u;
+    }
+    const uint64_t free_headroom = free_pages - free_floor_pages;
+    uint64_t bound = headroom_pages < free_headroom ? headroom_pages : free_headroom;
+    if (max_lead_pages > 0u && bound > max_lead_pages) {
+        bound = max_lead_pages;
+    }
+    return bound;
+}
+
 /* Seconds after the replay began at which a run may be read; `when` is the recording's 1-based second of first use (0:
  * unknown, read at once). */
 static inline uint64_t switch_pace_run_due_s(uint16_t when, uint32_t lookahead_s)
@@ -105,6 +124,15 @@ static inline bool switch_pace_can_issue(const struct switch_prefetch_pace *p)
     }
     const uint64_t bound = __atomic_load_n(&p->lead_bound, __ATOMIC_RELAXED);
     return switch_pace_lead(p) < bound;
+}
+
+static inline bool switch_pace_can_issue_live(const struct switch_prefetch_pace *p, uint64_t free_pages,
+                                              uint64_t free_floor_pages, uint64_t headroom_pages)
+{
+    if (!switch_pace_can_issue(p)) {
+        return false;
+    }
+    return headroom_pages > 0u && free_pages > free_floor_pages;
 }
 
 static inline void switch_pace_inflight_add(struct switch_prefetch_pace *p, uint64_t bytes)

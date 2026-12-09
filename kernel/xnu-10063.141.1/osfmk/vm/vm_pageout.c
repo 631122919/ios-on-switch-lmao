@@ -5554,7 +5554,12 @@ upl_create(int type, int flags, upl_size_t size)
 	upl_lock_init(upl);
 #if CONFIG_IOSCHED
 	if (type & UPL_CREATE_IO_TRACKING) {
-		upl->upl_priority = proc_get_effective_thread_policy(current_thread(), TASK_POLICY_IO);
+		extern bool switch_sd_should_demote_io(void *thread);
+		thread_t curthread = current_thread();
+		upl->upl_priority = proc_get_effective_thread_policy(curthread, TASK_POLICY_IO);
+		if (switch_sd_should_demote_io(curthread)) {
+			upl->flags |= UPL_SWITCH_SD_DEMOTED;
+		}
 	}
 
 	if ((type & UPL_CREATE_INTERNAL) && (type & UPL_CREATE_EXPEDITE_SUP)) {

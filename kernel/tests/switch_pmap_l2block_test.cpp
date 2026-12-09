@@ -503,6 +503,9 @@ TEST(SwitchPmapL2BlockTest, DualXnuSourceGuards)
         EXPECT_NE(dscBlock.find("cpm_allocate("), std::string::npos);
         EXPECT_NE(dscBlock.find("switch_shared_region_populate_wired_object("), std::string::npos);
         EXPECT_NE(dscBlock.find("switch_pmap_enter_l2_block_nested("), std::string::npos);
+        EXPECT_NE(dscBlock.find("VM_BEHAVIOR_SEQUENTIAL"), std::string::npos);
+        EXPECT_NE(dscBlock.find("VM_SYNC_INVALIDATE | VM_SYNC_CONTIGUOUS"), std::string::npos);
+        EXPECT_LT(dscBlock.find("VM_SYNC_INVALIDATE | VM_SYNC_CONTIGUOUS"), dscBlock.find("vm_map_enter(sr_map"));
         EXPECT_NE(dscBlock.find("#if DEVELOPMENT || DEBUG"), std::string::npos);
         EXPECT_EQ(dscBlock.find("Z_NOFAIL"), std::string::npos);
     }

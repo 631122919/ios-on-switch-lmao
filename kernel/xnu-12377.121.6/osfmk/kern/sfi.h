@@ -58,6 +58,7 @@ kern_return_t sfi_get_class_offtime(sfi_class_id_t class_id, uint64_t *offtime_u
 
 void switch_sfi_set_windows(uint32_t windows);
 bool switch_sfi_should_demote_io(void *thread);
+bool switch_sd_should_demote_io(void *thread);
 
 #ifdef MACH_KERNEL_PRIVATE
 bool switch_sfi_active_or_waiting(thread_t thread);

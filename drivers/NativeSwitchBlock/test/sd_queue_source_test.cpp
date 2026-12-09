@@ -109,6 +109,15 @@ TEST(SdQueueSource, PickAndRaise)
     EXPECT_THAT(worker, HasSubstr("self->pickReadLocked(&sectors, &count)"));
     EXPECT_THAT(worker, HasSubstr("self->startFlushAsyncLocked()"));
     EXPECT_THAT(worker, HasSubstr("self->pollFlushAsyncLocked()"));
+    EXPECT_THAT(worker, HasSubstr("self->pipe.canRetractForTier0(self->tier0QueuedGen)"));
+    EXPECT_THAT(worker, HasSubstr("self->requeueRetractedLocked(returned)"));
+    const std::string cacheTurn = body("bool NativeSwitchBlock::tryCacheFlushTurnLocked(");
+    EXPECT_THAT(cacheTurn, HasSubstr("chainsSinceCacheFlush < kCacheFlushDeferChains"));
+    EXPECT_THAT(cacheTurn, HasSubstr("startFlushAsyncLocked()"));
+    const std::string cacheStep = body("bool NativeSwitchBlock::flushCacheStep(");
+    EXPECT_THAT(cacheStep, Not(HasSubstr("flushCache()")));
+    const std::string cacheRun = body("void NativeSwitchBlock::finishCacheFlushRun(");
+    EXPECT_THAT(cacheRun, Not(HasSubstr("flushCache()")));
     const std::string promote = body("void NativeSwitchBlock::promote(");
     EXPECT_LT(promote.find("IOLockLock(queueLock);"), promote.find("switchSdPromote("));
     EXPECT_LT(promote.find("switchSdPromote("), promote.find("IOLockUnlock(queueLock);"));
@@ -242,7 +251,7 @@ TEST(SdQueueSource, TrimSetupThroughputSnapshotAndSuspendSync)
 TEST(SdQueueSource, InteractiveIsolationDemotesNonFocalDirectBlockIo)
 {
     const std::string io = body("IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(");
-    EXPECT_THAT(io, HasSubstr("switch_sfi_should_demote_io(current_thread())"));
+    EXPECT_THAT(io, HasSubstr("switch_sd_should_demote_io(current_thread())"));
     EXPECT_THAT(io, HasSubstr("switchSdInteractiveDemote("));
     EXPECT_LT(Index(io, "switchSdInteractiveDemote("), Index(io, "owner->submit(spec)"));
 }

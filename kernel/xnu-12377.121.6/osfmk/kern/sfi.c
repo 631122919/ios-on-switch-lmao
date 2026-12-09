@@ -632,6 +632,34 @@ switch_sfi_should_demote_io(void *thread_ptr)
 }
 
 bool
+switch_sd_should_demote_io(void *thread_ptr)
+{
+	thread_t thread = (thread_t)thread_ptr;
+
+	if (thread == THREAD_NULL) {
+		return false;
+	}
+	const uint32_t windows = os_atomic_load(&switch_sfi_windows, relaxed);
+	const task_t task = get_threadtask(thread);
+	const bool task_lowpri_cpu = task != TASK_NULL && task->effective_policy.tep_lowpri_cpu != 0;
+	if (!task_lowpri_cpu && (windows & SWITCH_SFI_IO_WINDOWS) == 0) {
+		return false;
+	}
+	const struct switch_sfi_io io = {
+		.class_id = thread->sfi_class,
+		.fixed = thread->sched_mode == TH_MODE_REALTIME || thread->sched_mode == TH_MODE_FIXED,
+		.promoted = thread->kern_promotion_schedpri != 0 ||
+	    thread->user_promotion_basepri > MAXPRI_THROTTLE ||
+	    (thread->sched_flags & TH_SFLAG_PROMOTE_REASON_MASK) != 0 ||
+	    thread->effective_policy.thep_promote_above_task,
+		.terminated = thread->effective_policy.thep_terminated ||
+	    (task != TASK_NULL && task->effective_policy.tep_terminated),
+		.tier_raised = thread->iotier_override != THROTTLE_LEVEL_NONE,
+	};
+	return switch_sd_demote_io(windows, task_lowpri_cpu, &io);
+}
+
+bool
 switch_sfi_active_or_waiting(thread_t thread)
 {
 	return os_atomic_load(&sfi_enabled_class_count, relaxed) != 0 ||
@@ -1298,6 +1326,12 @@ switch_sfi_set_windows(uint32_t windows __unused)
 
 bool
 switch_sfi_should_demote_io(void *thread __unused)
+{
+	return false;
+}
+
+bool
+switch_sd_should_demote_io(void *thread __unused)
 {
 	return false;
 }

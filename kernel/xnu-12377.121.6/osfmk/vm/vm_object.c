@@ -8582,8 +8582,19 @@ out:
 static bool
 switch_upl_below_waiter(upl_t upl, int cur_tier)
 {
-	return cur_tier == THROTTLE_LEVEL_TIER0 && upl->upl_creator != current_thread() &&
-	       switch_vm_prefetch_is_replay_thread != NULL && switch_vm_prefetch_is_replay_thread(upl->upl_creator);
+	extern bool switch_sd_should_demote_io(void *thread);
+	if (upl->upl_creator != current_thread()) {
+		if (cur_tier == THROTTLE_LEVEL_TIER0 &&
+		    switch_vm_prefetch_is_replay_thread != NULL &&
+		    switch_vm_prefetch_is_replay_thread(upl->upl_creator)) {
+			return true;
+		}
+		if (cur_tier < THROTTLE_LEVEL_TIER2 && (upl->flags & UPL_SWITCH_SD_DEMOTED) != 0 &&
+		    !switch_sd_should_demote_io(current_thread())) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void
