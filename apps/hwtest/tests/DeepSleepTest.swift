@@ -25,133 +25,125 @@ struct DeepSleepTest: HWTest {
 
     var timeout: TimeInterval { 240 }
 
-    static let suspendSysctl = "kern.switch_suspend_status"
     static let socThermSysctl = "kern.switch_soctherm"
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let beforeRead = KernelSysctl.string(Self.suspendSysctl)
-        guard case .value(let beforeLine) = beforeRead else {
+        try await KernelSysctl.withSuspendStatus { before in
+            guard before.sc7Ready && before.blocker == "none" && before.socRtc else {
+                var metrics = Metrics()
+                metrics.set("sc7", before.sc7Ready ? 1 : 0)
+                metrics.set("blocker", before.blocker)
+                metrics.set("soc_rtc", before.socRtc ? 1 : 0)
+                return .fail(
+                    "SC7 not ready before sleep (blocker=\(before.blocker), soc_rtc=\(before.socRtc ? 1 : 0))",
+                    metrics
+                )
+            }
+
+            let observers = await MainActor.run { WakeObservers() }
+            let active = await context.interact(
+                "Unplug USB, press the power button to turn the screen off, wait 45 seconds for deep sleep (SC7), wake it and come back to this app",
+                timeout: 180
+            ) { (waiter: Waiter<CFTimeInterval>) in observers.watch(waiter) }
+            await MainActor.run { observers.stop() }
+            guard let active else { return .skip("did not leave and return to the app (or Skip)") }
+
+            let done = Waiter<Bool>()
+            let recorder = await context.onStage(fullScreen: true) { stage -> PacingRun in
+                let recorder = PacingRun(seconds: 2, animate: { _ in }, done: done)
+                recorder.probe.frame = UIScreen.main.bounds
+                stage.layer.addSublayer(recorder.probe)
+                return recorder
+            }
+            await MainActor.run { recorder.start() }
+            _ = await done.wait(timeout: 10)
+            try await Task.sleep(nanoseconds: 200_000_000)
+            let (first, presented) = await MainActor.run { (recorder.firstPresented, recorder.presented) }
+            await context.clearStage()
+            let shown = Pacing(times: presented.sorted(), period: 1.0 / 60)
+
+            let afterRead = KernelSysctl.string(KernelSysctl.suspendStatus)
+            guard case .value(let afterLine) = afterRead, let after = PowerSuspendStatus.parse(afterLine) else {
+                return .fail("could not read \(KernelSysctl.suspendStatus) after wake")
+            }
+
+            let (batteryState, batteryLevel) = await MainActor.run { () -> (UIDevice.BatteryState, Float) in
+                UIDevice.current.isBatteryMonitoringEnabled = true
+                return (UIDevice.current.batteryState, UIDevice.current.batteryLevel)
+            }
+            let onBattery = batteryState == .unplugged
+            let badIdle = PowerPreventerAudit.unexpectedIdlePreventers(in: after.idlePreventers, onBattery: onBattery)
+
+            let sleepsDelta = after.sleeps >= before.sleeps ? after.sleeps - before.sleeps : 0
+            let abortsDelta = after.sc7Aborts >= before.sc7Aborts ? after.sc7Aborts - before.sc7Aborts : 0
+            let missingSteps = PowerSleepStepAudit.missingSteps(in: after.steps)
+
+            let gpu = try await GPUSceneTest(scene: Scenes.firstSurface).run(context)
+            let audioResult = await Self.probeSilentAudio()
+            let storageOk = Self.probeSyncedStorage()
+            let socThermOk = Self.probeSocTherm()
+            let imuResult = await Self.probeAccelerometer()
+            let cryptoOk = Self.probeCrypto()
+
             var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(beforeRead.error))
-            return .skip(KernelSysctl.unreadable(Self.suspendSysctl, beforeRead.error), metrics)
-        }
-        guard let before = PowerSuspendStatus.parse(beforeLine) else {
-            return .fail("unparseable \(Self.suspendSysctl): \(beforeLine)")
-        }
-        guard before.sc7Ready && before.blocker == "none" && before.socRtc else {
-            var metrics = Metrics()
-            metrics.set("sc7", before.sc7Ready ? 1 : 0)
-            metrics.set("blocker", before.blocker)
-            metrics.set("soc_rtc", before.socRtc ? 1 : 0)
-            return .fail(
-                "SC7 not ready before sleep (blocker=\(before.blocker), soc_rtc=\(before.socRtc ? 1 : 0))",
-                metrics
+            metrics.set("sleeps_delta", Int(sleepsDelta))
+            metrics.set("aborts_delta", Int(abortsDelta))
+            metrics.set("asleep_ms", Int(after.asleepMs))
+            metrics.set("reason", after.reason)
+            metrics.set("wake_type", after.wakeType)
+            metrics.set("sleep_ms", Int(after.sleepMs))
+            metrics.set("wake_dev_ms", Int(after.wakeMs))
+            metrics.set("gauge_ok", after.gaugeOk ? 1 : 0)
+            metrics.set("avg_ma", after.avgMa)
+            metrics.set("smmu_lost", after.smmuLost)
+            metrics.set("steps_missing", missingSteps.count)
+            metrics.set("wowl_armed", after.wowlArmed ? 1 : 0)
+            metrics.set("wowl_resumes", Int(after.wowlResumes))
+            metrics.set("wowl_fallbacks", Int(after.wowlFallbacks))
+            metrics.set("on_battery", onBattery ? 1 : 0)
+            metrics.set(
+                "idle_preventers",
+                after.idlePreventers.isEmpty ? "none" : after.idlePreventers.joined(separator: ",")
+            )
+            metrics.set("wake_ms", first > 0 ? (first - active) * 1000 : -1, digits: 1)
+            metrics.merge(shown.metrics(prefix: "present_"))
+            metrics.merge(gpu.metrics, prefix: "gpu_")
+            metrics.set("audio_callbacks", audioResult.callbacks)
+            metrics.set("storage_ok", storageOk ? 1 : 0)
+            metrics.set("soctherm_ok", socThermOk ? 1 : 0)
+            metrics.set("imu_samples", imuResult.count)
+            metrics.set("imu_g", imuResult.gravityG, digits: 2)
+            metrics.set("crypto_ok", cryptoOk ? 1 : 0)
+            metrics.set("battery_level", Double(batteryLevel), digits: 2)
+
+            return .judged(
+                [
+                    ("hardware SC7 entered (sleeps_delta >= 1)", sleepsDelta >= 1),
+                    ("Tegra RTC measured time asleep (asleep_ms > 0)", after.asleepMs > 0),
+                    ("a known PMC wake source woke the console", after.reason != "none" && after.reason != "unknown"),
+                    ("no BPMP SC7 entry aborts", abortsDelta == 0),
+                    ("no SMMU swgroups lost across SC7", after.smmuLost == 0),
+                    (
+                        "all SC7 sleep and wake steps ran (missing: \(missingSteps.joined(separator: ",")))",
+                        missingSteps.isEmpty
+                    ),
+                    ("MAX17050 gauge sampled sleep current", after.gaugeOk),
+                    (
+                        "no unexpected IdleSleepPreventers after wake (\(badIdle.joined(separator: ",")))",
+                        badIdle.isEmpty
+                    ),
+                    ("first frame shown within 500 ms of wake", first > 0 && first - active <= 0.5),
+                    ("no display frames missed after wake", shown.frames > 0 && shown.missed == 0),
+                    ("GPU firstSurface scene passed after SC7: \(gpu.detail)", gpu.verdict == .pass),
+                    ("audio APE/codec rendered frames after SC7 (\(audioResult.detail))", audioResult.ok),
+                    ("synced SD storage write/readback succeeded after SC7", storageOk),
+                    ("SOC_THERM resumed with gpu_depth=0 after SC7", socThermOk),
+                    ("IMU accelerometer streaming after SC7", imuResult.ok),
+                    ("AES crypto round-trip passed after SC7", cryptoOk),
+                    ("battery state readable after SC7", batteryState != .unknown),
+                ], metrics
             )
         }
-
-        let observers = await MainActor.run { WakeObservers() }
-        let active = await context.interact(
-            "Unplug USB, press the power button to turn the screen off, wait 45 seconds for deep sleep (SC7), wake it and come back to this app",
-            timeout: 180
-        ) { (waiter: Waiter<CFTimeInterval>) in observers.watch(waiter) }
-        await MainActor.run { observers.stop() }
-        guard let active else { return .skip("did not leave and return to the app (or Skip)") }
-
-        let done = Waiter<Bool>()
-        let recorder = await context.onStage(fullScreen: true) { stage -> PacingRun in
-            let recorder = PacingRun(seconds: 2, animate: { _ in }, done: done)
-            recorder.probe.frame = UIScreen.main.bounds
-            stage.layer.addSublayer(recorder.probe)
-            return recorder
-        }
-        await MainActor.run { recorder.start() }
-        _ = await done.wait(timeout: 10)
-        try await Task.sleep(nanoseconds: 200_000_000)
-        let (first, presented) = await MainActor.run { (recorder.firstPresented, recorder.presented) }
-        await context.clearStage()
-        let shown = Pacing(times: presented.sorted(), period: 1.0 / 60)
-
-        let afterRead = KernelSysctl.string(Self.suspendSysctl)
-        guard case .value(let afterLine) = afterRead, let after = PowerSuspendStatus.parse(afterLine) else {
-            return .fail("could not read \(Self.suspendSysctl) after wake")
-        }
-
-        let (batteryState, batteryLevel) = await MainActor.run { () -> (UIDevice.BatteryState, Float) in
-            UIDevice.current.isBatteryMonitoringEnabled = true
-            return (UIDevice.current.batteryState, UIDevice.current.batteryLevel)
-        }
-        let onBattery = batteryState == .unplugged
-        let badIdle = PowerPreventerAudit.unexpectedIdlePreventers(in: after.idlePreventers, onBattery: onBattery)
-
-        let sleepsDelta = after.sleeps >= before.sleeps ? after.sleeps - before.sleeps : 0
-        let abortsDelta = after.sc7Aborts >= before.sc7Aborts ? after.sc7Aborts - before.sc7Aborts : 0
-        let missingSteps = PowerSleepStepAudit.missingSteps(in: after.steps)
-
-        let gpu = try await GPUSceneTest(scene: Scenes.firstSurface).run(context)
-        let audioResult = await Self.probeSilentAudio()
-        let storageOk = Self.probeSyncedStorage()
-        let socThermOk = Self.probeSocTherm()
-        let imuResult = await Self.probeAccelerometer()
-        let cryptoOk = Self.probeCrypto()
-
-        var metrics = Metrics()
-        metrics.set("sleeps_delta", Int(sleepsDelta))
-        metrics.set("aborts_delta", Int(abortsDelta))
-        metrics.set("asleep_ms", Int(after.asleepMs))
-        metrics.set("reason", after.reason)
-        metrics.set("wake_type", after.wakeType)
-        metrics.set("sleep_ms", Int(after.sleepMs))
-        metrics.set("wake_dev_ms", Int(after.wakeMs))
-        metrics.set("gauge_ok", after.gaugeOk ? 1 : 0)
-        metrics.set("avg_ma", after.avgMa)
-        metrics.set("smmu_lost", after.smmuLost)
-        metrics.set("steps_missing", missingSteps.count)
-        metrics.set("wowl_armed", after.wowlArmed ? 1 : 0)
-        metrics.set("wowl_resumes", Int(after.wowlResumes))
-        metrics.set("wowl_fallbacks", Int(after.wowlFallbacks))
-        metrics.set("on_battery", onBattery ? 1 : 0)
-        metrics.set(
-            "idle_preventers",
-            after.idlePreventers.isEmpty ? "none" : after.idlePreventers.joined(separator: ",")
-        )
-        metrics.set("wake_ms", first > 0 ? (first - active) * 1000 : -1, digits: 1)
-        metrics.merge(shown.metrics(prefix: "present_"))
-        metrics.merge(gpu.metrics, prefix: "gpu_")
-        metrics.set("audio_callbacks", audioResult.callbacks)
-        metrics.set("storage_ok", storageOk ? 1 : 0)
-        metrics.set("soctherm_ok", socThermOk ? 1 : 0)
-        metrics.set("imu_samples", imuResult.count)
-        metrics.set("imu_g", imuResult.gravityG, digits: 2)
-        metrics.set("crypto_ok", cryptoOk ? 1 : 0)
-        metrics.set("battery_level", Double(batteryLevel), digits: 2)
-
-        return .judged(
-            [
-                ("hardware SC7 entered (sleeps_delta >= 1)", sleepsDelta >= 1),
-                ("Tegra RTC measured time asleep (asleep_ms > 0)", after.asleepMs > 0),
-                ("a known PMC wake source woke the console", after.reason != "none" && after.reason != "unknown"),
-                ("no BPMP SC7 entry aborts", abortsDelta == 0),
-                ("no SMMU swgroups lost across SC7", after.smmuLost == 0),
-                (
-                    "all SC7 sleep and wake steps ran (missing: \(missingSteps.joined(separator: ",")))",
-                    missingSteps.isEmpty
-                ),
-                ("MAX17050 gauge sampled sleep current", after.gaugeOk),
-                (
-                    "no unexpected IdleSleepPreventers after wake (\(badIdle.joined(separator: ",")))",
-                    badIdle.isEmpty
-                ),
-                ("first frame shown within 500 ms of wake", first > 0 && first - active <= 0.5),
-                ("no display frames missed after wake", shown.frames > 0 && shown.missed == 0),
-                ("GPU firstSurface scene passed after SC7: \(gpu.detail)", gpu.verdict == .pass),
-                ("audio APE/codec rendered frames after SC7 (\(audioResult.detail))", audioResult.ok),
-                ("synced SD storage write/readback succeeded after SC7", storageOk),
-                ("SOC_THERM resumed with gpu_depth=0 after SC7", socThermOk),
-                ("IMU accelerometer streaming after SC7", imuResult.ok),
-                ("AES crypto round-trip passed after SC7", cryptoOk),
-                ("battery state readable after SC7", batteryState != .unknown),
-            ], metrics
-        )
     }
 
     private final class AtomicCounter: @unchecked Sendable {

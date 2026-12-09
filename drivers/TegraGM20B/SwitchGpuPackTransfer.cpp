@@ -17,6 +17,7 @@
 #include "SwitchGpuPackTransfer.h"
 #include "TegraGM20BGpu.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
 
 #ifndef O_NOFOLLOW_ANY
@@ -52,18 +53,7 @@ bool gPackInCopy = false;
 
 IOLock *packCopyLock()
 {
-	if (IOLock *lock = __atomic_load_n(&gPackCopyLock, __ATOMIC_SEQ_CST))
-		return lock;
-	IOLock *made = IOLockAlloc();
-	if (!made)
-		return nullptr;
-	IOLock *expected = nullptr;
-	if (!__atomic_compare_exchange_n(&gPackCopyLock, &expected, made, false, __ATOMIC_SEQ_CST,
-					 __ATOMIC_SEQ_CST)) {
-		IOLockFree(made);
-		return expected;
-	}
-	return made;
+	return switch_lazy_lock(gPackCopyLock);
 }
 
 bool collectDescriptorPages(IOMemoryDescriptor *md, uint64_t bytes, uint64_t *pas)

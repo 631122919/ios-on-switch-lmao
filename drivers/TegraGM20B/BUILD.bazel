@@ -254,6 +254,7 @@ kernel_driver(
         "kits/SwitchGM20BEmit",
         "kits/SwitchIdle",
         "kits/SwitchLinux",
+        "kits/SwitchLock",
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
         "kits/SwitchScratch",

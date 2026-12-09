@@ -116,7 +116,7 @@ TEST(SdQueueSource, PickAndRaise)
     EXPECT_THAT(cacheTurn, HasSubstr("startFlushAsyncLocked()"));
     const std::string cacheStep = body("bool NativeSwitchBlock::flushCacheStep(");
     EXPECT_THAT(cacheStep, Not(HasSubstr("flushCache()")));
-    const std::string cacheRun = body("void NativeSwitchBlock::finishCacheFlushRun(");
+    const std::string cacheRun = body("bool NativeSwitchBlock::finishCacheFlushRun(");
     EXPECT_THAT(cacheRun, Not(HasSubstr("flushCache()")));
     const std::string promote = body("void NativeSwitchBlock::promote(");
     EXPECT_LT(promote.find("IOLockLock(queueLock);"), promote.find("switchSdPromote("));

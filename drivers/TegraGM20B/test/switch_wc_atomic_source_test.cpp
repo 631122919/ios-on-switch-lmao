@@ -139,6 +139,8 @@ const Mapping kMappings[] = {
 	 nullptr, "the scanout and the boot framebuffer, pixel copies only"},
 	{"drivers/NativeMobileDisplay/NativeLegacyDisplay.cpp", "mapDeviceMemoryWithIndex", 1,
 	 nullptr, "the boot framebuffer"},
+	{"drivers/NativeSwitchBlock/NativeSwitchBlock.cpp", "kIOMapWriteCombineCache", 1,
+	 R"(\btableMemory\.va\b)", "ADMA descriptor table, memcpy from tableShadow only"},
 	{"drivers/SwitchAudio/SwitchHDA.cpp", "kIOMapWriteCombineCache", 1,
 	 R"(\bcommands\.va\b|\bcorb\b|\brirb\b|\bbdl\b)", "the HDA CORB, RIRB and BDL"},
 	{"drivers/SwitchUSB/SwitchXHCI.cpp", "kIOMapWriteCombineCache", 2, nullptr,

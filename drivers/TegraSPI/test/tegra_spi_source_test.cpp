@@ -98,10 +98,8 @@ TEST(TegraSPISource, SuspendDrainsThreadCallsBeforeClockGateAndTimeoutReadsLocke
 
     const CodeText timeoutRead(switch_ios::test::Between(
         Body(spi, "void handleTimeout("), "const uint32_t myGen = b.wireGen;", "if ((trans & TRANS_RDY)"));
-    EXPECT_TRUE(timeoutRead.before("switch_mmio_read32(b.regs, TRANS_STATUS)",
-                                   "IOSimpleLockUnlockEnableInterrupt(b.qLock, s);"));
-    EXPECT_TRUE(
-        timeoutRead.before("switch_mmio_read32(b.regs, INTR_MASK)", "IOSimpleLockUnlockEnableInterrupt(b.qLock, s);"));
+    EXPECT_TRUE(timeoutRead.before("switch_mmio_read32(b.regs, TRANS_STATUS)", "unlockBus(b, s);"));
+    EXPECT_TRUE(timeoutRead.before("switch_mmio_read32(b.regs, INTR_MASK)", "unlockBus(b, s);"));
 
     const CodeText suspend = Block(spi, "extern \"C\" void tegra_spi_suspend(");
     EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.timeoutCall)", "thread_call_cancel_wait(b.pumpCall)"));

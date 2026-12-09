@@ -901,6 +901,7 @@ gm20b_library(
     ],
     hdrs = [
         "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
         "//kits/SwitchTime:SwitchTime.h",
     ],
     copts = [

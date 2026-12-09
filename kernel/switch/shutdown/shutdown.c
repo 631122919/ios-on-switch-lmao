@@ -26,6 +26,7 @@
 #include <switch/app_prefetch.h>
 #include <switch/prefetch_vm.h>
 #include <switch/shutdown.h>
+#include <switch/xnu.h>
 #include "SwitchPowerTrail.h"
 
 extern void switch_gpu_pack_shutdown_request(void) __attribute__((weak));
@@ -63,12 +64,9 @@ static void switch_shutdown_stalled(thread_call_param_t p0 __unused, thread_call
     const uint64_t started = active_step_at;
     uint64_t active_ms = 0;
     if (active && started) {
-        uint64_t ns = 0;
         const uint64_t now = mach_absolute_time();
-        if (now > started) {
-            absolutetime_to_nanoseconds(now - started, &ns);
-            active_ms = ns / NSEC_PER_MSEC;
-        }
+        if (now > started)
+            active_ms = switch_abs_to_ms(now - started);
     }
     char disp[220] = "";
     if (switch_display_shutdown_snapshot != NULL)
@@ -179,12 +177,11 @@ void switch_shutdown_step(const char *what, const void *pc, uint64_t elapsed)
         return;
     active_step = NULL;
     last_step = what;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(elapsed, &ns);
+    const uint64_t ms = switch_abs_to_ms(elapsed);
     if (pc)
-        switch_power_trail("%s %llu ms at %#lx", what, ns / NSEC_PER_MSEC, (unsigned long)VM_KERNEL_UNSLIDE(pc));
+        switch_power_trail("%s %llu ms at %#lx", what, ms, (unsigned long)VM_KERNEL_UNSLIDE(pc));
     else
-        switch_power_trail("%s %llu ms", what, ns / NSEC_PER_MSEC);
+        switch_power_trail("%s %llu ms", what, ms);
     switch_shutdown_mark_sync(switch_shutdown_mark(what));
 }
 

@@ -6,9 +6,11 @@
 #define SWITCH_XNU_H
 
 #include <kern/clock.h>
+#include <string.h>
+
+#ifdef MACH_KERNEL_PRIVATE
 #include <kern/task.h>
 #include <kern/thread.h>
-#include <string.h>
 
 static inline void switch_task_name(task_t task, char *buf, size_t size)
 {
@@ -32,6 +34,7 @@ static inline thread_t switch_task_main_thread(task_t task)
     task_unlock(task);
     return thread;
 }
+#endif
 
 static inline uint64_t switch_abs_to_ns(uint64_t ticks)
 {

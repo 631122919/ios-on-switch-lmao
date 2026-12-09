@@ -312,12 +312,12 @@ TEST(DisplayPortSleep, NoAttachIntoSc7OrHaltAndTheWakeAppliesThePublishedLanes)
 
 TEST(DisplayPortSleep, CecReleaseForcePowerOffAndFenceQuiesce)
 {
-    const auto cec = stripComments(SourceText("../SwitchDPCEC.cpp"));
+    const auto cec = switch_ios::test::StripComments(SourceText("../SwitchDPCEC.cpp"));
     const auto release = Block(cec, "void SwitchDisplayPort::beginCecRelease()");
     EXPECT_TRUE(release.has("probePending = modePending = trainNextPending = irqPending = false;"));
     EXPECT_TRUE(release.has("wakeModeWaiters(true);"));
 
-    const auto service = stripComments(SourceText("../SwitchDisplayPort.cpp"));
+    const auto service = switch_ios::test::StripComments(SourceText("../SwitchDisplayPort.cpp"));
     const auto force = Block(service, "void SwitchDisplayPort::forcePowerOff()");
     EXPECT_FALSE(force.has("if (stage == Stage::Off && !ldo8InFlight) return;"));
     EXPECT_TRUE(force.has("switch_displayport_audio_sink(nullptr, 0, false);"));
@@ -327,13 +327,13 @@ TEST(DisplayPortSleep, CecReleaseForcePowerOffAndFenceQuiesce)
     EXPECT_TRUE(force.has("screen->quiesceFence();"));
     EXPECT_TRUE(force.has("aux.powerDown();"));
 
-    const auto dpaux = stripComments(SourceText("../TegraDpaux1.cpp"));
+    const auto dpaux = switch_ios::test::StripComments(SourceText("../TegraDpaux1.cpp"));
     const auto auxDown = Block(dpaux, "void TegraDpaux1::powerDown()");
     EXPECT_TRUE(auxDown.has("switch_car_clock_disable(kClockSorSafe);"));
     EXPECT_TRUE(auxDown.has("switch_car_write(PLLDP_BASE, (pllDp & ~kPllEnable) | kPllIddq);"));
     EXPECT_TRUE(auxDown.has("switch_pmc_partition_off(kPartitionSor)"));
 
-    const auto screen = stripComments(SourceText("../SwitchExternalScreen.cpp"));
+    const auto screen = switch_ios::test::StripComments(SourceText("../SwitchExternalScreen.cpp"));
     const auto quiesce = Block(screen, "void SwitchExternalScreen::quiesceFence()");
     EXPECT_TRUE(quiesce.has("thread_call_cancel_wait(fenceCall)"));
     EXPECT_TRUE(quiesce.has("staleExternalFences = externalFences;"));

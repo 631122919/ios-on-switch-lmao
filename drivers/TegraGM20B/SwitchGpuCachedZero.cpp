@@ -643,7 +643,7 @@ int switch_gpu_cached_zero_phys(const uint64_t *pages, uint32_t count)
 
 extern "C" void switch_gpu_cached_zero_suspend(void)
 {
-	QueueSync *sync = __atomic_load_n(&queue.sync, __ATOMIC_ACQUIRE);
+	SwitchGpuKqueueSync *sync = __atomic_load_n(&queue.sync, __ATOMIC_ACQUIRE);
 	if (!sync)
 		return;
 	if (thread_call_cancel_wait(sync->retirement))

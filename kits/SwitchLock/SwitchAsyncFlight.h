@@ -5,10 +5,10 @@
 #if __has_include(<IOKit/IOLocks.h>)
 #include <IOKit/IOLocks.h>
 #endif
-#if __has_include(<kern/clock.h>)
+#if defined(KERNEL) && __has_include(<kern/clock.h>)
 #include <kern/clock.h>
 #endif
-#if __has_include(<mach/mach_time.h>)
+#if defined(KERNEL) && __has_include(<mach/mach_time.h>)
 #include <mach/mach_time.h>
 #endif
 

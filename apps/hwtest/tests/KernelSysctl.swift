@@ -95,6 +95,19 @@ public enum KernelSysctl {
         return .skip(unreadable(names, unread, flag: flag), metrics)
     }
 
+    public static let suspendStatus = "kern.switch_suspend_status"
+
+    public static func withSuspendStatus(_ body: (PowerSuspendStatus) async throws -> Outcome) async throws -> Outcome {
+        let read = string(suspendStatus)
+        guard case .value(let line) = read else {
+            return skipOutcome(suspendStatus, read.error)
+        }
+        guard let status = PowerSuspendStatus.parse(line) else {
+            return .fail("unparseable \(suspendStatus): \(line)")
+        }
+        return try await body(status)
+    }
+
     public static func statsSkip(_ what: String, flag: String) -> String {
         isReleaseKernel() ? "no \(what): a release kernel" : "no \(what) (build with \(flag))"
     }

@@ -360,7 +360,7 @@ extern "C" int switch_gpu_vm_compress_batch(const uint64_t *src_pas, uint8_t *ds
 
 extern "C" void switch_gpu_vm_compress_suspend(void)
 {
-	Sync *sync = __atomic_load_n(&state.sync, __ATOMIC_ACQUIRE);
+	SwitchGpuKqueueSync *sync = __atomic_load_n(&state.sync, __ATOMIC_ACQUIRE);
 	if (!sync)
 		return;
 	if (thread_call_cancel_wait(sync->retirement))
