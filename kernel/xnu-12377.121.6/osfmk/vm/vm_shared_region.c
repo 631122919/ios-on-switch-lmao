@@ -80,6 +80,7 @@ extern bool a64x_cache_pretranslated(struct vnode *vp);
 #include <vm/vm_shared_region.h>
 #include <pexpert/pexpert.h>
 #include <switch/bolt_arena.h>
+#include <switch/dsc_l2_hot.h>
 #include <switch/fvariant_hooks.h>
 #include <switch/pmap_hint.h>
 #include <switch/pmap_l2_block.h>
@@ -2481,7 +2482,8 @@ switch_dsc_mapping_l2_prot(
 	const struct shared_file_mapping_slide_np *m)
 {
 	if ((m->sms_init_prot & (VM_PROT_WRITE | VM_PROT_ZF)) != 0 ||
-	    (m->sms_max_prot & (VM_PROT_WRITE | VM_PROT_TPRO)) != 0 ||
+	    (m->sms_max_prot & VM_PROT_WRITE) != 0 ||
+	    shared_region_tpro_protect(shared_region, m->sms_max_prot) ||
 	    (m->sms_init_prot & VM_PROT_READ) == 0) {
 		return VM_PROT_NONE;
 	}
@@ -2597,6 +2599,52 @@ switch_dsc_wire_l2_chunk(
 	return true;
 }
 
+static bool
+switch_dsc_l2_va_in_mapping(
+	vm_shared_region_t             shared_region,
+	int                            sr_file_mappings_count,
+	const struct _sr_file_mappings *sr_file_mappings,
+	mach_vm_offset_t               sfm_min_address,
+	mach_vm_offset_t               sfm_max_address,
+	uint64_t                       block_va,
+	vm_prot_t                      want_prot)
+{
+	const uint64_t sr_end = shared_region->sr_base_address + shared_region->sr_size;
+	for (int f = 0; f < sr_file_mappings_count; ++f) {
+		const struct _sr_file_mappings *sf = &sr_file_mappings[f];
+		for (unsigned int j = 0; j < sf->mappings_count; ++j) {
+			const struct shared_file_mapping_slide_np *m = &sf->mappings[j];
+			if (switch_dsc_mapping_l2_prot(shared_region, m) != want_prot) {
+				continue;
+			}
+			uint64_t m_end = 0;
+			if (os_add_overflow(m->sms_address, m->sms_size, &m_end)) {
+				continue;
+			}
+			uint64_t start = m->sms_address;
+			uint64_t end = m_end;
+			if (start < shared_region->sr_base_address) {
+				start = shared_region->sr_base_address;
+			}
+			if (start < sfm_min_address) {
+				start = sfm_min_address;
+			}
+			if (end > sr_end) {
+				end = sr_end;
+			}
+			if (end > sfm_max_address) {
+				end = sfm_max_address;
+			}
+			const uint64_t align_start = (start + SWITCH_PMAP_L2_BLOCK_MASK) & ~SWITCH_PMAP_L2_BLOCK_MASK;
+			const uint64_t align_end = end & ~SWITCH_PMAP_L2_BLOCK_MASK;
+			if (block_va >= align_start && block_va < align_end) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 __attribute__((noinline))
 static struct switch_dsc_l2_plan *
 switch_shared_region_wire_dsc_l2_blocks(
@@ -2648,6 +2696,36 @@ switch_shared_region_wire_dsc_l2_blocks(
 	const bool pass_spillover[3] = { false, true, true };
 	bool alloc_failed = false;
 
+	uint8_t cache_uuid[16];
+	const uint64_t header_va = shared_region->sr_base_address + shared_region->sr_first_mapping;
+	if (copyin((user_addr_t)(header_va + 0x58ULL), cache_uuid, sizeof(cache_uuid)) == 0) {
+		const struct switch_dsc_l2_hot_table *hot = switch_dsc_l2_hot_for_uuid(cache_uuid);
+		if (hot != NULL) {
+			const uint64_t slide = shared_region->sr_slide;
+			for (uint32_t i = 0; i < hot->count && !alloc_failed; ++i) {
+				const uint64_t avail_free = (uint64_t)vm_page_free_count * (uint64_t)PAGE_SIZE;
+				if (!switch_pmap_l2_budget_can_wire(&plan->budget, SWITCH_PMAP_L2_BLOCK_SIZE,
+				    true, false, avail_free)) {
+					break;
+				}
+				uint64_t slid_va = 0;
+				if (os_add_overflow(hot->unslid_vas[i], slide, &slid_va)) {
+					continue;
+				}
+				const uint64_t cur = slid_va & ~SWITCH_PMAP_L2_BLOCK_MASK;
+				if (switch_bolt_plan_overlaps(bolt_plan, cur, cur + SWITCH_PMAP_L2_BLOCK_SIZE) ||
+				    switch_dsc_plan_contains(plan, cur) ||
+				    !switch_dsc_l2_va_in_mapping(shared_region, sr_file_mappings_count,
+				    sr_file_mappings, sfm_min_address, sfm_max_address, cur,
+				    VM_PROT_READ | VM_PROT_EXECUTE)) {
+					continue;
+				}
+				(void)switch_dsc_wire_l2_chunk(sr_map, shared_region->sr_base_address,
+				    cur, VM_PROT_READ | VM_PROT_EXECUTE, false, plan, &alloc_failed);
+			}
+		}
+	}
+
 	for (unsigned int pass = 0; pass < 3u && !alloc_failed; ++pass) {
 		const bool want_exec = (pass_prot[pass] & VM_PROT_EXECUTE) != 0;
 		for (int f = 0; f < sr_file_mappings_count && !alloc_failed; ++f) {
@@ -2687,7 +2765,7 @@ switch_shared_region_wire_dsc_l2_blocks(
 					if (switch_bolt_plan_overlaps(bolt_plan, cur, cur + SWITCH_PMAP_L2_BLOCK_SIZE)) {
 						continue;
 					}
-					if (pass == 2u && switch_dsc_plan_contains(plan, cur)) {
+					if (switch_dsc_plan_contains(plan, cur)) {
 						continue;
 					}
 					(void)switch_dsc_wire_l2_chunk(sr_map, shared_region->sr_base_address,

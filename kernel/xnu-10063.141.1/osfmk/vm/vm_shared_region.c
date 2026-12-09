@@ -2053,7 +2053,8 @@ switch_dsc_mapping_l2_prot(
 	const struct shared_file_mapping_slide_np *m)
 {
 	if ((m->sms_init_prot & (VM_PROT_WRITE | VM_PROT_ZF)) != 0 ||
-	    (m->sms_max_prot & (VM_PROT_WRITE | VM_PROT_TPRO)) != 0 ||
+	    (m->sms_max_prot & VM_PROT_WRITE) != 0 ||
+	    shared_region_tpro_protect(shared_region, m->sms_max_prot) ||
 	    (m->sms_init_prot & VM_PROT_READ) == 0) {
 		return VM_PROT_NONE;
 	}

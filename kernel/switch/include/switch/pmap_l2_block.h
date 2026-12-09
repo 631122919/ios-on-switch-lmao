@@ -121,15 +121,18 @@ static inline bool switch_pmap_l2_block_translate(uint64_t tte, uint64_t va, uin
     return true;
 }
 
-static inline uint64_t switch_pmap_l2_block_encode(uint64_t pa, bool executable, uint64_t sh_bits,
-                                                   uint64_t attrindx_bits, bool wired)
+static inline uint64_t switch_pmap_l2_block_encode_ex(uint64_t pa, bool executable, uint64_t sh_bits,
+                                                      uint64_t attrindx_bits, bool wired, bool non_global)
 {
     if (pa == 0ULL || (pa & SWITCH_PMAP_L2_BLOCK_MASK) != 0ULL || (pa & ~SWITCH_PMAP_TTE_BLOCK_PA_MASK) != 0ULL) {
         return SWITCH_PMAP_TTE_EMPTY;
     }
-    uint64_t tte = pa | SWITCH_PMAP_TTE_TYPE_BLOCK | SWITCH_PMAP_TTE_BLOCK_AF_BIT | SWITCH_PMAP_TTE_BLOCK_NG_BIT |
-                   SWITCH_PMAP_TTE_BLOCK_AP_RORO | SWITCH_PMAP_TTE_BLOCK_PNX_BIT |
-                   (sh_bits & SWITCH_PMAP_TTE_BLOCK_SH_MASK) | (attrindx_bits & SWITCH_PMAP_TTE_BLOCK_ATTRINDX_MASK);
+    uint64_t tte = pa | SWITCH_PMAP_TTE_TYPE_BLOCK | SWITCH_PMAP_TTE_BLOCK_AF_BIT | SWITCH_PMAP_TTE_BLOCK_AP_RORO |
+                   SWITCH_PMAP_TTE_BLOCK_PNX_BIT | (sh_bits & SWITCH_PMAP_TTE_BLOCK_SH_MASK) |
+                   (attrindx_bits & SWITCH_PMAP_TTE_BLOCK_ATTRINDX_MASK);
+    if (non_global) {
+        tte |= SWITCH_PMAP_TTE_BLOCK_NG_BIT;
+    }
     if (!executable) {
         tte |= SWITCH_PMAP_TTE_BLOCK_NX_BIT;
     }
@@ -137,6 +140,12 @@ static inline uint64_t switch_pmap_l2_block_encode(uint64_t pa, bool executable,
         tte |= SWITCH_PMAP_TTE_BLOCK_WIRED_BIT;
     }
     return tte;
+}
+
+static inline uint64_t switch_pmap_l2_block_encode(uint64_t pa, bool executable, uint64_t sh_bits,
+                                                   uint64_t attrindx_bits, bool wired)
+{
+    return switch_pmap_l2_block_encode_ex(pa, executable, sh_bits, attrindx_bits, wired, true);
 }
 
 static inline uint64_t switch_pmap_l2_block_to_pte_attrs(uint64_t block_tte)
@@ -297,6 +306,7 @@ static inline bool switch_pmap_l2_block_l3_can_promote(const uint64_t l3_ptes[SW
         return false;
     }
     const uint64_t ref_attrs = p0 & SWITCH_PMAP_L2_PROMOTE_ATTR_MASK;
+    uint64_t ng_bit = (p0 & SWITCH_PMAP_PTE_NG_BIT) ? SWITCH_PMAP_TTE_BLOCK_NG_BIT : 0ULL;
     for (uint32_t i = 1; i < SWITCH_PMAP_L2_HW_PTES; ++i) {
         const uint64_t pi = l3_ptes[i];
         if ((pi & SWITCH_PMAP_L2_PROMOTE_ATTR_MASK) != ref_attrs) {
@@ -305,9 +315,12 @@ static inline bool switch_pmap_l2_block_l3_can_promote(const uint64_t l3_ptes[SW
         if ((pi & SWITCH_PMAP_PTE_PA_MASK) != (base_pa + ((uint64_t)i << SWITCH_PMAP_HINT_HW_SHIFT))) {
             return false;
         }
+        if (pi & SWITCH_PMAP_PTE_NG_BIT) {
+            ng_bit = SWITCH_PMAP_TTE_BLOCK_NG_BIT;
+        }
     }
-    const uint64_t block_tte =
-        base_pa | (p0 & SWITCH_PMAP_L2_COMMON_ATTR_MASK) | SWITCH_PMAP_TTE_TYPE_BLOCK | SWITCH_PMAP_TTE_BLOCK_NG_BIT;
+    const uint64_t block_tte = base_pa | ((p0 & SWITCH_PMAP_L2_COMMON_ATTR_MASK) & ~SWITCH_PMAP_TTE_BLOCK_NG_BIT) |
+                               SWITCH_PMAP_TTE_TYPE_BLOCK | ng_bit;
     if (!switch_pmap_l2_block_desc_valid(block_tte)) {
         return false;
     }

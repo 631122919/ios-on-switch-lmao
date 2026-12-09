@@ -2994,9 +2994,23 @@ host_test(
     includes = ["."],
 )
 
+copy_file(
+    name = "switch_dsc_l2_hot",
+    src = "//kernel/switch:include/switch/dsc_l2_hot.h",
+    out = "switch/dsc_l2_hot.h",
+)
+
+copy_file(
+    name = "switch_dsc_l2_hot_24B119",
+    src = "//kernel/switch:include/switch/dsc_l2_hot_24B119.h",
+    out = "switch/dsc_l2_hot_24B119.h",
+)
+
 host_test(
     name = "switch_pmap_l2block_test",
     srcs = [
+        "switch/dsc_l2_hot.h",
+        "switch/dsc_l2_hot_24B119.h",
         "switch/pmap_hint.h",
         "switch/pmap_l2_block.h",
         "switch_pmap_l2block_test.cpp",

@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include <switch/dsc_l2_hot.h>
+#include <switch/dsc_l2_hot_24B119.h>
 #include <switch/pmap_l2_block.h>
 #include "bazel/testing/source_text.h"
 
@@ -462,6 +464,12 @@ TEST(SwitchPmapL2BlockTest, DualXnuSourceGuards)
         const std::string unnestOpts =
             Between(pmapC, "pmap_unnest_options_internal(", "\nkern_return_t\npmap_unnest_options(");
         EXPECT_NE(unnestOpts.find("switch_pmap_l2_block_set_ng_locked("), std::string::npos);
+        EXPECT_NE(unnestOpts.find("switch_pmap_l2_sync_and_unlock("), std::string::npos);
+
+        const std::string bbmWrite =
+            Between(pmapC, "switch_pmap_l2_bbm_write_tte(", "\nstatic const switch_pmap_l2_bbm_ops_t");
+        EXPECT_NE(bbmWrite.find("flush_global = true"), std::string::npos);
+        EXPECT_NE(bbmWrite.find("flush_mmu_tlb_async()"), std::string::npos);
 
         const std::string pageProtect = Between(pmapC, "pmap_page_protect_options_with_flush_range(",
                                                 "\nMARK_AS_PMAP_TEXT static void\npmap_page_protect_options_internal(");
@@ -505,6 +513,35 @@ TEST(SwitchPmapL2BlockTest, DualXnuSourceGuards)
     EXPECT_FALSE(pmapTtne.empty());
     EXPECT_NE(pmapTtne.find("cur_level == PMAP_TT_L2_LEVEL"), std::string::npos);
     EXPECT_NE(pmapTtne.find("return TT_ENTRY_NULL;"), std::string::npos);
+}
+
+TEST(SwitchPmapL2BlockTest, GlobalNestedEncodingAndHot24B119Table)
+{
+    const uint64_t rxGlobal =
+        switch_pmap_l2_block_encode_ex(kBasePa, true, SWITCH_PMAP_TTE_BLOCK_SH_ISH, kAttrIndxWb, false, false);
+    ASSERT_NE(rxGlobal, SWITCH_PMAP_TTE_EMPTY);
+    EXPECT_TRUE(switch_pmap_l2_block_desc_valid(rxGlobal));
+    EXPECT_EQ(rxGlobal & SWITCH_PMAP_TTE_BLOCK_NG_BIT, 0ULL);
+
+    L2BbmHarness h;
+    h.tte = kTableTte;
+    h.fillContiguousL3(kBasePa, kL3PteRxGlobal, true);
+    uint64_t base_pa = 0;
+    uint64_t block_tte = 0;
+    ASSERT_TRUE(switch_pmap_l2_block_l3_can_promote(h.l3_ptes, &base_pa, &block_tte));
+    EXPECT_EQ(base_pa, kBasePa);
+    EXPECT_EQ(block_tte & SWITCH_PMAP_TTE_BLOCK_NG_BIT, 0ULL);
+
+    const struct switch_dsc_l2_hot_table *matched =
+        switch_dsc_l2_hot_match(switch_dsc_l2_hot_24B119[0].uuid, switch_dsc_l2_hot_24B119, 1);
+    ASSERT_NE(matched, nullptr);
+    EXPECT_GE(matched->count, 48u);
+    for (uint32_t i = 0; i < matched->count; ++i) {
+        EXPECT_EQ(matched->unslid_vas[i] & SWITCH_PMAP_L2_BLOCK_MASK, 0ULL) << i;
+        EXPECT_GE(matched->unslid_vas[i], 0x180000000ULL) << i;
+    }
+    const uint8_t bogus[16] = {};
+    EXPECT_EQ(switch_dsc_l2_hot_match(bogus, switch_dsc_l2_hot_24B119, 1), nullptr);
 }
 
 }  // namespace

@@ -3586,6 +3586,7 @@ switch_hint_managed_test(pmap_paddr_t pa)
 
 typedef struct {
 	pmap_t pmap;
+	bool   flush_global;
 } switch_pmap_hint_bbm_ctx_t;
 
 static MARK_AS_PMAP_TEXT void
@@ -4980,8 +4981,14 @@ switch_pmap_l2_block_find_owner(
 }
 
 static MARK_AS_PMAP_TEXT void
-switch_pmap_l2_bbm_write_tte(void *ctx __unused, uint64_t *tte_p, uint64_t val)
+switch_pmap_l2_bbm_write_tte(void *ctx, uint64_t *tte_p, uint64_t val)
 {
+	if (val == SWITCH_PMAP_TTE_EMPTY && ctx != NULL) {
+		const tt_entry_t prev = os_atomic_load((tt_entry_t *)tte_p, relaxed);
+		if (switch_pmap_l2_block_is_valid(prev) && (prev & SWITCH_PMAP_TTE_BLOCK_NG_BIT) == 0) {
+			((switch_pmap_hint_bbm_ctx_t *)ctx)->flush_global = true;
+		}
+	}
 	os_atomic_store((tt_entry_t *)tte_p, (tt_entry_t)val, relaxed);
 }
 
@@ -4989,6 +4996,10 @@ static MARK_AS_PMAP_TEXT void
 switch_pmap_l2_bbm_tlbi(void *ctx, uint64_t block_va)
 {
 	switch_pmap_hint_bbm_ctx_t *bctx = (switch_pmap_hint_bbm_ctx_t *)ctx;
+	if (bctx->flush_global) {
+		flush_mmu_tlb_async();
+		return;
+	}
 	pmap_get_pt_ops(bctx->pmap)->flush_tlb_region_async(
 		(vm_offset_t)block_va, SWITCH_PMAP_L2_BLOCK_SIZE, bctx->pmap, false, false);
 }
@@ -5658,17 +5669,6 @@ switch_pmap_enter_l2_block_nested(pmap_t pmap, vm_map_address_t va, pmap_paddr_t
 	validate_pmap_mutable(pmap);
 
 	const bool is_exec = (prot & VM_PROT_EXECUTE) != 0;
-	/*
-	 * Tag nested L2 blocks non-global (NG=1) so every process nesting the shared region
-	 * keeps its copied L2 block TTE isolated by ASID, preventing global-vs-non-global TLB
-	 * conflicts if another process later unnests and maps private pages at the same VA.
-	 */
-	const tt_entry_t block_tte = switch_pmap_l2_block_encode(
-	    pa, is_exec, SWITCH_PMAP_TTE_BLOCK_SH_ISH,
-	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK), false);
-	if (block_tte == SWITCH_PMAP_TTE_EMPTY) {
-		return KERN_INVALID_ARGUMENT;
-	}
 
 	kern_return_t kr = pmap_expand(pmap, va, 0, PMAP_TT_L2_LEVEL);
 	if (kr != KERN_SUCCESS) {
@@ -5677,6 +5677,23 @@ switch_pmap_enter_l2_block_nested(pmap_t pmap, vm_map_address_t va, pmap_paddr_t
 
 	lck_rw_lock_exclusive(&switch_pmap_l2_sync_rw);
 	pmap_lock(pmap, PMAP_LOCK_EXCLUSIVE);
+	bool non_global = false;
+	if (pmap->nested_region_unnested_table_bitmap &&
+	    va >= pmap->nested_region_addr &&
+	    va < (pmap->nested_region_addr + pmap->nested_region_size)) {
+		const unsigned int index = (unsigned int)((va - pmap->nested_region_addr) >> pt_attr_twig_shift(pt_attr));
+		if (testbit(index, (int *)pmap->nested_region_unnested_table_bitmap)) {
+			non_global = true;
+		}
+	}
+	const tt_entry_t block_tte = switch_pmap_l2_block_encode_ex(
+	    pa, is_exec, SWITCH_PMAP_TTE_BLOCK_SH_ISH,
+	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK), false, non_global);
+	if (block_tte == SWITCH_PMAP_TTE_EMPTY) {
+		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
+		lck_rw_unlock_exclusive(&switch_pmap_l2_sync_rw);
+		return KERN_INVALID_ARGUMENT;
+	}
 	tt_entry_t *tte_p = pmap_tte(pmap, va);
 	if (tte_p == TT_ENTRY_NULL) {
 		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
@@ -12711,22 +12728,60 @@ pmap_unnest_options_internal(
 #if !__ARM_16K_PG__
 			tt_entry_t *stte_p = pmap_tte(grand->nested_pmap, addr);
 			if (stte_p != TT_ENTRY_NULL && switch_pmap_l2_block_is_valid(*stte_p)) {
-				if (!testbit(current_index, (int *)grand->nested_pmap->nested_region_unnested_table_bitmap) ||
-				    (addr & pt_attr_twig_offmask(pt_attr))) {
-					setbit(current_index, (int *)grand->nested_pmap->nested_region_unnested_table_bitmap);
-					if (switch_pmap_l2_block_set_ng_locked(grand->nested_pmap, stte_p,
-					    switch_pmap_l2_block_va(addr))) {
-						flush_tlb = true;
+				pmap_t subord = grand->nested_pmap;
+				const vm_map_address_t block_va = switch_pmap_l2_block_va(addr);
+				if ((*stte_p & SWITCH_PMAP_TTE_BLOCK_NG_BIT) == 0) {
+					if (flush_tlb) {
+						FLUSH_PTE_STRONG();
+						PMAP_UPDATE_TLBS(subord, start, addr, false, true);
+						flush_tlb = false;
 					}
+					pmap_unlock(subord, PMAP_LOCK_EXCLUSIVE);
+					lck_rw_lock_exclusive(&switch_pmap_l2_sync_rw);
+					pmap_lock(subord, PMAP_LOCK_EXCLUSIVE);
+					stte_p = pmap_tte(subord, addr);
+					if (stte_p != TT_ENTRY_NULL && switch_pmap_l2_block_is_valid(*stte_p)) {
+						setbit(current_index, (int *)subord->nested_region_unnested_table_bitmap);
+						const tt_entry_t old_tte = *stte_p;
+						const bool changed = switch_pmap_l2_block_set_ng_locked(subord, stte_p, block_va);
+						const tt_entry_t new_tte = *stte_p;
+						pmap_unlock(subord, PMAP_LOCK_EXCLUSIVE);
+						if (changed) {
+							switch_pmap_l2_sync_and_unlock(subord, block_va, old_tte, new_tte);
+						} else {
+							lck_rw_unlock_exclusive(&switch_pmap_l2_sync_rw);
+						}
+						addr = vlim;
+						vrestart = addr;
+						if (!pmap_lock_preempt(subord, PMAP_LOCK_EXCLUSIVE)) {
+							return vrestart;
+						}
+						++entry_count;
+						if (__improbable(!(entry_count % PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL) &&
+						    pmap_pending_preemption())) {
+							break;
+						}
+						continue;
+					}
+					pmap_unlock(subord, PMAP_LOCK_EXCLUSIVE);
+					lck_rw_unlock_exclusive(&switch_pmap_l2_sync_rw);
+					if (!pmap_lock_preempt(subord, PMAP_LOCK_EXCLUSIVE)) {
+						return vrestart;
+					}
+				} else {
+					if (!testbit(current_index, (int *)subord->nested_region_unnested_table_bitmap) ||
+					    (addr & pt_attr_twig_offmask(pt_attr))) {
+						setbit(current_index, (int *)subord->nested_region_unnested_table_bitmap);
+					}
+					addr = vlim;
+					vrestart = addr;
+					++entry_count;
+					if (__improbable(!(entry_count % PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL) &&
+					    pmap_pending_preemption())) {
+						break;
+					}
+					continue;
 				}
-				addr = vlim;
-				vrestart = addr;
-				++entry_count;
-				if (__improbable(!(entry_count % PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL) &&
-				    pmap_pending_preemption())) {
-					break;
-				}
-				continue;
 			}
 #endif
 
