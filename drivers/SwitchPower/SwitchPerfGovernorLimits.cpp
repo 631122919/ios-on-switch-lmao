@@ -21,6 +21,7 @@ extern "C" __attribute__((weak)) void switch_thermal_dock_changed(void)
 
 namespace {
 constexpr uint64_t kBootFallbackUs = switchperf::kBootFallbackSeconds * 1000000ULL;  // uptime (SwitchPerfGovernor.h)
+constexpr uint64_t kBootSettleUs = 15000000ULL;  // quiet-gated post-boot SFI settle cap for Lock Screen scene-create
 constexpr uint32_t kLpmCpuMaxKhz = 1224000u;
 
 uint32_t gFloorMv, gCapMv;  // the DFLL's thermal floor and cap last given to limits() (0: none)
@@ -109,6 +110,7 @@ namespace switchperf {
 IOLock *gThreadLock;
 alignas(64) uint32_t gLimits;
 uint64_t gBootUntil;
+uint64_t gBootSettleUntil;
 bool gBootDone;
 bool gLowPowerMode;
 bool gLowLatencyAudio;
@@ -125,6 +127,7 @@ void switchperf::startLimits(IOLock *lock, uint64_t now)
     // The boot window, once per boot: up to System Boot Complete, at most to kBootFallbackUs of uptime.
     __atomic_store_n(&gBootUntil, __atomic_load_n(&gBootDone, __ATOMIC_SEQ_CST) ? 0 : absUs(kBootFallbackUs),
                      __ATOMIC_RELAXED);
+    __atomic_store_n(&gBootSettleUntil, 0, __ATOMIC_RELAXED);
     const Clip clip = publishLimits(now);
     IOLockUnlock(lock);
     noteClip(clip);
@@ -245,12 +248,15 @@ void switchperf::bootDone()
 {
     if (__atomic_exchange_n(&gBootDone, true, __ATOMIC_SEQ_CST))
         return;  // the fallback came first
+    const uint64_t now = mach_absolute_time();
     uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    absolutetime_to_nanoseconds(now, &ns);
     unsigned khz = 0;
     if (IOLock *lock = __atomic_load_n(&gThreadLock, __ATOMIC_SEQ_CST)) {
         IOLockLock(lock);
         __atomic_store_n(&gBootUntil, 0, __ATOMIC_RELAXED);
+        const uint64_t settle = __atomic_load_n(&gShellStarted, __ATOMIC_RELAXED) ? now + absUs(kBootSettleUs) : 0;
+        __atomic_store_n(&gBootSettleUntil, settle, __ATOMIC_RELAXED);
 #if SWITCH_STATS_POWER
         __atomic_store_n(&gBootHints, gBootHints + 1, __ATOMIC_RELAXED);
 #endif

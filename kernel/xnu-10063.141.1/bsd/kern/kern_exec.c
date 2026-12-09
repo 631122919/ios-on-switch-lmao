@@ -2466,7 +2466,7 @@ encapsulated_binary:
 			if (strnstr(path, ".app/", strlen(path)) != NULL) {
 				switch_perf_hint(3);
 			}
-			if (switch_ui_shell_exec_path(path)) {
+			if (switch_ui_critical_exec_path(path)) {
 				switch_perf_hint(6); /* SWITCH_PERF_HINT_SHELL */
 			}
 		}

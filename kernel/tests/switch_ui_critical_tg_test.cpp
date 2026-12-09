@@ -226,8 +226,9 @@ TEST(SwitchUiCriticalTg, BothXnuTreesWireThreadGroupWorkIntervalAndExecHooks)
         const std::string exec = SourceText(std::string(tree) + "/bsd/kern/kern_exec.c");
         EXPECT_TRUE(CodeText(exec).has("switch_ui_critical_exec_path("));
         EXPECT_TRUE(CodeText(exec).has("switch_task_mark_ui_critical("));
-        // The boot's wait window opens on this hint and on nothing else: without it the window never opens, silently.
-        EXPECT_TRUE(CodeText(exec).has("if (switch_ui_shell_exec_path(path)) {"));
+        // The boot's wait window opens on this hint when backboardd or SpringBoard execs: without it the window never
+        // opens, silently.
+        EXPECT_TRUE(CodeText(exec).has("if (switch_ui_critical_exec_path(path)) {"));
         EXPECT_TRUE(CodeText(exec).has("switch_perf_hint(6);"));
         // Every exec hands its path to the note, which logs a match by name once per kind and nothing else.
         EXPECT_TRUE(CodeText(exec).has("switch_ui_exec_note(imgp->ip_strings + strlen(EXECUTABLE_KEY));"));

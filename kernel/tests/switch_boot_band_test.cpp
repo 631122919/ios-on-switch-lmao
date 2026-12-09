@@ -142,6 +142,17 @@ TEST(SwitchBootBand, ClassifiesDaemonsIntoStaggeredReleaseWaves)
         "AppPredictionIntentsHelperService",
         "ReportCrash",
         "OTAUpdate",
+        "dasd",
+        "coreduetd",
+        "sportsd",
+        "symptomsd",
+        "wirelessinsightsd",
+        "wifianalyticsd",
+        "ScreenTimeAgent",
+        "privacyaccountingd",
+        "UsageTrackingAgent",
+        "TrialArchivingService",
+        "mmaintenanced",
     };
 
     for (const char *tree : kTrees) {
@@ -163,8 +174,8 @@ TEST(SwitchBootBand, StaggersWaveReleaseAfterClosingBandImmediately)
     for (const char *tree : kTrees) {
         SCOPED_TRACE(tree);
         const std::string source = SourceText(tree);
-        EXPECT_THAT(source, HasSubstr("#define BAND_WAVE1_NS   8000000000ull"));
-        EXPECT_THAT(source, HasSubstr("#define BAND_WAVE2_NS   18000000000ull"));
+        EXPECT_THAT(source, HasSubstr("#define BAND_WAVE1_NS   15000000000ull"));
+        EXPECT_THAT(source, HasSubstr("#define BAND_WAVE2_NS   28000000000ull"));
 
         const std::string lift = Body(source, "\nswitch_boot_band_lift(const char *why)");
         ASSERT_FALSE(lift.empty());

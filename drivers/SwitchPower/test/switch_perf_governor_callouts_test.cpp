@@ -592,7 +592,34 @@ TEST(SwitchPerfBootWindow, TheShellsExecOpensTheWaitWindowAndBootDoneClosesIt)
         EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT});
         switch_perf_hint(SWITCH_PERF_HINT_BOOT_DONE);
         busy(70);
-        EXPECT_EQ(gWaitWindows.load(), 0u) << "0.56 s after System Boot Complete";
+        EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT}) << "held through busy post-boot settle";
+        busy(1880);  // past the 15 s settle cap and 0.5 s minimum hold
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "closed after post-boot settle cap";
+        switchperf::stop();
+    });
+
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        char why[256] = "";
+        REQUIRE(switchperf::start(kKhz, kMv, kCount, false, kTop, &signalOwner, nullptr, why, sizeof(why)));
+        switch_perf_cltm_ceiling(0x10000);
+        switchperf::limits(0, 0, true);
+        const auto run = [](bool idle, unsigned windows) {
+            for (unsigned w = 0; w < windows; ++w) {
+                for (uint32_t cpu = 0; cpu < 4; ++cpu)
+                    contextSwitch(cpu, idle, gNow);
+                gNow += 8 * kMs;
+                tick(gNow);
+                own();
+            }
+        };
+        switch_perf_hint(SWITCH_PERF_HINT_SHELL);
+        run(false, 100);
+        EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT});
+        switch_perf_hint(SWITCH_PERF_HINT_BOOT_DONE);
+        run(true, 80);  // 0.64 s quiet after System Boot Complete
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "released early when cores go quiet";
+        run(false, 20);
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "does not reopen once settled";
         switchperf::stop();
     });
 }

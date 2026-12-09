@@ -69,6 +69,7 @@ extern bool gShellStarted;
 extern IOLock *gThreadLock;
 alignas(64) extern uint32_t gLimits;  // lo | hi << 8 | rung open << 16
 extern uint64_t gBootUntil;           // the boot window's end, 0 once it closed
+extern uint64_t gBootSettleUntil;     // post-boot SFI settle cap after System Boot Complete, 0 once quiet or expired
 extern uint64_t gContactFloor;        // start() and stop(): touch stamps at or before it never open the rung
 extern bool gBootDone;                // read from any context; written under gThreadLock
 extern bool gLowPowerMode;

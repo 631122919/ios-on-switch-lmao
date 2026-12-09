@@ -287,13 +287,16 @@ bool step(const switchperf::Config &config, uint64_t now, bool *boot, uint64_t *
     const bool game = __atomic_load_n(&switchperf::gGameGroupCount, __ATOMIC_RELAXED) != 0;
     const bool modeMoved = game != gTick.gameMode;
     gTick.gameMode = game;
+    const uint64_t settleUntil = __atomic_load_n(&switchperf::gBootSettleUntil, __ATOMIC_RELAXED);
     const switch_wait_open open = {
-        .boot = *boot && __atomic_load_n(&switchperf::gShellStarted, __ATOMIC_RELAXED),
+        .boot = (*boot || now < settleUntil) && __atomic_load_n(&switchperf::gShellStarted, __ATOMIC_RELAXED),
         .launch_until = switchperf::launchWaitUntil(),
         .touch_until = switchperf::touchUntil(),
         .game_mode = game,
     };
     const uint32_t wait = switch_wait_windows_step(&gTick.wait, now, &open, shares.all);
+    if (!*boot && settleUntil != 0 && (now >= settleUntil || (wait & SWITCH_WAIT_BOOT) == 0))
+        __atomic_store_n(&switchperf::gBootSettleUntil, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&switchperf::gWaitWanted, wait, __ATOMIC_RELEASE);
     const bool waitMoved = wait != __atomic_load_n(&switchperf::gWaitApplied, __ATOMIC_RELAXED);
     const bool rung = switchperf::rungNow(config, limits, until, now);
@@ -528,6 +531,7 @@ bool switchperf::start(const uint32_t *khz, const uint32_t *mv, unsigned count, 
 #endif
     __atomic_store_n(&gWaitWanted, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gWaitApplied, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBootSettleUntil, 0u, __ATOMIC_RELAXED);
     for (uint64_t &slot : gLaunchWaitUntil)
         __atomic_store_n(&slot, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gContactFloor, now, __ATOMIC_RELAXED);
@@ -560,6 +564,7 @@ void switchperf::stop()
     __atomic_store_n(&gAppliedKhz, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gWaitWanted, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gWaitApplied, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBootSettleUntil, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gSignal, static_cast<Signal>(nullptr), __ATOMIC_RELEASE);
     __atomic_store_n(&gCtx, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
     for (uint64_t &slot : gGameGroups)
