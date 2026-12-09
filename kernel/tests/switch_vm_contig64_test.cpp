@@ -387,9 +387,17 @@ TEST(SwitchVmContig64, SwitchKmemAllocRunsNeverStealsPagesOrDrainsContig64)
         const std::string vmRes = SourceText(std::string("../") + tree + "/osfmk/vm/vm_resident.c");
 
         const std::string allocRuns = Body(vmKern, "\nswitch_kmem_alloc_runs(");
-        EXPECT_THAT(allocRuns, HasSubstr("switch_cpm_allocate_free(")) << tree;
+        EXPECT_THAT(allocRuns, HasSubstr("switch_cpm_allocate_free_runs(")) << tree;
         EXPECT_THAT(allocRuns, Not(HasSubstr("cpm_allocate("))) << tree;
         EXPECT_THAT(allocRuns, HasSubstr("vm_page_free_reserved")) << tree;
+
+        const std::string freeRuns = Body(vmRes, "\nswitch_cpm_allocate_free_runs(");
+        EXPECT_THAT(freeRuns, HasSubstr("vm_free_page_lock()")) << tree;
+        EXPECT_THAT(freeRuns, HasSubstr("vm_page_free_reserved")) << tree;
+        EXPECT_THAT(freeRuns, Not(HasSubstr("vm_page_lock_queues"))) << tree;
+        EXPECT_THAT(freeRuns, Not(HasSubstr("vm_page_find_contiguous"))) << tree;
+        EXPECT_THAT(freeRuns, Not(HasSubstr("switch_contig64"))) << tree;
+        EXPECT_THAT(freeRuns, Not(HasSubstr("zone_gc"))) << tree;
 
         const std::string findContig = Body(vmRes, "\nvm_page_find_contiguous(");
         EXPECT_THAT(findContig, HasSubstr("if (!allow_steal && free_available < (int)contig_pages)")) << tree;

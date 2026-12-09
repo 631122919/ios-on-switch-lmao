@@ -1073,30 +1073,8 @@ switch_kmem_alloc_runs(
 	    vm_page_free_count - need_pages < vm_page_free_reserved) {
 		return KERN_NO_SPACE;
 	}
-	const ppnum_t pnum_mask = (ppnum_t)atop(run - 1);
 	__auto_type alloc_pages = ^(vm_size_t fill_size, kma_flags_t kma_flags, vm_page_t *pages) {
-		vm_page_t head = VM_PAGE_NULL;
-		vm_page_t *tail = &head;
-		vm_size_t remain = fill_size;
-		while (remain > 0) {
-			const bool full = remain >= run;
-			const vm_size_t chunk = full ? run : PAGE_SIZE;
-			vm_page_t part = VM_PAGE_NULL;
-			kern_return_t kr = switch_cpm_allocate_free(chunk, &part, 0, full ? pnum_mask : 0, FALSE, kma_flags);
-			if (kr != KERN_SUCCESS) {
-				if (head != VM_PAGE_NULL) {
-					vm_page_free_list(head, FALSE);
-				}
-				return kr;
-			}
-			*tail = part;
-			while (*tail != VM_PAGE_NULL) {
-				tail = &(*tail)->vmp_snext;
-			}
-			remain -= chunk;
-		}
-		*pages = head;
-		return KERN_SUCCESS;
+		return switch_cpm_allocate_free_runs(fill_size, run, pages, kma_flags);
 	};
 	kmem_guard_t guard = {
 		.kmg_tag = tag,
