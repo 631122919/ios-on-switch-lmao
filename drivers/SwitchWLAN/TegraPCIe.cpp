@@ -255,13 +255,6 @@ uint32_t fpciBar(uint32_t axi)
 
 }  // namespace
 
-uint64_t nowNs()
-{
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
-}
-
 bool TegraPcie::map()
 {
     if (mapped_)
@@ -715,20 +708,23 @@ bool TegraPcie::enumerate(Endpoint &ep, char *why, size_t whyLength)
     return true;
 }
 
+uint32_t TegraPcie::findEpCap(uint8_t capId)
+{
+    uint32_t at = epConfigRead(CFG_CAP_PTR) & 0xFCu;
+    for (int hops = 0; hops < 16 && at >= 0x40u; ++hops) {
+        const uint32_t header = epConfigRead(at);
+        if ((header & 0xFFu) == capId)
+            return at;
+        at = (header >> 8) & 0xFCu;
+    }
+    return 0;
+}
+
 bool TegraPcie::configurePcieCap(Endpoint &ep)
 {
     if ((rpRead(RP_PCIE_CAP) & 0xFFu) != kCapPcie)
         return false;
-    uint32_t at = epConfigRead(CFG_CAP_PTR) & 0xFCu;
-    uint32_t cap = 0;
-    for (int hops = 0; hops < 16 && at >= 0x40u; ++hops) {
-        const uint32_t header = epConfigRead(at);
-        if ((header & 0xFFu) == kCapPcie) {
-            cap = at;
-            break;
-        }
-        at = (header >> 8) & 0xFCu;
-    }
+    const uint32_t cap = findEpCap(kCapPcie);
     if (!cap)
         return false;
 
@@ -811,30 +807,20 @@ void TegraPcie::describe(char *out, size_t length)
              rpRead(RP_VEND_XP), epConfigRead(CFG_COMMAND));
 }
 
-StepStatus TegraPcie::startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs)
+StepStatus TegraPcie::startPortEnable(char *why, size_t whyLength, uint32_t &waitMs)
 {
-    mode_ = kModeBringUp;
-    phase_ = kPhaseIdle;
-    gen2Tried_ = false;
-    if (!map()) {
-        snprintf(why, whyLength, "register mapping failed");
+    if (!uphy(why, whyLength))
         return StepStatus::kFailed;
-    }
-    switch_uphy_announce(false);
-    bool turnedOn = false;
-    if (!rail(turnedOn, why, whyLength))
-        return StepStatus::kFailed;
-    phase_ = kPhaseRailWait;
-    if (turnedOn) {
-        waitMs = 1;
-        return StepStatus::kWaitMs;
-    }
-    return step(ep, why, whyLength, waitMs);
+    controller();
+    portEnableBegin();
+    phase_ = kPhasePortEnableRst;
+    waitMs = 2;
+    return StepStatus::kWaitMs;
 }
 
-StepStatus TegraPcie::startResumeFromWow(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs)
+StepStatus TegraPcie::startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs, bool wowResume)
 {
-    mode_ = kModeWowResume;
+    mode_ = wowResume ? kModeWowResume : kModeBringUp;
     phase_ = kPhaseIdle;
     gen2Tried_ = false;
     if (!map()) {
@@ -891,13 +877,7 @@ StepStatus TegraPcie::step(Endpoint &ep, char *why, size_t whyLength, uint32_t &
                 waitMs = 10;
                 return StepStatus::kWaitMs;
             }
-            if (!uphy(why, whyLength))
-                return StepStatus::kFailed;
-            controller();
-            portEnableBegin();
-            phase_ = kPhasePortEnableRst;
-            waitMs = 2;
-            return StepStatus::kWaitMs;
+            return startPortEnable(why, whyLength, waitMs);
         }
         case kPhaseModResetLow:
             moduleResetHigh();
@@ -911,13 +891,7 @@ StepStatus TegraPcie::step(Endpoint &ep, char *why, size_t whyLength, uint32_t &
                 waitMs = 20;
                 return StepStatus::kWaitMs;
             }
-            if (!uphy(why, whyLength))
-                return StepStatus::kFailed;
-            controller();
-            portEnableBegin();
-            phase_ = kPhasePortEnableRst;
-            waitMs = 2;
-            return StepStatus::kWaitMs;
+            return startPortEnable(why, whyLength, waitMs);
         case kPhasePortEnableRst:
             portEnableFinish();
             IODelay(100);
@@ -1028,16 +1002,7 @@ bool TegraPcie::endpointDecodes()
 bool TegraPcie::msiEnable(uint32_t msiPA, char *why, size_t whyLength)
 {
     // The chip's MSI capability (brcmfmac: at 0x58, 64-bit address). Found through the capability list.
-    uint32_t at = epConfigRead(CFG_CAP_PTR) & 0xFC;
-    uint32_t cap = 0;
-    for (int hops = 0; hops < 16 && at >= 0x40; ++hops) {
-        const uint32_t header = epConfigRead(at);
-        if ((header & 0xFF) == kCapMsi) {
-            cap = at;
-            break;
-        }
-        at = (header >> 8) & 0xFC;
-    }
+    const uint32_t cap = findEpCap(kCapMsi);
     if (!cap) {
         snprintf(why, whyLength, "chip has no MSI capability");
         return false;

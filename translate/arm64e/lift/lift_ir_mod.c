@@ -273,17 +273,14 @@ void ir_write_module(const struct lift_ctx *c, FILE *out)
         const struct a64lift_param *p = &sp->params[i];
         if (p->is_stack) {
             uint32_t off = sb + p->stack_off;
-            if (p->ty == LIFT_TY_HFA4H) {
+            if (p->ty == LIFT_TY_HFA4H || p->ty == LIFT_TY_HFA4F) {
+                bool is_h = (p->ty == LIFT_TY_HFA4H);
+                const char *ety = is_h ? "half" : "float";
+                uint32_t esz = is_h ? 2u : 4u;
                 for (uint32_t k = 0; k < 4; k++) {
-                    fprintf(out, "  %%sp_e%u_%u = extractvalue [4 x half] %%arg_%u, %u\n", i, k, i, k);
-                    fprintf(out, "  %%sp_p%u_%u = getelementptr i8, ptr %%stack, i64 %u\n", i, k, off + 2u * k);
-                    fprintf(out, "  store half %%sp_e%u_%u, ptr %%sp_p%u_%u, align 1\n", i, k, i, k);
-                }
-            } else if (p->ty == LIFT_TY_HFA4F) {
-                for (uint32_t k = 0; k < 4; k++) {
-                    fprintf(out, "  %%sp_e%u_%u = extractvalue [4 x float] %%arg_%u, %u\n", i, k, i, k);
-                    fprintf(out, "  %%sp_p%u_%u = getelementptr i8, ptr %%stack, i64 %u\n", i, k, off + 4u * k);
-                    fprintf(out, "  store float %%sp_e%u_%u, ptr %%sp_p%u_%u, align 1\n", i, k, i, k);
+                    fprintf(out, "  %%sp_e%u_%u = extractvalue [4 x %s] %%arg_%u, %u\n", i, k, ety, i, k);
+                    fprintf(out, "  %%sp_p%u_%u = getelementptr i8, ptr %%stack, i64 %u\n", i, k, off + esz * k);
+                    fprintf(out, "  store %s %%sp_e%u_%u, ptr %%sp_p%u_%u, align 1\n", ety, i, k, i, k);
                 }
             } else {
                 fprintf(out, "  %%sp_p%u = getelementptr i8, ptr %%stack, i64 %u\n", i, off);
@@ -293,24 +290,19 @@ void ir_write_module(const struct lift_ctx *c, FILE *out)
         }
         switch (p->ty) {
         case LIFT_TY_HFA4H:
+        case LIFT_TY_HFA4F: {
+            bool is_h = (p->ty == LIFT_TY_HFA4H);
+            const char *ety = is_h ? "half" : "float";
+            const char *vty = is_h ? "<8 x half>" : "<4 x float>";
             for (uint32_t k = 0; k < 4; k++) {
-                fprintf(out, "  %%init_e%u_%u = extractvalue [4 x half] %%arg_%u, %u\n", i, k, i, k);
-                fprintf(out, "  %%init_v%u_%u = insertelement <8 x half> zeroinitializer, half %%init_e%u_%u, i32 0\n",
-                        i, k, i, k);
-                fprintf(out, "  %%init_b%u_%u = bitcast <8 x half> %%init_v%u_%u to <16 x i8>\n", i, k, i, k);
+                fprintf(out, "  %%init_e%u_%u = extractvalue [4 x %s] %%arg_%u, %u\n", i, k, ety, i, k);
+                fprintf(out, "  %%init_v%u_%u = insertelement %s zeroinitializer, %s %%init_e%u_%u, i32 0\n", i, k, vty,
+                        ety, i, k);
+                fprintf(out, "  %%init_b%u_%u = bitcast %s %%init_v%u_%u to <16 x i8>\n", i, k, vty, i, k);
                 fprintf(out, "  store <16 x i8> %%init_b%u_%u, ptr %%v%u, align 16\n", i, k, p->reg + k);
             }
             break;
-        case LIFT_TY_HFA4F:
-            for (uint32_t k = 0; k < 4; k++) {
-                fprintf(out, "  %%init_e%u_%u = extractvalue [4 x float] %%arg_%u, %u\n", i, k, i, k);
-                fprintf(out,
-                        "  %%init_v%u_%u = insertelement <4 x float> zeroinitializer, float %%init_e%u_%u, i32 0\n", i,
-                        k, i, k);
-                fprintf(out, "  %%init_b%u_%u = bitcast <4 x float> %%init_v%u_%u to <16 x i8>\n", i, k, i, k);
-                fprintf(out, "  store <16 x i8> %%init_b%u_%u, ptr %%v%u, align 16\n", i, k, p->reg + k);
-            }
-            break;
+        }
         case LIFT_TY_PTR:
         case LIFT_TY_SRET:
             fprintf(out, "  %%init_%u = ptrtoint ptr %%arg_%u to i64\n", i, i);
@@ -324,22 +316,20 @@ void ir_write_module(const struct lift_ctx *c, FILE *out)
             fprintf(out, "  store i64 %%arg_%u, ptr %%x%u, align 8\n", i, p->reg);
             break;
         case LIFT_TY_F16:
-            fprintf(out, "  %%init_v%u = insertelement <8 x half> zeroinitializer, half %%arg_%u, i32 0\n", i, i);
-            fprintf(out, "  %%init_b%u = bitcast <8 x half> %%init_v%u to <16 x i8>\n", i, i);
-            fprintf(out, "  store <16 x i8> %%init_b%u, ptr %%v%u, align 16\n", i, p->reg);
-            break;
         case LIFT_TY_F32:
-            fprintf(out, "  %%init_v%u = insertelement <4 x float> zeroinitializer, float %%arg_%u, i32 0\n", i, i);
-            fprintf(out, "  %%init_b%u = bitcast <4 x float> %%init_v%u to <16 x i8>\n", i, i);
+        case LIFT_TY_F64: {
+            const char *ety = llvm_ty_str(p->ty);
+            const char *vty = (p->ty == LIFT_TY_F16)   ? "<8 x half>"
+                              : (p->ty == LIFT_TY_F32) ? "<4 x float>"
+                                                       : "<2 x double>";
+            fprintf(out, "  %%init_v%u = insertelement %s zeroinitializer, %s %%arg_%u, i32 0\n", i, vty, ety, i);
+            fprintf(out, "  %%init_b%u = bitcast %s %%init_v%u to <16 x i8>\n", i, vty, i);
             fprintf(out, "  store <16 x i8> %%init_b%u, ptr %%v%u, align 16\n", i, p->reg);
             break;
-        case LIFT_TY_F64:
-            fprintf(out, "  %%init_v%u = insertelement <2 x double> zeroinitializer, double %%arg_%u, i32 0\n", i, i);
-            fprintf(out, "  %%init_b%u = bitcast <2 x double> %%init_v%u to <16 x i8>\n", i, i);
-            fprintf(out, "  store <16 x i8> %%init_b%u, ptr %%v%u, align 16\n", i, p->reg);
-            break;
+        }
         case LIFT_TY_V4H:
-            fprintf(out, "  %%init_b8_%u = bitcast <4 x half> %%arg_%u to <8 x i8>\n", i, i);
+        case LIFT_TY_V2S:
+            fprintf(out, "  %%init_b8_%u = bitcast %s %%arg_%u to <8 x i8>\n", i, llvm_ty_str(p->ty), i);
             fprintf(out,
                     "  %%init_b%u = shufflevector <8 x i8> %%init_b8_%u, <8 x i8> zeroinitializer, "
                     "<16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, "
@@ -348,20 +338,8 @@ void ir_write_module(const struct lift_ctx *c, FILE *out)
             fprintf(out, "  store <16 x i8> %%init_b%u, ptr %%v%u, align 16\n", i, p->reg);
             break;
         case LIFT_TY_V8H:
-            fprintf(out, "  %%init_b%u = bitcast <8 x half> %%arg_%u to <16 x i8>\n", i, i);
-            fprintf(out, "  store <16 x i8> %%init_b%u, ptr %%v%u, align 16\n", i, p->reg);
-            break;
-        case LIFT_TY_V2S:
-            fprintf(out, "  %%init_b8_%u = bitcast <2 x float> %%arg_%u to <8 x i8>\n", i, i);
-            fprintf(out,
-                    "  %%init_b%u = shufflevector <8 x i8> %%init_b8_%u, <8 x i8> zeroinitializer, "
-                    "<16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, "
-                    "i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n",
-                    i, i);
-            fprintf(out, "  store <16 x i8> %%init_b%u, ptr %%v%u, align 16\n", i, p->reg);
-            break;
         case LIFT_TY_V4S:
-            fprintf(out, "  %%init_b%u = bitcast <4 x float> %%arg_%u to <16 x i8>\n", i, i);
+            fprintf(out, "  %%init_b%u = bitcast %s %%arg_%u to <16 x i8>\n", i, llvm_ty_str(p->ty), i);
             fprintf(out, "  store <16 x i8> %%init_b%u, ptr %%v%u, align 16\n", i, p->reg);
             break;
         default:

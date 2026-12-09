@@ -6,6 +6,7 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchDMA/SwitchHwPage.h"
 #include "../../kits/SwitchDMA/SwitchSlab4M.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr uint32_t kScanoutSlabPoolCap = 4;
@@ -15,15 +16,7 @@ SwitchSlab4MPool<kScanoutSlabPoolCap> gPool;
 
 IOLock *poolLock()
 {
-    if (!__atomic_load_n(&gPoolLock, __ATOMIC_ACQUIRE)) {
-        IOLock *fresh = IOLockAlloc();
-        IOLock *expected = nullptr;  // NOLINT(misc-const-correctness): compare-exchange writes it
-        if (!fresh)
-            return nullptr;
-        if (!__atomic_compare_exchange_n(&gPoolLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            IOLockFree(fresh);
-    }
-    return gPoolLock;
+    return switch_lazy_lock(gPoolLock);
 }
 
 struct SlabScanoutOwner {

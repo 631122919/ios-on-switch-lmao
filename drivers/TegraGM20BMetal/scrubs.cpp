@@ -24,22 +24,7 @@ void Device::scrubbedFree(const Scrub &s, DeferredFrees *deferred)
     if (ch.park != ChunkPark::Live || ch.bo.va + s.offset != s.va)
         return;
     ch.used -= s.bytes;
-    uint64_t offset = s.offset, bytes = s.bytes;
-    auto next = ch.free.lower_bound(offset);
-    if (next != ch.free.end() && offset + bytes == next->first) {
-        bytes += next->second;
-        next = ch.free.erase(next);
-    }
-    bool merged = false;
-    if (next != ch.free.begin()) {
-        auto prev = std::prev(next);
-        if (prev->first + prev->second == offset) {
-            prev->second += bytes;
-            merged = true;
-        }
-    }
-    if (!merged)
-        ch.free[offset] = bytes;
+    coalesceFree(ch.free, s.offset, s.bytes);
     if (ch.used || !deferred || !otherEmptyChunk(pool, ch))
         return;
     deferred->add({ch.bo, 0, 0, nullptr, 0, nullptr, ch.bytes, ch.bo.mapped, RetireKind::WcShared});

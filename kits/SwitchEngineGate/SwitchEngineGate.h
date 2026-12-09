@@ -117,6 +117,16 @@ public:
         held_++;
     }
 
+    bool holdIfPowered()
+    {
+        platform_.lock();
+        const bool up = powered();
+        if (up)
+            holdLocked();
+        platform_.unlock();
+        return up;
+    }
+
     void release()
     {
         platform_.lock();

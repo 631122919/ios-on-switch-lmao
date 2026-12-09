@@ -28,6 +28,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include "../ArmGIC/SwitchInterrupts.h"
@@ -137,9 +138,8 @@ class SwitchButtons : public IOService {
     IOService *hid = nullptr;
     uint8_t buttons = 0;
     uint8_t pmicPendingEdges = 0;
-    unsigned pmicCount = 0;
     unsigned pmicRetryCount = 0;
-    uint64_t pmicWindow = 0;
+    switch_burst_window pmicBurst = {};
     uint64_t powerPulseDeadline = 0;
     bool powerPulseActive = false;
     bool powerKeyDisabled = false;
@@ -470,19 +470,13 @@ void SwitchButtons::servicePmic(bool fromIrq)
         pmic->enable();
 
     if (fromIrq) {
-        const uint64_t now = mach_absolute_time();
         uint64_t elapsedNS = 0;
-        absolutetime_to_nanoseconds(now - pmicWindow, &elapsedNS);
-        if (elapsedNS > 1000000000ULL) {
-            pmicWindow = now;
-            pmicCount = 0;
-        }
-        if (++pmicCount > kPmicBurst) {
+        if (switch_burst_window_hit(&pmicBurst, mach_absolute_time(), 1000000000ULL, kPmicBurst, &elapsedNS)) {
             char gic[160];
             switch_interrupt_describe(kPmicIntid, gic, sizeof(gic));
             IOLog("SwitchButtons: power key off: MAX77620 interrupt (INTID 118) fired %u times in %llu ms: IRQTOP %#x "
                   "ONOFFIRQ %#x ONOFFSTAT %#x, %s\n",
-                  pmicCount, elapsedNS / 1000000, top, allEdges, state, gic);
+                  pmicBurst.count, elapsedNS / 1000000, top, allEdges, state, gic);
             powerKeyOff(!powerKeyDisabled);
             return;
         }
@@ -604,8 +598,7 @@ void SwitchButtons::resume()
                     if (!pmicWrite(OnOffIrqMask, 0xffu) && !pmicRead(IrqTopMask, &topMask))
                         (void)pmicWrite(IrqTopMask, static_cast<uint8_t>(topMask | kTopOnOff));
                 }
-                self->pmicWindow = mach_absolute_time();
-                self->pmicCount = 0;
+                self->pmicBurst = {mach_absolute_time(), 0};
                 self->servicePmic(false);
             }
             return kIOReturnSuccess;

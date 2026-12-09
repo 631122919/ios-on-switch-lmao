@@ -9,30 +9,11 @@
 #include <random>
 #include <string>
 #include <vector>
-#include "switch_gpu_cached_zero_stubs.h"
+#define SWITCH_KQUEUE_NO_COPY_CHAN 1
+#define SWITCH_KQUEUE_NO_VM_MAP_WRAPPER 1
+#include "switch_gpu_kqueue_fixture.h"
 #include "drivers/TegraGM20B/SwitchGpuVmCompress.h"
-#include "drivers/TegraGM20B/TegraGM20BGpu.h"
 #include "kits/SwitchGM20B/SwitchGM20BCompute.h"
-
-struct tgm_vm {};
-
-struct tgm_mem {
-	const uint64_t *pages;
-	uint32_t count;
-};
-
-struct switch_gpu_mapping {
-	uint64_t address, bytes;
-};
-
-struct tgm_chan {
-	uint32_t submitted = 0, completed = 0;
-	bool failed = false;
-};
-
-std::vector<thread_call_t> switch_zero_calls;
-std::atomic<unsigned> switch_zero_sleepers{0};
-uint64_t switch_zero_now = 1000000000;
 
 namespace
 {
@@ -154,8 +135,11 @@ struct MockPoolPage {
 	uint64_t pa;
 };
 
-tgm_vm mockVm;
-tgm_chan mockChan;
+using switch_kqueue_fixture::pump;
+auto &mockChan = switch_kqueue_fixture::gpu;
+auto &fenceCb = switch_kqueue_fixture::fenceCallback;
+auto &fenceArg = switch_kqueue_fixture::fenceContext;
+
 volatile uint32_t mockFence = 0;
 std::vector<MockPoolPage> poolAllocs;
 std::map<uint64_t, uint8_t *> physPageMap;
@@ -168,15 +152,6 @@ bool failNextFence = false;
 std::atomic<bool> blockUnmap{false};
 std::atomic<bool> unmapBlocked{false};
 unsigned chanCreates = 0, execCount = 0;
-void (*fenceCb)(void *) = nullptr;
-void *fenceArg = nullptr;
-
-void pump()
-{
-	for (auto call : switch_zero_calls)
-		if (call->pending.exchange(false))
-			call->fn(call->arg, nullptr);
-}
 
 void executeMockCompute(uint64_t pushVa, uint32_t dwords)
 {
@@ -232,6 +207,7 @@ class VmCompressTest : public testing::Test
 protected:
 	void SetUp() override
 	{
+		switch_kqueue_fixture::kmapVa = 0x8000000000ULL;
 		events.clear();
 		capturedPushes.clear();
 		gpuIdle = true;
@@ -273,10 +249,6 @@ extern "C" void *tgm_pool_alloc(uint64_t bytes, uint64_t, uint64_t *pa)
 	return entry.bytes.data();
 }
 
-extern "C" void tgm_pool_free(void *, uint64_t, uint64_t)
-{
-}
-
 extern "C" int tgm_fence_kernel(unsigned int which, volatile uint32_t **va, uint64_t *page,
 				uint32_t *offset)
 {
@@ -284,39 +256,6 @@ extern "C" int tgm_fence_kernel(unsigned int which, volatile uint32_t **va, uint
 	*va = &mockFence;
 	*page = 0x0f000000ULL;
 	*offset = 0;
-	return 0;
-}
-
-extern "C" int tgm_vm_new(tgm_vm **out)
-{
-	*out = &mockVm;
-	return 0;
-}
-
-extern "C" void tgm_vm_del(tgm_vm **out)
-{
-	*out = nullptr;
-}
-
-extern "C" void tgm_vm_claim(tgm_vm *, const void *)
-{
-}
-
-extern "C" int tgm_mem_new(tgm_vm *, const uint64_t *pages, uint32_t count, tgm_mem **out)
-{
-	*out = new tgm_mem{pages, count};
-	return 0;
-}
-
-extern "C" void tgm_mem_del(tgm_mem **m)
-{
-	delete *m;
-	*m = nullptr;
-}
-
-extern "C" int tgm_vm_kmap(tgm_vm *, tgm_mem *, uint64_t, uint64_t *va)
-{
-	*va = 0x8000000000ULL;
 	return 0;
 }
 
@@ -353,17 +292,6 @@ extern "C" int tgm_chan_new(tgm_vm *, const void *, volatile uint32_t *, uint64_
 	return 0;
 }
 
-extern "C" void tgm_chan_del(tgm_chan **chan)
-{
-	*chan = nullptr;
-}
-
-extern "C" void tgm_chan_on_fence(tgm_chan *, void (*cb)(void *), void *arg)
-{
-	fenceCb = cb;
-	fenceArg = arg;
-}
-
 extern "C" int tgm_chan_exec(tgm_chan *chan, const tgm_push *push, uint32_t count, uint32_t *seqno,
 			     const tgm_prof *)
 {
@@ -386,27 +314,6 @@ extern "C" int tgm_chan_exec(tgm_chan *chan, const tgm_push *push, uint32_t coun
 			fenceCb(fenceArg);
 		pump();
 	}).detach();
-	return 0;
-}
-
-extern "C" uint32_t tgm_chan_completed(tgm_chan *c)
-{
-	return c->completed;
-}
-
-extern "C" uint32_t tgm_chan_settled(tgm_chan *c, int *failed)
-{
-	*failed = c->failed ? 1 : 0;
-	return c->completed;
-}
-
-extern "C" uint32_t tgm_chan_error(tgm_chan *c)
-{
-	return c->failed ? 1u : 0u;
-}
-
-extern "C" uint64_t tgm_chan_check_progress(tgm_chan *, const char *, uint32_t)
-{
 	return 0;
 }
 

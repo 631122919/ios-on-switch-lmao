@@ -10,128 +10,69 @@ _switch_nanov2_allocate_from_block:
     mov     w4, #4
     b       L_nv2_fast_alloc
 
-.p2align 4
-.global _switch_nanov2_malloc
-_switch_nanov2_malloc:
-    add     x8, x1, #0xf
-    and     x8, x8, #0xfffffffffffffff0
-    cmp     x1, #0x10
-    mov     w9, #0x10
-    csel    x8, x8, x9, hi
+.macro NANOV2_BAND_DISPATCH mode, slow_lbl
     cmp     x8, #0x100
-    b.hi    L_nm_slow
+    b.hi    \slow_lbl
     lsr     x6, x8, #4
     sub     w6, w6, #1
     adrp    x8, _dsc_nanov2_single_cpu@PAGE
     ldrb    w8, [x8, _dsc_nanov2_single_cpu@PAGEOFF]
     cmp     w8, #1
-    b.ne    L_nm_slow
+    b.ne    \slow_lbl
     mrs     x8, TPIDR_EL0
     and     w7, w8, #0x3f
     add     x8, x0, #0x4, lsl #12
     ubfiz   x9, x6, #9, #32
     add     x8, x8, x9
     ldr     x5, [x8, w7, uxtw #3]
-    cbz     x5, L_nm_slow
-    mov     w4, #0
+    cbz     x5, \slow_lbl
+    mov     w4, #\mode
     b       L_nv2_fast_alloc
-L_nm_slow:
-    b       _dsc_nanov2_malloc_slow
+.endm
 
+.macro NANOV2_MALLOC_ENTRY sym, mode, slow_sym
 .p2align 4
-.global _switch_nanov2_malloc_type
-_switch_nanov2_malloc_type:
+.global \sym
+\sym:
     add     x8, x1, #0xf
     and     x8, x8, #0xfffffffffffffff0
     cmp     x1, #0x10
     mov     w9, #0x10
     csel    x8, x8, x9, hi
-    cmp     x8, #0x100
-    b.hi    L_nmt_slow
-    lsr     x6, x8, #4
-    sub     w6, w6, #1
-    adrp    x8, _dsc_nanov2_single_cpu@PAGE
-    ldrb    w8, [x8, _dsc_nanov2_single_cpu@PAGEOFF]
-    cmp     w8, #1
-    b.ne    L_nmt_slow
-    mrs     x8, TPIDR_EL0
-    and     w7, w8, #0x3f
-    add     x8, x0, #0x4, lsl #12
-    ubfiz   x9, x6, #9, #32
-    add     x8, x8, x9
-    ldr     x5, [x8, w7, uxtw #3]
-    cbz     x5, L_nmt_slow
-    mov     w4, #1
-    b       L_nv2_fast_alloc
-L_nmt_slow:
-    b       _dsc_nanov2_malloc_type_slow
+    NANOV2_BAND_DISPATCH \mode, 2f
+2:
+    b       \slow_sym
+.endm
 
+.macro NANOV2_CALLOC_ENTRY sym, mode, slow_lbl, emit_slow=1
 .p2align 4
-.global _switch_nanov2_calloc
-_switch_nanov2_calloc:
+.global \sym
+\sym:
     mov     x8, x2
     cmp     x1, #1
     b.eq    1f
     umulh   x9, x1, x8
-    cbnz    x9, L_nc_slow
+    cbnz    x9, \slow_lbl
     mul     x8, x1, x8
 1:
     cmp     x8, #0x100
-    b.hi    L_nc_slow
+    b.hi    \slow_lbl
     add     x9, x8, #0xf
     and     x9, x9, #0xfffffffffffffff0
     cmp     x8, #0x10
     mov     w10, #0x10
     csel    x8, x9, x10, hi
-    lsr     x6, x8, #4
-    sub     w6, w6, #1
-    adrp    x8, _dsc_nanov2_single_cpu@PAGE
-    ldrb    w8, [x8, _dsc_nanov2_single_cpu@PAGEOFF]
-    cmp     w8, #1
-    b.ne    L_nc_slow
-    mrs     x8, TPIDR_EL0
-    and     w7, w8, #0x3f
-    add     x8, x0, #0x4, lsl #12
-    ubfiz   x9, x6, #9, #32
-    add     x8, x8, x9
-    ldr     x5, [x8, w7, uxtw #3]
-    cbz     x5, L_nc_slow
-    mov     w4, #2
-    b       L_nv2_fast_alloc
-L_nc_slow:
+    NANOV2_BAND_DISPATCH \mode, \slow_lbl
+.if \emit_slow
+\slow_lbl:
     b       _dsc_nanov2_calloc_slow
+.endif
+.endm
 
-.p2align 4
-.global _switch_nanov2_calloc_type
-_switch_nanov2_calloc_type:
-    mov     x8, x2
-    cmp     x1, #1
-    b.eq    1f
-    umulh   x9, x1, x8
-    cbnz    x9, L_nct_slow
-    mul     x8, x1, x8
-1:
-    cmp     x8, #0x100
-    b.hi    L_nct_slow
-    add     x9, x8, #0xf
-    and     x9, x9, #0xfffffffffffffff0
-    cmp     x8, #0x10
-    mov     w10, #0x10
-    csel    x8, x9, x10, hi
-    lsr     x6, x8, #4
-    sub     w6, w6, #1
-    adrp    x8, _dsc_nanov2_single_cpu@PAGE
-    ldrb    w8, [x8, _dsc_nanov2_single_cpu@PAGEOFF]
-    cmp     w8, #1
-    b.ne    L_nct_slow
-    mrs     x8, TPIDR_EL0
-    and     w7, w8, #0x3f
-    add     x8, x0, #0x4, lsl #12
-    ubfiz   x9, x6, #9, #32
-    add     x8, x8, x9
-    ldr     x5, [x8, w7, uxtw #3]
-    cbz     x5, L_nct_slow
-    mov     w4, #3
+NANOV2_MALLOC_ENTRY _switch_nanov2_malloc, 0, _dsc_nanov2_malloc_slow
+NANOV2_MALLOC_ENTRY _switch_nanov2_malloc_type, 1, _dsc_nanov2_malloc_type_slow
+NANOV2_CALLOC_ENTRY _switch_nanov2_calloc, 2, L_nc_slow, 1
+NANOV2_CALLOC_ENTRY _switch_nanov2_calloc_type, 3, L_nct_slow, 0
 
 /* Shared zero-stack-frame leaf pop body (w4: 0=malloc, 1=malloc_type, 2=calloc, 3=calloc_type, 4=allocate_from_block). */
 L_nv2_fast_alloc:

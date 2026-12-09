@@ -7,7 +7,7 @@
 // only so dyld shared-cache __DATA_CONST pages are never unnested.
 #import "SwitchActivation.h"
 #import "SwitchImageRebind.h"
-#import "SwitchObjCHook.h"
+#import "kits/SwitchObjC/SwitchObjCHook.h"
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>

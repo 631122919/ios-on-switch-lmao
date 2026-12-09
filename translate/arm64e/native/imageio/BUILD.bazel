@@ -1,6 +1,5 @@
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_test")
-load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -94,7 +93,11 @@ a64x_dsc_splice(
     ],
 )
 
-_JPEG_HDRS = [
+_MEM_HDRS = [
+    "//translate/arm64e/native:memset_pattern.h",
+]
+
+_JPEG_HDRS = _MEM_HDRS + [
     "jpeg_config/jconfig.h",
     "jpeg_config/jconfigint.h",
     "jpeg_config/neon-compat.h",
@@ -163,7 +166,7 @@ a64x_dsc_splice(
     ],
 )
 
-_WEBP_HDRS = [
+_WEBP_HDRS = _MEM_HDRS + [
     ":webp_clean_gen",
     "@libwebp_src//:all",
 ]
@@ -287,6 +290,7 @@ a64x_dsc_splice(
         "mem_ops.S",
         "tiff_entry.c",
     ],
+    hdrs = _MEM_HDRS,
     copts = [
         "-fno-math-errno",
     ],
@@ -324,6 +328,7 @@ a64x_dsc_splice(
         "gif_entry.c",
         "mem_ops.S",
     ],
+    hdrs = _MEM_HDRS,
     copts = [
         "-fno-math-errno",
     ],
@@ -353,19 +358,11 @@ a64x_dsc_splice_bundle(
     ],
 )
 
-host_test(
+a64x_splice_host_test(
     name = "imageio_test",
     srcs = [
         "imageio_test.cpp",
-        "imageio_test_harness.h",
         "imageio_webp_test.cpp",
     ],
-    copts = [
-        "-fno-sanitize=function",
-    ],
     data = [":imageio_24B119"],
-    deps = [
-        "//translate/arm64e/test:a64x",
-        "//translate/arm64e/test:macho",
-    ],
 )

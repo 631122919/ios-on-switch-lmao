@@ -13,6 +13,7 @@
 #include "../SwitchSuspend/SwitchWakeSources.h"
 #include "SwitchHID.h"
 #include "SwitchHIDInjectABI.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 extern "C" __attribute__((weak)) bool switch_display_is_on(void)
 {
@@ -160,10 +161,8 @@ void buildTouchReport(const SwitchHIDInjectTouchTracker &tracker, uint32_t chang
         if (active)
             ++activeCount;
     }
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(stamp, &ns);
     report.contactCount = activeCount;
-    report.scanTime = static_cast<uint16_t>((ns / 1000ULL) / 100ULL);
+    report.scanTime = static_cast<uint16_t>(switch_abs_to_us(stamp) / 100ULL);
 }
 
 IOReturn dispatchTouchLocked(IOLock *lock, uint32_t changedMask)
@@ -190,11 +189,8 @@ IOReturn dispatchTouchLocked(IOLock *lock, uint32_t changedMask)
     }
     switch_hid_set_edge_contacts(dev, edges);
     const IOReturn status = switch_hid_post_at(dev, &report, sizeof(report), stamp);
-    if (report.contactCount) {
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(stamp, &ns);
-        switch_joycon_note_touch_ms(ns / 1000000ULL);
-    }
+    if (report.contactCount)
+        switch_joycon_note_touch_ms(switch_abs_to_ms(stamp));
     dev->release();
     if (anyDown)
         retireKeyboardDevice();

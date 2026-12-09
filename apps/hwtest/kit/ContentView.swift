@@ -159,7 +159,7 @@ struct TestRowView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            badge.frame(width: 52)
+            RowBadge(running: row.running, verdict: row.record?.outcome.verdict).frame(width: 52)
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.test.name).font(.body).lineLimit(1)
                 Text(row.subtitle)
@@ -183,11 +183,16 @@ struct TestRowView: View {
         .frame(height: compact ? Self.compactHeight : nil, alignment: .topLeading)
         .padding(.vertical, 2)
     }
+}
 
-    @ViewBuilder var badge: some View {
-        if row.running {
+struct RowBadge: View {
+    let running: Bool
+    let verdict: Verdict?
+
+    var body: some View {
+        if running {
             Text("RUN").font(.caption2.bold().monospaced()).foregroundStyle(.secondary)
-        } else if let verdict = row.record?.outcome.verdict {
+        } else if let verdict {
             Text(verdict.rawValue)
                 .font(.caption.bold().monospaced())
                 .padding(.horizontal, 6).padding(.vertical, 3)
@@ -198,7 +203,7 @@ struct TestRowView: View {
         }
     }
 
-    func color(_ verdict: Verdict) -> Color {
+    private func color(_ verdict: Verdict) -> Color {
         switch verdict {
         case .pass: return .green
         case .fail: return .red

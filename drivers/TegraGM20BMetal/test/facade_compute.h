@@ -238,20 +238,63 @@ inline uint32_t computeLaunches(size_t first)
 {
     constexpr uint32_t kCompute = 1, kSendPcasA = 0x02b4;
     uint32_t n = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, sub = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (op == 4)
-                continue;
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i) {
-                const uint32_t m = op == 1 ? method + 4 * k : op == 5 ? method + (k ? 4 : 0) : method;
-                n += sub == kCompute && m == kSendPcasA;
-            }
-        }
-    }
+    kernel_model::forEachJobMethod(first, [&](uint32_t sub, uint32_t m, uint32_t) {
+        n += sub == kCompute && m == kSendPcasA;
+    });
     return n;
+}
+
+inline uint32_t defaultMaxThreads()
+{
+    return uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
+}
+
+inline id<MTLLibrary> openKernelLibrary(id<MTLDevice> device, bool completeStates = true)
+{
+    if (completeStates)
+        metal_complete_states(dir().c_str());
+    const std::string bytes = kernelLibrary();
+    dispatch_data_t data = dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+    EXPECT_TRUE(library != nil) << (error.description.UTF8String ?: "");
+    return library;
+}
+
+inline id<MTLComputePipelineState> makeKernelState(id<MTLDevice> device, id<MTLLibrary> library, uint32_t index)
+{
+    NSError *error = nil;
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = [library newFunctionWithName:@(kernelName(index).c_str())];
+    id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:d
+                                                                              options:MTLPipelineOptionNone
+                                                                           reflection:nil
+                                                                                error:&error];
+    EXPECT_TRUE(state != nil) << index << ": " << (error.description.UTF8String ?: "");
+    return state;
+}
+
+inline void openKernelStates(id<MTLDevice> device, id<MTLComputePipelineState> __strong *states, uint32_t count,
+                             bool warm = false)
+{
+    id<MTLLibrary> library = openKernelLibrary(device);
+    ASSERT_TRUE(library != nil);
+    for (uint32_t i = 0; i < count; i++) {
+        states[i] = makeKernelState(device, library, i);
+        ASSERT_TRUE(states[i] != nil);
+    }
+    if (!warm)
+        return;
+    id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    for (uint32_t i = 0; i < count; i++) {
+        [e setComputePipelineState:states[i]];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(i + 1, 1, 1)];
+    }
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
 }
 
 }  // namespace harness

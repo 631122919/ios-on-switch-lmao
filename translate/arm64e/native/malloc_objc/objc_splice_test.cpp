@@ -6,7 +6,7 @@
 #include <thread>
 #include <vector>
 
-#include "translate/arm64e/native/malloc_objc/splice_jit_test.h"
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
 
@@ -15,16 +15,10 @@ using namespace switch_test;
 constexpr const char *kBundlePath = "translate/arm64e/native/malloc_objc/malloc_objc_24B119.a64xsplice";
 constexpr const char *kLibMsgSend0 = "/usr/lib/objc/libobjcMsgSend.dylib";
 
-struct ObjcBundleFixture : ::testing::Test {
-    std::vector<uint8_t> raw;
-    a64x_splice_bundle b{};
-
+struct ObjcBundleFixture : SpliceBundleFixture {
     void SetUp() override
     {
-        raw = slurp(kBundlePath);
-        ASSERT_GT(raw.size(), sizeof(a64x_splice_hdr)) << kBundlePath;
-        char err[256] = {};
-        ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+        openBundleFile(kBundlePath);
     }
 };
 
@@ -33,26 +27,12 @@ TEST_F(ObjcBundleFixture, AllCodeAndInplaceWordsAreStrictArmv80)
     EXPECT_EQ(b.nunits, 3u);
     EXPECT_EQ(b.nentries, 28u);
     EXPECT_EQ(b.ninplace, 608u);
-
-    for (uint32_t ui = 0; ui < b.nunits; ui++) {
-        const a64x_splice_unit &u = b.units[ui];
-        for (uint32_t off = 0; off < u.text_size; off += 4) {
-            uint32_t w = readU32(b.code + u.code_off + off);
-            EXPECT_EQ(a64x_classify(w), A64X_OK)
-                << a64x_splice_str(&b, u.name_off) << " @ +0x" << std::hex << off << " word=0x" << w;
-        }
-    }
+    EXPECT_EQ(verifyStrictArmv80(b), "");
 
     uint32_t msgsend_sites = 0;
     for (uint32_t i = 0; i < b.ninplace; i++) {
-        const a64x_splice_inplace &ip = b.inplace[i];
-        const char *dylib = a64x_splice_str(&b, ip.dylib_off);
-        if (strstr(dylib, "libobjcMsgSend") != nullptr)
+        if (strstr(a64x_splice_str(&b, b.inplace[i].dylib_off), "libobjcMsgSend") != nullptr)
             msgsend_sites++;
-        for (uint32_t k = 0; k < ip.nwords; k++) {
-            uint32_t w = readU32(b.code + ip.patch_off + k * 4);
-            EXPECT_EQ(a64x_classify(w), A64X_OK) << dylib << " inplace #" << i << " w" << k << " = 0x" << std::hex << w;
-        }
     }
     EXPECT_EQ(msgsend_sites, 35u * 17u);
 }

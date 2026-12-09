@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "ArmCpuTune.h"
 
@@ -100,9 +101,7 @@ void applyMselectRegisters(volatile uint8_t *base, uint32_t *before, uint32_t *a
 
 void initBoot(bool isTegra210)
 {
-    uint32_t disabled = 0;
-    const bool enabled =
-        (PE_parse_boot_argn("switch-no-a57-tune", &disabled, sizeof(disabled)) == 0) || (disabled == 0u);
+    const bool enabled = !switch_boot_flag("switch-no-a57-tune");
     if (!enabled) {
         __atomic_store_n(&gEnabled, false, __ATOMIC_RELEASE);
         IOLog("ArmCpu: A57/MSELECT tuning disabled (switch-no-a57-tune)\n");

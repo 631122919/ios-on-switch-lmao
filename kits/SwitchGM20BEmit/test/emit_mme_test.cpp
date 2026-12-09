@@ -14,13 +14,11 @@
 #include "../../SwitchGM20B/SwitchGM20B3D.h"
 #include "../SwitchGM20BMacroSlots.h"
 #include "SwitchGM20BMacros.h"
-#include "method_checks.h"
-#include "mme_fermi.h"
-#include "mme_fermi_sim.h"
+#include "mme_sim_harness.h"
 
 namespace {
 
-using Method = std::pair<uint32_t, uint32_t>;
+using switch_gm20b_test::Method;
 
 constexpr uint32_t kHandDraw[] = {0x00000201, 0x00000301, 0x00000411, 0x00030827, 0x01618021, 0x00002041,
                                   0x04d74021, 0x00001041, 0x00001841, 0x01614021, 0x00000041, 0x00004411,
@@ -39,18 +37,8 @@ constexpr uint32_t kHandIndexedIndirect[] = {
     0x00034827, 0x00031027, 0x01618021, 0x00003041, 0x057dc021, 0x00001841, 0x00000841, 0x01614021,
     0x00000041, 0x00004611, 0xd0418613, 0xffffd211, 0xfffd9037, 0x00000091, 0x00000011};
 
-struct Simulation {
-    std::vector<uint32_t> arguments;
-    size_t consumed = 0;
+struct Simulation : switch_gm20b_test::MmeSim {
     uint64_t root = 0;
-    std::vector<Method> methods;
-
-    static uint32_t load(void *opaque)
-    {
-        auto &s = *static_cast<Simulation *>(opaque);
-        EXPECT_LT(s.consumed, s.arguments.size());
-        return s.consumed < s.arguments.size() ? s.arguments[s.consumed++] : 0;
-    }
 
     static uint32_t state(void *opaque, uint16_t method)
     {
@@ -62,25 +50,6 @@ struct Simulation {
         ADD_FAILURE() << "unexpected shadow state read: 0x" << std::hex << method;
         return 0;
     }
-
-    static void emit(void *opaque, uint16_t method, uint32_t value)
-    {
-        switch_gm20b_test::expectMaxwellB(method);
-        const uint32_t load = 0x2390;  // LOAD_CONSTANT_BUFFER(0): (0..15) all load the next word
-        static_cast<Simulation *>(opaque)->methods.emplace_back(method >= load && method < load + 64 ? load : method,
-                                                                value);
-    }
-
-    static void barrier(void *)
-    {
-        ADD_FAILURE() << "a draw macro needs no barrier";
-    }
-
-    static uint32_t *dram(void *, uint32_t)
-    {
-        ADD_FAILURE() << "a draw macro needs no MME memory";
-        return nullptr;
-    }
 };
 
 std::vector<Method> run(const uint32_t *words, size_t size, const std::vector<uint32_t> &arguments, uint64_t root = 0)
@@ -88,12 +57,7 @@ std::vector<Method> run(const uint32_t *words, size_t size, const std::vector<ui
     Simulation s;
     s.arguments = arguments;
     s.root = root;
-    std::vector<mme_fermi_inst> decoded(size);
-    mme_fermi_decode(decoded.data(), words, uint32_t(size));
-    const mme_sim_state_ops ops = {Simulation::load, Simulation::state, Simulation::emit, Simulation::barrier,
-                                   Simulation::dram};
-    mme_fermi_sim_core(uint32_t(size), decoded.data(), &ops, &s);
-    EXPECT_EQ(s.consumed, arguments.size());
+    s.run(words, size, Simulation::state);
     return s.methods;
 }
 

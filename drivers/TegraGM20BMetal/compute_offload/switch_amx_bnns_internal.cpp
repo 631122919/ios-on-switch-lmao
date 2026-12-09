@@ -93,6 +93,72 @@ bool normalizeLeadingDim(uint32_t rows, uint32_t cols, uint64_t &ld)
     return ld >= cols && ld <= UINT32_MAX;
 }
 
+int finishHandled(int *ret_out)
+{
+    if (ret_out)
+        *ret_out = 0;
+    return 1;
+}
+
+template <typename Dst, typename Src, typename Convert>
+bool prepareBias(const SwitchBnnsInternalGemmStackArgs *sa, uint32_t count, uint32_t nativeDtype,
+                 std::vector<Dst> &scratch, const Dst *&out, Convert convert)
+{
+    out = nullptr;
+    if (!sa->bias_ptr)
+        return true;
+    if (sa->bias_dtype == nativeDtype) {
+        out = static_cast<const Dst *>(sa->bias_ptr);
+        return true;
+    }
+    if (count > kMaxConvertedBiasElems)
+        return false;
+    const auto *src = static_cast<const Src *>(sa->bias_ptr);
+    scratch.resize(count);
+    for (uint32_t j = 0; j < count; ++j)
+        scratch[j] = convert(src[j]);
+    out = scratch.data();
+    return true;
+}
+
+template <bool OutF16>
+void applyAlphaZero(void *cPtr, uint32_t rM, uint32_t rN, uint32_t rLdc, float beta,
+                    const SwitchBnnsInternalGemmStackArgs *sa)
+{
+    const bool hasBias = (sa->bias_ptr != nullptr);
+    const auto *bF16 =
+        hasBias && sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT16 ? static_cast<const uint16_t *>(sa->bias_ptr) : nullptr;
+    const auto *bF32 =
+        hasBias && sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT32 ? static_cast<const float *>(sa->bias_ptr) : nullptr;
+    using OutT = std::conditional_t<OutF16, uint16_t, float>;
+    auto *cOut = static_cast<OutT *>(cPtr);
+    for (uint32_t r = 0; r < rM; ++r) {
+        OutT *row = cOut + static_cast<size_t>(r) * rLdc;
+        for (uint32_t c = 0; c < rN; ++c) {
+            float v = 0.0f;
+            if (beta != 0.0f) {
+                if constexpr (OutF16)
+                    v = beta * switch_amx_f16_to_f32(row[c]);
+                else
+                    v = beta * row[c];
+            }
+            if constexpr (OutF16) {
+                if (bF16)
+                    v += switch_amx_f16_to_f32(bF16[c]);
+                else if (bF32)
+                    v += switch_amx_f16_to_f32(switch_amx_f32_to_f16(bF32[c]));
+                row[c] = switch_amx_f32_to_f16(v);
+            } else {
+                if (bF32)
+                    v += bF32[c];
+                else if (bF16)
+                    v += switch_amx_f16_to_f32(bF16[c]);
+                row[c] = v;
+            }
+        }
+    }
+}
+
 int dispatchInternalBnnsGemm(bool colMajor, uint32_t transA, uint32_t transB, size_t M, size_t N, size_t K, float alpha,
                              float beta, const SwitchBnnsInternalMatrixLayout *A_layout,
                              const SwitchBnnsInternalGemmStackArgs *sa, int *ret_out)
@@ -190,138 +256,57 @@ int dispatchInternalBnnsGemm(bool colMajor, uint32_t transA, uint32_t transB, si
             return 0;
         std::vector<float> convertedBias;
         const float *biasF32 = nullptr;
-        if (hasBias) {
-            if (sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT32) {
-                biasF32 = static_cast<const float *>(sa->bias_ptr);
-            } else {
-                if (rN > kMaxConvertedBiasElems)
-                    return 0;
-                const auto *srcBias = static_cast<const uint16_t *>(sa->bias_ptr);
-                convertedBias.resize(rN);
-                for (uint32_t j = 0; j < rN; ++j)
-                    convertedBias[j] = switch_amx_f16_to_f32(srcBias[j]);
-                biasF32 = convertedBias.data();
-            }
-        }
+        if (!prepareBias<float, uint16_t>(sa, rN, SWITCH_BNNS_DTYPE_FLOAT32, convertedBias, biasF32,
+                                          switch_amx_f16_to_f32))
+            return 0;
         if (switch_amx_metal_sgemm(rM, rN, rK, alpha, static_cast<const float *>(rA), rLda,
                                    static_cast<const float *>(rB), rLdb, beta, static_cast<float *>(sa->C_ptr), rLdc,
-                                   biasF32, flags)) {
-            if (ret_out)
-                *ret_out = 0;
-            return 1;
-        }
+                                   biasF32, flags))
+            return finishHandled(ret_out);
         switch_amx_metal_record_cpu_fallback();
         return 0;
     }
 
     // Handle alpha == 0 for FP16 paths without reading A or B (IEEE BLAS NaN safety) and without calling libBNNS FP16.
     if (alpha == 0.0f) {
-        if (isAllF16) {
-            auto *cF16 = static_cast<uint16_t *>(sa->C_ptr);
-            const auto *bF16 = hasBias && sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT16
-                                   ? static_cast<const uint16_t *>(sa->bias_ptr)
-                                   : nullptr;
-            const auto *bF32 = hasBias && sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT32
-                                   ? static_cast<const float *>(sa->bias_ptr)
-                                   : nullptr;
-            for (uint32_t r = 0; r < rM; ++r) {
-                uint16_t *row = cF16 + static_cast<size_t>(r) * rLdc;
-                for (uint32_t c = 0; c < rN; ++c) {
-                    float v = (beta != 0.0f) ? (beta * switch_amx_f16_to_f32(row[c])) : 0.0f;
-                    if (bF16)
-                        v += switch_amx_f16_to_f32(bF16[c]);
-                    else if (bF32)
-                        v += switch_amx_f16_to_f32(switch_amx_f32_to_f16(bF32[c]));
-                    row[c] = switch_amx_f32_to_f16(v);
-                }
-            }
-        } else {
-            auto *cF32 = static_cast<float *>(sa->C_ptr);
-            const auto *bF16 = hasBias && sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT16
-                                   ? static_cast<const uint16_t *>(sa->bias_ptr)
-                                   : nullptr;
-            const auto *bF32 = hasBias && sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT32
-                                   ? static_cast<const float *>(sa->bias_ptr)
-                                   : nullptr;
-            for (uint32_t r = 0; r < rM; ++r) {
-                float *row = cF32 + static_cast<size_t>(r) * rLdc;
-                for (uint32_t c = 0; c < rN; ++c) {
-                    float v = (beta != 0.0f) ? (beta * row[c]) : 0.0f;
-                    if (bF32)
-                        v += bF32[c];
-                    else if (bF16)
-                        v += switch_amx_f16_to_f32(bF16[c]);
-                    row[c] = v;
-                }
-            }
-        }
-        if (ret_out)
-            *ret_out = 0;
-        return 1;
+        if (isAllF16)
+            applyAlphaZero<true>(sa->C_ptr, rM, rN, rLdc, beta, sa);
+        else
+            applyAlphaZero<false>(sa->C_ptr, rM, rN, rLdc, beta, sa);
+        return finishHandled(ret_out);
     }
 
     if (isAllF16) {
         std::vector<uint16_t> convertedBias;
         const uint16_t *biasF16 = nullptr;
-        if (hasBias) {
-            if (sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT16) {
-                biasF16 = static_cast<const uint16_t *>(sa->bias_ptr);
-            } else {
-                if (rN > kMaxConvertedBiasElems)
-                    return 0;
-                const auto *srcBias = static_cast<const float *>(sa->bias_ptr);
-                convertedBias.resize(rN);
-                for (uint32_t j = 0; j < rN; ++j)
-                    convertedBias[j] = switch_amx_f32_to_f16(srcBias[j]);
-                biasF16 = convertedBias.data();
-            }
-        }
+        if (!prepareBias<uint16_t, float>(sa, rN, SWITCH_BNNS_DTYPE_FLOAT16, convertedBias, biasF16,
+                                          switch_amx_f32_to_f16))
+            return 0;
         if (useGpu && switch_amx_metal_hgemm(rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
                                              static_cast<const uint16_t *>(rB), rLdb, beta,
-                                             static_cast<uint16_t *>(sa->C_ptr), rLdc, biasF16, flags)) {
-            if (ret_out)
-                *ret_out = 0;
-            return 1;
-        }
+                                             static_cast<uint16_t *>(sa->C_ptr), rLdc, biasF16, flags))
+            return finishHandled(ret_out);
         // Always handle FP16 in pure ARMv8.0 NEON FP32 when GPU is bypassed/unavailable to avoid libBNNS FP16 traps.
         switch_amx_metal_record_cpu_fallback();
         switch_amx_neon_hgemm(rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
                               static_cast<const uint16_t *>(rB), rLdb, beta, static_cast<uint16_t *>(sa->C_ptr), rLdc,
                               biasF16, flags);
-        if (ret_out)
-            *ret_out = 0;
-        return 1;
+        return finishHandled(ret_out);
     }
 
     std::vector<float> convertedBias;
     const float *biasF32 = nullptr;
-    if (hasBias) {
-        if (sa->bias_dtype == SWITCH_BNNS_DTYPE_FLOAT32) {
-            biasF32 = static_cast<const float *>(sa->bias_ptr);
-        } else {
-            if (rN > kMaxConvertedBiasElems)
-                return 0;
-            const auto *srcBias = static_cast<const uint16_t *>(sa->bias_ptr);
-            convertedBias.resize(rN);
-            for (uint32_t j = 0; j < rN; ++j)
-                convertedBias[j] = switch_amx_f16_to_f32(srcBias[j]);
-            biasF32 = convertedBias.data();
-        }
-    }
+    if (!prepareBias<float, uint16_t>(sa, rN, SWITCH_BNNS_DTYPE_FLOAT32, convertedBias, biasF32, switch_amx_f16_to_f32))
+        return 0;
     if (useGpu && switch_amx_metal_hgemm_f32out(rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
                                                 static_cast<const uint16_t *>(rB), rLdb, beta,
-                                                static_cast<float *>(sa->C_ptr), rLdc, biasF32, flags)) {
-        if (ret_out)
-            *ret_out = 0;
-        return 1;
-    }
+                                                static_cast<float *>(sa->C_ptr), rLdc, biasF32, flags))
+        return finishHandled(ret_out);
     switch_amx_metal_record_cpu_fallback();
     switch_amx_neon_hgemm_f32out(rM, rN, rK, alpha, static_cast<const uint16_t *>(rA), rLda,
                                  static_cast<const uint16_t *>(rB), rLdb, beta, static_cast<float *>(sa->C_ptr), rLdc,
                                  biasF32, flags);
-    if (ret_out)
-        *ret_out = 0;
-    return 1;
+    return finishHandled(ret_out);
 }
 
 }  // namespace

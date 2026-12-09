@@ -65,6 +65,15 @@ id<MTLTexture> twoPlaneTexture(id<MTLDevice> device, unsigned pad = 0)
     return t;
 }
 
+MTLRenderPassDescriptor *clearPass(id<MTLTexture> color)
+{
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = color;
+    p.colorAttachments[0].loadAction = MTLLoadActionClear;
+    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    return p;
+}
+
 // `count` two-plane textures written in one pass: draws of 16 written slots each, the last one's first slots the rest
 void twoPlaneTexturesWrittenInOnePass(uint32_t count)
 {
@@ -88,10 +97,7 @@ void twoPlaneTexturesWrittenInOnePass(uint32_t count)
     }
     id<MTLTexture> colour = attachmentTexture(device, MTLPixelFormatBGRA8Unorm, 64, 64);
     ASSERT_TRUE(colour != nil);
-    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
-    p.colorAttachments[0].texture = colour;
-    p.colorAttachments[0].loadAction = MTLLoadActionClear;
-    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    MTLRenderPassDescriptor *p = clearPass(colour);
     // The variant reading the 16 slots in their planes is asked once, at the first bind of all of them (a later group
     // leaves every slot holding a two-plane texture: the same forms), and taken from the first draw on. Bound one by one,
     // each bind would ask the variant of the slots bound so far, a burst the harness's compiler does not answer.
@@ -128,54 +134,26 @@ void samplesTextureZero(const gm20b::CompileRequest &, gm20b::RuntimeRecord &rec
     pp.memoryEntries = 1;
 }
 
-// A copy engine launch's destination, or a pass's colour target 0, in the order the jobs from `first` on pushed them
-struct Event {
-    bool copy;
-    uint64_t address;
-};
+using Event = kernel_model::TargetCopyEvent;
 
 std::vector<Event> events(size_t first)
 {
-    constexpr uint32_t kTargetA = 0x0800, kTargetB = 0x0804, kTargetFormat = 0x0810, kOutUpper = 0x0408,
-                       kOutLower = 0x040c, kLaunchDma = 0x0300;
-    std::vector<Event> out;
-    uint64_t target = 0, to = 0;
-    const auto method = [&](uint32_t subc, uint32_t m, uint32_t v) {
-        if (subc == gm20b::SUBC_3D && m == kTargetA)
-            target = (target & 0xffffffffull) | uint64_t(v) << 32;
-        else if (subc == gm20b::SUBC_3D && m == kTargetB)
-            target = (target & ~0xffffffffull) | v;
-        else if (subc == gm20b::SUBC_3D && m == kTargetFormat && v)
-            out.push_back({false, target});
-        else if (subc == gm20b::SUBC_COPY && m == kOutUpper)
-            to = (to & 0xffffffffull) | uint64_t(v) << 32;
-        else if (subc == gm20b::SUBC_COPY && m == kOutLower)
-            to = (to & ~0xffffffffull) | v;
-        else if (subc == gm20b::SUBC_COPY && m == kLaunchDma)
-            out.push_back({true, to});
-    };
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           m = (h & 0xfff) << 2;
-            if (op == 4) {
-                method(subc, m, count);
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i)
-                method(subc, op == 1 ? m + 4 * k : op == 5 && k ? m + 4 : m, w[i]);
-        }
-    }
-    return out;
+    return kernel_model::targetCopyEvents(first);
 }
 
 size_t indexOf(const std::vector<Event> &e, bool copy, uint64_t address)
 {
-    for (size_t i = 0; i < e.size(); ++i)
-        if (e[i].copy == copy && e[i].address == address)
-            return i;
-    return SIZE_MAX;
+    return kernel_model::indexOfEvent(e, copy ? Event::Copy : Event::Target, address);
+}
+
+IOSurfaceRef w30rSurface()
+{
+    return IOSurfaceCreate((__bridge CFDictionaryRef) @{
+        (id)kIOSurfaceWidth : @64,
+        (id)kIOSurfaceHeight : @64,
+        (id)kIOSurfaceBytesPerElement : @4,
+        (id)kIOSurfacePixelFormat : @(uint32_t('w30r'))
+    });
 }
 
 void aSampledTexelBufferIsConvertedFromItsCodes()
@@ -203,10 +181,7 @@ void aSampledTexelBufferIsConvertedFromItsCodes()
     ASSERT_TRUE(standIn && standIn->luma) << "a stand-in of rows and the image its codes are copied into";
     id<MTLTexture> colour = attachmentTexture(device, MTLPixelFormatBGRA8Unorm, 64, 64);
     ASSERT_TRUE(colour != nil);
-    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
-    p.colorAttachments[0].texture = colour;
-    p.colorAttachments[0].loadAction = MTLLoadActionClear;
-    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    MTLRenderPassDescriptor *p = clearPass(colour);
     const size_t first = kernel_model::model.jobs.size();
     expectRaw(device, run(device, p, ^(id<MTLRenderCommandEncoder> e) {
                   [e setRenderPipelineState:state];
@@ -282,11 +257,7 @@ void aTwoPlaneTextureOfRowsOff32IsReadThroughItsPools()
                   destinationOrigin:MTLOriginMake(0, 0, 0)];
             [b endEncoding];
         }
-        MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
-        p.colorAttachments[0].texture = colours[k];
-        p.colorAttachments[0].loadAction = MTLLoadActionClear;
-        p.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:clearPass(colours[k])];
         [e setRenderPipelineState:state];
         [e setFragmentTexture:texture atIndex:0];
         if (!k) {
@@ -305,7 +276,8 @@ void aTwoPlaneTextureOfRowsOff32IsReadThroughItsPools()
     const auto fills = [&](size_t from, size_t to) {
         std::set<uint64_t> pools;
         for (size_t i = from; i < to && i < e.size(); i++)
-            if (e[i].copy && (e[i].address == x.luma->sampled->va || e[i].address == x.chroma->sampled->va))
+            if (e[i].kind == Event::Copy &&
+                (e[i].address == x.luma->sampled->va || e[i].address == x.chroma->sampled->va))
                 pools.insert(e[i].address);
         return pools.size();
     };
@@ -349,12 +321,7 @@ void writtenOverOnePlaneIsHeldInIt()
                         {gm20b::xrTargetState(550, gm20b::XrStep::Load, 1, true), MTLPixelFormatRGBA16Float},
                         {gm20b::xrTargetState(550, gm20b::XrStep::Store, 1, true), MTLPixelFormatR32Uint}}));
     ASSERT_TRUE(device != nil);
-    IOSurfaceRef one = IOSurfaceCreate((__bridge CFDictionaryRef) @{
-        (id)kIOSurfaceWidth : @64,
-        (id)kIOSurfaceHeight : @64,
-        (id)kIOSurfaceBytesPerElement : @4,
-        (id)kIOSurfacePixelFormat : @(uint32_t('w30r'))
-    });
+    IOSurfaceRef one = w30rSurface();
     ASSERT_TRUE(one);
     IOSurfaceRef several = twoPlaneSurface();
     ASSERT_TRUE(several);
@@ -384,12 +351,8 @@ void writtenOverOnePlaneIsHeldInIt()
         if (!target)
             target = (id<MTLTexture>)t;
     }
-    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
-    p.colorAttachments[0].texture = target;
-    p.colorAttachments[0].loadAction = MTLLoadActionClear;
-    p.colorAttachments[0].storeAction = MTLStoreActionStore;
     const size_t first = kernel_model::model.jobs.size();
-    expectRaw(device, run(device, p));
+    expectRaw(device, run(device, clearPass(target)));
     const uint64_t rows = ((SwitchMetalTexture *)target)->_raw.luma->va;
     EXPECT_NE(indexOf(events(first), false, rows), SIZE_MAX) << "the words into the rows";
     for (IOSurfaceRef s : {one, several})
@@ -412,12 +375,7 @@ void writtenOverATiledSurfaceIsHeldInItsLayout()
     IOSurfaceRef surfaces[2];
     SwitchMetalTexture *xr[2];
     for (IOSurfaceRef &s : surfaces) {
-        s = IOSurfaceCreate((__bridge CFDictionaryRef) @{
-            (id)kIOSurfaceWidth : @64,
-            (id)kIOSurfaceHeight : @64,
-            (id)kIOSurfaceBytesPerElement : @4,
-            (id)kIOSurfacePixelFormat : @(uint32_t('w30r'))
-        });
+        s = w30rSurface();
         ASSERT_TRUE(s);
         SwitchMetalTexture *first =
             (SwitchMetalTexture *)[device newTextureWithDescriptor:rendered(554, 64) iosurface:s plane:0];
@@ -494,12 +452,7 @@ void xrPitchSurfaceReplaceMarksImportHostWritten()
                                           {{"raw.xr.xr_two_planes_frag", MTLPixelFormatRGBA16Float},
                                            {gm20b::xrConversionOf(554), MTLPixelFormatRGBA16Float}}));
     ASSERT_TRUE(device != nil);
-    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef) @{
-        (id)kIOSurfaceWidth : @64,
-        (id)kIOSurfaceHeight : @64,
-        (id)kIOSurfaceBytesPerElement : @4,
-        (id)kIOSurfacePixelFormat : @(uint32_t('w30r'))
-    });
+    IOSurfaceRef s = w30rSurface();
     ASSERT_TRUE(s);
     SwitchMetalTexture *first =
         (SwitchMetalTexture *)[device newTextureWithDescriptor:rendered(554, 64) iosurface:s plane:0];
@@ -586,11 +539,7 @@ void shadowAndStandInFreshnessPersistsAcrossCommandBuffers()
     const auto sampleInCb = [&](id<MTLTexture> tex, bool wantPairs) -> std::vector<Event> {
         const size_t first = kernel_model::model.jobs.size();
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
-        p.colorAttachments[0].texture = colour;
-        p.colorAttachments[0].loadAction = MTLLoadActionClear;
-        p.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:clearPass(colour)];
         [e setRenderPipelineState:state];
         [e setFragmentTexture:tex atIndex:0];
         if (wantPairs) {
@@ -607,7 +556,7 @@ void shadowAndStandInFreshnessPersistsAcrossCommandBuffers()
     const auto poolFills = [&](const std::vector<Event> &ev) {
         size_t n = 0;
         for (const Event &e : ev)
-            if (e.copy && (e.address == px.luma->sampled->va || e.address == px.chroma->sampled->va))
+            if (e.kind == Event::Copy && (e.address == px.luma->sampled->va || e.address == px.chroma->sampled->va))
                 n++;
         return n;
     };

@@ -3,7 +3,7 @@
 // public AMSAnisette flow performs bag domain filtering, SP/RP action dispatch, and finish
 // HTTP requests while delegating ADI provisioning and OTP/MID minting to sapd.
 #import "SwitchAnisette.h"
-#import "SwitchObjCABI.h"
+#import "kits/SwitchObjC/SwitchObjCABI.h"
 #import "drivers/SwitchFairPlay/SAPClient.h"
 
 #include <objc/message.h>

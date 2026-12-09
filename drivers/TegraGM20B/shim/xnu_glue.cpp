@@ -29,6 +29,7 @@
 #include "../../../kits/SwitchDMA/SwitchHwPage.h"
 #include "../../../kits/SwitchIdle/switch_idle.h"
 #include "../../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../../kits/SwitchTime/SwitchTime.h"
 #include "../../ArmGIC/SwitchInterrupts.h"
 #include "../../SwitchSuspend/SwitchWake.h"
 #include "../../TegraDisplayFlip/SwitchFrameTimeline.h"
@@ -393,8 +394,7 @@ bool sleepUntil(event_t event, Current current, nvxnu_u32 seq, uint64_t until_ns
 	const uint64_t now = nvxnu_nanotime();
 	if (until_ns <= now)
 		return false;
-	uint64_t interval = 0;
-	nanoseconds_to_absolutetime(until_ns - now, &interval);
+	const uint64_t interval = switch_abs_from_ns(until_ns - now);
 	assert_wait_deadline(event, THREAD_UNINT, mach_absolute_time() + interval);
 	if (current() != seq) {
 		clear_wait(current_thread(), THREAD_AWAKENED);

@@ -11,6 +11,7 @@
 #include "../../TegraVIC/SwitchNativeScanout.h"
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
 #include "../../TegraGM20B/TegraGM20BLayout.h"
+#include "display_dc_test_model.h"
 using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 constexpr int kIOMemoryMapperNone = 0, kIODirectionOut = 1, kIOReturnSuccess = 0;
@@ -26,20 +27,7 @@ namespace {
 std::vector<std::string> gOrder;
 }
 
-class OSObject {
-public:
-    unsigned refs = 1;
-
-    void retain()
-    {
-        ++refs;
-    }
-
-    void release()
-    {
-        --refs;
-    }
-};
+class OSObject : public display_test::RefCounted {};
 
 class IOMemoryDescriptor : public OSObject {
 public:

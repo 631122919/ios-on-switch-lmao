@@ -114,6 +114,58 @@ static inline bool a64opt_is_stub_site(uint32_t w)
     return a64x_needs_stub(a64x_classify(w), w);
 }
 
+static inline bool a64opt_decode_branch(uint32_t w, uint64_t pc, uint8_t *br_type, uint64_t *target, bool *uncond)
+{
+    if ((w & 0x7C000000u) == 0x14000000u) {
+        bool is_bl = (w >> 31) != 0;
+        *br_type = is_bl ? BR_BL : BR_B;
+        *target = pc + (uint64_t)(a64opt_sext(w & 0x3FFFFFFu, 26) * 4);
+        if (uncond)
+            *uncond = !is_bl;
+        return true;
+    }
+    if ((w & 0xFF000010u) == 0x54000000u) {
+        *br_type = BR_BCOND;
+        *target = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
+        if (uncond)
+            *uncond = (w & 0xFu) == 0xEu;
+        return true;
+    }
+    if ((w & 0x7E000000u) == 0x34000000u) {
+        *br_type = BR_CBZ;
+        *target = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
+        if (uncond)
+            *uncond = false;
+        return true;
+    }
+    if ((w & 0x7E000000u) == 0x36000000u) {
+        *br_type = BR_TBZ;
+        *target = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x3FFFu, 14) * 4);
+        if (uncond)
+            *uncond = false;
+        return true;
+    }
+    return false;
+}
+
+static inline bool a64opt_is_ldr_literal(uint32_t w, uint64_t pc, uint64_t *target)
+{
+    if ((w & 0x3B000000u) != 0x18000000u)
+        return false;
+    *target = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
+    return true;
+}
+
+static inline bool a64opt_is_adr_or_adrp(uint32_t w, uint64_t pc, bool *is_adrp, uint64_t *target)
+{
+    if ((w & 0x1F000000u) != 0x10000000u)
+        return false;
+    int64_t imm21 = a64opt_sext((((uint64_t)(w >> 5) & 0x7FFFFu) << 2) | ((w >> 29) & 3u), 21);
+    *is_adrp = (w >> 31) != 0;
+    *target = *is_adrp ? ((pc & ~0xFFFull) + (uint64_t)(imm21 * 4096)) : (pc + (uint64_t)imm21);
+    return true;
+}
+
 bool a64opt_blk_push(struct a64opt_blk *b, const struct a64opt_ir *ir);
 int32_t a64opt_func_add_blk(struct a64opt_func *fn);
 void a64opt_func_free(struct a64opt_func *fn);

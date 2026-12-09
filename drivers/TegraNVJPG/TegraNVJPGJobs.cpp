@@ -13,6 +13,7 @@
 #include "../TegraVIC/TegraVICSurface.h"
 #include "TegraNVJPG.h"
 #include "TegraNVJPGMapping.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineErrno.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../../kits/SwitchDMA/SwitchHwPage.h"
 #include "../../kits/SwitchMath/SwitchMath.h"
@@ -48,20 +49,7 @@ bool gEngineSleeping;                        // gQueueLock: engineThread asleep 
 
 IOReturn ioreturn(int err)
 {
-    switch (err) {
-    case 0:
-        return kIOReturnSuccess;
-    case -12:
-        return kIOReturnNoMemory;
-    case -22:
-        return kIOReturnBadArgument;
-    case -60:
-        return kIOReturnTimeout;
-    case -19:
-        return kIOReturnNotReady;
-    default:
-        return kIOReturnIOError;
-    }
+    return switch_errno_to_ioreturn(err, kIOReturnIOError);
 }
 
 uint32_t gFirstLogged;  // bit n: a decode into TEGRA_NVJPG_OUT_n has been logged (engine thread)

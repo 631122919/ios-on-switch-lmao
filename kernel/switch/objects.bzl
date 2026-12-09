@@ -102,6 +102,8 @@ SWITCH_OBJECTS = {
         ("osfmk/arm64/arm_vm_init.c", "ram/ram.c", [_KERNEL_VIRT_BASE]),
         ("osfmk/arm64/cpu.c", "idle/idle.c", []),
         ("osfmk/arm64/cpu.c", "idle/sleep_abort.c", []),
+        ("osfmk/kern/timer_call.c", "diag/kprof.c", []),
+        ("osfmk/kern/timer_call.c", "sched/boot_band.c", []),
         ("osfmk/kern/timer_call.c", "sched/stats.c", []),
         ("osfmk/kern/timer_call.c", "sched/render.c", []),
         ("osfmk/kern/timer_call.c", "sched/cpu.c", []),
@@ -208,7 +210,7 @@ def with_recorder(component, copts):
 
 _KPROF_OBJECTS = {
     "osfmk": [
-        "osfmk/kern/switch_kprof.c",
+        "switch:diag/kprof.c",
         "osfmk/kern/sched_prim.c",
         "osfmk/arm/cpu_common.c",
         "osfmk/vm/vm_fault.c",

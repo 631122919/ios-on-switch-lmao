@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from tools.gpu.maxwell import isa
+from tools.gpu.maxwell import floats, isa
 from tools.gpu.maxwell.execute import run_lane
 from tools.gpu.maxwell.stage import Memory, Stage
 
@@ -46,12 +46,8 @@ def load(runner: Path) -> dict:
     return json.loads(out.read_text())
 
 
-def f32(x: float) -> int:
-    return struct.unpack('<I', struct.pack('<f', x))[0]
-
-
-def value(word: int) -> float:
-    return struct.unpack('<f', struct.pack('<I', word))[0]
+f32 = floats.f32_bits
+value = floats.f32_value
 
 
 def floats(*xs: float) -> bytes:

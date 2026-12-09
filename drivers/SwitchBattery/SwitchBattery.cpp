@@ -28,8 +28,12 @@
 #include "../SwitchPower/SwitchEMC.h"
 #include "../SwitchPower/SwitchEMCGovernor.h"
 #include "../SwitchPower/SwitchPower.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchPower/SwitchSensors.h"
 #include "../SwitchSuspend/SwitchWake.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
+#include "../../kits/SwitchLock/SwitchAsyncFlight.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 class SwitchBattery;
 static SwitchBattery *gBatteryService;
@@ -142,11 +146,7 @@ void armRefreshTimer(IOTimerEventSource *timer, uint32_t ms)
 {
     if (ms >= kIdentifyRetryMS) {
         const uint32_t leewayMs = ms >= kRefreshMS ? kRefreshLeewayMS : kIdentifyLeewayMS;
-        uint64_t interval = 0;
-        uint64_t leeway = 0;
-        nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * NSEC_PER_MSEC, &interval);
-        nanoseconds_to_absolutetime(static_cast<uint64_t>(leewayMs) * NSEC_PER_MSEC, &leeway);
-        timer->setTimeout(kIOTimeOptionsWithLeeway, interval, leeway);
+        timer->setTimeout(kIOTimeOptionsWithLeeway, switch_abs_from_ms(ms), switch_abs_from_ms(leewayMs));
         return;
     }
     timer->setTimeoutMS(ms);
@@ -294,17 +294,7 @@ void notifyChargerReady();
 
 IOLock *boostLock()
 {
-    IOLock *lock = __atomic_load_n(&gBoostLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    IOLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gBoostLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return switch_lazy_lock(gBoostLock);
 }
 
 bool acquireChargerSync()
@@ -516,7 +506,7 @@ uint64_t calendarSeconds()
 
 uint16_t le16(const uint8_t b[2])
 {
-    return static_cast<uint16_t>(b[0] | (static_cast<unsigned>(b[1]) << 8));
+    return switch_le16(b);
 }
 
 void decodeReading(const uint8_t gaugeBuf[10][2], Reading *r)
@@ -630,14 +620,13 @@ class SwitchBattery : public SWITCH_BATTERY_SUPER {
     IOInterruptEventSource *pdSignal = nullptr;
     IOInterruptEventSource *chargerReadySignal = nullptr;
     IOSimpleLock *pdSignalLock = nullptr;
-    IOLock *i2cDrainLock = nullptr;
+    SwitchAsyncFlight i2cFlight = {};
     bool published = false;
     bool asleep = false;
     bool pdListening = false;
     bool serialPublished = false;
     bool reportedFailure = false;
-    unsigned alertCount[kAlertCount] = {};
-    uint64_t alertWindowStart[kAlertCount] = {};
+    switch_burst_window alertBurst[kAlertCount] = {};
     bool managed = false;
     bool zoneControl = false;
     charge::Zone zone = charge::Zone::Cold;
@@ -663,8 +652,6 @@ class SwitchBattery : public SWITCH_BATTERY_SUPER {
     bool needRequestApply = false;
     bool needRampStep = false;
     bool needRefresh = false;
-    bool i2cInFlight = false;
-    int i2cStatus = 0;
     tegra_i2c_request i2cReq = {};
     I2cStep steps[kMaxSteps] = {};
     unsigned stepCount = 0, stepIdx = 0;
@@ -860,15 +847,7 @@ void SwitchBattery::setKeyNumber(const char *key, int64_t value)
 void SwitchBattery::i2cCallback(void *ctx, int status)
 {
     auto *self = static_cast<SwitchBattery *>(ctx);
-    __atomic_store_n(&self->i2cStatus, status, __ATOMIC_RELEASE);
-    if (self->i2cDrainLock) {
-        IOLockLock(self->i2cDrainLock);
-        self->i2cInFlight = false;
-        IOLockWakeup(self->i2cDrainLock, &self->i2cInFlight, false);
-        IOLockUnlock(self->i2cDrainLock);
-    }
-    if (self->i2cDone)
-        self->i2cDone->interruptOccurred(nullptr, nullptr, 0);
+    self->i2cFlight.complete(status, self->i2cDone);
 }
 
 bool SwitchBattery::submitRead(uint8_t addr, uint8_t reg, void *dst, size_t len)
@@ -877,19 +856,10 @@ bool SwitchBattery::submitRead(uint8_t addr, uint8_t reg, void *dst, size_t len)
         stepErr = TEGRA_I2C_EINVAL;
         return false;
     }
-    if (i2cDrainLock) {
-        IOLockLock(i2cDrainLock);
-        i2cInFlight = true;
-        IOLockUnlock(i2cDrainLock);
-    }
+    i2cFlight.begin();
     const int err = tegra_i2c_read_async(kBus, &i2cReq, addr, reg, dst, len, &SwitchBattery::i2cCallback, this);
     if (err) {
-        if (i2cDrainLock) {
-            IOLockLock(i2cDrainLock);
-            i2cInFlight = false;
-            IOLockWakeup(i2cDrainLock, &i2cInFlight, false);
-            IOLockUnlock(i2cDrainLock);
-        }
+        i2cFlight.abort();
         stepErr = err;
         return false;
     }
@@ -902,19 +872,10 @@ bool SwitchBattery::submitWrite(uint8_t addr, uint8_t reg, const void *src, size
         stepErr = TEGRA_I2C_EINVAL;
         return false;
     }
-    if (i2cDrainLock) {
-        IOLockLock(i2cDrainLock);
-        i2cInFlight = true;
-        IOLockUnlock(i2cDrainLock);
-    }
+    i2cFlight.begin();
     const int err = tegra_i2c_write_async(kBus, &i2cReq, addr, reg, src, len, &SwitchBattery::i2cCallback, this);
     if (err) {
-        if (i2cDrainLock) {
-            IOLockLock(i2cDrainLock);
-            i2cInFlight = false;
-            IOLockWakeup(i2cDrainLock, &i2cInFlight, false);
-            IOLockUnlock(i2cDrainLock);
-        }
+        i2cFlight.abort();
         stepErr = err;
         return false;
     }
@@ -923,18 +884,7 @@ bool SwitchBattery::submitWrite(uint8_t addr, uint8_t reg, const void *src, size
 
 void SwitchBattery::drainI2c()
 {
-    if (!i2cDrainLock)
-        return;
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
-    IOLockLock(i2cDrainLock);
-    while (i2cInFlight && mach_absolute_time() < deadline) {
-        if (IOLockSleepDeadline(i2cDrainLock, &i2cInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
-            break;
-    }
-    const bool stuck = i2cInFlight;
-    IOLockUnlock(i2cDrainLock);
-    if (stuck)
+    if (!i2cFlight.drainTimeoutMs(500))
         IOLog("SwitchBattery: I2C transfer still in flight after 500 ms\n");
 }
 
@@ -1149,7 +1099,7 @@ void SwitchBattery::i2cDoneFired(OSObject *owner, IOInterruptEventSource *, int)
         self->phase = FsmPhase::Idle;
         return;
     }
-    const int status = __atomic_load_n(&self->i2cStatus, __ATOMIC_ACQUIRE);
+    const int status = self->i2cFlight.status();
     const I2cStep &s = self->steps[self->stepIdx];
     if (status != TEGRA_I2C_OK) {
         if (!s.ignoreErr) {
@@ -2158,9 +2108,9 @@ bool SwitchBattery::start(IOService *provider)
     chargerReadySignal =
         loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchBattery::chargerReadyFired) : nullptr;
     pdSignalLock = IOSimpleLockAlloc();
-    i2cDrainLock = IOLockAlloc();
+    const bool i2cFlightOk = i2cFlight.init();
     if (!loop || !timer || !rampTimer || !i2cDone || !pdSignal || !chargerReadySignal || !pdSignalLock ||
-        !i2cDrainLock || loop->addEventSource(timer) != kIOReturnSuccess ||
+        !i2cFlightOk || loop->addEventSource(timer) != kIOReturnSuccess ||
         loop->addEventSource(rampTimer) != kIOReturnSuccess || loop->addEventSource(i2cDone) != kIOReturnSuccess ||
         loop->addEventSource(pdSignal) != kIOReturnSuccess ||
         loop->addEventSource(chargerReadySignal) != kIOReturnSuccess) {
@@ -2292,10 +2242,7 @@ void SwitchBattery::free()
     }
     timer = rampTimer = nullptr;
     OSSafeReleaseNULL(loop);
-    if (i2cDrainLock) {
-        IOLockFree(i2cDrainLock);
-        i2cDrainLock = nullptr;
-    }
+    i2cFlight.destroy();
     if (pdSignalLock) {
         IOSimpleLockFree(pdSignalLock);
         pdSignalLock = nullptr;
@@ -2589,17 +2536,11 @@ void SwitchBattery::alertFired(OSObject *owner, IOInterruptEventSource *sender, 
         ++i;
     if (i == kAlertCount)
         return;
-    const uint64_t now = mach_absolute_time();
     uint64_t elapsedNS = 0;
-    absolutetime_to_nanoseconds(now - self->alertWindowStart[i], &elapsedNS);
-    if (elapsedNS > 1000000000ULL) {
-        self->alertWindowStart[i] = now;
-        self->alertCount[i] = 0;
-    }
-    if (++self->alertCount[i] > kAlertBurst) {
+    if (switch_burst_window_hit(&self->alertBurst[i], mach_absolute_time(), 1000000000ULL, kAlertBurst, &elapsedNS)) {
         char state[256];
         tegra_gpio_describe(kAlerts[i].gpio, state, sizeof(state));
-        panic("SwitchBattery: %s fired %u times in %llu ms, %s", kAlerts[i].name, self->alertCount[i],
+        panic("SwitchBattery: %s fired %u times in %llu ms, %s", kAlerts[i].name, self->alertBurst[i].count,
               elapsedNS / 1000000, state);
     }
     self->timer->setTimeoutMS(kSettleMS);

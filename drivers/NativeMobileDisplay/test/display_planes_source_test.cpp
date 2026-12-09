@@ -261,8 +261,8 @@ TEST(DisplayPlanesSource, RefusedLayoutsLoggedOnlyByDebugKernels)
                     "uint32_t, uint32_t, const native_planes::Limits &) {}"));
     const CodeText statsOn(Configured(totals, "SWITCH_FRAME_TIMELINE", true));
     const CodeText statsOff(Configured(totals, "SWITCH_FRAME_TIMELINE", false));
-    EXPECT_TRUE(statsOn.has("sysctl_register_oid(&planeTotalOids[i]);"));
-    EXPECT_FALSE(statsOff.has("sysctl_register_oid(&planeTotalOids[i]);"));
+    EXPECT_TRUE(statsOn.has("switch_sysctl_register_batch(planeTotalOids,"));
+    EXPECT_FALSE(statsOff.has("switch_sysctl_register_batch(planeTotalOids,"));
 }
 
 // Window B changes whose surface the GPU renders follow NativePlaneFence.h: they ride on the window A frame's present,

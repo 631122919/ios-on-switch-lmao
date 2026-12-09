@@ -249,10 +249,7 @@ int switch_gpu_event_resolve_locked(switch_gpu_event *event, uint64_t value,
 {
 	if (switch_gpu_event_native_value(event->native) >= value || event->readyThrough >= value)
 		return 1;
-	switch_gpu_event_signal *chosen = nullptr;
-	for (auto *signal = event->signals; signal; signal = signal->next)
-		if (signal->value >= value && (!chosen || signal->value < chosen->value))
-			chosen = signal;
+	switch_gpu_event_signal *chosen = switchGpuEventFindSignalLocked(event, value);
 	if (!chosen)
 		return event->failure && value <= event->failedThrough ? 1 : 0;
 	const int chosenResult = __atomic_load_n(&chosen->result, __ATOMIC_ACQUIRE);
@@ -320,21 +317,7 @@ extern "C" int switch_gpu_event_signal_prepare(switch_gpu_event *event, uint64_t
 extern "C" int switch_gpu_event_signal_bind(switch_gpu_event_signal *signal,
 					    const switch_gpu_backing_token *token)
 {
-	if (!signal || !token || !token->engine)
-		return -22;
-	if (signal->bound)
-		return signal->token.engine == token->engine &&
-				       signal->token.queue == token->queue &&
-				       signal->token.reset_generation == token->reset_generation &&
-				       signal->token.value == token->value
-			       ? 0
-			       : -22;
-	const int result = switch_gpu_backing_token_retain(token);
-	if (result)
-		return result;
-	signal->token = *token;
-	signal->bound = true;
-	return 0;
+	return signal ? switchGpuBindBackingToken(signal->token, signal->bound, token) : -22;
 }
 
 extern "C" void switch_gpu_event_signal_commit(switch_gpu_event_signal **owned)

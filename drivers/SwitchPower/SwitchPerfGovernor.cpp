@@ -65,6 +65,7 @@
 #include "SwitchPower.h"
 #include "../NativeSwitchBlock/SwitchCryptex.h"  // switch_boot_io_complete
 #include "../TegraGM20B/TegraGM20BGpu.h"         // tegra_gm20b_perf_hint, tegra_gm20b_idle_tick: the GPU's idle clock
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 extern "C" void switch_gpu_mode_notify(int game_mode, int lpm);
 extern "C" void switch_sfi_set_windows(uint32_t windows);
@@ -110,13 +111,6 @@ constexpr unsigned kMaxGameGroups = 16;
 uint64_t gGameGroups[kMaxGameGroups];
 bool gNotifiedGame;
 bool gNotifiedLpm;
-
-uint64_t absUs(uint64_t us)
-{
-    uint64_t abs = 0;
-    nanoseconds_to_absolutetime(us * 1000, &abs);
-    return abs;
-}
 
 // The tick's own state. XNU runs deadline_passed on one CPU at a time: the CPU whose cmpxchg took
 // sched_perfcontrol_callback_deadline to 0 (sched_timeshare_consider_maintenance, both trees), until deadlinePassed
@@ -512,16 +506,16 @@ bool switchperf::start(const uint32_t *khz, const uint32_t *mv, unsigned count, 
         next.cpus = kCpus;
     if (!next.cpus)
         next.cpus = 1;
-    next.tunables = {kCpuUpPermille, kCpuTargetPermille, absUs(kCpuDownHoldUs)};
-    next.waitTunables = {kWaitEnterBusyPermille, kWaitQuietBusyPermille, kWaitEnterWindows, absUs(kWaitMinHoldUs),
-                         absUs(kWaitQuietHoldUs)};
-    next.window = absUs(kCpuWindowUs);
-    next.logWindow = absUs(kLogWindowUs);
-    next.touchHold = absUs(kBoostTouchUs);
-    next.frameHold = absUs(kBoostFrameUs);
-    next.launchHold = absUs(kBoostLaunchUs);
-    next.launchWait = absUs(kWaitLaunchUs);
-    next.rungTouch = absUs(kRungTouchUs);
+    next.tunables = {kCpuUpPermille, kCpuTargetPermille, switch_abs_from_us(kCpuDownHoldUs)};
+    next.waitTunables = {kWaitEnterBusyPermille, kWaitQuietBusyPermille, kWaitEnterWindows,
+                         switch_abs_from_us(kWaitMinHoldUs), switch_abs_from_us(kWaitQuietHoldUs)};
+    next.window = switch_abs_from_us(kCpuWindowUs);
+    next.logWindow = switch_abs_from_us(kLogWindowUs);
+    next.touchHold = switch_abs_from_us(kBoostTouchUs);
+    next.frameHold = switch_abs_from_us(kBoostFrameUs);
+    next.launchHold = switch_abs_from_us(kBoostLaunchUs);
+    next.launchWait = switch_abs_from_us(kWaitLaunchUs);
+    next.rungTouch = switch_abs_from_us(kRungTouchUs);
     __atomic_store_n(&gCtx, ctx, __ATOMIC_RELEASE);
     __atomic_store_n(&gSignal, signal, __ATOMIC_RELEASE);
     __atomic_store_n(&gApplied, next.start, __ATOMIC_RELEASE);

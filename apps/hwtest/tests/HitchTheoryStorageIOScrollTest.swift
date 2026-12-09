@@ -16,25 +16,11 @@ struct HitchTheoryStorageIOScrollTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let workspace = try StorageIOChurnRunner.Workspace.prepare()
         defer { workspace.cleanup() }
-
-        let stage = await context.onStage(fullScreen: true) { HitchTheoryScrollStage($0, layout: .list) }
-        await MainActor.run { stage.start() }
-        try await Task.sleep(nanoseconds: 300_000_000)
-
-        let baseStart = CACurrentMediaTime()
-        try await Task.sleep(nanoseconds: UInt64(Self.baselineSeconds * 1e9))
-        let baseEnd = CACurrentMediaTime()
-
-        let ioStart = CACurrentMediaTime()
-        let stats = try await StorageIOChurnRunner.run(workspace: workspace, duration: Self.ioSeconds)
-        let ioEnd = CACurrentMediaTime()
-
-        try await Task.sleep(nanoseconds: 150_000_000)
-        await stage.stop()
-        let (base, active) = await MainActor.run {
-            (stage.window(from: baseStart, to: baseEnd), stage.window(from: ioStart, to: ioEnd))
+        let (base, active, stats) = try await HitchTheory.runScrollSession(
+            context, layout: .list, baselineSeconds: Self.baselineSeconds
+        ) { _ in
+            try await StorageIOChurnRunner.run(workspace: workspace, duration: Self.ioSeconds)
         }
-        await context.clearStage()
         return Self.judge(base: base, active: active, stats: stats)
     }
 
@@ -71,23 +57,13 @@ struct HitchTheoryStorageIOScrollTest: HWTest {
             )
         )
 
-        let presentP99 = Stats.percentile(active.presentMs, 0.99)
-        let presentMax = active.presentMs.max() ?? 0
         let ioRan = !stats.read4kMs.isEmpty && !stats.read16kMs.isEmpty
             && !stats.writeMs.isEmpty && !stats.fsyncMs.isEmpty
         return .judged(
-            [
-                ("baseline captured >= 60 frames (\(base.presentMs.count))", base.presentMs.count >= 60),
-                ("under-IO captured >= 140 frames (\(active.presentMs.count))", active.presentMs.count >= 140),
-                ("random 4K/16K reads, writes and fsync ran (\(stats.allOpsMs.count) ops)", ioRan),
-                ("present p99 < 50 ms (\(String(format: "%.1f", presentP99)) ms)", presentP99 < 50),
-                ("present max < 150 ms (\(String(format: "%.1f", presentMax)) ms)", presentMax < 150),
-                ("1%-low fps >= 20 (\(String(format: "%.1f", active.fps1Pct)))", active.fps1Pct >= 20),
-                (
-                    "hitches (\(active.presentHitches)) within baseline + 12 (\(base.presentHitches + 12))",
-                    active.presentHitches <= base.presentHitches + 12
-                ),
-            ],
+            HitchTheory.scrollPacingChecks(
+                base: base, active: active, activeLabel: "under-IO",
+                workloadCheck: ("random 4K/16K reads, writes and fsync ran (\(stats.allOpsMs.count) ops)", ioRan)
+            ),
             metrics
         )
     }

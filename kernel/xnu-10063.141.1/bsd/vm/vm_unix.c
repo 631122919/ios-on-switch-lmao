@@ -108,7 +108,7 @@
 #include <vm/vm_protos.h>
 #if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT && CONFIG_CODE_DECRYPTION
 #include <kern/page_decrypt.h>   /* SwitchHomeGrid pager */
-#include <vm/switch_ui_scale_sites.h>
+#include <switch/ui_scale_sites.h>
 #if defined(SWITCH_IPSW_KIND_21H461)
 #include <kern/clock.h>
 #include <os/log.h>
@@ -117,7 +117,7 @@
 #endif
 #if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT
 #include <pexpert/pexpert.h>
-#include <vm/switch_ui_scale.h>
+#include <switch/ui_scale.h>
 #endif
 
 #include <sys/kern_memorystatus.h>

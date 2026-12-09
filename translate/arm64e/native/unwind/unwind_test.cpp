@@ -1,57 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <gtest/gtest.h>
 
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
-#include <sys/mman.h>
-
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <map>
-#include <string>
 #include <vector>
 
+#include "translate/arm64e/native/splice_test_harness.h"
+
 extern "C" {
-#include "translate/arm64e/a64x/a64x.h"
-#include "translate/arm64e/macho/splice.h"
 #include "translate/arm64e/opt/a64opt_clonemap.h"
 }
 
 namespace {
 
+using namespace switch_test;
+
 constexpr const char *kUnwindSplicePath = "translate/arm64e/native/unwind/unwind.a64xsplice";
-
-std::vector<uint8_t> slurp(const char *path)
-{
-    std::ifstream f(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-}
-
-uint32_t readU32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-uint64_t readU64(const uint8_t *p)
-{
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-void writeU32(uint8_t *p, uint32_t v)
-{
-    memcpy(p, &v, sizeof(v));
-}
-
-void writeU64(uint8_t *p, uint64_t v)
-{
-    memcpy(p, &v, sizeof(v));
-}
 
 struct FakeCursor {
     uint8_t pad0[0x110];
@@ -111,101 +76,31 @@ extern "C" bool mock_get_func_name_body(FakeCursor *cursor, char *buf, size_t le
     return true;
 }
 
-struct LoadedUnwindUnit {
-    uint8_t *mem = nullptr;
-    size_t map_size = 0;
+struct LoadedUnwindUnit : LoadedUnit {
     size_t anchor_off = SIZE_MAX;
-    size_t table_off = 0;
-    const a64x_splice_bundle *bundle = nullptr;
-
-    ~LoadedUnwindUnit()
-    {
-        if (mem)
-            munmap(mem, map_size);
-    }
 
     bool load(const a64x_splice_bundle &b)
     {
-        bundle = &b;
-        if (b.nunits != 1)
+        const std::map<uint64_t, const void *> mocks = {
+            {0x2c96df7e0ull, reinterpret_cast<const void *>(&mock_set_info_body)},
+            {0x2c96e2a50ull, reinterpret_cast<const void *>(&mock_get_func_name_body)},
+        };
+        if (!LoadedUnit::load(b, nullptr, mocks, 32768u))
             return false;
         const a64x_splice_unit &u = b.units[0];
-        const size_t tramp_bytes = static_cast<size_t>(u.nimports) * 20u;
-        table_off = ((u.total_size + 15u) & ~15u) + ((tramp_bytes + 15u) & ~15u);
-        map_size = (table_off + 32768u + 16383u) & ~16383u;
-        void *p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-        if (p == MAP_FAILED)
-            return false;
-        mem = static_cast<uint8_t *>(p);
-        pthread_jit_write_protect_np(0);
-        memset(mem, 0, map_size);
-        memcpy(mem, b.code + u.code_off, u.total_size);
-
         for (uint32_t o = u.text_size; o + 16 <= u.total_size; o += 8) {
             if (readU64(mem + o) == A64OPT_CLONEMAP_ANCHOR_MAGIC && readU64(mem + o + 8) == 0) {
                 anchor_off = o + 8;
                 break;
             }
         }
-        if (anchor_off == SIZE_MAX) {
-            pthread_jit_write_protect_np(1);
-            return false;
-        }
-
-        const uint64_t base = reinterpret_cast<uint64_t>(mem);
-        for (uint32_t i = 0; i < u.nrelocs; i++) {
-            const a64x_splice_reloc &r = b.relocs[u.first_reloc + i];
-            uint32_t orig = readU32(mem + r.insn_off), out = 0;
-            bool ok = false;
-            if (r.kind == A64X_SPLICE_RELOC_PAGE21)
-                ok = a64x_splice_patch_adrp(orig, base + r.insn_off, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_PAGEOFF12)
-                ok = a64x_splice_patch_pageoff12(orig, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_ADR21)
-                ok = a64x_splice_patch_adr(orig, base + r.insn_off, base + r.target_off, &out);
-            if (!ok) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + r.insn_off, out);
-        }
-
-        const std::map<uint64_t, const void *> mocks = {
-            {0x2c96df7e0ull, reinterpret_cast<const void *>(&mock_set_info_body)},
-            {0x2c96e2a50ull, reinterpret_cast<const void *>(&mock_get_func_name_body)},
-        };
-        size_t tramp_off = (u.total_size + 15u) & ~15u;
-        for (uint32_t i = 0; i < u.nimports; i++) {
-            const a64x_splice_import &im = b.imports[u.first_import + i];
-            auto it = mocks.find(im.target_va);
-            if (it == mocks.end()) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            const uint64_t target = reinterpret_cast<uint64_t>(it->second);
-            const uint64_t tramp_va = base + tramp_off;
-            writeU32(mem + tramp_off + 0, 0xD2800010u | (static_cast<uint32_t>((target >> 0) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 4, 0xF2A00010u | (static_cast<uint32_t>((target >> 16) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 8, 0xF2C00010u | (static_cast<uint32_t>((target >> 32) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 12, 0xF2E00010u | (static_cast<uint32_t>((target >> 48) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 16, 0xD61F0200u);
-            tramp_off += 20;
-            uint32_t br = 0;
-            if (!a64x_splice_patch_branch26(base + im.insn_off, tramp_va, im.is_call != 0, &br)) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + im.insn_off, br);
-        }
-        sys_icache_invalidate(mem, map_size);
-        pthread_jit_write_protect_np(1);
-        return true;
+        return anchor_off != SIZE_MAX;
     }
 
     void installTable(uint64_t dsc_base, int64_t slide, const std::vector<a64opt_clonemap_entry> &entries, bool enable)
     {
         pthread_jit_write_protect_np(0);
-        const uint64_t hdr_runtime_va = reinterpret_cast<uint64_t>(mem + table_off);
+        const uint64_t hdr_runtime_va = reinterpret_cast<uint64_t>(mem + tail_off);
         const uint64_t anchor_runtime_va = reinterpret_cast<uint64_t>(mem + anchor_off);
         a64opt_clonemap_hdr hdr = {
             .magic = A64OPT_CLONEMAP_MAGIC,
@@ -213,39 +108,23 @@ struct LoadedUnwindUnit {
             .dsc_base = dsc_base,
             .hdr_unslid_va = static_cast<uint64_t>(static_cast<int64_t>(hdr_runtime_va) - slide),
         };
-        memcpy(mem + table_off, &hdr, sizeof(hdr));
+        memcpy(mem + tail_off, &hdr, sizeof(hdr));
         if (!entries.empty()) {
-            memcpy(mem + table_off + sizeof(hdr), entries.data(), entries.size() * sizeof(entries[0]));
+            memcpy(mem + tail_off + sizeof(hdr), entries.data(), entries.size() * sizeof(entries[0]));
         }
         const int64_t rel = enable ? static_cast<int64_t>(hdr_runtime_va - anchor_runtime_va) : 0;
         writeU64(mem + anchor_off, static_cast<uint64_t>(rel));
         sys_icache_invalidate(mem, map_size);
         pthread_jit_write_protect_np(1);
     }
-
-    template <typename Fn> Fn entryByVa(uint64_t target_va) const
-    {
-        const a64x_splice_unit &u = bundle->units[0];
-        for (uint32_t i = 0; i < u.nentries; i++) {
-            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
-            if (e.target_va == target_va)
-                return reinterpret_cast<Fn>(mem + e.code_off);
-        }
-        return nullptr;
-    }
 };
 
-struct UnwindSpliceTest : ::testing::Test {
-    std::vector<uint8_t> raw;
-    a64x_splice_bundle b{};
+struct UnwindSpliceTest : SpliceBundleFixture {
     LoadedUnwindUnit unit;
 
     void SetUp() override
     {
-        raw = slurp(kUnwindSplicePath);
-        ASSERT_GT(raw.size(), sizeof(a64x_splice_hdr)) << kUnwindSplicePath;
-        char err[256] = {};
-        ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+        openBundleFile(kUnwindSplicePath);
         ASSERT_TRUE(unit.load(b));
     }
 };

@@ -81,17 +81,23 @@ filegroup(
     ],
 )
 
-py_test(
-    name = "gpucheck_test",
-    srcs = ["gpucheck_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "gpulog_test",
-    srcs = ["gpulog_test.py"],
-    deps = [":emu_lib"],
-)
+[
+    py_test(
+        name = name + "_test",
+        srcs = [name + "_test.py"],
+        deps = [":emu_lib"],
+    )
+    for name in [
+        "cachecheck",
+        "gpucheck",
+        "gpulog",
+        "hidcheck",
+        "msgbuf",
+        "report",
+        "sdcard",
+        "usbcheck",
+    ]
+]
 
 # bazel run //tools/emu:build: the patched tegra_qemu, built once per Mac (README.md).
 py_binary(
@@ -117,59 +123,20 @@ py_test(
     deps = [":boot_lib"],
 )
 
-# Display controller A and the SMMU of the patched tegra_qemu under qtest, run from the shared emulator build of the
-# current patches (bazel run //tools/emu:build makes it). A Mac that has never built tegra_qemu skips it.
-py_test(
-    name = "dc_test",
-    srcs = ["dc_test.py"],
-    tags = ["requires-darwin"],
-    deps = [":emu_lib"],
-)
+# Display controller A, SMMU, USB-C PD and XUSB bring-up under qtest from the shared emulator build.
+[
+    py_test(
+        name = name + "_test",
+        srcs = [name + "_test.py"],
+        tags = ["requires-darwin"],
+        deps = [":emu_lib"],
+    )
+    for name in [
+        "dc",
+        "usb",
+    ]
+]
 
-py_test(
-    name = "cachecheck_test",
-    srcs = ["cachecheck_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "hidcheck_test",
-    srcs = ["hidcheck_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "usbcheck_test",
-    srcs = ["usbcheck_test.py"],
-    deps = [":emu_lib"],
-)
-
-# The USB-C port's PD controller and charger, replaying the device's trace, and the XUSB host's bring-up, under qtest
-# from the shared emulator build of the current patches (or SWITCH_EMU_QEMU_CACHE's, passed with --test_env).
-py_test(
-    name = "usb_test",
-    srcs = ["usb_test.py"],
-    tags = ["requires-darwin"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "msgbuf_test",
-    srcs = ["msgbuf_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "report_test",
-    srcs = ["report_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "sdcard_test",
-    srcs = ["sdcard_test.py"],
-    deps = [":emu_lib"],
-)
 # bazel run //tools/emu:boot -- --kind=ios17|ios27 [--sd IMAGE] [--seconds N] (README.md).
 py_library(
     name = "boot_lib",

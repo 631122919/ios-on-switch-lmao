@@ -68,125 +68,71 @@ py_test(
     deps = [":lib"],
 )
 
-py_test(
-    name = "host1x_test",
-    size = "small",
-    srcs = ["host1x_test.py"],
-    deps = [":lib"],
-)
+[
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = [name + "_test.py"],
+        deps = [":lib"],
+    )
+    for name in [
+        "cpu",
+        "hitches",
+        "host1x",
+        "live",
+        "pacing",
+        "ringframes",
+        "trace",
+        "vm",
+    ]
+]
 
-py_test(
-    name = "compositor_test",
-    size = "small",
-    srcs = [
-        "compositor_test.py",
-        "dumps_test.py",
-    ],
-    main = "compositor_test.py",
-    deps = [":lib"],
-)
-
-py_test(
-    name = "relbuf_test",
-    size = "small",
-    srcs = [
-        "compositor_test.py",
-        "dumps_test.py",
-        "relbuf_test.py",
-    ],
-    main = "relbuf_test.py",
-    deps = [":lib"],
-)
-
-py_test(
-    name = "swapstage_test",
-    size = "small",
-    srcs = [
-        "compositor_test.py",
-        "dumps_test.py",
-        "swapstage_test.py",
-    ],
-    main = "swapstage_test.py",
-    deps = [":lib"],
-)
-
-py_test(
-    name = "cpu_test",
-    size = "small",
-    srcs = ["cpu_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "pacing_test",
-    size = "small",
-    srcs = ["pacing_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "wakes_test",
-    size = "small",
-    srcs = [
-        "dumps_test.py",
-        "wakes_test.py",
-    ],
-    main = "wakes_test.py",
-    deps = [":lib"],
-)
-
-py_test(
-    name = "ringcpi_test",
-    size = "small",
-    srcs = [
-        "compositor_test.py",
-        "dumps_test.py",
-        "ringcpi_test.py",
-    ],
-    main = "ringcpi_test.py",
-    deps = [":lib"],
-)
-
-py_test(
-    name = "ringframes_test",
-    size = "small",
-    srcs = ["ringframes_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "hitches_test",
-    size = "small",
-    srcs = ["hitches_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "trace_test",
-    size = "small",
-    srcs = ["trace_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "live_test",
-    size = "small",
-    srcs = ["live_test.py"],
-    deps = [":lib"],
-)
+[
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = extra + [name + "_test.py"],
+        main = name + "_test.py",
+        deps = [":lib"],
+    )
+    for name, extra in [
+        (
+            "compositor",
+            ["dumps_test.py"],
+        ),
+        (
+            "relbuf",
+            [
+                "compositor_test.py",
+                "dumps_test.py",
+            ],
+        ),
+        (
+            "ringcpi",
+            [
+                "compositor_test.py",
+                "dumps_test.py",
+            ],
+        ),
+        (
+            "swapstage",
+            [
+                "compositor_test.py",
+                "dumps_test.py",
+            ],
+        ),
+        (
+            "wakes",
+            ["dumps_test.py"],
+        ),
+    ]
+]
 
 py_test(
     name = "signposts_test",
     size = "small",
     srcs = ["signposts_test.py"],
     data = ["testdata/stall-signposts.ndjson"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "vm_test",
-    size = "small",
-    srcs = ["vm_test.py"],
     deps = [":lib"],
 )
 

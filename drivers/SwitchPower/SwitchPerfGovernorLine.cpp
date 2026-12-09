@@ -6,6 +6,7 @@
 #include "SwitchPerfGovernorState.h"
 #include "../SwitchBattery/SwitchBattery.h"  // switch_battery_avg_ma: the draw beside the clocks
 #include "../TegraDFLL/TegraDFLL.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 namespace {
 constexpr unsigned kLineTries = 4;
@@ -182,9 +183,7 @@ void switchperf::lineFormat(const LineTaken &taken, unsigned index, char *line, 
     (void)len;
 #else
     const Config &in = config();
-    uint64_t spanUs = 0;
-    absolutetime_to_nanoseconds(taken.span, &spanUs);
-    spanUs /= 1000;
+    const uint64_t spanUs = switch_abs_to_us(taken.span);
     size_t n = static_cast<size_t>(snprintf(line, len, "SwitchPerf governor: %llu ms:", spanUs / 1000));
     for (unsigned i = 0; i < in.count && n < len; ++i) {
         if (!taken.residency[i] && (i < taken.lo || i > taken.hi))

@@ -16,42 +16,26 @@ struct HitchTheoryVMMadviseChurnTest: HWTest {
     static let churnSeconds = 3.5
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let setup: (HitchTheoryScrollStage, MainLayerChurner) = await context.onStage(fullScreen: true) { view in
-            let scroll = HitchTheoryScrollStage(view, layout: .list)
-            let screen = HitchTheory.screenBounds(for: view)
-            let rect = CGRect(x: 12, y: screen.height - 116, width: 104, height: 104)
-            let layerChurner = MainLayerChurner(hostFrame: rect)
-            scroll.addChurnLayer(layerChurner.layer)
-            return (scroll, layerChurner)
-        }
-        let (stage, churner) = setup
-        await MainActor.run { stage.start() }
-        try await Task.sleep(nanoseconds: 300_000_000)
-
-        let baseStart = CACurrentMediaTime()
-        try await Task.sleep(nanoseconds: UInt64(Self.baselineSeconds * 1e9))
-        let baseEnd = CACurrentMediaTime()
-
-        await MainActor.run {
-            stage.onTick = { frame in
-                if frame % 3 == 0 { churner.step(frame: frame) }
+        let (base, active, stats, churner) = try await HitchTheory.runScrollSession(
+            context, layout: .list, baselineSeconds: Self.baselineSeconds,
+            setup: { view, scroll -> MainLayerChurner in
+                let screen = view.screenBounds
+                let rect = CGRect(x: 12, y: screen.height - 116, width: 104, height: 104)
+                let layerChurner = MainLayerChurner(hostFrame: rect)
+                scroll.addChurnLayer(layerChurner.layer)
+                return layerChurner
             }
+        ) { stage, churner in
+            await MainActor.run {
+                stage.onTick = { frame in
+                    if frame % 3 == 0 { churner.step(frame: frame) }
+                }
+            }
+            let stats = await VMChurnRunner.run(duration: Self.churnSeconds)
+            await MainActor.run { stage.onTick = nil }
+            return stats
         }
-        let churnStart = CACurrentMediaTime()
-        let stats = await VMChurnRunner.run(duration: Self.churnSeconds)
-        let churnEnd = CACurrentMediaTime()
-        await MainActor.run { stage.onTick = nil }
-
-        try await Task.sleep(nanoseconds: 150_000_000)
-        await stage.stop()
-        let (base, active, mainLayerMs) = await MainActor.run {
-            (
-                stage.window(from: baseStart, to: baseEnd),
-                stage.window(from: churnStart, to: churnEnd),
-                churner.timingsMs
-            )
-        }
-        await context.clearStage()
+        let mainLayerMs = await MainActor.run { churner.timingsMs }
         return Self.judge(base: base, active: active, stats: stats, mainLayerMs: mainLayerMs)
     }
 
@@ -83,26 +67,16 @@ struct HitchTheoryVMMadviseChurnTest: HWTest {
         )
         metrics.set("vm_failures", stats.vmFailures)
 
-        let presentP99 = Stats.percentile(active.presentMs, 0.99)
-        let presentMax = active.presentMs.max() ?? 0
         let linkP99 = Stats.percentile(active.linkMs, 0.99)
         return .judged(
-            [
-                ("baseline captured >= 60 frames (\(base.presentMs.count))", base.presentMs.count >= 60),
-                ("churn captured >= 140 frames (\(active.presentMs.count))", active.presentMs.count >= 140),
-                (
+            HitchTheory.scrollPacingChecks(
+                base: base, active: active, activeLabel: "churn",
+                workloadCheck: (
                     "VM/malloc churn ran cleanly (\(stats.allocMs.count) ops, \(stats.vmFailures) fail)",
                     stats.allocMs.count >= 50 && stats.vmFailures == 0
                 ),
-                ("present p99 < 50 ms (\(String(format: "%.1f", presentP99)) ms)", presentP99 < 50),
-                ("present max < 150 ms (\(String(format: "%.1f", presentMax)) ms)", presentMax < 150),
-                ("1%-low fps >= 20 (\(String(format: "%.1f", active.fps1Pct)))", active.fps1Pct >= 20),
-                ("link p99 < 50 ms (\(String(format: "%.1f", linkP99)) ms)", linkP99 < 50),
-                (
-                    "hitches (\(active.presentHitches)) within baseline + 12 (\(base.presentHitches + 12))",
-                    active.presentHitches <= base.presentHitches + 12
-                ),
-            ],
+                extra: [("link p99 < 50 ms (\(String(format: "%.1f", linkP99)) ms)", linkP99 < 50)]
+            ),
             metrics
         )
     }

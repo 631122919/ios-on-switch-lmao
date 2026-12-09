@@ -69,6 +69,9 @@ private:
 
     bool rewriteLocked(const std::vector<Span> &spans, std::vector<Span> *moved = nullptr);
     bool trimLocked(uint64_t room);
+    bool readReplaySpan(uint64_t generation, const Span &s, std::string &request, bool &stale);
+    void finishReplay(uint64_t generation, size_t readCount, std::vector<std::pair<gm20b::Digest, Span>> &kept,
+                      std::set<gm20b::Digest> &seen);
 };
 
 }  // namespace switch_compiler

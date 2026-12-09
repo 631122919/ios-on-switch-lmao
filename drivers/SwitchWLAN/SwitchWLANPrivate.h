@@ -11,7 +11,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 // Every device register access, for the host's msgbuf model (test/switch_wlan_msgbuf_test.cpp counts the PCIe reads
 // a received or sent frame costs); nothing in the kernel build.
@@ -87,7 +89,10 @@ enum class StepStatus : uint8_t {
     kWaitMs,
 };
 
-uint64_t nowNs();
+inline uint64_t nowNs()
+{
+    return switch_now_ns();
+}
 
 // DMA memory shared with the chip goes through kits/SwitchDMA's cache maintenance: the AFI is not coherent with the
 // CPU caches (Linux uses dma_alloc_coherent's non-cacheable remap; nxk an uncached mapping), so every line the chip
@@ -98,31 +103,27 @@ uint64_t nowNs();
 // Little-endian fields of firmware messages, any alignment (the build is -mstrict-align).
 inline uint16_t le16(const uint8_t *p)
 {
-    return static_cast<uint16_t>(p[0] | (static_cast<unsigned>(p[1]) << 8));
+    return switch_le16(p);
 }
 
 inline uint32_t le32(const uint8_t *p)
 {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
+    return switch_le32(p);
 }
 
 inline uint32_t be32(const uint8_t *p)
 {
-    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+    return switch_be32(p);
 }
 
 inline void put16(uint8_t *p, uint16_t v)
 {
-    p[0] = static_cast<uint8_t>(v);
-    p[1] = static_cast<uint8_t>(v >> 8);
+    switch_put_le16(p, v);
 }
 
 inline void put32(uint8_t *p, uint32_t v)
 {
-    for (unsigned i = 0; i < 4; ++i)
-        p[i] = static_cast<uint8_t>(v >> (8 * i));
+    switch_put_le32(p, v);
 }
 
 // --- TegraPCIe.cpp: the T210B01 PCIe root complex, root port 1 (x1, UPHY lane 0), the BCM4356 behind it ---------
@@ -136,9 +137,8 @@ public:
         bool relaxedOrdering, extTag;
     };
 
-    StepStatus startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
+    StepStatus startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs, bool wowResume = false);
     StepStatus startRestart(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
-    StepStatus startResumeFromWow(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
     StepStatus step(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
     void disableBusMaster();
     void moduleResetLow();
@@ -206,6 +206,8 @@ private:
     void portEnableFinish();
     bool enumerate(Endpoint &ep, char *why, size_t whyLength);
     bool configurePcieCap(Endpoint &ep);
+    uint32_t findEpCap(uint8_t capId);
+    StepStatus startPortEnable(char *why, size_t whyLength, uint32_t &waitMs);
     uint32_t rpRead(uint32_t offset) const;
     void rpWrite(uint32_t offset, uint32_t value) const;
     void rpModify(uint32_t offset, uint32_t clear, uint32_t set) const;
@@ -325,8 +327,10 @@ private:
     uint64_t bootStartNs_ = 0;
 
     uint32_t erom(uint32_t &at, uint32_t &type);
+    void selectWindow(uint32_t address);
     StepStatus launchImage(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength,
                            char *why, size_t whyLength, uint32_t &waitMs);
+    StepStatus failBootStep(char *why, size_t whyLength, uint32_t &waitMs);
     bool regaddr(uint32_t &at, uint32_t &base, uint32_t &wrap);
     void scanCores();
     void coreDisable(const Core &core, uint32_t prereset, uint32_t reset);
@@ -438,26 +442,6 @@ public:
     uint32_t dsEnters() const
     {
         return dsEnters_;
-    }
-
-    uint32_t dsExits() const
-    {
-        return dsExits_;
-    }
-
-    uint32_t dsWakes() const
-    {
-        return dsWakes_;
-    }
-
-    uint64_t rxLoaned() const
-    {
-        return rxLoaned_;
-    }
-
-    uint64_t rxCopied() const
-    {
-        return rxCopied_;
     }
 #endif
 
@@ -596,11 +580,6 @@ public:
     bool awdlClosed() const;
     bool awdlFailed() const;
 
-    uint32_t awdlRefused() const
-    {
-        return awdlRefused_;
-    }
-
     uint32_t framesReceived() const
     {
         return static_cast<uint32_t>(data_.rxFrames);
@@ -697,7 +676,6 @@ private:
     AwdlFlow awdl_[kAwdlFlows] = {};
     unsigned awdlRings_ = 0;  // how many AWDL flow rings the area and the firmware allow
     uint64_t awdlUse_ = 0;
-    uint32_t awdlRefused_ = 0;
     uint16_t maxFlowRings_ = 0, maxRxPost_ = 0;
     Buffer ioctlBuffer_ = {};
     Buffer control_[16] = {};
@@ -713,9 +691,6 @@ private:
     unsigned rxFreeHead_ = 0, rxFreeCount_ = 0;
     // Lock-free multi-producer bitmask for zero-copy RX buffers returned asynchronously by XNU.
     uint64_t rxReturnedMask_[kAreaLarge.rxBuffers / 64] = {};
-#if SWITCH_WLAN_MSGBUF_STATS
-    uint64_t rxLoaned_ = 0, rxCopied_ = 0;
-#endif
     uint16_t *txFree_ = nullptr;  // FIFO of free ids
     uint16_t *txStatus_ = nullptr;
     uint8_t *txRing_ = nullptr;
@@ -730,7 +705,7 @@ private:
     uint32_t pcie2_ = 0, dataOffset_ = 0, dtohMailbox_ = 0, htodMailbox_ = 0;
     DsState dsState_ = DS_AWAKE;
 #if SWITCH_WLAN_MSGBUF_STATS
-    uint32_t dsEnters_ = 0, dsExits_ = 0, dsWakes_ = 0;
+    uint32_t dsEnters_ = 0;
 #endif
     uint16_t txFailStatus_ = 0;
     uint32_t ioctlCommand_ = 0;
@@ -790,6 +765,10 @@ private:
     uint32_t postFrame(unsigned ring, uint8_t ifidx, size_t length);
     uint32_t post(unsigned ring, uint8_t ifidx, const uint8_t *frame, size_t length);
     void txRelease(uint32_t id, uint16_t status);
+    void pushFreeRx(uint16_t id);
+    bool submitFlowCreate(Ring &ring, uint16_t ringId, uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6]);
+    bool submitFlowDelete(uint16_t ringId, uint8_t ifidx);
+    unsigned findAwdlFlow(uint8_t ifidx, const uint8_t da[6], unsigned *freeSlot = nullptr) const;
     bool awdlCreateFlow(unsigned index, uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6],
                         const uint8_t *pendingFrame, size_t pendingLength);
     void awdlDelete(unsigned index);

@@ -1,186 +1,29 @@
 #include <arm_neon.h>
 #include <gtest/gtest.h>
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
-#include <sys/mman.h>
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
 
-extern "C" {
-#include "translate/arm64e/a64x/a64x.h"
-#include "translate/arm64e/macho/splice.h"
-}
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
 
+using namespace switch_test;
+
 constexpr const char *kBundlePath = "translate/arm64e/native/arm_routines/arm_routines_24B119.a64xsplice";
 
-std::vector<uint8_t> slurp(const char *path)
-{
-    std::ifstream f(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-}
-
-uint32_t readU32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-void writeU32(uint8_t *p, uint32_t v)
-{
-    memcpy(p, &v, sizeof(v));
-}
-
-struct LoadedUnit {
-    uint8_t *mem = nullptr;
-    size_t map_size = 0;
-    const a64x_splice_bundle *bundle = nullptr;
-    uint32_t unit_idx = 0;
-
-    ~LoadedUnit()
-    {
-        if (mem)
-            munmap(mem, map_size);
-    }
-
-    bool load(const a64x_splice_bundle &b, const char *unit_name,
-              const std::map<std::string, const void *> &import_mocks = {})
-    {
-        bundle = &b;
-        unit_idx = UINT32_MAX;
-        for (uint32_t i = 0; i < b.nunits; i++) {
-            if (strcmp(a64x_splice_str(&b, b.units[i].name_off), unit_name) == 0) {
-                unit_idx = i;
-                break;
-            }
-        }
-        if (unit_idx == UINT32_MAX)
-            return false;
-        const a64x_splice_unit &u = b.units[unit_idx];
-        const size_t tramp_bytes = static_cast<size_t>(u.nimports) * 20u;
-        const size_t need = ((u.total_size + 15u) & ~15u) + tramp_bytes;
-        map_size = (need + 16383u) & ~16383u;
-        void *p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-        if (p == MAP_FAILED)
-            return false;
-        mem = static_cast<uint8_t *>(p);
-        pthread_jit_write_protect_np(0);
-        memcpy(mem, b.code + u.code_off, u.total_size);
-        const uint64_t base = reinterpret_cast<uint64_t>(mem);
-        for (uint32_t i = 0; i < u.nrelocs; i++) {
-            const a64x_splice_reloc &r = b.relocs[u.first_reloc + i];
-            uint32_t orig = readU32(mem + r.insn_off), out = 0;
-            bool ok = false;
-            if (r.kind == A64X_SPLICE_RELOC_PAGE21)
-                ok = a64x_splice_patch_adrp(orig, base + r.insn_off, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_PAGEOFF12)
-                ok = a64x_splice_patch_pageoff12(orig, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_ADR21)
-                ok = a64x_splice_patch_adr(orig, base + r.insn_off, base + r.target_off, &out);
-            if (!ok) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + r.insn_off, out);
-        }
-        size_t tramp_off = (u.total_size + 15u) & ~15u;
-        for (uint32_t i = 0; i < u.nimports; i++) {
-            const a64x_splice_import &im = b.imports[u.first_import + i];
-            const char *sym = a64x_splice_str(&b, im.sym_off);
-            char key[128];
-            snprintf(key, sizeof(key), "%s+%lld", sym, static_cast<long long>(im.addend));
-            auto it = import_mocks.find(key);
-            if (it == import_mocks.end()) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            const uint64_t target = reinterpret_cast<uint64_t>(it->second);
-            const uint64_t tramp_va = base + tramp_off;
-            writeU32(mem + tramp_off + 0, 0xD2800010u | (static_cast<uint32_t>((target >> 0) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 4, 0xF2A00010u | (static_cast<uint32_t>((target >> 16) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 8, 0xF2C00010u | (static_cast<uint32_t>((target >> 32) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 12, 0xF2E00010u | (static_cast<uint32_t>((target >> 48) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 16, 0xD61F0200u);
-            tramp_off += 20;
-            uint32_t br = 0;
-            if (!a64x_splice_patch_branch26(base + im.insn_off, tramp_va, im.is_call == A64X_SPLICE_IMP_BL, &br)) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + im.insn_off, br);
-        }
-        sys_icache_invalidate(mem, map_size);
-        pthread_jit_write_protect_np(1);
-        return true;
-    }
-
-    template <typename Fn> Fn entry(const char *sym) const
-    {
-        const a64x_splice_unit &u = bundle->units[unit_idx];
-        for (uint32_t i = 0; i < u.nentries; i++) {
-            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
-            if (strcmp(a64x_splice_str(bundle, e.sym_off), sym) == 0)
-                return reinterpret_cast<Fn>(mem + e.code_off);
-        }
-        return nullptr;
-    }
-};
-
-struct ArmRoutinesFixture : ::testing::Test {
-    std::vector<uint8_t> raw;
-    a64x_splice_bundle b{};
-
+struct ArmRoutinesFixture : SpliceBundleFixture {
     void SetUp() override
     {
-        raw = slurp(kBundlePath);
-        ASSERT_GT(raw.size(), sizeof(a64x_splice_hdr)) << kBundlePath;
-        char err[256] = {};
-        ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+        openBundleFile(kBundlePath);
     }
 };
 
-int64_t ulpDiffF(float a, float b)
-{
-    if (std::isnan(a) && std::isnan(b))
-        return 0;
-    if (std::isinf(a) && std::isinf(b) && std::signbit(a) == std::signbit(b))
-        return 0;
-    if (!std::isfinite(a) || !std::isfinite(b))
-        return INT64_MAX;
-    uint32_t ua, ub;
-    memcpy(&ua, &a, 4);
-    memcpy(&ub, &b, 4);
-    int64_t ia = (ua & 0x80000000u) ? -static_cast<int64_t>(ua & 0x7FFFFFFFu) : static_cast<int64_t>(ua);
-    int64_t ib = (ub & 0x80000000u) ? -static_cast<int64_t>(ub & 0x7FFFFFFFu) : static_cast<int64_t>(ub);
-    return ia > ib ? ia - ib : ib - ia;
-}
-
-int64_t ulpDiffD(double a, double b)
-{
-    if (std::isnan(a) && std::isnan(b))
-        return 0;
-    if (std::isinf(a) && std::isinf(b) && std::signbit(a) == std::signbit(b))
-        return 0;
-    if (!std::isfinite(a) || !std::isfinite(b))
-        return INT64_MAX;
-    uint64_t ua, ub;
-    memcpy(&ua, &a, 8);
-    memcpy(&ub, &b, 8);
-    int64_t ia = (ua >> 63) ? -static_cast<int64_t>(ua & 0x7FFFFFFFFFFFFFFFull) : static_cast<int64_t>(ua);
-    int64_t ib = (ub >> 63) ? -static_cast<int64_t>(ub & 0x7FFFFFFFFFFFFFFFull) : static_cast<int64_t>(ub);
-    return ia > ib ? ia - ib : ib - ia;
-}
-
-std::map<std::string, const void *> libmImports()
+MockMap libmImports()
 {
     return {
         {"_expf+0", reinterpret_cast<const void *>(static_cast<float (*)(float)>(expf))},
@@ -198,13 +41,7 @@ TEST_F(ArmRoutinesFixture, PureArmv80AndCounts)
 {
     EXPECT_EQ(b.nunits, 2u);
     EXPECT_EQ(b.nentries, 112u);
-    for (uint32_t ui = 0; ui < b.nunits; ui++) {
-        const a64x_splice_unit &u = b.units[ui];
-        for (uint32_t off = 0; off < u.text_size; off += 4) {
-            uint32_t w = readU32(b.code + u.code_off + off);
-            ASSERT_EQ(a64x_classify(w), A64X_OK) << a64x_splice_str(&b, u.name_off) << "+0x" << std::hex << off;
-        }
-    }
+    ASSERT_EQ(verifyStrictArmv80(b, false), "");
 }
 
 TEST_F(ArmRoutinesFixture, LibcStringDifferential)

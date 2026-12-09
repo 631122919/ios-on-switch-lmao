@@ -5,27 +5,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <switch/str.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-static inline bool switch_ui_critical_streq(const char *a, const char *b)
-{
-    if (a == NULL || b == NULL) {
-        return false;
-    }
-    while (*a != '\0' && *a == *b) {
-        a++;
-        b++;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 static inline bool switch_ui_critical_tg_name(const char *name)
 {
-    return switch_ui_critical_streq(name, "backboardd") || switch_ui_critical_streq(name, "com.apple.backboardd") ||
-           switch_ui_critical_streq(name, "SpringBoard") || switch_ui_critical_streq(name, "com.apple.SpringBoard");
+    return switch_streq(name, "backboardd") || switch_streq(name, "com.apple.backboardd") ||
+           switch_streq(name, "SpringBoard") || switch_streq(name, "com.apple.SpringBoard");
 }
 
 /*
@@ -47,25 +36,19 @@ enum switch_ui_exec {
 /* What the executable at `path` is; *by_name when its path is not the system one and only its name says so. */
 static inline enum switch_ui_exec switch_ui_exec_kind(const char *path, bool *by_name)
 {
-    const char *base = path;
-
     *by_name = false;
-    if (switch_ui_critical_streq(path, SWITCH_UI_SHELL_PATH)) {
+    if (switch_streq(path, SWITCH_UI_SHELL_PATH)) {
         return SWITCH_UI_EXEC_SHELL;
     }
-    if (switch_ui_critical_streq(path, SWITCH_UI_RENDER_SERVER_PATH)) {
+    if (switch_streq(path, SWITCH_UI_RENDER_SERVER_PATH)) {
         return SWITCH_UI_EXEC_RENDER_SERVER;
     }
-    for (const char *p = path; p != NULL && *p != '\0'; p++) {
-        if (*p == '/') {
-            base = p + 1;
-        }
-    }
+    const char *base = switch_path_basename(path);
     *by_name = true;
-    if (switch_ui_critical_streq(base, "SpringBoard")) {
+    if (switch_streq(base, "SpringBoard")) {
         return SWITCH_UI_EXEC_SHELL;
     }
-    if (switch_ui_critical_streq(base, "backboardd")) {
+    if (switch_streq(base, "backboardd")) {
         return SWITCH_UI_EXEC_RENDER_SERVER;
     }
     *by_name = false;

@@ -96,7 +96,9 @@ TEST(SwitchPowerAuditSource, DfllLandingVirtualTempsCltmAndPmicHardening)
     EXPECT_THAT(Body(mark, "extern \"C\" void switch_pmic_flag_now("), HasSubstr("switch_can_sleep_context()"));
 
     const std::string thermal = SourceText("../SwitchThermal.cpp");
-    EXPECT_THAT(Body(thermal, "void SwitchThermal::drainTmpI2c()"), HasSubstr("IOLockSleepDeadline("));
+    const std::string flight = SourceText("../../../kits/SwitchLock/SwitchAsyncFlight.h");
+    EXPECT_THAT(Body(thermal, "void SwitchThermal::drainTmpI2c()"), HasSubstr("i2cFlight.drainTimeoutMs("));
+    EXPECT_THAT(Body(flight, "bool drainTimeoutMs("), HasSubstr("IOLockSleepDeadline("));
     EXPECT_THAT(Body(thermal, "bool SwitchThermal::setCurrentLimit()"),
                 HasSubstr("tegra_i2c_read(kPmicBus, cpuRail, kMax77812M4Cfg"));
     EXPECT_THAT(Body(thermal, "void SwitchThermal::restoreCpu("), HasSubstr("kSourceDfll"));

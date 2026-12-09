@@ -648,9 +648,7 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 	     !switch_gpu_task_entitled(task_, kSwitchGpuUiCriticalEntitlement)))
 		return kIOReturnNotPermitted;
 
-	if (wireCpuOnly) {
-		SwitchGpuPackClient staged = {};
-		uint64_t wiredBytes = 0;
+	const auto stagePackCpu = [&](SwitchGpuPackClient &staged, uint64_t &wiredBytes) {
 		const IOReturn wireRet = switch_gpu_pack_client_wire_cpu(
 			task_, in->cpu_ranges, in->cpu_range_count, staged.cpuWired, &wiredBytes);
 		if (wireRet != kIOReturnSuccess) {
@@ -659,6 +657,22 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 		}
 		staged.cpuWiredCount = in->cpu_range_count;
 		staged.cpuWiredBytes = wiredBytes;
+		return kIOReturnSuccess;
+	};
+	const auto commitPackCpu = [&](SwitchGpuPackClient &staged) {
+		packClient_.cpuWiredCount = staged.cpuWiredCount;
+		packClient_.cpuWiredBytes = staged.cpuWiredBytes;
+		for (uint32_t i = 0; i < staged.cpuWiredCount; ++i)
+			packClient_.cpuWired[i] = staged.cpuWired[i];
+		staged = {};
+	};
+
+	if (wireCpuOnly) {
+		SwitchGpuPackClient staged = {};
+		uint64_t wiredBytes = 0;
+		const IOReturn wireRet = stagePackCpu(staged, wiredBytes);
+		if (wireRet != kIOReturnSuccess)
+			return wireRet;
 
 		uint64_t gpuBytes = 0;
 		IOLockLock(lock_);
@@ -671,11 +685,7 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 			ret = kIOReturnExclusiveAccess;
 		} else {
 			gpuBytes = packClient_.gpuBytes;
-			packClient_.cpuWiredCount = staged.cpuWiredCount;
-			packClient_.cpuWiredBytes = staged.cpuWiredBytes;
-			for (uint32_t i = 0; i < staged.cpuWiredCount; ++i)
-				packClient_.cpuWired[i] = staged.cpuWired[i];
-			staged = {};
+			commitPackCpu(staged);
 		}
 		IOLockUnlock(lock_);
 
@@ -705,14 +715,9 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 	SwitchGpuPackClient staged = {};
 	uint64_t wiredBytes = 0;
 	if (in->cpu_range_count) {
-		const IOReturn wireRet = switch_gpu_pack_client_wire_cpu(
-			task_, in->cpu_ranges, in->cpu_range_count, staged.cpuWired, &wiredBytes);
-		if (wireRet != kIOReturnSuccess) {
-			switch_gpu_pack_client_release_cpu(&staged);
+		const IOReturn wireRet = stagePackCpu(staged, wiredBytes);
+		if (wireRet != kIOReturnSuccess)
 			return wireRet;
-		}
-		staged.cpuWiredCount = in->cpu_range_count;
-		staged.cpuWiredBytes = wiredBytes;
 	}
 
 	IOLockLock(lock_);
@@ -744,11 +749,7 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 				__atomic_store_n(&packClient_.gpuMapping, gpuMapping,
 						 __ATOMIC_RELEASE);
 				packClient_.gpuBytes = view.tier0HeapBytes;
-				packClient_.cpuWiredCount = staged.cpuWiredCount;
-				packClient_.cpuWiredBytes = staged.cpuWiredBytes;
-				for (uint32_t i = 0; i < staged.cpuWiredCount; ++i)
-					packClient_.cpuWired[i] = staged.cpuWired[i];
-				staged = {};
+				commitPackCpu(staged);
 			}
 		}
 	}

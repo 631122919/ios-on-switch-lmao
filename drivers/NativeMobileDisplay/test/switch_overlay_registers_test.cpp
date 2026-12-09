@@ -3,9 +3,7 @@
 #include <array>
 #include <stdexcept>
 #include <vector>
-#include "../SwitchDisplayComposition.h"
-#include "../SwitchDisplayMemoryEnvelope.h"
-#include "../SwitchLandscapeWindows.h"
+#include "display_overlay_test_base.h"
 
 namespace {
 uint64_t reserved, reserveLimit = UINT64_MAX;
@@ -38,46 +36,13 @@ void IOLog(const char *, ...)
 
 using SwitchMMIOWords = uint32_t *;
 
-struct Display {
-    bool entryPlaneSet[4] = {};
-    using PlaneSet = switch_display::Composition;
-    using Window = switch_landscape::Window;
-    using Commits = switch_display::Compositions<PlaneSet>;
-    static constexpr uint32_t kWinABase = 0xb80, kWinBBase = 0xd80, kWinCBase = 0xf80;
-    static constexpr uint32_t kWinbufCBase = 0xfc0, kWincBBase = 0xc00, kWincCBase = 0xe00;
-    static constexpr uint32_t kWinAUpdate = 1 << 9, kWinBUpdate = 1 << 10, kWinCUpdate = 1 << 11;
-    static constexpr uint32_t kWinAActReq = 2, kWinBActReq = 4, kWinCActReq = 8;
-    static constexpr uint32_t kGeneralUpdate = 1 << 8, kGeneralActReq = 1;
-    static constexpr uint32_t kWinBActHcntrSel = 1 << 4, kWinCActHcntrSel = 1 << 6;
-    static constexpr uint32_t kWinBUnderflowInt = 1 << 9, kWinCUnderflowInt = 1 << 10;
-    static constexpr uint32_t kDcRegActControl = 0x43, kDcStateControl = 0x41;
-    static constexpr uint32_t kDcIntEnable = 0x39, kDcIntStatus = 0x37;
-    static constexpr uint32_t kDcStateAccess = 0x40, kReadMuxActive = 1, kWriteMuxActive = 4;
+struct Display : display_test::OverlayDisplayBase {
     std::array<uint32_t, 4096> registers = {};
     uint32_t *dc = registers.data();
 
     struct Slot {
         uint64_t low = 0;
     } planeSlots[8];
-
-    PlaneSet sets[Commits::kSlots + 1] = {};
-    Commits planeLatch;
-    PlaneSet planeTarget = {}, planeHeld = {};
-    bool planeHeldSet = false, planeBlending = false, planeFiltersWritten[2] = {};
-    bool stats = false, gpuScanout = false, planesOn = true;
-    int planeCsc[2][2] = {{-1, -1}, {-1, -1}};
-    uint32_t planeBlendSaved[3] = {}, pitchActControl = UINT32_MAX;
-    uint64_t planeRequestedAt = 0, frameEnds = 10;
-    unsigned stPlaneFlips = 0, stPlaneDropped = 0, deadlines = 0, withdrawals = 0, releases = 0, planeUnderflowRun = 0;
-    static constexpr unsigned kLatchFrames = 4;
-
-    void scanoutMemoryBarrier()
-    {}
-
-    void planeReleaseIdle()
-    {
-        ++releases;
-    }
 
     std::vector<uint64_t> unshown;
 
@@ -89,49 +54,11 @@ struct Display {
     Display()
     {
         landscapeState = {};
-        planeLatch.values = sets;
         reserved = 0;
         reserveError = 0;
         reserveLimit = UINT64_MAX;
         reserveBufferLimit = UINT32_MAX;
-        switch_display_memory_head mode{};
-        mode.pixel_clock_hz = 78000000;
-        mode.active_width = 720;
-        mode.active_height = 1280;
-        mode.total_width = 1000;
-        mode.total_height = 1300;
-        EXPECT_TRUE(displayMemory.configure(mode, 720, 1280, false));
-    }
-
-    const void *firstUntaken() const
-    {
-        return nullptr;
-    }
-
-    bool planeWindowIdle() const
-    {
-        return false;
-    }
-
-    void getDisplayDimensions(uint32_t *width, uint32_t *height)
-    {
-        *width = 720;
-        *height = 1280;
-    }
-
-    uint32_t planeSlotIova(int slot) const
-    {
-        return 0x10000000 + uint32_t(slot) * 0x100000;
-    }
-
-    const PlaneSet &planeSetOf(int id) const
-    {
-        return sets[id >= 0 ? id : Commits::kSlots];
-    }
-
-    void armFlipDeadline()
-    {
-        ++deadlines;
+        EXPECT_TRUE(displayMemory.configure(display_test::switchPanelMode(), 720, 1280, false));
     }
 
 #include "../SwitchLandscapeState.h"
@@ -191,17 +118,7 @@ Display::LandscapeState Display::landscapeState;
 
 Display::PlaneSet video(native_planes::Matrix matrix, int slot = 1)
 {
-    Display::PlaneSet p = {};
-    p.window[0].on = true;
-    p.window[0].slot = slot;
-    p.seq = 1;
-    p.window[0].image.visible = p.window[0].image.yuv = true;
-    p.window[0].image.matrix = matrix;
-    p.window[0].image.options = native_planes::kWinEnable;
-    p.window[0].image.size = (1280u << 16) | 720;
-    p.window[0].image.prescaled = p.window[0].image.size;
-    p.window[0].image.lineStride = 768;
-    return p;
+    return display_test::makeVideoPlaneSet(matrix, slot);
 }
 
 TEST(OverlayRegisters, FirstYuvCommitProgramsCscBeforeItBecomesLive)

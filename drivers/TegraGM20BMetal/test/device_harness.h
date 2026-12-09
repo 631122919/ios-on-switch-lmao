@@ -7,6 +7,7 @@
 #include "job_methods.h"
 #include "../compute.h"
 #include "../gpu.h"
+#include "../record.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -283,6 +284,57 @@ inline std::string emptyPack()
     fwrite(file.data(), 1, file.size(), f);
     fclose(f);
     return path;
+}
+
+inline gm20b::CapturedProgram capturedProgram(const char *id, uint8_t mark = 0, std::vector<uint8_t> cbufs = {},
+                                              uint32_t codeBytes = 64)
+{
+    gm20b::CapturedProgram p;
+    p.image.assign(80 + codeBytes, 0);
+    if (mark)
+        p.image[80] = mark;
+    p.id = id;
+    p.gprs = 8;
+    p.cbufTypes = std::move(cbufs);
+    return p;
+}
+
+inline gm20b::RuntimeRecord plainRecord(uint64_t key, const char *keyString = "samples=1 c0=70 ds=0/0 ")
+{
+    gm20b::RuntimeRecord r;
+    r.keyString = keyString;
+    r.programs[0] = capturedProgram("vs");
+    r.programs[1] = capturedProgram("fs");
+    r.pipeline.keyHash = key;
+    r.blob = {0x1a00, 0x1111};
+    return r;
+}
+
+struct CopyFillEvent {
+    uint64_t va = 0;
+    uint32_t constA = 0;
+};
+
+inline std::vector<CopyFillEvent> copyFills(size_t firstJob)
+{
+    constexpr uint32_t kSubcCopy = 4, kOutUpper = 0x0408, kOutLower = 0x040c, kRemapConstA = 0x0700,
+                       kLaunchDma = 0x0300;
+    std::vector<CopyFillEvent> out;
+    uint64_t va = 0;
+    uint32_t constA = 0;
+    kernel_model::forEachJobMethod(firstJob, [&](uint32_t subc, uint32_t m, uint32_t v) {
+        if (subc != kSubcCopy)
+            return;
+        if (m == kOutUpper)
+            va = uint64_t(v) << 32 | (va & 0xffffffffu);
+        else if (m == kOutLower)
+            va = (va & ~0xffffffffull) | v;
+        else if (m == kRemapConstA)
+            constA = v;
+        else if (m == kLaunchDma && (v & 3) != 0 && (v & (1u << 10)))
+            out.push_back({va, constA});
+    });
+    return out;
 }
 
 class DeviceTest : public testing::Test {

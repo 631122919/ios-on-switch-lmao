@@ -158,12 +158,7 @@ void releaseDirectCleanup(void *map, void *bridgePtr)
 
 bool holdGate()
 {
-    gGate.platform().lock();
-    const bool powered = gGate.powered();
-    if (powered)
-        gGate.holdLocked();
-    gGate.platform().unlock();
-    return powered;
+    return gGate.holdIfPowered();
 }
 
 struct KernelFlight {
@@ -273,19 +268,10 @@ constexpr SwitchEngineProd kProd[] = {
 
 bool powerUp(bool *wasOn)
 {
-    switch_car_write(CLK_SOURCE_NVENC, switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz));
-    IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn)) {
-        snprintf(gLine, sizeof(gLine),
-                 "E1 FAIL partition %u did not come up (PWRGATE_STATUS %#x REMOVE_CLAMPING_CMD %#x CLAMP_STATUS %#x "
-                 "CLK_OUT_ENB_Y %#x RST_DEVICES_Y %#x)",
-                 kPartition, switch_pmc_read(PWRGATE_STATUS), switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
-                 switch_pmc_read(switch_engine_power::kPmcClampStatus), switch_car_read(CLK_OUT_ENB_Y),
-                 switch_car_read(RST_DEVICES_Y));
-        return false;
-    }
-    switch_engine_prod(gNvenc, kProd, sizeof(kProd) / sizeof(kProd[0]));
-    return true;
+    return switch_engine_power_up_stage(kPower, wasOn, CLK_SOURCE_NVENC,
+                                        switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz), gNvenc, kProd,
+                                        sizeof(kProd) / sizeof(kProd[0]), "E1", CLK_OUT_ENB_Y, RST_DEVICES_Y, "Y",
+                                        gLine, sizeof(gLine), false);
 }
 
 // The whole image goes into one contiguous buffer below 4 GiB, cleaned to DRAM: the falcon fetches it by physical
@@ -1140,13 +1126,5 @@ extern "C" int tegra_nvenc_probe(void)
         IOService::publishResource(TEGRA_NVENC_ABSENT_RESOURCE);
         return 0;
     }
-    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
-        return 0;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
-        IOLog("TegraNVENC: could not start the bring-up thread\n");
-        return -1;
-    }
-    thread_deallocate(thread);
-    return 0;
+    return switch_engine_probe_start(&started, bringUp, "TegraNVENC");
 }

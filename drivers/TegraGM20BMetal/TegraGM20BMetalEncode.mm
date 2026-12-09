@@ -1222,89 +1222,11 @@ struct DirectPlanSink {
 
     void raster(const gm20b::RasterState &next, const gm20b::RasterState *previous)
     {
-        using R = gm20b::RasterState;
-        using gm20b::rasterChanged;
-        using gm20b::rasterCleared;
-        if (rasterChanged(next, previous, R::Pipeline, &R::pipeline) ||
-            rasterChanged(next, previous, R::Pipeline, &R::nativePipeline) ||
-            rasterChanged(next, previous, R::Pipeline, &R::nativeVariant) ||
-            rasterCleared(next, previous, R::Pipeline)) {
-            __unsafe_unretained SwitchMetalPipeline *pipeline = (__bridge SwitchMetalPipeline *)next.pipeline;
-            gm20b::Pipeline *native = static_cast<gm20b::Pipeline *>(next.nativePipeline);
-            if (!native && pipeline)
-                native = pipeline->_raw;
-            render->setPipeline((next.set & R::Pipeline) ? native : nullptr);
-            render->setAlphaControl((next.set & R::Pipeline) && pipeline ? pipeline->_alphaControl : 0);
-        }
-        if (rasterChanged(next, previous, R::Scissor, &R::scissor) ||
-            rasterChanged(next, previous, R::Scissor, &R::scissors) ||
-            rasterChanged(next, previous, R::Scissor, &R::scissorsAt)) {
-            if (next.scissors > 1) {
-                uint32_t rects[gm20b::kMaxViewports][4];
-                const uint32_t count = std::min<uint32_t>(next.scissors, gm20b::kMaxViewports);
-                for (uint32_t j = 0; j < count; j++)
-                    for (uint32_t i = 0; i < 4; i++)
-                        rects[j][i] = uint32_t(viewArrays[next.scissorsAt + 4 * j + i]);
-                render->setScissors(rects, count);
-            } else {
-                render->setScissor(next.scissor[0], next.scissor[1], next.scissor[2], next.scissor[3]);
-            }
-        } else if (rasterCleared(next, previous, R::Scissor)) {
-            render->setScissor(0, 0, render->areaWidth(), render->areaHeight());
-        }
-        const uint32_t active = next.set | (previous ? previous->set : 0u);
-        if (!(active & ~(R::Pipeline | R::Scissor)))
-            return;
-        if (rasterChanged(next, previous, R::DepthStencil, &R::depthStencil) ||
-            rasterCleared(next, previous, R::DepthStencil)) {
-            __unsafe_unretained SwitchMetalDepthStencil *depth = (__bridge SwitchMetalDepthStencil *)next.depthStencil;
-            render->setDepthStencil((next.set & R::DepthStencil) && depth ? &depth->_raw : nullptr);
-        }
-        if (rasterChanged(next, previous, R::Viewport, &R::viewport) ||
-            rasterChanged(next, previous, R::Viewport, &R::viewports) ||
-            rasterChanged(next, previous, R::Viewport, &R::viewportsAt)) {
-            if (next.viewports > 1) {
-                double viewports[gm20b::kMaxViewports][6];
-                const uint32_t count = std::min<uint32_t>(next.viewports, gm20b::kMaxViewports);
-                for (uint32_t j = 0; j < count; j++)
-                    for (uint32_t i = 0; i < 6; i++)
-                        viewports[j][i] = gm20b::stateDouble(viewArrays[next.viewportsAt + 6 * j + i]);
-                render->setViewports(viewports, count);
-            } else {
-                render->setViewport(gm20b::stateDouble(next.viewport[0]), gm20b::stateDouble(next.viewport[1]),
-                                    gm20b::stateDouble(next.viewport[2]), gm20b::stateDouble(next.viewport[3]),
-                                    gm20b::stateDouble(next.viewport[4]), gm20b::stateDouble(next.viewport[5]));
-            }
-        } else if (rasterCleared(next, previous, R::Viewport)) {
-            render->setViewport(0, 0, double(render->areaWidth()), double(render->areaHeight()), 0, 1);
-        }
-        if (rasterChanged(next, previous, R::Cull, &R::cull) || rasterCleared(next, previous, R::Cull))
-            render->setCullMode(uint8_t(next.cull));
-        if (rasterChanged(next, previous, R::Winding, &R::winding) || rasterCleared(next, previous, R::Winding))
-            render->setWinding(uint8_t(next.winding));
-        if (rasterChanged(next, previous, R::Fill, &R::fill) || rasterCleared(next, previous, R::Fill))
-            render->setFillMode(uint8_t(next.fill));
-        if (rasterChanged(next, previous, R::DepthClip, &R::depthClip) || rasterCleared(next, previous, R::DepthClip))
-            render->setDepthClamp(next.depthClip == MTLDepthClipModeClamp);
-        if (rasterChanged(next, previous, R::Blend, &R::blend) || rasterCleared(next, previous, R::Blend)) {
-            const float values[4] = {gm20b::stateFloat(next.blend[0]), gm20b::stateFloat(next.blend[1]),
-                                     gm20b::stateFloat(next.blend[2]), gm20b::stateFloat(next.blend[3])};
-            render->setBlendColor(values);
-        }
-        if (rasterChanged(next, previous, R::Stencil, &R::stencil) || rasterCleared(next, previous, R::Stencil))
-            render->setStencilReference(next.stencil[0], next.stencil[1]);
-        if (rasterChanged(next, previous, R::DepthBias, &R::depthBias) || rasterCleared(next, previous, R::DepthBias))
-            render->setDepthBias(gm20b::stateFloat(next.depthBias[0]), gm20b::stateFloat(next.depthBias[1]),
-                                 gm20b::stateFloat(next.depthBias[2]));
-        if (rasterChanged(next, previous, R::Amplification, &R::amplification) ||
-            rasterCleared(next, previous, R::Amplification)) {
-            uint32_t viewports[kAmplificationMappings], layers[kAmplificationMappings];
-            for (uint32_t k = 0; k < kAmplificationMappings; k++) {
-                viewports[k] = next.amplification[1 + 2 * k];
-                layers[k] = next.amplification[2 + 2 * k];
-            }
-            render->setAmplification(next.amplification[0], viewports, layers);
-        }
+        applyNativeRasterState(render, next, previous, viewArrays,
+                               [](const gm20b::RasterState &s, SwitchMetalPipeline *pipeline) {
+                                   gm20b::Pipeline *native = static_cast<gm20b::Pipeline *>(s.nativePipeline);
+                                   return (!native && pipeline) ? pipeline->_raw : native;
+                               });
     }
 };
 
@@ -1338,22 +1260,6 @@ bool directPassBodySafe(const SwitchMetalCommandPlan &plan, size_t begin, const 
     }
     if (!anyTarget)
         return false;
-    const auto overlapsTarget = [&](__unsafe_unretained SwitchMetalTexture *texture, uint64_t va, uint64_t cpu,
-                                    uint64_t bytes, const gm20b::Import *import) {
-        for (__unsafe_unretained SwitchMetalTexture *attachment : targets) {
-            if (!attachment)
-                continue;
-            const auto &t = attachment->_raw;
-            const uint64_t size = gm20b::fusionImageBytes(t);
-            if (texture == attachment || (import && import == t.import) ||
-                gm20b::fusionRangesOverlap(va, bytes, t.va, size) ||
-                gm20b::fusionRangesOverlap(cpu, bytes, uintptr_t(t.cpu), size) ||
-                (import && t.import &&
-                 gm20b::fusionRangesOverlap(import->base, import->bytes, t.import->base, t.import->bytes)))
-                return true;
-        }
-        return false;
-    };
     bool safe = true;
     for (size_t opAt = begin + 1; opAt + 1 < header.end && safe; ++opAt) {
         plan.forEachOwnOpUse(opAt, [&](const gm20b::ResourceUse &use) {
@@ -1365,27 +1271,16 @@ bool directPassBodySafe(const SwitchMetalCommandPlan &plan, size_t begin, const 
             __unsafe_unretained SwitchMetalTexture *texture =
                 isTexture ? (__bridge SwitchMetalTexture *)use.object : nil;
             __unsafe_unretained SwitchMetalBuffer *buffer = isBuffer ? (__bridge SwitchMetalBuffer *)use.object : nil;
-            const bool target = texture && std::find(targets.begin(), targets.end(), texture) != targets.end();
-            if ((use.access & gm20b::ResourceUse::Write) && !target) {
+            bool skip = false;
+            if (gm20bUseUnsafeAgainstTargets(targets, texture, buffer, use.access, skip)) {
                 safe = false;
                 return;
             }
-            if (target && !(use.access & (gm20b::ResourceUse::Sample | gm20b::ResourceUse::Explicit)))
+            if (skip)
                 return;
-            if (!texture && !buffer)
-                return;
-            const uint64_t va = texture ? texture->_raw.va : buffer->_raw.va;
-            const uint64_t cpu = uintptr_t(texture ? texture->_raw.cpu : buffer->_raw.cpu);
-            const uint64_t bytes = texture ? gm20b::fusionImageBytes(texture->_raw) : buffer->_raw.length;
-            const gm20b::Import *import = texture ? texture->_raw.import : buffer->_raw.import;
-            if (overlapsTarget(texture, va, cpu, bytes, import)) {
-                safe = false;
-                return;
-            }
             if (texture && texture->_raw.converted())
                 for (const gm20b::Texture *plane : {texture->_raw.luma, texture->_raw.chroma})
-                    if (plane && overlapsTarget(nil, plane->va, uintptr_t(plane->cpu), gm20b::fusionImageBytes(*plane),
-                                                plane->import)) {
+                    if (plane && gm20bTextureOverlapsTargets(targets, *plane)) {
                         safe = false;
                         return;
                     }
@@ -1513,58 +1408,7 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
                 ++encoderCount;
                 const auto &header = plan.ownBegin(at);
                 const SwitchMetalPass &pass = cb->_passes.own(header.pass);
-                uint8_t stores = 0, discards = 0;
-                bool hasClear = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear) ||
-                                (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear);
-                const uint8_t mask = pass.colorMask ? pass.colorMask : 0xffu;
-                for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
-                    const uint32_t i = uint32_t(__builtin_ctz(m));
-                    if (pass.color[i].texture && pass.color[i].store == MTLStoreActionStore)
-                        stores |= uint8_t(1u << i);
-                    if (pass.color[i].texture && pass.color[i].store == MTLStoreActionDontCare)
-                        discards |= uint8_t(1u << i);
-                    if (pass.color[i].texture && pass.color[i].load == MTLLoadActionClear)
-                        hasClear = true;
-                }
-                bool coalescedClear = false;
-                if (hasClear && isClearOnlyPassHeader(header)) {
-                    gm20b::PassDesc clearNext;
-                    for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
-                        const uint32_t i = uint32_t(__builtin_ctz(m));
-                        const SwitchMetalPass::Color &a = pass.color[i];
-                        __unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
-                        if (!t)
-                            continue;
-                        clearNext.color[i].load = a.load == MTLLoadActionClear  ? gm20b::ColorAttachment::Clear
-                                                  : a.load == MTLLoadActionLoad ? gm20b::ColorAttachment::Load
-                                                                                : gm20b::ColorAttachment::DontCare;
-                        clearNext.color[i].store = a.store == MTLStoreActionStore;
-                        clearNext.color[i].discard = a.store == MTLStoreActionDontCare;
-                        const MTLClearColor k = a.clear;
-                        const double exact[4] = {k.red, k.green, k.blue, k.alpha};
-                        if (!gm20b::integerClearSlots(t->_raw.format, exact, clearNext.color[i].clear))
-                            for (int c = 0; c < 4; ++c)
-                                clearNext.color[i].clear[c] = float(exact[c]);
-                        clearNext.count = i + 1;
-                    }
-                    if (__unsafe_unretained SwitchMetalTexture *z = (SwitchMetalTexture *)pass.depth) {
-                        clearNext.depthStencil.clearDepth =
-                            pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
-                        clearNext.depthStencil.clearStencil =
-                            pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear;
-                        clearNext.depthStencil.loaded = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
-                                                        (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
-                        clearNext.depthStencil.stored =
-                            (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
-                            (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);
-                        clearNext.depthStencil.resolved = pass.depthResolve != nil || pass.stencilResolve != nil;
-                        clearNext.depthStencil.depth = gm20b::metalClearDepth(pass.clearDepth, z->_raw.format);
-                        clearNext.depthStencil.stencil = pass.clearStencil;
-                    }
-                    coalescedClear = re->continueClearPass(clearNext);
-                }
-                if (!coalescedClear)
-                    re->continuePass(stores, discards);
+                continuePlannedRenderPass(*re, pass, header);
                 continue;
             }
             if (re) {

@@ -1,34 +1,32 @@
-#include "translate/arm64e/native/imageio/imageio_test_harness.h"
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
 #include <random>
 #include <set>
 
-using switch_imageio_test::LoadedUnit;
-using switch_imageio_test::readU32;
-using switch_imageio_test::slurp;
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
 
+using namespace switch_test;
+
+constexpr const char *kBundlePath = "translate/arm64e/native/imageio/imageio_24B119.a64xsplice";
+
 TEST(ImageIOSpliceTest, BundleArmv80AndUniqueEntries)
 {
-    auto raw = slurp(switch_imageio_test::kBundlePath);
-    ASSERT_FALSE(raw.empty());
-    a64x_splice_bundle b{};
-    ASSERT_EQ(switch_imageio_test::openBundle(raw, &b), 0);
+    BundleData bundle;
+    std::string err;
+    ASSERT_TRUE(bundle.open(kBundlePath, &err)) << err;
+    const a64x_splice_bundle &b = bundle.b;
     EXPECT_EQ(b.nunits, 5u);
     EXPECT_EQ(b.nentries, 144u);
+    EXPECT_EQ(verifyStrictArmv80(b, false), "");
 
     std::set<uint64_t> vas;
     for (uint32_t u = 0; u < b.nunits; u++) {
         const auto &unit = b.units[u];
         EXPECT_EQ(unit.text_size % 4u, 0u);
-        for (uint32_t off = 0; off < unit.text_size; off += 4) {
-            const uint32_t w = readU32(b.code + unit.code_off + off);
-            EXPECT_EQ(a64x_classify(w), A64X_OK)
-                << "non-ARMv8.0 word 0x" << std::hex << w << " in " << a64x_splice_str(&b, unit.name_off);
-        }
         for (uint32_t i = 0; i < unit.nentries; i++) {
             const auto &e = b.entries[unit.first_entry + i];
             EXPECT_TRUE(vas.insert(e.target_va).second) << "duplicate VA 0x" << std::hex << e.target_va;
@@ -59,9 +57,9 @@ uint8_t refPaeth(int a, int b, int c)
 
 TEST(ImageIOSpliceTest, PngAll16FiltersBitExact)
 {
-    auto raw = slurp(switch_imageio_test::kBundlePath);
+    auto raw = slurp(kBundlePath);
     a64x_splice_bundle b{};
-    ASSERT_EQ(switch_imageio_test::openBundle(raw, &b), 0);
+    ASSERT_EQ(openBundle(raw, &b), 0);
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "imageio_png"));
 
@@ -163,9 +161,9 @@ TEST(ImageIOSpliceTest, PngAll16FiltersBitExact)
 
 TEST(ImageIOSpliceTest, JpegAll18Routines)
 {
-    auto raw = slurp(switch_imageio_test::kBundlePath);
+    auto raw = slurp(kBundlePath);
     a64x_splice_bundle b{};
-    ASSERT_EQ(switch_imageio_test::openBundle(raw, &b), 0);
+    ASSERT_EQ(openBundle(raw, &b), 0);
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "imageio_jpeg"));
 
@@ -392,9 +390,9 @@ void mockTiffWarning(void *, const char *, const char *, ...)
 
 TEST(ImageIOSpliceTest, TiffAll20Routines)
 {
-    auto raw = slurp(switch_imageio_test::kBundlePath);
+    auto raw = slurp(kBundlePath);
     a64x_splice_bundle b{};
-    ASSERT_EQ(switch_imageio_test::openBundle(raw, &b), 0);
+    ASSERT_EQ(openBundle(raw, &b), 0);
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "imageio_tiff",
                           {{"0x187a2dc40+0", reinterpret_cast<const void *>(mockTiffError)},
@@ -559,9 +557,9 @@ int mockGifBufferedOutput(void *, uint8_t *buf, int c)
 
 TEST(ImageIOSpliceTest, GifLzwRoundTripAll7Routines)
 {
-    auto raw = slurp(switch_imageio_test::kBundlePath);
+    auto raw = slurp(kBundlePath);
     a64x_splice_bundle b{};
-    ASSERT_EQ(switch_imageio_test::openBundle(raw, &b), 0);
+    ASSERT_EQ(openBundle(raw, &b), 0);
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "imageio_gif",
                           {{"0x187938000+0", reinterpret_cast<const void *>(mockGifRead)},

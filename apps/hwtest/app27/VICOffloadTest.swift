@@ -5,23 +5,6 @@ import Foundation
 import HWTestCore
 import HWTestKit
 
-private struct PageBuffer {
-    let pointer: UnsafeMutableRawPointer
-    let byteCount: Int
-
-    init?(byteCount: Int, alignment: Int = 4096) {
-        var raw: UnsafeMutableRawPointer?
-        guard posix_memalign(&raw, alignment, byteCount) == 0, let ptr = raw else { return nil }
-        memset(ptr, 0, byteCount)
-        self.pointer = ptr
-        self.byteCount = byteCount
-    }
-
-    func deallocate() {
-        free(pointer)
-    }
-}
-
 /// Verifies the 24B119 VIC offload splices (vImageScale, vImagePermuteChannels, vImageRotate90 and CoreGraphics
 /// CGBlt_fillBytes/CGBlt_copyBytes) using 256-byte-aligned buffers above VIC offload thresholds.
 struct VICOffloadTest: HWTest {
@@ -43,8 +26,8 @@ struct VICOffloadTest: HWTest {
     private func runScale(metrics: inout Metrics) -> (String, Bool) {
         let srcSide = 512
         let dstSide = 256
-        guard let srcMem = PageBuffer(byteCount: srcSide * srcSide * 4),
-              let dstMem = PageBuffer(byteCount: dstSide * dstSide * 4)
+        guard let srcMem = AlignedBuffer(byteCount: srcSide * srcSide * 4),
+              let dstMem = AlignedBuffer(byteCount: dstSide * dstSide * 4)
         else { return ("vImageScale alloc", false) }
         defer {
             srcMem.deallocate()
@@ -62,14 +45,8 @@ struct VICOffloadTest: HWTest {
             }
         }
 
-        var srcBuf = vImage_Buffer(
-            data: srcMem.pointer, height: vImagePixelCount(srcSide),
-            width: vImagePixelCount(srcSide), rowBytes: srcSide * 4
-        )
-        var dstBuf = vImage_Buffer(
-            data: dstMem.pointer, height: vImagePixelCount(dstSide),
-            width: vImagePixelCount(dstSide), rowBytes: dstSide * 4
-        )
+        var srcBuf = srcMem.vImageBuffer(side: srcSide)
+        var dstBuf = dstMem.vImageBuffer(side: dstSide)
         let err = vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageEdgeExtend))
         let dstPx = dstMem.pointer.bindMemory(to: UInt8.self, capacity: dstMem.byteCount)
 
@@ -90,8 +67,8 @@ struct VICOffloadTest: HWTest {
 
     private func runPermute(metrics: inout Metrics) -> (String, Bool) {
         let side = 512
-        guard let srcMem = PageBuffer(byteCount: side * side * 4),
-              let dstMem = PageBuffer(byteCount: side * side * 4)
+        guard let srcMem = AlignedBuffer(byteCount: side * side * 4),
+              let dstMem = AlignedBuffer(byteCount: side * side * 4)
         else { return ("vImagePermute alloc", false) }
         defer {
             srcMem.deallocate()
@@ -107,12 +84,8 @@ struct VICOffloadTest: HWTest {
             srcPx[off + 3] = 0xFF
         }
 
-        var srcBuf = vImage_Buffer(
-            data: srcMem.pointer, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side * 4
-        )
-        var dstBuf = vImage_Buffer(
-            data: dstMem.pointer, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side * 4
-        )
+        var srcBuf = srcMem.vImageBuffer(side: side)
+        var dstBuf = dstMem.vImageBuffer(side: side)
         let map: [UInt8] = [2, 1, 0, 3]
         let err = vImagePermuteChannels_ARGB8888(&srcBuf, &dstBuf, map, vImage_Flags(kvImageNoFlags))
 
@@ -132,10 +105,10 @@ struct VICOffloadTest: HWTest {
     private func runRotate90(metrics: inout Metrics) -> (String, Bool) {
         let side = 512
         let bytes = side * side * 4
-        guard let srcMem = PageBuffer(byteCount: bytes),
-              let rotMem = PageBuffer(byteCount: bytes),
-              let backMem = PageBuffer(byteCount: bytes),
-              let r180Mem = PageBuffer(byteCount: bytes)
+        guard let srcMem = AlignedBuffer(byteCount: bytes),
+              let rotMem = AlignedBuffer(byteCount: bytes),
+              let backMem = AlignedBuffer(byteCount: bytes),
+              let r180Mem = AlignedBuffer(byteCount: bytes)
         else { return ("vImageRotate90 alloc", false) }
         defer {
             srcMem.deallocate()
@@ -153,18 +126,10 @@ struct VICOffloadTest: HWTest {
             }
         }
 
-        var srcBuf = vImage_Buffer(
-            data: srcMem.pointer, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side * 4
-        )
-        var rotBuf = vImage_Buffer(
-            data: rotMem.pointer, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side * 4
-        )
-        var backBuf = vImage_Buffer(
-            data: backMem.pointer, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side * 4
-        )
-        var r180Buf = vImage_Buffer(
-            data: r180Mem.pointer, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side * 4
-        )
+        var srcBuf = srcMem.vImageBuffer(side: side)
+        var rotBuf = rotMem.vImageBuffer(side: side)
+        var backBuf = backMem.vImageBuffer(side: side)
+        var r180Buf = r180Mem.vImageBuffer(side: side)
         var bg: [UInt8] = [0xFF, 0, 0, 0]
         let e1 = vImageRotate90_ARGB8888(
             &srcBuf, &rotBuf, UInt8(kRotate90DegreesCounterClockwise), &bg, vImage_Flags(kvImageNoFlags)
@@ -194,8 +159,8 @@ struct VICOffloadTest: HWTest {
     private func runCoreGraphicsBlit(metrics: inout Metrics) -> (String, Bool) {
         let side = 512
         let bytes = side * side * 4
-        guard let srcMem = PageBuffer(byteCount: bytes),
-              let dstMem = PageBuffer(byteCount: bytes)
+        guard let srcMem = AlignedBuffer(byteCount: bytes),
+              let dstMem = AlignedBuffer(byteCount: bytes)
         else { return ("CGContext alloc", false) }
         defer {
             srcMem.deallocate()
@@ -232,7 +197,7 @@ struct VICOffloadTest: HWTest {
         return ("CGContext fill+draw 512x512 (fill=\(fillOk) copy=\(copyExact))", fillOk && copyExact)
     }
 
-    private static func makeBGRA32Context(_ buf: PageBuffer, side: Int) -> CGContext? {
+    private static func makeBGRA32Context(_ buf: AlignedBuffer, side: Int) -> CGContext? {
         let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         return CGContext(
             data: buf.pointer, width: side, height: side, bitsPerComponent: 8,

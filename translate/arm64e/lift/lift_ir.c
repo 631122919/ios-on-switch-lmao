@@ -172,62 +172,63 @@ const struct a64lift_rodata *ir_find_rodata(const struct lift_ctx *c, uint64_t v
     return NULL;
 }
 
+static uint32_t ir_add_off(struct lift_ctx *c, uint32_t cur, int64_t imm_off, uint32_t dyn_off_tmp, bool has_dyn)
+{
+    if (imm_off != 0) {
+        uint32_t a = ir_tmp(c);
+        ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", a, cur, (long long)imm_off);
+        cur = a;
+    }
+    if (has_dyn) {
+        uint32_t a = ir_tmp(c);
+        ir_emit(c, "  %%t%u = add i64 %%t%u, %%t%u\n", a, cur, dyn_off_tmp);
+        cur = a;
+    }
+    return cur;
+}
+
+static uint32_t ir_gep_ptr(struct lift_ctx *c, const char *base_ref, int64_t imm_off, uint32_t dyn_off_tmp,
+                           bool has_dyn)
+{
+    uint32_t p = ir_tmp(c);
+    if (has_dyn) {
+        uint32_t off = dyn_off_tmp;
+        if (imm_off != 0) {
+            off = ir_tmp(c);
+            ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", off, dyn_off_tmp, (long long)imm_off);
+        }
+        ir_emit(c, "  %%t%u = getelementptr i8, ptr %s, i64 %%t%u\n", p, base_ref, off);
+    } else {
+        ir_emit(c, "  %%t%u = getelementptr i8, ptr %s, i64 %lld\n", p, base_ref, (long long)imm_off);
+    }
+    return p;
+}
+
 uint32_t ir_addr(struct lift_ctx *c, uint32_t rn, int64_t imm_off, uint32_t dyn_off_tmp, bool has_dyn)
 {
     if (rn == 31) {
         c->uses_sp = true;
         uint32_t cur = ir_tmp(c);
         ir_emit(c, "  %%t%u = load i64, ptr %%sp_off, align 8\n", cur);
-        if (imm_off != 0) {
-            uint32_t a = ir_tmp(c);
-            ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", a, cur, (long long)imm_off);
-            cur = a;
-        }
-        if (has_dyn) {
-            uint32_t a = ir_tmp(c);
-            ir_emit(c, "  %%t%u = add i64 %%t%u, %%t%u\n", a, cur, dyn_off_tmp);
-            cur = a;
-        }
+        cur = ir_add_off(c, cur, imm_off, dyn_off_tmp, has_dyn);
         uint32_t p = ir_tmp(c);
         ir_emit(c, "  %%t%u = getelementptr i8, ptr %%stack, i64 %%t%u\n", p, cur);
         return p;
     }
 
     if (rn < 31 && c->sp_ptr_tmp[rn] != 0) {
-        uint32_t base = c->sp_ptr_tmp[rn];
         if (!has_dyn && imm_off == 0) {
-            return base;
+            return c->sp_ptr_tmp[rn];
         }
-        if (has_dyn) {
-            uint32_t off = dyn_off_tmp;
-            if (imm_off != 0) {
-                off = ir_tmp(c);
-                ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", off, dyn_off_tmp, (long long)imm_off);
-            }
-            uint32_t p = ir_tmp(c);
-            ir_emit(c, "  %%t%u = getelementptr i8, ptr %%t%u, i64 %%t%u\n", p, base, off);
-            return p;
-        }
-        uint32_t p = ir_tmp(c);
-        ir_emit(c, "  %%t%u = getelementptr i8, ptr %%t%u, i64 %lld\n", p, base, (long long)imm_off);
-        return p;
+        char ref[32];
+        snprintf(ref, sizeof(ref), "%%t%u", c->sp_ptr_tmp[rn]);
+        return ir_gep_ptr(c, ref, imm_off, dyn_off_tmp, has_dyn);
     }
 
     if (rn < 31 && c->const_ptr_arg[rn] >= 0) {
-        int arg_idx = c->const_ptr_arg[rn];
-        if (has_dyn) {
-            uint32_t off = dyn_off_tmp;
-            if (imm_off != 0) {
-                off = ir_tmp(c);
-                ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", off, dyn_off_tmp, (long long)imm_off);
-            }
-            uint32_t p = ir_tmp(c);
-            ir_emit(c, "  %%t%u = getelementptr i8, ptr %%arg_%d, i64 %%t%u\n", p, arg_idx, off);
-            return p;
-        }
-        uint32_t p = ir_tmp(c);
-        ir_emit(c, "  %%t%u = getelementptr i8, ptr %%arg_%d, i64 %lld\n", p, arg_idx, (long long)imm_off);
-        return p;
+        char ref[32];
+        snprintf(ref, sizeof(ref), "%%arg_%d", c->const_ptr_arg[rn]);
+        return ir_gep_ptr(c, ref, imm_off, dyn_off_tmp, has_dyn);
     }
 
     if (!has_dyn && c->adrp_valid[rn]) {
@@ -240,17 +241,7 @@ uint32_t ir_addr(struct lift_ctx *c, uint32_t rn, int64_t imm_off, uint32_t dyn_
         }
     }
 
-    uint32_t cur = ir_rd_x(c, rn);
-    if (imm_off != 0) {
-        uint32_t a = ir_tmp(c);
-        ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", a, cur, (long long)imm_off);
-        cur = a;
-    }
-    if (has_dyn) {
-        uint32_t a = ir_tmp(c);
-        ir_emit(c, "  %%t%u = add i64 %%t%u, %%t%u\n", a, cur, dyn_off_tmp);
-        cur = a;
-    }
+    uint32_t cur = ir_add_off(c, ir_rd_x(c, rn), imm_off, dyn_off_tmp, has_dyn);
     uint32_t p = ir_tmp(c);
     ir_emit(c, "  %%t%u = inttoptr i64 %%t%u to ptr\n", p, cur);
     return p;
@@ -373,20 +364,16 @@ void ir_wr_v8b(struct lift_ctx *c, uint32_t r, uint32_t tmp)
 
 void ir_wr_v_from(struct lift_ctx *c, uint32_t r, bool is128, const char *ty, uint32_t tmp)
 {
-    if ((is128 && !strcmp(ty, "<16 x i8>")) || (!is128 && !strcmp(ty, "<8 x i8>"))) {
-        if (is128) {
-            ir_wr_v16b(c, r, tmp);
-        } else {
-            ir_wr_v8b(c, r, tmp);
-        }
-        return;
+    const char *raw_ty = is128 ? "<16 x i8>" : "<8 x i8>";
+    if (strcmp(ty, raw_ty) != 0) {
+        uint32_t bc = ir_tmp(c);
+        ir_emit(c, "  %%t%u = bitcast %s %%t%u to %s\n", bc, ty, tmp, raw_ty);
+        tmp = bc;
     }
-    uint32_t bc = ir_tmp(c);
-    ir_emit(c, "  %%t%u = bitcast %s %%t%u to %s\n", bc, ty, tmp, is128 ? "<16 x i8>" : "<8 x i8>");
     if (is128) {
-        ir_wr_v16b(c, r, bc);
+        ir_wr_v16b(c, r, tmp);
     } else {
-        ir_wr_v8b(c, r, bc);
+        ir_wr_v8b(c, r, tmp);
     }
 }
 
@@ -400,14 +387,21 @@ void ir_wr_h_i16(struct lift_ctx *c, uint32_t r, uint32_t tmp)
 
 void ir_wr_h_from_f32(struct lift_ctx *c, uint32_t r, uint32_t f32_tmp)
 {
-    uint32_t h = ir_tmp(c);
-    uint32_t h16 = ir_tmp(c);
+    uint32_t h = ir_tmp(c), h16 = ir_tmp(c);
     ir_emit(c, "  %%t%u = fptrunc float %%t%u to half\n", h, f32_tmp);
     ir_emit(c, "  %%t%u = bitcast half %%t%u to i16\n", h16, h);
     ir_wr_h_i16(c, r, h16);
     if (c->spec->fp16_widen) {
         c->wide_f32[r] = f32_tmp;
     }
+}
+
+void ir_wr_h_from_f64(struct lift_ctx *c, uint32_t r, uint32_t f64_tmp)
+{
+    uint32_t h = ir_tmp(c), h16 = ir_tmp(c);
+    ir_emit(c, "  %%t%u = fptrunc double %%t%u to half\n", h, f64_tmp);
+    ir_emit(c, "  %%t%u = bitcast half %%t%u to i16\n", h16, h);
+    ir_wr_h_i16(c, r, h16);
 }
 
 void ir_wr_v4h_from_v4f32(struct lift_ctx *c, uint32_t r, uint32_t v4f32_tmp)
@@ -449,4 +443,59 @@ void ir_wr_b(struct lift_ctx *c, uint32_t r, uint32_t tmp)
     uint32_t ins = ir_tmp(c);
     ir_emit(c, "  %%t%u = insertelement <16 x i8> zeroinitializer, i8 %%t%u, i32 0\n", ins, tmp);
     ir_wr_v16b(c, r, ins);
+}
+
+uint32_t ir_splat_elem(struct lift_ctx *c, const char *vty, const char *ety, uint32_t lanes, uint32_t elem)
+{
+    uint32_t ins = ir_tmp(c), splat = ir_tmp(c);
+    ir_emit(c, "  %%t%u = insertelement %s poison, %s %%t%u, i32 0\n", ins, vty, ety, elem);
+    ir_emit(c, "  %%t%u = shufflevector %s %%t%u, %s poison, <%u x i32> zeroinitializer\n", splat, vty, ins, vty,
+            lanes);
+    return splat;
+}
+
+void ir_split_v8f32(struct lift_ctx *c, uint32_t v, uint32_t *lo, uint32_t *hi)
+{
+    *lo = ir_tmp(c);
+    *hi = ir_tmp(c);
+    ir_emit(c,
+            "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n",
+            *lo, v);
+    ir_emit(c,
+            "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n",
+            *hi, v);
+}
+
+uint32_t ir_apply_extend(struct lift_ctx *c, bool is64, uint32_t rm, uint32_t opt, uint32_t shift)
+{
+    const char *dty = is64 ? "i64" : "i32";
+    uint32_t v = (opt == 3 || opt == 7) ? ir_rd_x(c, rm) : ir_rd_w(c, rm);
+    if (!is64 && (opt == 3 || opt == 7)) {
+        uint32_t tr = ir_tmp(c);
+        ir_emit(c, "  %%t%u = trunc i64 %%t%u to i32\n", tr, v);
+        v = tr;
+    }
+    bool is_signed = (opt & 4u) != 0;
+    uint32_t kind = opt & 3u;
+    if (kind == 0) {
+        uint32_t b = ir_tmp(c), e = ir_tmp(c);
+        ir_emit(c, "  %%t%u = trunc i32 %%t%u to i8\n", b, v);
+        ir_emit(c, "  %%t%u = %s i8 %%t%u to %s\n", e, is_signed ? "sext" : "zext", b, dty);
+        v = e;
+    } else if (kind == 1) {
+        uint32_t h = ir_tmp(c), e = ir_tmp(c);
+        ir_emit(c, "  %%t%u = trunc i32 %%t%u to i16\n", h, v);
+        ir_emit(c, "  %%t%u = %s i16 %%t%u to %s\n", e, is_signed ? "sext" : "zext", h, dty);
+        v = e;
+    } else if (kind == 2 && is64) {
+        uint32_t e = ir_tmp(c);
+        ir_emit(c, "  %%t%u = %s i32 %%t%u to i64\n", e, is_signed ? "sext" : "zext", v);
+        v = e;
+    }
+    if (shift != 0) {
+        uint32_t s = ir_tmp(c);
+        ir_emit(c, "  %%t%u = shl %s %%t%u, %u\n", s, dty, v, shift);
+        v = s;
+    }
+    return v;
 }

@@ -149,11 +149,12 @@
 #include "firmware/payload.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "SwitchBluetoothLinks.h"
 #include "SwitchBluetoothRxDma.h"
-#include "SwitchBluetoothWorkSignal.h"
+#include "../../kits/SwitchLock/SwitchWorkSignal.h"
 #include "SwitchCoex.h"
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #define SWITCH_BT_STATS 1
@@ -176,6 +177,8 @@
 #include "../TegraAPBDMA/TegraAPBDMA.h"
 #include "../TegraGPIO/TegraGPIO.h"
 #include "../SwitchSuspend/SwitchWake.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 // The rail Joy-Con driver's strong definition wins when it is linked (../SwitchJoyCon/SwitchJoyCon.h).
 extern "C" __attribute__((weak)) void switch_joycon_bluetooth_address(const uint8_t[6])
@@ -441,7 +444,7 @@ constexpr uint32_t kTraceReturn = 12;
 
 inline uint16_t le16(const uint8_t *p)
 {
-    return static_cast<uint16_t>(p[0] | static_cast<unsigned>(p[1]) << 8);
+    return switch_le16(p);
 }
 
 inline unsigned flag(uint32_t value, uint32_t mask)
@@ -596,7 +599,7 @@ class SwitchBluetooth : public IOService {
                          *car = nullptr, *gpio = nullptr, *pinmux = nullptr;
     IOWorkLoop *loop = nullptr;
     IOCommandGate *gate = nullptr;
-    SwitchBluetoothWorkSignal *workSignal = nullptr;
+    SwitchWorkSignal *workSignal = nullptr;
     IOFilterInterruptEventSource *irq = nullptr;
     IOTimerEventSource *bringUpTimer = nullptr;
     IOTimerEventSource *baudTimer = nullptr;
@@ -1156,8 +1159,7 @@ OSDefineMetaClassAndStructors(SwitchBluetooth, IOService)
 
     bool romDumpEnabled()
     {
-        uint32_t dumpArg = 0;
-        return (PE_parse_boot_argn("switch-bt-dump-rom", &dumpArg, sizeof(dumpArg)) != 0) && (dumpArg != 0u);
+        return switch_boot_flag("switch-bt-dump-rom");
     }
 
     int writeRomDumpFile(const char *filename, const uint8_t *bytes, uint32_t length, char *writtenPath,
@@ -1469,7 +1471,7 @@ bool SwitchBluetooth::start(IOService *provider)
         switch_bt_tx_queue_init(&clientTx, clientTxData, kClientTxBytes);
     loop = IOWorkLoop::workLoop();
     gate = loop ? IOCommandGate::commandGate(this) : nullptr;
-    workSignal = SwitchBluetoothWorkSignal::withHandler(this, &SwitchBluetooth::workHandler, this);
+    workSignal = SwitchWorkSignal::withHandler(this, &SwitchBluetooth::workHandler, this);
     bringUpTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::bringUpTimerFired);
     baudTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::baudTimerFired);
     uartTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::uartTimerFired);
@@ -1477,9 +1479,9 @@ bool SwitchBluetooth::start(IOService *provider)
     coexTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::coexTimerFired);
     lpmTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::lpmTimerFired);
     stuckTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::stuckTimerFired);
-    nanoseconds_to_absolutetime(kIdleStormNs, &idleStormAbs);
+    idleStormAbs = switch_abs_from_ns(kIdleStormNs);
 #if SWITCH_BT_STATS
-    nanoseconds_to_absolutetime(static_cast<uint64_t>(kStatsMs) * 1000000ULL, &statsWindow);
+    statsWindow = switch_abs_from_ms(kStatsMs);
 #endif
     if (!uart || !car || !gpio || !pinmux || !hwLock || !offloadLock || !offloadCall ||
 #if SWITCH_BT_STATS
@@ -2377,11 +2379,8 @@ bool SwitchBluetooth::takeRxDmaLocked(uint32_t movedBytes, bool ended)
     const uint32_t n = count < room ? count : room;
     if (n) {
         // rxBuf is DMA-RX-only; outward line alignment guarantees pure dc ivac with no dirty writeback.
-        const size_t startByte = static_cast<size_t>(rxDmaTaken) * sizeof(uint32_t);
-        const size_t alignedStart = startByte & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
-        const size_t endByte = startByte + static_cast<size_t>(n) * sizeof(uint32_t);
-        const size_t alignedEnd = (endByte + SWITCH_DCACHE_LINE - 1) & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
-        switch_dcache_invalidate_lines(rxBuf.va + alignedStart, alignedEnd - alignedStart);
+        switch_dcache_invalidate_aligned_lines(rxBuf.va, static_cast<size_t>(rxDmaTaken) * sizeof(uint32_t),
+                                               static_cast<size_t>(n) * sizeof(uint32_t));
         switch_dcache_sync();
         const uint32_t *words = reinterpret_cast<const uint32_t *>(rxBuf.va) + rxDmaTaken;
         if (!rxDmaChecked && !rxFrame.lost) {
@@ -3298,9 +3297,7 @@ void SwitchBluetooth::finishInjectResult(const switch_bt_hci_done &done)
         } else {
             afhSet = true;
 #if SWITCH_BT_TRACE_ON
-            uint64_t settle = 0;
-            nanoseconds_to_absolutetime(5000000000ULL, &settle);
-            const uint64_t nextCheck = mach_absolute_time() + settle;
+            const uint64_t nextCheck = mach_absolute_time() + switch_abs_from_ms(5000);
             afhCheckAt = nextCheck;
             if (!asleep && !__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
                 scheduleCoex(nextCheck);
@@ -3772,9 +3769,7 @@ void SwitchBluetooth::scheduleCoex(uint64_t deadline)
     if (deadline) {
         const uint64_t now = mach_absolute_time();
         if (deadline > now) {
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(deadline - now, &ns);
-            coexTimer->setTimeoutUS(static_cast<uint32_t>(ns / 1000u));
+            coexTimer->setTimeoutUS(static_cast<uint32_t>(switch_abs_to_us(deadline - now)));
             return;
         }
     }
@@ -3803,8 +3798,7 @@ void SwitchBluetooth::coexSync()
         if (count < SWITCH_BT_AFH_MAX_HANDLES)
             handles[count++] = l.handle;
     }
-    uint64_t settle = 0;
-    nanoseconds_to_absolutetime(5000000000ULL, &settle);
+    const uint64_t settle = switch_abs_from_ms(5000);
     uint64_t nextDeadline = 0;
     bool queued = false;
     if (!txPaused) {
@@ -4130,10 +4124,8 @@ void SwitchBluetooth::logStats(bool force)
         if (w < 0 || used + static_cast<size_t>(w) >= kHeld)
             held[used] = '\0';
     }
-    uint64_t ns = 0;
-    uint64_t isrNs = 0;
-    absolutetime_to_nanoseconds(now - statsAt, &ns);
-    absolutetime_to_nanoseconds(isrTicksNow - isrTicksLogged, &isrNs);
+    const uint64_t ns = switch_abs_to_ns(now - statsAt);
+    const uint64_t isrNs = switch_abs_to_ns(isrTicksNow - isrTicksLogged);
     const uint32_t isrBasis = ns ? static_cast<uint32_t>(isrNs * 10000 / ns) : 0;
     char *const line = statsLine;
     snprintf(
@@ -6171,12 +6163,9 @@ void SwitchBluetooth::lpmTimerFired(OSObject *owner, IOTimerEventSource *)
         return;
     }
     const uint64_t now = mach_absolute_time();
-    uint64_t idleAbs = 0;
-    nanoseconds_to_absolutetime(200000000ULL, &idleAbs);
+    const uint64_t idleAbs = switch_abs_from_ms(200);
     if (now < self->lpmLastActivityAbs + idleAbs) {
-        uint64_t remNs = 0;
-        absolutetime_to_nanoseconds((self->lpmLastActivityAbs + idleAbs) - now, &remNs);
-        uint32_t remUs = static_cast<uint32_t>(remNs / 1000u);
+        uint32_t remUs = static_cast<uint32_t>(switch_abs_to_us((self->lpmLastActivityAbs + idleAbs) - now));
         if (remUs < 1000u)
             remUs = 1000u;
         self->lpmTimerArmed = true;
@@ -6885,8 +6874,7 @@ void publishBtwake()
 
 bool bluetoothDisabled()
 {
-    uint32_t off = 0;
-    return (PE_parse_boot_argn("switch-no-bt", &off, sizeof(off)) != 0) && (off != 0u);
+    return switch_boot_flag("switch-no-bt");
 }
 }  // namespace
 
@@ -6948,11 +6936,8 @@ extern "C" void switch_bluetooth_data_mounted(void)
 #endif
     announceAddressToRails();
 #if DEVELOPMENT || DEBUG
-    uint64_t readNs = 0, toldNs = 0;
-    absolutetime_to_nanoseconds(read - began, &readNs);
-    absolutetime_to_nanoseconds(mach_absolute_time() - read, &toldNs);
     IOLog("SwitchBluetooth: before launchd: staged address read in %llu ms, the Joy-Con rails told it in %llu ms\n",
-          readNs / 1000000, toldNs / 1000000);
+          switch_abs_to_ms(read - began), switch_ms_since(read));
     __atomic_store_n(&gRomDataMounted, true, __ATOMIC_RELEASE);
     if (SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE))
         self->flushRomDump();

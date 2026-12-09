@@ -127,18 +127,7 @@ protected:
         gm20b::RecordCache cache;
         ASSERT_TRUE(cache.attach(dir(), 0, 1 << 20));
         ASSERT_TRUE(cache.storeKernel(refused, nullptr, "a texture view of VkFormat 1000470001 NVK has no header for"));
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-        d.computeFunction = [library newFunctionWithName:@(kernelName(0).c_str())];
-        gState =
-            [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gState != nil) << (error.description.UTF8String ?: "");
+        openKernelStates(gDevice, &gState, 1);
     }
 };
 

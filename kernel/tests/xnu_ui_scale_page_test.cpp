@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include <vm/switch_ui_scale_sites.h>
+#include <switch/ui_scale_sites.h>
 
 #include "xnu_ui_scale_page_harness.h"
 

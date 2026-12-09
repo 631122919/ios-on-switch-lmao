@@ -11,99 +11,9 @@ namespace {
 using switch_ios::test::Between;
 using switch_ios::test::Block;
 using switch_ios::test::CodeText;
+using switch_ios::test::CountKeyword;
+using switch_ios::test::RawBlock;
 using switch_ios::test::SourceText;
-
-std::string stripComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\')
-                ++i;
-            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
-                st = kCode;
-            break;
-        }
-    }
-    return out;
-}
-
-std::string rawBlock(const std::string &src, std::string_view head)
-{
-    const std::string clean = stripComments(src);
-    const size_t pos = clean.find(head);
-    if (pos == std::string::npos)
-        return {};
-    size_t open = clean.find('{', pos + head.size());
-    if (open == std::string::npos)
-        return {};
-    size_t depth = 0;
-    for (size_t i = open; i < clean.size(); ++i) {
-        if (clean[i] == '{')
-            ++depth;
-        else if (clean[i] == '}' && --depth == 0)
-            return clean.substr(open + 1, i - open - 1);
-    }
-    return {};
-}
-
-size_t countKeyword(const std::string &text, std::string_view kw)
-{
-    size_t count = 0;
-    for (size_t pos = text.find(kw); pos != std::string::npos; pos = text.find(kw, pos + kw.size())) {
-        const bool leftOk =
-            pos == 0 || (!std::isalnum(static_cast<unsigned char>(text[pos - 1])) && text[pos - 1] != '_');
-        const size_t end = pos + kw.size();
-        const bool rightOk =
-            end >= text.size() || (!std::isalnum(static_cast<unsigned char>(text[end])) && text[end] != '_');
-        if (leftOk && rightOk)
-            ++count;
-    }
-    return count;
-}
 
 TEST(SwitchShutdownSource, SuspendHooksPagingOffAndHaltRestart)
 {
@@ -214,13 +124,13 @@ TEST(SwitchShutdownSource, PmicAndPanelShutdownContracts)
     EXPECT_FALSE(finalXfer.has("preemption_enabled()"));
     EXPECT_TRUE(finalXfer.has("IOLockTryLock(b.lock)"));
     EXPECT_TRUE(finalXfer.has("__atomic_store_n(&b.state, kStateIdle"));
-    const CodeText finalCode = Block(stripComments(i2c), "extern \"C\" int tegra_i2c_final_transfer(");
+    const CodeText finalCode = Block(switch_ios::test::StripComments(i2c), "extern \"C\" int tegra_i2c_final_transfer(");
     EXPECT_TRUE(finalCode.has("if (canSleep) { IOLockLock(b.lock); } else { (void)IOLockTryLock(b.lock); }"));
     EXPECT_EQ(finalCode.count("IOSleep("), 0u);
     EXPECT_EQ(finalCode.count("IODelay("), 0u);
-    const std::string finalRaw = rawBlock(i2c, "extern \"C\" int tegra_i2c_final_transfer(");
+    const std::string finalRaw = RawBlock(i2c, "extern \"C\" int tegra_i2c_final_transfer(");
     for (const char *loop : {"for", "while", "do", "goto"})
-        EXPECT_EQ(countKeyword(finalRaw, loop), 0u) << loop;
+        EXPECT_EQ(CountKeyword(finalRaw, loop), 0u) << loop;
 
     const CodeText takeFinal = Block(i2c, "void takeBusFinal(");
     EXPECT_TRUE(takeFinal.before("if (!canSleep) {", "cancelThreadCall(b.pumpCall);"));

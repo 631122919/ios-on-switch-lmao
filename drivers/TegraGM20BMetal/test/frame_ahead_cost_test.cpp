@@ -23,156 +23,22 @@
 #include <string>
 #include <vector>
 
-@protocol AheadCostCoreAnimationSPI
-- (void)setFragmentTexture:(id<MTLTexture>)texture
-            atTextureIndex:(NSUInteger)textureIndex
-              samplerState:(id<MTLSamplerState>)sampler
-            atSamplerIndex:(NSUInteger)samplerIndex;
-@end
-
 namespace {
 
 using namespace frame_budget;
 
-constexpr uint32_t kWidth = 640, kHeight = 360;
-constexpr int kElements = 16, kLevels = 4;
-
-struct Opened {
-    id<MTLDevice> device;
-    id<MTLRenderPipelineState> state;
-    id<MTLSamplerState> sampler;
-    id<MTLCommandQueue> queue;
+constexpr auto kDirectStep = [](int, auto &&fn) {
+    fn();
 };
 
-const Opened &opened()
+GlassScene &scene()
 {
-    static const Opened made = [] {
-        const gm20b::PackEntry sampled = {0, gm20b::EntryTexture, 2, 0, gm20b::SamplerSlot, 0, 0};
-        gm20b::PackEntry transform = {};
-        transform.offset = 16;
-        transform.kind = gm20b::EntryUbo;
-        transform.stage = 1;
-        transform.slot = 2;
-        gm20b::PackEntry colour = {};
-        colour.offset = 32;
-        colour.kind = gm20b::EntryUbo;
-        colour.stage = 2;
-        colour.slot = 0;
-        const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {},
-                                                    {sampled, transform, colour});
-        const std::string metallib = harness::writeMetallib();
-        // as the Switch's kernel answers: a private texture of a heap is compressed memory from the device's pool
-        kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
-        metal_prepare(pack.c_str(), 0);
-        id<MTLDevice> device = harness::open(pack);
-        if (!device)
-            return Opened{};
-        NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
-        MTLRenderPipelineDescriptor *d = harness::descriptor(library, MTLPixelFormatBGRA8Unorm);
-        return Opened{device, [device newRenderPipelineStateWithDescriptor:d error:&error],
-                      [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]], [device newCommandQueue]};
-    }();
-    return made;
+    return glassScene(1);
 }
 
-MTLTextureDescriptor *descriptor(uint32_t width, uint32_t height)
-{
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                 width:width
-                                                                                height:height
-                                                                             mipmapped:NO];
-    d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    return d;
-}
-
-uint32_t levelSide(uint32_t side, int level)
-{
-    return std::max<uint32_t>(side >> std::min(level, kLevels - 1), 16);
-}
-
-struct Scene {
-    std::vector<id<MTLTexture>> framebuffers, kept;
-    std::vector<MTLTextureDescriptor *> levels;
-    id<MTLTexture> dest;
-    id<MTLHeap> heap;
-    id<MTLBuffer> vertices, indices;
-};
-
-Scene &scene()
-{
-    static Scene made = [] {
-        id<MTLDevice> device = opened().device;
-        Scene s;
-        for (int i = 0; i < 3; i++) {
-            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
-                (id)kIOSurfaceWidth : @(kWidth),
-                (id)kIOSurfaceHeight : @(kHeight),
-                (id)kIOSurfaceBytesPerElement : @4,
-                (id)kIOSurfaceBytesPerRow : @(kWidth * 4),
-                (id)kIOSurfaceAllocSize : @(kWidth * 4 * kHeight),
-                (id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
-            });
-            MTLTextureDescriptor *d = descriptor(kWidth, kHeight);
-            d.storageMode = MTLStorageModeShared;
-            s.framebuffers.push_back([device newTextureWithDescriptor:d iosurface:surface plane:0]);
-            CFRelease(surface);
-        }
-        s.dest = [device newTextureWithDescriptor:descriptor(kWidth, kHeight)];
-        for (int level = 0; level <= kLevels; level++) {
-            s.levels.push_back(descriptor(levelSide(kWidth, level), levelSide(kHeight, level)));
-            s.kept.push_back([device newTextureWithDescriptor:s.levels.back()]);
-        }
-        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
-        hd.size = 64u << 20;
-        hd.storageMode = MTLStorageModePrivate;
-        hd.type = MTLHeapTypeAutomatic;
-        s.heap = [device newHeapWithDescriptor:hd];
-        const uint16_t quad[6] = {0, 1, 2, 2, 1, 3};
-        s.indices = [device newBufferWithBytes:quad length:sizeof quad options:MTLResourceStorageModeShared];
-        s.vertices = [device newBufferWithLength:64 * 256 options:MTLResourceStorageModeShared];
-        return s;
-    }();
-    return made;
-}
-
-// One pass as Core Animation records it (frame_budget_test.cpp's): `draws` indexed quads, each with a transform and a
-// colour by setBytes, `source` with its sampler and a scissor of its own
 void pass(id<MTLCommandBuffer> cb, id<MTLTexture> target, bool clear, id<MTLTexture> source, int draws, uint32_t frame)
 {
-    const Opened &o = opened();
-    Scene &s = scene();
-    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-    d.colorAttachments[0].texture = target;
-    d.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
-    d.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
-    [e setRenderPipelineState:o.state];
-    for (int i = 0; i < draws; i++) {
-        const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, float((frame + uint32_t(i)) % 7) * 0.01f,
-                                     0, 0, 1};
-        const float colour[4] = {float(i % 5) / 5, 0.25f, 0.5f, 1};
-        const NSUInteger offset = NSUInteger(i % 64) * 64;
-        if (!i)
-            [e setVertexBuffer:s.vertices offset:offset atIndex:0];
-        else
-            [e setVertexBufferOffset:offset atIndex:0];
-        [e setVertexBytes:transform length:sizeof transform atIndex:2];
-        [e setFragmentBytes:colour length:sizeof colour atIndex:0];
-        if (source)
-            [(id<AheadCostCoreAnimationSPI>)e setFragmentTexture:source
-                                                  atTextureIndex:0
-                                                    samplerState:o.sampler
-                                                  atSamplerIndex:0];
-        [e setScissorRect:MTLScissorRect{NSUInteger(i * 17 % 8), NSUInteger(i * 11 % 8), 8, 8}];
-        [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                      indexCount:6
-                       indexType:MTLIndexTypeUInt16
-                     indexBuffer:s.indices
-               indexBufferOffset:0];
-    }
-    [e endEncoding];
+    recordGlassPass(cb, target, clear, source, draws, frame, scene(), kDirectStep);
 }
 
 // What a glass element's passes draw into and sample: a heap's textures made for it and handed back after it, textures
@@ -186,29 +52,8 @@ enum class Intermediates : uint8_t {
 // Control Center's shape: 117 passes, 129 draws, and with a heap 80 textures made and handed back
 void glassFrame(id<MTLCommandBuffer> cb, uint32_t frame, Intermediates intermediates)
 {
-    Scene &s = scene();
-    const bool heap = intermediates != Intermediates::Kept;
-    pass(cb, s.dest, true, nil, 4, frame);
-    pass(cb, s.dest, false, nil, 4, frame);
-    for (int element = 0; element < kElements; element++) {
-        std::vector<id<MTLTexture>> levels = s.kept;
-        for (int level = 0; heap && level <= kLevels; level++)
-            levels[size_t(level)] = [s.heap newTextureWithDescriptor:s.levels[size_t(level)]];
-        const std::vector<id<MTLTexture>> &from = intermediates == Intermediates::KeptSources ? s.kept : levels;
-        pass(cb, levels[0], true, s.dest, 1, frame);
-        for (int level = 1; level < kLevels; level++)
-            pass(cb, levels[size_t(level)], true, from[size_t(level - 1)], 1, frame);
-        pass(cb, levels[kLevels], true, from[kLevels - 1], 1, frame);
-        pass(cb, levels[kLevels - 1], true, from[kLevels], 1, frame);
-        pass(cb, s.dest, false, from[kLevels - 1], 1, frame);
-        for (int level = 0; heap && level <= kLevels; level++) {
-            [levels[size_t(level)] makeAliasable];
-            levels[size_t(level)] = nil;
-        }
-    }
-    pass(cb, s.dest, false, nil, 4, frame);
-    pass(cb, s.dest, false, nil, 4, frame);
-    pass(cb, s.framebuffers[frame % s.framebuffers.size()], true, s.dest, 1, frame);
+    recordGlassFrame(cb, frame, scene(), intermediates != Intermediates::Kept,
+                     intermediates == Intermediates::KeptSources, 1, kDirectStep);
 }
 
 // `ahead` off: the worker is held from before the frame's first encoder until after its commit, so it meets the frame
@@ -272,7 +117,7 @@ struct Cost {
 
 Cost frame(const Arm &arm, uint32_t number, uint64_t workerTid)
 {
-    const Opened &o = opened();
+    const GlassOpened &o = glassOpened();
     Cost c;
     @autoreleasepool {
         std::optional<scale_frames::WorkerHold> hold;
@@ -334,7 +179,7 @@ struct Costs {
 void measure(Costs &costs)
 {
     ASSERT_TRUE(countsInstructions()) << "this host counts no instructions";
-    const Opened &o = opened();
+    const GlassOpened &o = glassOpened();
     ASSERT_TRUE(o.device != nil && o.state != nil);
     kernel_model::arriving.store(workerArrived, std::memory_order_release);
     kernel_model::returning.store(workerReturned, std::memory_order_release);
@@ -350,7 +195,7 @@ void measure(Costs &costs)
             EXPECT_FALSE(gm20bHasFreshPending()) << arm.name << ": a texture waits before the arm made any";
             std::vector<id<MTLTexture>> waiting;
             for (int i = 0; i < arm.waiting; i++)
-                waiting.push_back([o.device newTextureWithDescriptor:descriptor(64, 64)]);
+                waiting.push_back([o.device newTextureWithDescriptor:glassDescriptor(64, 64)]);
             EXPECT_EQ(gm20bHasFreshPending(), arm.waiting != 0) << arm.name;
             for (int round = 0; round < kWarm + kRounds; round++) {
                 const Cost c = frame(arm, uint32_t(round), worker);
@@ -365,44 +210,22 @@ void measure(Costs &costs)
     kernel_model::clearHooks();
 }
 
-std::string samplesPath(pid_t parent)
-{
-    const char *dir = getenv("TEST_TMPDIR");
-    return std::string(dir ? dir : "/tmp") + "/frame_ahead_cost_" + std::to_string(parent);
-}
-
 // The cheapest of kProcesses fresh processes, arm by arm: a busy host only ever adds (frame_budget_test.cpp)
 Costs cheapest()
 {
-    for (int i = 0; i < kProcesses; i++)
-        switch_ios::test::ExpectPassesInFreshProcess([] {
-            Costs sample{};
+    return cheapestOfProcesses<Costs>(
+        "frame_ahead_cost", kProcesses,
+        [](Costs &sample) {
             for (Cost &c : sample.arm)
                 c = Cost{};
             measure(sample);
-            if (::testing::Test::HasFatalFailure())
-                return;
-            FILE *out = fopen(samplesPath(getppid()).c_str(), "ab");
-            ASSERT_TRUE(out != nullptr);
-            fwrite(&sample, sizeof sample, 1, out);
-            fclose(out);
-        });
-    Costs best{};
-    int processes = 0;
-    if (FILE *in = fopen(samplesPath(getpid()).c_str(), "rb")) {
-        Costs sample{};
-        while (fread(&sample, sizeof sample, 1, in) == 1) {
+        },
+        [](Costs &best, const Costs &sample) {
             for (size_t a = 0; a < kArmCount; a++) {
-                best.arm[a].worker = processes ? std::min(best.arm[a].worker, sample.arm[a].worker)
-                                               : sample.arm[a].worker;
-                best.arm[a].jobs = processes ? std::min(best.arm[a].jobs, sample.arm[a].jobs) : sample.arm[a].jobs;
+                best.arm[a].worker = std::min(best.arm[a].worker, sample.arm[a].worker);
+                best.arm[a].jobs = std::min(best.arm[a].jobs, sample.arm[a].jobs);
             }
-            processes++;
-        }
-        fclose(in);
-    }
-    EXPECT_EQ(processes, kProcesses);
-    return best;
+        });
 }
 
 // One measurement for the file's tests
@@ -466,11 +289,11 @@ TEST(GM20BFrameAheadCost, AFrameEncodedAheadCostsNoMoreThanEncodedWhole)
 TEST(GM20BFrameAheadCost, AHeapsTextureDoesNotWait)
 {
     switch_ios::test::ExpectPassesInFreshProcess([] {
-        const Opened &o = opened();
+        const GlassOpened &o = glassOpened();
         ASSERT_TRUE(o.device != nil);
         ASSERT_FALSE(gm20bHasFreshPending());
         @autoreleasepool {
-            id<MTLTexture> devices = [o.device newTextureWithDescriptor:descriptor(64, 64)];
+            id<MTLTexture> devices = [o.device newTextureWithDescriptor:glassDescriptor(64, 64)];
             ASSERT_TRUE(devices != nil);
             EXPECT_TRUE(gm20bHasFreshPending());
         }
@@ -482,7 +305,7 @@ TEST(GM20BFrameAheadCost, AHeapsTextureDoesNotWait)
         id<MTLHeap> heap = [o.device newHeapWithDescriptor:hd];
         ASSERT_TRUE(heap != nil);
         ASSERT_EQ(((SwitchMetalHeap *)heap)->_arena, 0u) << "the heap got an arena: its textures are not the device's";
-        id<MTLTexture> heaps = [heap newTextureWithDescriptor:descriptor(64, 64)];
+        id<MTLTexture> heaps = [heap newTextureWithDescriptor:glassDescriptor(64, 64)];
         ASSERT_TRUE(heaps != nil);
         EXPECT_FALSE(gm20bHasFreshPending()) << "a heap's texture waits for first contents it is never given";
     });
@@ -493,13 +316,14 @@ TEST(GM20BFrameAheadCost, AHeapsTextureDoesNotWait)
 TEST(GM20BFrameAheadCost, NoCommittedCutAfterAnAheadPrefix)
 {
     switch_ios::test::ExpectPassesInFreshProcess([] {
-        const Opened &o = opened();
+        const GlassOpened &o = glassOpened();
         ASSERT_TRUE(o.device != nil && o.state != nil);
-        Scene &s = scene();
+        GlassScene &s = scene();
+        id<MTLTexture> dest = s.targets[0];
         kernel_model::arriving.store(workerArrived, std::memory_order_release);
         kernel_model::returning.store(workerReturned, std::memory_order_release);
         const auto allCompressed = [&] {
-            if (!__atomic_load_n(&((SwitchMetalTexture *)s.dest)->_raw.privateComp.kind, __ATOMIC_ACQUIRE))
+            if (!__atomic_load_n(&((SwitchMetalTexture *)dest)->_raw.privateComp.kind, __ATOMIC_ACQUIRE))
                 return false;
             for (id<MTLTexture> t : s.kept)
                 if (!__atomic_load_n(&((SwitchMetalTexture *)t)->_raw.privateComp.kind, __ATOMIC_ACQUIRE))
@@ -520,15 +344,18 @@ TEST(GM20BFrameAheadCost, NoCommittedCutAfterAnAheadPrefix)
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [o.queue commandBuffer];
             [cb enqueue];
-            pass(cb, s.dest, true, nil, 4, 1);
-            pass(cb, s.dest, false, nil, 4, 1);
-            for (int element = 0; element < 3; element++) {
-                pass(cb, s.kept[0], true, s.dest, 1, 1);
-                for (int level = 1; level < kLevels; level++)
+            const auto finishElement = [&] {
+                for (int level = 1; level < kGlassLevels; level++)
                     pass(cb, s.kept[size_t(level)], true, s.kept[size_t(level - 1)], 1, 1);
-                pass(cb, s.kept[kLevels], true, s.kept[kLevels - 1], 1, 1);
-                pass(cb, s.kept[kLevels - 1], true, s.kept[kLevels], 1, 1);
-                pass(cb, s.dest, false, s.kept[kLevels - 1], 1, 1);
+                pass(cb, s.kept[kGlassLevels], true, s.kept[kGlassLevels - 1], 1, 1);
+                pass(cb, s.kept[kGlassLevels - 1], true, s.kept[kGlassLevels], 1, 1);
+                pass(cb, dest, false, s.kept[kGlassLevels - 1], 1, 1);
+            };
+            pass(cb, dest, true, nil, 4, 1);
+            pass(cb, dest, false, nil, 4, 1);
+            for (int element = 0; element < 3; element++) {
+                pass(cb, s.kept[0], true, dest, 1, 1);
+                finishElement();
             }
             settleAhead(cb);
             if (![(id)cb respondsToSelector:sel_registerName("switchMetalWaitAhead")])
@@ -549,22 +376,14 @@ TEST(GM20BFrameAheadCost, NoCommittedCutAfterAnAheadPrefix)
                        indexBufferOffset:0];
                 [e endEncoding];
             }
-            for (int level = 1; level < kLevels; level++)
-                pass(cb, s.kept[size_t(level)], true, s.kept[size_t(level - 1)], 1, 1);
-            pass(cb, s.kept[kLevels], true, s.kept[kLevels - 1], 1, 1);
-            pass(cb, s.kept[kLevels - 1], true, s.kept[kLevels], 1, 1);
-            pass(cb, s.dest, false, s.kept[kLevels - 1], 1, 1);
-            for (int element = 4; element < kElements; element++) {
-                pass(cb, s.kept[0], true, s.dest, 1, 1);
-                for (int level = 1; level < kLevels; level++)
-                    pass(cb, s.kept[size_t(level)], true, s.kept[size_t(level - 1)], 1, 1);
-                pass(cb, s.kept[kLevels], true, s.kept[kLevels - 1], 1, 1);
-                pass(cb, s.kept[kLevels - 1], true, s.kept[kLevels], 1, 1);
-                pass(cb, s.dest, false, s.kept[kLevels - 1], 1, 1);
+            finishElement();
+            for (int element = 4; element < kGlassElements; element++) {
+                pass(cb, s.kept[0], true, dest, 1, 1);
+                finishElement();
             }
-            pass(cb, s.dest, false, nil, 4, 1);
-            pass(cb, s.dest, false, nil, 4, 1);
-            pass(cb, s.framebuffers[0], true, s.dest, 1, 1);
+            pass(cb, dest, false, nil, 4, 1);
+            pass(cb, dest, false, nil, 4, 1);
+            pass(cb, s.framebuffers[0], true, dest, 1, 1);
             [cb commit];
             [cb waitUntilCompleted];
             ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;

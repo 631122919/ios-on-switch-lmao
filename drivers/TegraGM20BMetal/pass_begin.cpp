@@ -250,51 +250,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
             }
         }
         e.passHasVolatileColor_ = t0->storageRange().gpuVolatile;
-        e.trackRects_ = hasStoredDontCare && !hasStoredClear;
-        e.whole_ = !e.trackRects_ && !hasNarrowable;
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-        e.probeFetchRung_ = dev_->probeFetchRung.load(std::memory_order_relaxed);
-        e.fetchBarrierMode_ = uint8_t(dev_->fetchBarrier.load(std::memory_order_relaxed));
-#endif
-#if SWITCH_METAL_DIAGNOSTICS
-        e.probeNvn_ = dev_->probeNvn.load(std::memory_order_relaxed);
-        e.probeZcullKeep_ = dev_->probeZcullKeep.load(std::memory_order_relaxed);
-#endif
-        if (e.attachmentWrites_.rop && e.mayFetch_) {
-            DrawGeometry cleared;
-            cleared.limit = {0, 0, e.areaW_, e.areaH_};
-            e.written_.add(cleared);
-        }
-        e.depthRange_[0] = 0.0f;
-        e.depthRange_[1] = 1.0f;
-        e.spillDirty_ = true;
-        e.vp_[0] = 0.0;
-        e.vp_[1] = 0.0;
-        e.vp_[2] = double(e.areaW_);
-        e.vp_[3] = double(e.areaH_);
-        e.defaultViewport_ = true;
-        e.defaultViewportWordsReady_ = false;
-        e.viewportDirty_ = true;
-        e.views_.viewports = 1;
-        e.sc_[0] = 0;
-        e.sc_[1] = 0;
-        e.sc_[2] = e.areaW_;
-        e.sc_[3] = e.areaH_;
-        e.scissor_[0] = e.areaW_ << 16;
-        e.scissor_[1] = e.areaH_ << 16;
-        e.scissorDirty_ = true;
-        e.views_.scissors = 1;
-        e.extrasAtBegin_ = extrasLive_;
-        if (__builtin_expect(extrasLive_ != nullptr, 0)) {
-            heldSegment_.lose();
-            SWITCH_METAL_DIAGNOSTIC(dev_->stats.segmentExtrasLosses++);
-            extrasLive_ = nullptr;
-        } else {
-            heldSegment_.passBoundary();
-        }
-        passes++;
-        inRender_ = true;
-        return &e;
+        return finishRenderBegin(e, hasStoredDontCare, hasStoredClear, hasNarrowable);
     }
     const PassMemorylessHints memorylessHints = std::exchange(gPassMemorylessHints, {});
     e.pass_.copyActiveFrom(pass);
@@ -634,6 +590,12 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         }
     }
     e.passHasVolatileColor_ = volatileColor;
+    return finishRenderBegin(e, hasStoredDontCare, hasStoredClear, hasNarrowable);
+}
+
+RenderEncoder *CommandBuffer::finishRenderBegin(RenderEncoder &e, bool hasStoredDontCare, bool hasStoredClear,
+                                                bool hasNarrowable)
+{
     e.trackRects_ = hasStoredDontCare && !hasStoredClear;
     e.whole_ = !e.trackRects_ && !hasNarrowable;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -650,35 +612,33 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         e.written_.add(cleared);
     }
     // the body goes straight into the push ring on first emit; the pass prologue (targets, clears) is written at end()
-    {
-        e.depthRange_[0] = 0.0f;
-        e.depthRange_[1] = 1.0f;
-        e.spillDirty_ = true;
-        e.vp_[0] = 0.0;
-        e.vp_[1] = 0.0;
-        e.vp_[2] = double(e.areaW_);
-        e.vp_[3] = double(e.areaH_);
-        e.defaultViewport_ = true;
-        e.defaultViewportWordsReady_ = false;
-        e.viewportDirty_ = true;
-        e.views_.viewports = 1;
-        e.sc_[0] = 0;
-        e.sc_[1] = 0;
-        e.sc_[2] = e.areaW_;
-        e.sc_[3] = e.areaH_;
-        e.scissor_[0] = e.areaW_ << 16;
-        e.scissor_[1] = e.areaH_ << 16;
-        e.scissorDirty_ = true;
-        e.views_.scissors = 1;
-    }
+    e.depthRange_[0] = 0.0f;
+    e.depthRange_[1] = 1.0f;
+    e.spillDirty_ = true;
+    e.vp_[0] = 0.0;
+    e.vp_[1] = 0.0;
+    e.vp_[2] = double(e.areaW_);
+    e.vp_[3] = double(e.areaH_);
+    e.defaultViewport_ = true;
+    e.defaultViewportWordsReady_ = false;
+    e.viewportDirty_ = true;
+    e.views_.viewports = 1;
+    e.sc_[0] = 0;
+    e.sc_[1] = 0;
+    e.sc_[2] = e.areaW_;
+    e.sc_[3] = e.areaH_;
+    e.scissor_[0] = e.areaW_ << 16;
+    e.scissor_[1] = e.areaH_ << 16;
+    e.scissorDirty_ = true;
+    e.views_.scissors = 1;
     e.extrasAtBegin_ = extrasLive_;
-    if (extrasLive_) {
+    if (__builtin_expect(extrasLive_ != nullptr, 0)) {
         heldSegment_.lose();
         SWITCH_METAL_DIAGNOSTIC(dev_->stats.segmentExtrasLosses++);
+        extrasLive_ = nullptr;
     } else {
         heldSegment_.passBoundary();
     }
-    extrasLive_ = nullptr;
     passes++;
     inRender_ = true;
     return &e;

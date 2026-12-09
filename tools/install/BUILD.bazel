@@ -98,30 +98,18 @@ py_library(
     ],
 )
 
-py_binary(
-    name = "image",
-    srcs = ["image.py"],
-    deps = [":image_lib"],
-)
-
-py_binary(
-    name = "pack_action",
-    srcs = ["pack_action.py"],
-    deps = [":image_lib"],
-)
-
-py_binary(
-    name = "stage_image",
-    srcs = ["stage_image.py"],
-    deps = [":image_lib"],
-)
-
-py_test(
-    name = "cryptex_record_test",
-    size = "small",
-    srcs = ["cryptex_record_test.py"],
-    deps = [":lib"],
-)
+[
+    py_binary(
+        name = name,
+        srcs = [name + ".py"],
+        deps = [":image_lib"],
+    )
+    for name in [
+        "image",
+        "pack_action",
+        "stage_image",
+    ]
+]
 
 # Bazel runs it for iOS 27's deltas and translated cryptexes (install/translated.bzl).
 py_test(
@@ -250,8 +238,10 @@ py_library(
     deps = [":lib"],
 ) for name in [
     "compose",
+    "cryptex_record",
     "delta",
     "direct",
+    "disks",
     "extents",
     "fill",
     "host",
@@ -277,17 +267,25 @@ py_test(
     deps = [":lib"],
 )
 
-# events.py against macOS's own APFS and fseventsd on a scratch image: hdiutil and diskutil, so macOS, outside the sandbox.
-py_test(
-    name = "events_image_test",
-    size = "large",
-    srcs = ["events_image_test.py"],
-    tags = [
-        "local",
-        "manual",
-    ],
-    deps = [":lib"],
-)
+# hdiutil/diskutil/fsck_apfs tests on real APFS images: macOS, outside the sandbox.
+[
+    py_test(
+        name = name + "_test",
+        size = "large" if name == "events_image" else "medium",
+        srcs = [name + "_test.py"],
+        tags = [
+            "local",
+            "manual",
+        ],
+        deps = [":lib"],
+    )
+    for name in [
+        "events_image",
+        "fill_apfs",
+        "owners_apfs",
+        "pack_apfs",
+    ]
+]
 
 py_test(
     name = "card_test",
@@ -297,17 +295,6 @@ py_test(
         ":lib",
         "@rules_python//python/runfiles",
     ],
-)
-
-# hdiutil and fsck_apfs on a real 128 MB container: macOS, outside the sandbox.
-py_test(
-    name = "pack_apfs_test",
-    srcs = ["pack_apfs_test.py"],
-    tags = [
-        "local",
-        "manual",
-    ],
-    deps = [":lib"],
 )
 
 # cryptex.rebuild on a sealed stand-in: hdiutil and diskutil, macOS, outside the sandbox.
@@ -330,28 +317,6 @@ py_test(
     srcs = ["room_apfs_test.py"],
     args = ["$(rootpath //boot/installer:apfs_tool)"],
     data = ["//boot/installer:apfs_tool"],
-    deps = [":lib"],
-)
-
-# Populate as the user on a small composed container: hdiutil and diskutil, macOS, outside the sandbox.
-py_test(
-    name = "fill_apfs_test",
-    srcs = ["fill_apfs_test.py"],
-    tags = [
-        "local",
-        "manual",
-    ],
-    deps = [":lib"],
-)
-
-# Owners given offline on real APFS images, sealed after: hdiutil and diskutil, macOS, outside the sandbox.
-py_test(
-    name = "owners_apfs_test",
-    srcs = ["owners_apfs_test.py"],
-    tags = [
-        "local",
-        "manual",
-    ],
     deps = [":lib"],
 )
 
@@ -386,32 +351,21 @@ py_library(
     deps = [":lib"],
 )
 
-py_test(
-    name = "folder_test",
-    size = "small",
-    srcs = ["folder_test.py"],
-    deps = [
-        ":lib",
-        ":sii_fixture",
-    ],
-)
-
-py_test(
-    name = "disks_test",
-    size = "small",
-    srcs = ["disks_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "stages_test",
-    size = "small",
-    srcs = ["stages_test.py"],
-    deps = [
-        ":lib",
-        ":sii_fixture",
-    ],
-)
+[
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = [name + "_test.py"],
+        deps = [
+            ":lib",
+            ":sii_fixture",
+        ],
+    )
+    for name in [
+        "folder",
+        "stages",
+    ]
+]
 
 py_test(
     name = "stage_image_test",

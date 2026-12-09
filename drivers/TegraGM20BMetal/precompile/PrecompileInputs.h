@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include "MetallibEntries.h"
 #include "MetallibSlice.h"
+#import "../TegraGM20BMetalPipelineKey.h"
 
 namespace precompile {
 
@@ -34,23 +35,7 @@ static std::vector<std::string> split(const std::string &s, const std::string &b
 // "name:type:hex" or "#index:type:hex" items (the journal's constants text) into constant values.
 static MTLFunctionConstantValues *constants(const std::vector<std::string> &items)
 {
-    MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
-    for (const std::string &item : items) {
-        size_t a = item.rfind(':'), b = a == std::string::npos ? a : item.rfind(':', a - 1);
-        if (a == std::string::npos || b == std::string::npos)
-            continue;
-        std::string name = item.substr(0, b), type = item.substr(b + 1, a - b - 1), hex = item.substr(a + 1);
-        uint8_t bytes[64] = {};
-        for (size_t i = 0; i + 1 < hex.size() && i / 2 < sizeof bytes; i += 2)
-            bytes[i / 2] = (uint8_t)strtoul(hex.substr(i, 2).c_str(), nullptr, 16);
-        if (name[0] == '#')
-            [v setConstantValue:bytes
-                           type:(MTLDataType)atoi(type.c_str())
-                        atIndex:strtoul(name.c_str() + 1, nullptr, 10)];
-        else
-            [v setConstantValue:bytes type:(MTLDataType)atoi(type.c_str()) withName:@(name.c_str())];
-    }
-    return v;
+    return gm20b::parseFunctionConstants(items);
 }
 
 static const std::string kQuartzCore = "/System/Library/Frameworks/QuartzCore.framework/default.metallib";

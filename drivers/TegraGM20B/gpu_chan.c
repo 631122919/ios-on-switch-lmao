@@ -74,24 +74,11 @@ static void chan_free_shutdown(struct tgm_chan *chan)
 	chan->timeline = NULL;
 }
 
-static void chan_free(struct tgm_chan *chan)
+static void chan_release_hw(struct tgm_chan *chan)
 {
-	u64 held = 0;
 	struct nvkm_instobj_batch ltc_batch = {0, NULL};
 	int i = 0;
 
-	if (READ_ONCE(tgm_gpu.shutting_down)) {
-		chan_free_shutdown(chan);
-		return;
-	}
-	tgm_gate_enter();
-	if (READ_ONCE(tgm_gpu.shutting_down)) {
-		gate_leave();
-		chan_free_shutdown(chan);
-		return;
-	}
-	held = stats_on() ? nvxnu_nanotime() : 0;
-	tgm_fault_unpublish(chan);
 	mutex_lock(&tgm_gpu.chan_lock);
 	nvkm_instobj_batch_begin(tgm_gpu.device);
 	nvif_event_dtor(&chan->kill);
@@ -117,6 +104,25 @@ static void chan_free(struct tgm_chan *chan)
 		kfree(m);
 		chan->ring_mem = NULL;
 	}
+}
+
+static void chan_free(struct tgm_chan *chan)
+{
+	u64 held = 0;
+
+	if (READ_ONCE(tgm_gpu.shutting_down)) {
+		chan_free_shutdown(chan);
+		return;
+	}
+	tgm_gate_enter();
+	if (READ_ONCE(tgm_gpu.shutting_down)) {
+		gate_leave();
+		chan_free_shutdown(chan);
+		return;
+	}
+	held = stats_on() ? nvxnu_nanotime() : 0;
+	tgm_fault_unpublish(chan);
+	chan_release_hw(chan);
 	if (stats_on()) {
 		__atomic_fetch_add(&tgm_stats.lock_free, 1, __ATOMIC_RELAXED);
 		stats_add(&tgm_stats.lock_free_sum, &tgm_stats.lock_free_max,
@@ -345,36 +351,7 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	return 0;
 
 fail:
-	{
-		struct nvkm_instobj_batch ltc_batch = {0, NULL};
-		int j = 0;
-
-		mutex_lock(&tgm_gpu.chan_lock);
-		nvkm_instobj_batch_begin(tgm_gpu.device);
-		nvif_event_dtor(&chan->kill);
-		for (j = chan->nobj - 1; j >= 0; j--)
-			nvif_object_dtor(&chan->obj[j]);
-		nvif_object_unmap(&chan->user);
-		nvif_object_dtor(&chan->user);
-		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
-		mutex_unlock(&tgm_gpu.chan_lock);
-		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
-		mutex_lock(&chan->vm->map_lock);
-		nvkm_instobj_batch_begin(tgm_gpu.device);
-		nvif_vmm_put(&chan->vm->vmm, &chan->ring_vma);
-		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
-		mutex_unlock(&chan->vm->map_lock);
-		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
-		if (chan->ring_mem) {
-			struct tgm_mem *m = chan->ring_mem;
-			mutex_lock(&tgm_gpu.mem_lock);
-			mem_big_views_drop(m);
-			nvif_mem_dtor(&m->mem);
-			mutex_unlock(&tgm_gpu.mem_lock);
-			kfree(m);
-			chan->ring_mem = NULL;
-		}
-	}
+	chan_release_hw(chan);
 	chan_free_tail(chan);
 	return ret;
 }

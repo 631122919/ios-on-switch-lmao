@@ -5,6 +5,7 @@
 #include "SwitchAudio.h"
 #include "SwitchAudioDriver.h"
 #include "../SwitchDisplayPort/SwitchDisplayPort.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 
 using namespace switch_audio_hw;
 
@@ -307,8 +308,7 @@ bool SwitchAudio::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
-    uint32_t off = 0;
-    tegra = PE_parse_boot_argn("switch-no-audio", &off, sizeof(off)) == 0 || off == 0u;
+    tegra = !switch_boot_flag("switch-no-audio");
     if (tegra)
         SwitchRT5639::enablePower();
     __atomic_store_n(&tegraCapture, tegra, __ATOMIC_RELEASE);

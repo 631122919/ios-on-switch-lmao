@@ -9,21 +9,9 @@
 #include <string.h>
 #include <unistd.h>
 
-static const char kIndexMagic[] = "SWAOT01";
+#include "../../kits/SwitchEndian/SwitchHex.h"
 
-static int hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return 10 + (c - 'a');
-    }
-    if (c >= 'A' && c <= 'F') {
-        return 10 + (c - 'A');
-    }
-    return -1;
-}
+static const char kIndexMagic[] = "SWAOT01";
 
 void switch_aot_cdhash_hex(const uint8_t cdhash[SWITCH_AOT_CDHASH_LEN], char out[SWITCH_AOT_HEX_LEN + 1])
 {
@@ -40,15 +28,7 @@ bool switch_aot_parse_cdhash_hex(const char *hex, uint8_t out[SWITCH_AOT_CDHASH_
     if (hex == NULL) {
         return false;
     }
-    for (size_t i = 0; i < SWITCH_AOT_CDHASH_LEN; i++) {
-        int hi = hex_nibble(hex[2 * i]);
-        int lo = hex_nibble(hex[2 * i + 1]);
-        if (hi < 0 || lo < 0) {
-            return false;
-        }
-        out[i] = (uint8_t)((hi << 4) | lo);
-    }
-    return hex[SWITCH_AOT_HEX_LEN] == '\0';
+    return switch_hex_decode(hex, out, SWITCH_AOT_CDHASH_LEN) && hex[SWITCH_AOT_HEX_LEN] == '\0';
 }
 
 void switch_aot_index_init(struct switch_aot_index *idx)

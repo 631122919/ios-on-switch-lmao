@@ -84,25 +84,12 @@ id<MTLTexture> privateTexture(MTLPixelFormat format, uint32_t width, uint32_t he
 std::string copiesAndLaunches(size_t first)
 {
     std::string out;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, sub = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (op == 4) {  // immediate data (Push::m below 0x2000, the copy engine's launches among them): no payload
-                if (sub == kCopy && method == kLaunchDma && (count & 3))
-                    out += 'C';
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i) {
-                const uint32_t m = op == 1 ? method + 4 * k : op == 5 ? method + (k ? 4 : 0) : method;
-                if (sub == kCopy && m == kLaunchDma && (w[i] & 3))
-                    out += 'C';
-                else if (sub == kCompute && m == kSendPcasA)
-                    out += 'L';
-            }
-        }
-    }
+    kernel_model::forEachJobMethod(first, [&](uint32_t sub, uint32_t m, uint32_t v) {
+        if (sub == kCopy && m == kLaunchDma && (v & 3))
+            out += 'C';
+        else if (sub == kCompute && m == kSendPcasA)
+            out += 'L';
+    });
     return out;
 }
 
@@ -138,22 +125,11 @@ class FacadeKernelShadow : public ::testing::Test {
 protected:
     static void SetUpTestSuite()
     {
-        const uint32_t maxThreads = uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
+        const uint32_t maxThreads = defaultMaxThreads();
         gDevice = open(
             writePack(packKey(MTLPixelFormatBGRA8Unorm), {conversionRecord(maxThreads)}, {kernelFacts(0, maxThreads)}));
         ASSERT_TRUE(gDevice != nil);
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-        d.computeFunction = [library newFunctionWithName:@(kernelName(0).c_str())];
-        gState =
-            [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gState != nil) << (error.description.UTF8String ?: "");
+        openKernelStates(gDevice, &gState, 1);
     }
 
     IOSurfaceRef lumaRows = surface(kWidth, kHeight, 1, kPlaneRow, 'L008');

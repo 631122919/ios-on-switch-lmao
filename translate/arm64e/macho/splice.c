@@ -1,23 +1,11 @@
 #include "splice.h"
 
 #include "../a64x/a64x.h"
+#include "macho_util.h"
 
-#include <stdarg.h>
-#include <stdio.h>
 #include <string.h>
 
-static int fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-
-static int fail(char *err, size_t errlen, const char *fmt, ...)
-{
-    if (err && errlen) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(err, errlen, fmt, ap);
-        va_end(ap);
-    }
-    return -1;
-}
+#define fail a64x_fail
 
 static bool valid_str(const struct a64x_splice_bundle *b, uint32_t off)
 {

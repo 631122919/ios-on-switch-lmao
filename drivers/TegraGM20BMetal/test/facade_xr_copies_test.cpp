@@ -212,23 +212,7 @@ void expectHolds(IOSurfaceRef s, const XrBytes &want, const std::string &what)
 
 bool copied(id<MTLTexture> a, MTLOrigin from, MTLSize size, id<MTLTexture> b, MTLOrigin to)
 {
-    id<MTLCommandBuffer> cb = [[gDevice newCommandQueue] commandBuffer];
-    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
-    const size_t recorded = ((SwitchMetalCommandBuffer *)cb)->_plan.size();
-    [e copyFromTexture:a
-              sourceSlice:0
-              sourceLevel:0
-             sourceOrigin:from
-               sourceSize:size
-                toTexture:b
-         destinationSlice:0
-         destinationLevel:0
-        destinationOrigin:to];
-    const bool taken = ((SwitchMetalCommandBuffer *)cb)->_plan.size() != recorded;
-    [e endEncoding];
-    EngineRun run;
-    commitOnRaw(cb, run);
-    return taken;
+    return blitCopyTextureRecorded(gDevice, a, from, size, b, to);
 }
 
 }  // namespace

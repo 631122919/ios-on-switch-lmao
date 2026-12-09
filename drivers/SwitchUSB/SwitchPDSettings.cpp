@@ -10,14 +10,14 @@
 // stay SPDSRC12_OFF so the controller never re-enables VBUS sourcing while rails power down; the rest goes back as
 // found once nothing else will touch the controller this boot.
 #include "SwitchPDService.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 using namespace switchpd;
 
 namespace {
 uint32_t le32(const uint8_t b[4])
 {
-    return b[0] | static_cast<uint32_t>(b[1]) << 8 | static_cast<uint32_t>(b[2]) << 16 |
-           static_cast<uint32_t>(b[3]) << 24;
+    return switch_le32(b);
 }
 
 int restoreField(uint8_t reg, uint16_t mask, uint16_t found)

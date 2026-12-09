@@ -513,61 +513,7 @@ TEST_F(ResourceSetTest, SameUsesMissAndStaleSetBothRecoverTransparently)
     EXPECT_EQ(model.sameUseHits, 2u);
 }
 
-class SetIoctlGate {
-public:
-    explicit SetIoctlGate(uint32_t method) : method_(method)
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        active_ = this;
-        kernel_model::arriving.store(&arrive, std::memory_order_release);
-    }
-
-    ~SetIoctlGate()
-    {
-        release();
-        kernel_model::arriving.store(nullptr, std::memory_order_release);
-        std::lock_guard<std::mutex> l(mu_);
-        if (active_ == this)
-            active_ = nullptr;
-    }
-
-    bool waitHeld()
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        return cv_.wait_for(l, std::chrono::seconds(5), [&] {
-            return held_;
-        });
-    }
-
-    void release()
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        released_ = true;
-        cv_.notify_all();
-    }
-
-private:
-    static int arrive(uint32_t method, const void *)
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        SetIoctlGate *g = active_;
-        if (!g || method != g->method_ || g->matched_)
-            return KERN_SUCCESS;
-        g->matched_ = true;
-        g->held_ = true;
-        g->cv_.notify_all();
-        g->cv_.wait(l, [&] {
-            return g->released_;
-        });
-        return KERN_SUCCESS;
-    }
-
-    uint32_t method_ = 0;
-    bool matched_ = false, held_ = false, released_ = false;
-    std::condition_variable cv_;
-    static inline std::mutex mu_;
-    static inline SetIoctlGate *active_ = nullptr;
-};
+using SetIoctlGate = kernel_model::IoctlGate;
 
 TEST_F(ResourceSetTest, ViewLeavingAndAddLaterDoNotBlockDuringResourceSetIoctls)
 {

@@ -3,7 +3,7 @@
 // SAP/Mescal signing (ICSAPSession) through sapd so Apple Music and itunescloudd work
 // without an unprovisioned local adid or hardware FairPlay context.
 #import "SwitchITunesCloud.h"
-#import "SwitchObjCABI.h"
+#import "kits/SwitchObjC/SwitchObjCABI.h"
 #import "drivers/SwitchFairPlay/SAPClient.h"
 
 #include <dispatch/dispatch.h>

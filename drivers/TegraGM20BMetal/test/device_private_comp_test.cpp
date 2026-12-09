@@ -378,67 +378,6 @@ TEST_F(DeviceClearBox, AStoredClearKeepsMetalsReach)
         << "a DontCare store: nothing after the pass reads it";
 }
 
-class CompIoctlGate {
-public:
-    explicit CompIoctlGate(uint32_t method) : method_(method)
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        active_ = this;
-        kernel_model::arriving.store(&arrive, std::memory_order_release);
-    }
-
-    ~CompIoctlGate()
-    {
-        release();
-        kernel_model::arriving.store(nullptr, std::memory_order_release);
-        std::lock_guard<std::mutex> l(mu_);
-        if (active_ == this)
-            active_ = nullptr;
-    }
-
-    bool waitHeld()
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        return cv_.wait_for(l, std::chrono::seconds(5), [&] {
-            return held_;
-        });
-    }
-
-    void release()
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        released_ = true;
-        cv_.notify_all();
-    }
-
-private:
-    static int arrive(uint32_t method, const void *input)
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        CompIoctlGate *g = active_;
-        if (!g || method != g->method_ || g->matched_)
-            return KERN_SUCCESS;
-        if (method == TegraGM20BMethodVmBind) {
-            const auto *b = static_cast<const TegraGM20BAbiVmBind *>(input);
-            if (!b || !b->count || b->ops[0].kind != gm20b::kCompKindC32)
-                return KERN_SUCCESS;
-        }
-        g->matched_ = true;
-        g->held_ = true;
-        g->cv_.notify_all();
-        g->cv_.wait(l, [&] {
-            return g->released_;
-        });
-        return KERN_SUCCESS;
-    }
-
-    uint32_t method_ = 0;
-    bool matched_ = false, held_ = false, released_ = false;
-    std::condition_variable cv_;
-    static inline std::mutex mu_;
-    static inline CompIoctlGate *active_ = nullptr;
-};
-
 TEST_F(DevicePrivateComp, CompMakeDropsDeviceLockDuringBindCompressedAndSetAdd)
 {
     gm20b::Buffer warm;
@@ -446,7 +385,10 @@ TEST_F(DevicePrivateComp, CompMakeDropsDeviceLockDuringBindCompressedAndSetAdd)
     dev.destroyBuffer(warm);
 
     {
-        CompIoctlGate bindGate(TegraGM20BMethodVmBind);
+        kernel_model::IoctlGate bindGate(TegraGM20BMethodVmBind, [](const void *input) {
+            const auto *b = static_cast<const TegraGM20BAbiVmBind *>(input);
+            return b && b->count && b->ops[0].kind == gm20b::kCompKindC32;
+        });
         gm20b::Texture first;
         ASSERT_FALSE(dev.createCompressedTexture(128, 128, kBGRA8, gm20b::kCompKindC32, first));
         ASSERT_TRUE(bindGate.waitHeld());
@@ -459,7 +401,7 @@ TEST_F(DevicePrivateComp, CompMakeDropsDeviceLockDuringBindCompressedAndSetAdd)
     }
 
     {
-        CompIoctlGate setGate(TegraGM20BMethodResourceSetCreate);
+        kernel_model::IoctlGate setGate(TegraGM20BMethodResourceSetCreate);
         gm20b::Texture second;
         ASSERT_FALSE(dev.createCompressedTexture(256, 256, kBGRA8, gm20b::kCompKindC32, second));
         ASSERT_TRUE(setGate.waitHeld());
@@ -969,8 +911,8 @@ TEST_F(DevicePrivateComp, PreparedHeapTextureHeadersMatchFullLayout)
 
     const gm20b::TextureAsk cases[] = {
         makeAsk(gm20b::TextureAsk::Plain, 640, 360, kBGRA8),
-        makeAsk(gm20b::TextureAsk::Plain, 320, 180, 81),   // BGRA8Unorm_sRGB
-        makeAsk(gm20b::TextureAsk::Plain, 160, 90, 115),   // RGBA16Float
+        makeAsk(gm20b::TextureAsk::Plain, 320, 180, 81),  // BGRA8Unorm_sRGB
+        makeAsk(gm20b::TextureAsk::Plain, 160, 90, 115),  // RGBA16Float
         makeAsk(gm20b::TextureAsk::Mips, 96, 64, kBGRA8, 4, 1, 1, true),
         makeAsk(gm20b::TextureAsk::Mips, 128, 128, 81, 4, 1, 1, true),
         makeAsk(gm20b::TextureAsk::Array, 64, 64, kBGRA8, 1, 3, 1, false),

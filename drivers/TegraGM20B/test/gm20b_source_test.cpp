@@ -603,8 +603,9 @@ TEST(GM20BPresentSource, LiveReadbackRereadsTheFrameShownBefore)
 				"int armed = TegraGM20BReadbackArmed;"));
 	EXPECT_TRUE(take.before("gShown.sequence = copy->sequence;",
 				"int armed = TegraGM20BReadbackArmed;"));
-	EXPECT_TRUE(take.has("gShown.read = direct ? tgm_present_read{source,"));
-	EXPECT_TRUE(take.has(": tgm_present_read{target,"));
+	EXPECT_TRUE(take.has("const tgm_present_read sourceRead = {source,"));
+	EXPECT_TRUE(take.has("const tgm_present_read targetRead = {target,"));
+	EXPECT_TRUE(take.has("gShown.read = direct ? sourceRead : targetRead;"));
 	EXPECT_TRUE(take.before("reads[1] = before.read;", "reads[1].dst_va = bufferVa(1);"));
 	EXPECT_TRUE(take.has("r.live && before.read.src_va && before.read.width == copy->width"));
 	const CodeText call = Block(readback, "IOReturn tgm_readback_call(");
@@ -738,7 +739,9 @@ TEST(GM20BKillSource, AKilledChannelLeavesItsConnectionWorking)
 	EXPECT_TRUE(
 		killed.before("switch_gpu_timeline_failed(", "__atomic_store_n(chan->fence_cpu"));
 	const CodeText freed = Block(gpu(), "static void chan_free(struct tgm_chan *chan)");
-	EXPECT_TRUE(freed.before("nvif_event_dtor(&chan->kill)", "switch_gpu_timeline_close("));
+	EXPECT_TRUE(freed.before("chan_release_hw(chan);", "switch_gpu_timeline_close("));
+	EXPECT_TRUE(Block(gpu(), "static void chan_release_hw(struct tgm_chan *chan)")
+			    .has("nvif_event_dtor(&chan->kill)"));
 	EXPECT_TRUE(Block(client(), "bool AGXDeviceUserClient::bindingIdle(")
 			    .has("!tgm_chan_error(chans_[slot])"));
 }
@@ -753,7 +756,11 @@ TEST(GM20BKillSource, KillPublishesTimelineFailureBeforeChannelError)
 	EXPECT_TRUE(killed.before("switch_gpu_timeline_failed(", "switch_gpu_live_dir_error("));
 	EXPECT_TRUE(Block(gpu(), "int tgm_writer_done(")
 			    .has("switch_gpu_live_dir_find(&tgm_live_dir, uid, &info)"));
-	EXPECT_TRUE(Block(gpu(), "int tgm_writer_done(").has("if (info.error) return 1;"));
+	EXPECT_TRUE(
+		Block(gpu(), "int tgm_writer_done(").has("switch_gpu_live_dir_info_done(&info,"));
+	EXPECT_TRUE(Block(SourceText("../SwitchGpuLiveDir.h"),
+			  "static inline int switch_gpu_live_dir_info_done(")
+			    .has("if (info->error) return 1;"));
 	EXPECT_FALSE(Block(gpu(), "int tgm_writer_done(").has("tgm_live_lock"));
 	EXPECT_TRUE(Block(gpu(), "static void chan_abandon(")
 			    .has("__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE)"));
@@ -1012,7 +1019,7 @@ TEST(GM20BTlbSource, MapsAndClaimedUnmapsOrderedOnTheGpuWithPtQuarantine)
 {
 	EXPECT_TRUE(clientCode().has("switch_gpu_vm_map_volatile(vm_, op.va"));
 	EXPECT_EQ(clientCode().count("tgm_vm_map("), 0u);
-	EXPECT_EQ(gpuCode().count("nvxnu_gpu_ordered_begin();"), 6u);
+	EXPECT_EQ(gpuCode().count("nvxnu_gpu_ordered_begin();"), 5u);
 	const CodeText map = Block(gpu(), "int tgm_vm_map_raw(");
 	EXPECT_TRUE(map.before("nvif_vmm_raw_put(", "nvxnu_gpu_ordered_end(ordered_scope);"));
 	const CodeText mixed = Block(gpu(), "int switch_gpu_vm_map_volatile(");
@@ -1743,7 +1750,7 @@ TEST(GM20BPresentSource, ExactFrameSkipsLiveChannelEnumerationEvenWithoutGpuToke
 TEST(GM20BVmSource, MappingSerializesPerAddressSpaceWithSuspendAdmission)
 {
 	for (const char *signature :
-	     {"int tgm_vm_map_raw(", "int tgm_vm_unmap_pages(", "int switch_gpu_vm_map_volatile(",
+	     {"int tgm_vm_map_raw(", "static int vm_unmap_raw(", "int switch_gpu_vm_map_volatile(",
 	      "void switch_gpu_vm_unmap(", "int tgm_vm_kmap_raw("}) {
 		const CodeText body = Block(gpu(), signature);
 		EXPECT_TRUE(body.before("gate_enter();", "mutex_lock(&vm->map_lock);"));
@@ -1847,7 +1854,9 @@ TEST(GM20BVisibilitySource, InternalFenceKeepsExecutionOrderAndExternalFencePubl
 		"job = switch_gpu_jobs_kick_waits(&chan->jobs, first, next, chan->submit_ns, "
 		"!announce, waits);",
 		"chan_push_nopost(chan);"));
-	for (const char *signature : {"int tgm_vm_unmap_pages(", "void switch_gpu_vm_unmap("}) {
+	EXPECT_TRUE(Block(gpu(), "int tgm_vm_unmap_pages(")
+			    .has("vm_unmap_raw(vm, va, range, page_shift, true)"));
+	for (const char *signature : {"static int vm_unmap_raw(", "void switch_gpu_vm_unmap("}) {
 		const CodeText unmap = Block(gpu(), signature);
 		EXPECT_TRUE(
 			unmap.before("nvkm_ltc_flush(tgm_gpu.device->ltc)", "nvif_vmm_raw_unmap("));

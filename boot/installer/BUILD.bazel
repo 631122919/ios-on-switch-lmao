@@ -73,7 +73,7 @@ hekate_payload(
         "ui.c",
     ],
     out = "install-ios.bin",
-    hdrs = glob(["*.h"]),
+    hdrs = glob(["*.h"]) + ["//kits/SwitchEndian:SwitchEndian.h"],
     wrap = ["sdmmc_storage_write"],
 )
 
@@ -85,5 +85,6 @@ cc_binary(
         "apfs.c",
         "apfs.h",
         "apfs_tool.c",
+        "//kits/SwitchEndian:SwitchEndian.h",
     ],
 )

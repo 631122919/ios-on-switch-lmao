@@ -24,66 +24,6 @@ using switch_ios::test::SourceText;
 using testing::HasSubstr;
 using testing::Not;
 
-namespace {
-std::string stripComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\')
-                ++i;
-            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
-                st = kCode;
-            break;
-        }
-    }
-    return out;
-}
-}  // namespace
-
 static_assert(kSwitchButtonHome == 1u << 3);
 static_assert(kSwitchButtonSnapshot == 1u << 4);
 
@@ -148,7 +88,7 @@ TEST(SwitchWakeSource, BluetoothPeeksEveryPacket)
 
 TEST(SwitchWakeSource, DeadlineFlagWaitsForTheMark)
 {
-    const std::string mark = stripComments(SourceText("../../SwitchPower/SwitchPowerMark.cpp"));
+    const std::string mark = switch_ios::test::StripComments(SourceText("../../SwitchPower/SwitchPowerMark.cpp"));
     const CodeText flag = Block(mark, "extern \"C\" void switch_pmic_flag_now(uint8_t flag)");
     EXPECT_EQ(flag.count("IOSleep("), 0u);
     EXPECT_EQ(flag.count("IOLockTryLock("), 0u);

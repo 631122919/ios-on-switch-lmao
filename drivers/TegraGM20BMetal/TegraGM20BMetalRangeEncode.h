@@ -189,9 +189,13 @@ private:
     void afterKernelDispatch();
     void endKernelShadows();
     bool command(size_t at, const SwitchMetalPlanOperation &op);
+    bool openComputeEncoder(size_t at, bool serial, bool own);
+    bool encodeDispatch(size_t at, bool own);
     bool tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
                                     const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, bool own);
     void ensureOwnerWrites(size_t to);
+    struct OwnerWriteSpan;
+    const OwnerWriteSpan *findOwnerWrite(size_t to, __unsafe_unretained SwitchMetalTexture *owner);
     bool ownerWrittenEarlier(size_t to, size_t beforeAt, __unsafe_unretained SwitchMetalTexture *owner);
     bool ownerWrittenElsewhere(size_t to, size_t excludeOp, __unsafe_unretained SwitchMetalTexture *owner);
     bool ownerWrittenLater(size_t to, size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner);
@@ -202,6 +206,7 @@ private:
     void carryZcull(size_t to);
     bool producersOrdered();
     bool prefixReadyToSeal(size_t to) const;
+    void finishCommitted(size_t to, uint32_t seq, bool prefix);
 
     __unsafe_unretained SwitchMetalCommandBuffer *cb_ = nil;
     gm20b::Device *d_ = nullptr;

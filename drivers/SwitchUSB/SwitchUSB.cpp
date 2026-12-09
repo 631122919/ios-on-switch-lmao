@@ -14,6 +14,7 @@
 #include "../TegraI2C/TegraI2C.h"
 #include "../../kits/SwitchCAR/SwitchUPHY.h"
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "SwitchPD.h"
 #include "SwitchPDPolicy.h"
 #include "SwitchUSB.h"
@@ -145,8 +146,7 @@ void reportRole(thread_call_param_t, thread_call_param_t change)
     if (roleStopping() || __atomic_load_n(&gRoleChanges, __ATOMIC_ACQUIRE) != number)
         return;
     const char *role = __atomic_load_n(&gHostRole, __ATOMIC_ACQUIRE) ? "host" : "device";
-    uint64_t sinceNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - __atomic_load_n(&gChangeAt, __ATOMIC_ACQUIRE), &sinceNs);
+    const uint64_t sinceNs = switch_ns_since(__atomic_load_n(&gChangeAt, __ATOMIC_ACQUIRE));
     char xhci[720];
     char lane[200];
     char pd[300];

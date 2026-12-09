@@ -282,19 +282,11 @@ SwitchMetalTexture *gm20bNewTextureObject()
         return [(id<MTLBuffer>)_buffer setPurgeableState:state];
     SwitchMetalTexture *root = (_levelsOwner && !_ownForm) ? _levelsOwner : self;
     if (root->_surface && CFGetTypeID(root->_surface) == IOSurfaceGetTypeID()) {
-        const uint32_t ioState = state == MTLPurgeableStateVolatile      ? kIOSurfacePurgeableVolatile
-                                 : state == MTLPurgeableStateEmpty       ? kIOSurfacePurgeableEmpty
-                                 : state == MTLPurgeableStateKeepCurrent ? kIOSurfacePurgeableKeepCurrent
-                                                                         : kIOSurfacePurgeableNonVolatile;
-        uint32_t oldIo = kIOSurfacePurgeableNonVolatile;
-        if (root->_raw.import && state != MTLPurgeableStateKeepCurrent)
-            root->_raw.import->noKeep.store(state != MTLPurgeableStateNonVolatile, std::memory_order_relaxed);
-        if (IOSurfaceSetPurgeable(root->_surface, ioState, &oldIo) == KERN_SUCCESS) {
+        MTLPurgeableState oldState = MTLPurgeableStateNonVolatile;
+        if (gm20bSetIOSurfacePurgeable(root->_surface, root->_raw.import, state, oldState)) {
             if (state != MTLPurgeableStateKeepCurrent)
                 root->_purgeable = _purgeable = state;
-            return oldIo == kIOSurfacePurgeableVolatile ? MTLPurgeableStateVolatile
-                   : oldIo == kIOSurfacePurgeableEmpty  ? MTLPurgeableStateEmpty
-                                                        : MTLPurgeableStateNonVolatile;
+            return oldState;
         }
     }
     if (root != self)
@@ -302,16 +294,10 @@ SwitchMetalTexture *gm20bNewTextureObject()
     if (gRM && _gm20bOk && !_raw.arena && !_raw.import && !_raw.view && !_raw.memoryless && !_buffer &&
         (_raw.span.valid() || _raw.zeta)) {
         const auto prev = gRM->raw->setTexturePurgeable(_raw, gm20b::Device::PurgeState(state), false);
-        if (state != MTLPurgeableStateKeepCurrent)
-            _purgeable = _raw.purged          ? MTLPurgeableStateEmpty
-                         : _raw.volatileState ? MTLPurgeableStateVolatile
-                                              : MTLPurgeableStateNonVolatile;
+        gm20bSyncPurgeableFromRaw(_purgeable, state, _raw.purged, _raw.volatileState);
         return MTLPurgeableState(prev);
     }
-    const MTLPurgeableState old = _purgeable ? _purgeable : MTLPurgeableStateNonVolatile;
-    if (state != MTLPurgeableStateKeepCurrent)
-        _purgeable = state == MTLPurgeableStateEmpty ? MTLPurgeableStateVolatile : state;
-    return old;
+    return gm20bSetPurgeableFallback(_purgeable, state);
 }
 
 - (BOOL)isPurgeable

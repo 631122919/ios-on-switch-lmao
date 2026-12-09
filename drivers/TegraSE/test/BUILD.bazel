@@ -32,6 +32,7 @@ host_shims(
         "os/log.h",
     ],
     stubs = "tegra_se_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 _MODEL_SRCS = [
@@ -47,6 +48,7 @@ _MODEL_SRCS = [
     "//kits/SwitchDMA:SwitchDcache.h",
     "//kits/SwitchMMIO:SwitchMMIO.h",
     "//kits/SwitchMMIO:SwitchMMIOKernel.h",
+    "//kits/SwitchLock:SwitchLazyLock.h",
     "//kits/SwitchRefusal:SwitchRefusal.h",
     "//kits/SwitchTime:SwitchTime.h",
 ]

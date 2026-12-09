@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // See pack.h.
 #include "pack.h"
+#include "gm20b_util.h"
 #include "set_entries.h"
 
 #include <algorithm>
@@ -17,11 +18,7 @@ namespace gm20b {
 
 uint64_t Pack::fnv(const void *p, size_t n)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
-    const uint8_t *b = static_cast<const uint8_t *>(p);
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
+    return fnv1a(p, n);
 }
 
 void Pack::reset()
@@ -60,7 +57,7 @@ bool readExactAt(int fd, void *dst, size_t n, off_t off)
 
 uint64_t roundUp(uint64_t value, uint64_t align)
 {
-    return (value + align - 1) / align * align;
+    return alignUp(value, align);
 }
 
 }  // namespace

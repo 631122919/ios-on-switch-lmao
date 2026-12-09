@@ -5,7 +5,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "translate/arm64e/native/malloc_objc/splice_jit_test.h"
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
 
@@ -14,16 +14,10 @@ using namespace switch_test;
 constexpr const char *kBundlePath = "translate/arm64e/native/malloc_objc/malloc_objc_24B119.a64xsplice";
 constexpr const char *kLibSwift = "/usr/lib/swift/libswiftCore.dylib";
 
-struct SwiftFixture : ::testing::Test {
-    std::vector<uint8_t> raw;
-    a64x_splice_bundle b{};
-
+struct SwiftFixture : SpliceBundleFixture {
     void SetUp() override
     {
-        raw = slurp(kBundlePath);
-        ASSERT_GT(raw.size(), sizeof(a64x_splice_hdr)) << kBundlePath;
-        char err[256] = {};
-        ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+        openBundleFile(kBundlePath);
     }
 };
 

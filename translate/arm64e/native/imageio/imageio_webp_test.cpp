@@ -1,11 +1,14 @@
-#include "translate/arm64e/native/imageio/imageio_test_harness.h"
+#include <gtest/gtest.h>
 
 #include <random>
 
-using switch_imageio_test::LoadedUnit;
-using switch_imageio_test::slurp;
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
+
+using namespace switch_test;
+
+constexpr const char *kBundlePath = "translate/arm64e/native/imageio/imageio_24B119.a64xsplice";
 
 struct WebpMultipliers {
     uint8_t green_to_red;
@@ -33,9 +36,9 @@ struct WebpRescaler {
 
 TEST(ImageIOSpliceTest, WebpAlphaUpsampleYuvRescalerFilters)
 {
-    auto raw = slurp(switch_imageio_test::kBundlePath);
+    auto raw = slurp(kBundlePath);
     a64x_splice_bundle b{};
-    ASSERT_EQ(switch_imageio_test::openBundle(raw, &b), 0);
+    ASSERT_EQ(openBundle(raw, &b), 0);
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "imageio_webp"));
 
@@ -211,9 +214,9 @@ TEST(ImageIOSpliceTest, WebpAlphaUpsampleYuvRescalerFilters)
 
 TEST(ImageIOSpliceTest, WebpLosslessAndLossyDsp)
 {
-    auto raw = slurp(switch_imageio_test::kBundlePath);
+    auto raw = slurp(kBundlePath);
     a64x_splice_bundle b{};
-    ASSERT_EQ(switch_imageio_test::openBundle(raw, &b), 0);
+    ASSERT_EQ(openBundle(raw, &b), 0);
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "imageio_webp"));
 

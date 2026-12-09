@@ -12,162 +12,9 @@ using switch_ios::test::Between;
 using switch_ios::test::Block;
 using switch_ios::test::CodeText;
 using switch_ios::test::Configured;
+using switch_ios::test::CountKeyword;
+using switch_ios::test::RawBlock;
 using switch_ios::test::SourceText;
-
-std::string stripComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\')
-                ++i;
-            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
-                st = kCode;
-            break;
-        }
-    }
-    return out;
-}
-
-std::string stripLiteralsAndComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\') {
-                out[i] = ' ';
-                if (i + 1 < out.size() && out[i + 1] != '\n')
-                    out[++i] = ' ';
-            } else if (c == (st == kStr ? '"' : '\'') || c == '\n') {
-                st = kCode;
-            } else {
-                out[i] = ' ';
-            }
-            break;
-        }
-    }
-    return out;
-}
-
-std::string rawBlock(const std::string &src, std::string_view head)
-{
-    const std::string clean = stripLiteralsAndComments(src);
-    const size_t pos = clean.find(head);
-    if (pos == std::string::npos)
-        return {};
-    size_t open = clean.find('{', pos + head.size());
-    if (open == std::string::npos)
-        return {};
-    size_t depth = 0;
-    for (size_t i = open; i < clean.size(); ++i) {
-        if (clean[i] == '{')
-            ++depth;
-        else if (clean[i] == '}' && --depth == 0)
-            return clean.substr(open + 1, i - open - 1);
-    }
-    return {};
-}
-
-size_t countKeyword(const std::string &text, std::string_view kw)
-{
-    size_t count = 0;
-    for (size_t pos = text.find(kw); pos != std::string::npos; pos = text.find(kw, pos + kw.size())) {
-        const bool leftOk =
-            pos == 0 || (!std::isalnum(static_cast<unsigned char>(text[pos - 1])) && text[pos - 1] != '_');
-        const size_t end = pos + kw.size();
-        const bool rightOk =
-            end >= text.size() || (!std::isalnum(static_cast<unsigned char>(text[end])) && text[end] != '_');
-        if (leftOk && rightOk)
-            ++count;
-    }
-    return count;
-}
 
 TEST(SwitchSc7Source, ArmCpuSupportsIos27HaltFastResumeAndSafeSc7Exit)
 {
@@ -241,27 +88,28 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_TRUE(Block(thermal, "extern \"C\" void switch_thermal_suspend(void)").startsWith("switch_emc_suspend();"));
     const CodeText thermalSuspend(Block(thermal, "void SwitchThermal::suspend()"));
     const CodeText thermalShutdown(Block(thermal, "void SwitchThermal::shutdown()"));
-    EXPECT_TRUE(thermalSuspend.before("setDrive(0);", "restoreCpu("));
-    EXPECT_TRUE(thermalShutdown.before("setDrive(0);", "restoreCpu("));
-    EXPECT_TRUE(thermalSuspend.before("drainTmpI2c();", "kConfigShutdown"));
-    EXPECT_TRUE(thermalShutdown.before("drainTmpI2c();", "kConfigShutdown"));
+    const CodeText thermalQuiesce(Block(thermal, "void SwitchThermal::quiesce(bool forShutdown)"));
+    EXPECT_TRUE(thermalSuspend.has("quiesce(false);"));
+    EXPECT_TRUE(thermalShutdown.has("quiesce(true);"));
+    EXPECT_TRUE(thermalQuiesce.before("setDrive(0);", "restoreCpu("));
+    EXPECT_TRUE(thermalQuiesce.before("drainTmpI2c();", "kConfigShutdown"));
 
     const CodeText dispDown(Block(SourceText("../../NativeMobileDisplay/TegraDisplayPower.cpp"),
                                   "extern \"C\" void tegra_display_power_down(void)"));
     EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdDsiPad)"));
     EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdDsibPad)"));
 
-    const CodeText sleepCode(Block(stripComments(suspendSrc), "void SwitchSuspend::sleepDevices()"));
+    const CodeText sleepCode(Block(switch_ios::test::StripComments(suspendSrc), "void SwitchSuspend::sleepDevices()"));
     EXPECT_EQ(sleepCode.count("tegra_bpmp_sc7_suspend("), 1u);
     EXPECT_EQ(sleepCode.count("tegra_bpmp_sc7_resume("), 0u);
     EXPECT_EQ(sleepCode.count("IOSleep("), 0u);
     const std::string bpmpSource = SourceText("../../TegraBPMP/TegraBPMP.c");
-    const CodeText bpmp(Block(stripComments(bpmpSource), "int tegra_bpmp_sc7_suspend("));
+    const CodeText bpmp(Block(switch_ios::test::StripComments(bpmpSource), "int tegra_bpmp_sc7_suspend("));
     EXPECT_EQ(bpmp.count("tegra_bpmp_semaphore()"), 1u);
-    const std::string bpmpBody = rawBlock(bpmpSource, "int tegra_bpmp_sc7_suspend(");
+    const std::string bpmpBody = RawBlock(bpmpSource, "int tegra_bpmp_sc7_suspend(", true);
     ASSERT_FALSE(bpmpBody.empty());
     for (const char *loop : {"while", "for", "do", "goto"})
-        EXPECT_EQ(countKeyword(bpmpBody, loop), 0u) << loop;
+        EXPECT_EQ(CountKeyword(bpmpBody, loop), 0u) << loop;
 
     EXPECT_TRUE(sleep.before("switch_pd_wake_baseline()", "switch_pd_alert_wake_armable()"));
     for (const char *input : {".usb_pd = switch_pd_alert_wake_armable(),", ".usb_device = switch_usb_remote_wake(),"}) {
@@ -383,7 +231,7 @@ TEST(SwitchSc7Source, GicI2cApbdmaAndSeQuiesceAndRestoreCleanly)
 
 TEST(SwitchSc7Source, ExternalDisplayResumeCallSites)
 {
-    const std::string devices = stripComments(SourceText("../SwitchSleepDevices.cpp"));
+    const std::string devices = switch_ios::test::StripComments(SourceText("../SwitchSleepDevices.cpp"));
     const CodeText wakeDev(Block(devices, "void switch_wake_devices(bool darkWake)"));
     EXPECT_EQ(wakeDev.count("switch_displayport_resume"), 0u);
     EXPECT_EQ(wakeDev.count("switch_pd_dock_wake"), 0u);
@@ -398,12 +246,12 @@ TEST(SwitchSc7Source, ExternalDisplayResumeCallSites)
     EXPECT_TRUE(Block(devices, "extern \"C\" void switch_suspend_display_on(void)")
                     .startsWith("if (switch_external_resume_on_lighting(&gExternalDeferred)) resumeExternal();"));
 
-    const CodeText resumeMode(Block(stripComments(SourceText("../../NativeMobileDisplay/NativeLegacyDisplay.cpp")),
+    const CodeText resumeMode(Block(switch_ios::test::StripComments(SourceText("../../NativeMobileDisplay/NativeLegacyDisplay.cpp")),
                                     "extern \"C\" bool tegra_display_resume_mode(bool darkWake)"));
     EXPECT_TRUE(resumeMode.has("if (defer) return false;"));
     EXPECT_TRUE(resumeMode.endsWith("return true;"));
 
-    const std::string backlight = stripComments(SourceText("../../SwitchBrightness/SwitchBacklight.cpp"));
+    const std::string backlight = switch_ios::test::StripComments(SourceText("../../SwitchBrightness/SwitchBacklight.cpp"));
     EXPECT_TRUE(Block(backlight, "void SwitchBacklight::powerOn()")
                     .before("const int err = tegra_panel_power_on(level);", "switch_suspend_display_on();"));
     EXPECT_TRUE(Block(backlight, "void SwitchBacklight::suspend()").has("loop->runAction("));

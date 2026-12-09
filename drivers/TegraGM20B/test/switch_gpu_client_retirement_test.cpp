@@ -1,40 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "switch_gpu_client_fixture.h"
 
-class ClientRetirement : public testing::Test
+class ClientRetirement : public ClientFixtureBase
 {
 protected:
-	AGXDeviceUserClient client;
-	tgm_chan chan;
-
-	void SetUp() override
-	{
-		bindWord = nullptr;
-		bindTarget = 0;
-		onBindPublished = {};
-		gpuMemory = {};
-		unmapped.clear();
-		onUnmap = {};
-		onChanDel = {};
-		onCallEnter = {};
-		installError = 0;
-		unmapFlushes = 0;
-		onLtcFlush = {};
-		logs.clear();
-		client.chans_[0] = &chan;
-	}
-
-	void TearDown() override
-	{
-		onBindPublished = {};
-		onUnmap = {};
-		onLtcFlush = {};
-		onChanDel = {};
-		onCallEnter = {};
-		client.onRelease = {};
-		client.drainResources();
-	}
-
 	void free(unsigned id)
 	{
 		IOLockLock(client.lock_);

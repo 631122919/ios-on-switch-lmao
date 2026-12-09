@@ -19,6 +19,8 @@
 #include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "SwitchMAX77620.h"
 #include "SwitchThermalRecord.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 namespace {
 uint64_t gQuietAt;  // mach_absolute_time() from which the RTC takes register writes and updates again (atomic)
@@ -27,17 +29,7 @@ IOLock *volatile gLock;
 
 IOLock *ensureRtcLock()
 {
-    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    IOLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return switch_lazy_lock(gLock);
 }
 }  // namespace
 
@@ -55,8 +47,7 @@ void max77620::rtcUnlock()
 
 void max77620::rtcQuiet(bool canSleep)
 {
-    uint64_t interval = 0;
-    nanoseconds_to_absolutetime(uint64_t{kRtcUpdateMS} * 1000000, &interval);
+    const uint64_t interval = switch_abs_from_ms(kRtcUpdateMS);
     for (;;) {
         const uint64_t now = mach_absolute_time();
         const uint64_t quiet = __atomic_load_n(&gQuietAt, __ATOMIC_ACQUIRE);
@@ -68,17 +59,13 @@ void max77620::rtcQuiet(bool canSleep)
             __asm__ volatile("yield" ::: "memory");
             continue;
         }
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(quiet - now, &ns);
-        IOSleep(static_cast<unsigned>(ns / 1000000) + 1);
+        IOSleep(static_cast<unsigned>(switch_abs_to_ms(quiet - now)) + 1);
     }
 }
 
 void max77620::rtcUpdated()
 {
-    uint64_t interval = 0;
-    nanoseconds_to_absolutetime(uint64_t{kRtcUpdateMS} * 1000000, &interval);
-    __atomic_store_n(&gQuietAt, mach_absolute_time() + interval, __ATOMIC_RELEASE);
+    __atomic_store_n(&gQuietAt, mach_absolute_time() + switch_abs_from_ms(kRtcUpdateMS), __ATOMIC_RELEASE);
 }
 
 #if DEVELOPMENT || DEBUG

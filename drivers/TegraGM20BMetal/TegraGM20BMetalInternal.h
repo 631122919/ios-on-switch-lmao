@@ -734,6 +734,41 @@ bool laidOutSurface(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, g
 void queuePriorityAdd(SwitchMetalQueue *queue);
 void queuePriorityRemove(SwitchMetalQueue *queue);
 
+inline bool gm20bSetIOSurfacePurgeable(IOSurfaceRef surface, gm20b::Import *import, MTLPurgeableState state,
+                                       MTLPurgeableState &outOld)
+{
+    const uint32_t ioState = state == MTLPurgeableStateVolatile      ? kIOSurfacePurgeableVolatile
+                             : state == MTLPurgeableStateEmpty       ? kIOSurfacePurgeableEmpty
+                             : state == MTLPurgeableStateKeepCurrent ? kIOSurfacePurgeableKeepCurrent
+                                                                     : kIOSurfacePurgeableNonVolatile;
+    uint32_t oldIo = kIOSurfacePurgeableNonVolatile;
+    if (import && state != MTLPurgeableStateKeepCurrent)
+        import->noKeep.store(state != MTLPurgeableStateNonVolatile, std::memory_order_relaxed);
+    if (IOSurfaceSetPurgeable(surface, ioState, &oldIo) != KERN_SUCCESS)
+        return false;
+    outOld = oldIo == kIOSurfacePurgeableVolatile ? MTLPurgeableStateVolatile
+             : oldIo == kIOSurfacePurgeableEmpty  ? MTLPurgeableStateEmpty
+                                                  : MTLPurgeableStateNonVolatile;
+    return true;
+}
+
+inline void gm20bSyncPurgeableFromRaw(MTLPurgeableState &cached, MTLPurgeableState requested, bool purged,
+                                      bool volatileState)
+{
+    if (requested != MTLPurgeableStateKeepCurrent)
+        cached = purged          ? MTLPurgeableStateEmpty
+                 : volatileState ? MTLPurgeableStateVolatile
+                                 : MTLPurgeableStateNonVolatile;
+}
+
+inline MTLPurgeableState gm20bSetPurgeableFallback(MTLPurgeableState &cached, MTLPurgeableState state)
+{
+    const MTLPurgeableState old = cached ? cached : MTLPurgeableStateNonVolatile;
+    if (state != MTLPurgeableStateKeepCurrent)
+        cached = state == MTLPurgeableStateEmpty ? MTLPurgeableStateVolatile : state;
+    return old;
+}
+
 // TegraGM20BMetalSubmit.mm
 void commitBuffer(SwitchMetalCommandBuffer *cb);
 void submitLoop();

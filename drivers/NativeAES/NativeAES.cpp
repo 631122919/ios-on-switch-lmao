@@ -13,6 +13,7 @@
 #include <mach/vm_param.h>
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../TegraSE/TegraSE.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 bool native_aks_device_digest(const char *label, uint8_t out[32]);
@@ -77,17 +78,7 @@ IOLock *gDeviceKeyLock = nullptr;
 
 IOLock *deviceKeyLock()
 {
-    IOLock *lock = __atomic_load_n(&gDeviceKeyLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return nullptr;
-    IOLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gDeviceKeyLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return expected;
+    return switch_lazy_lock(gDeviceKeyLock);
 }
 
 void wipeDeviceKeyCache(bool freeLock)

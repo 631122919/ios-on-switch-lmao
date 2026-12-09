@@ -87,6 +87,7 @@ uint64_t kvtophys(vm_offset_t va);
 #include "SwitchSdRing.h"
 #include "SwitchSdFlushPolicy.h"
 #include "SwitchSdCacheHost.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #if SWITCH_STATS_IO
 #include <sys/sysctl.h>
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
@@ -1799,9 +1800,7 @@ bool NativeSwitchBlock::waitSignal(uint32_t signals, uint64_t timeoutNs, bool *l
 {
     if (lost)
         *lost = false;
-    uint64_t interval = 0;
-    nanoseconds_to_absolutetime(timeoutNs, &interval);
-    uint64_t deadline = mach_absolute_time() + interval;
+    uint64_t deadline = mach_absolute_time() + switch_abs_from_ns(timeoutNs);
 #if DEVELOPMENT || DEBUG
     const uint32_t interruptsBefore = switch_interrupt_count(kInterrupt);
     const uint64_t filtersBefore = __atomic_load_n(&stats.interrupts, __ATOMIC_RELAXED);
@@ -1828,9 +1827,7 @@ bool NativeSwitchBlock::waitSignal(uint32_t signals, uint64_t timeoutNs, bool *l
     bool fired = irqFired;
     bool graceTimedOut = false;
     if (result != THREAD_AWAKENED && !fired && (r32(STATUS) & signals)) {
-        uint64_t grace = 0;
-        nanoseconds_to_absolutetime(kInterruptGraceNs, &grace);
-        deadline = mach_absolute_time() + grace;
+        deadline = mach_absolute_time() + switch_abs_from_ns(kInterruptGraceNs);
         assert_wait_deadline(&irqEvent, THREAD_UNINT, deadline);
         IOSimpleLockUnlockEnableInterrupt(hwLock, istate2);
         result = thread_block(THREAD_CONTINUE_NULL);
@@ -2707,12 +2704,9 @@ void NativeSwitchBlock::scheduleTrimSaveLocked()
     trimCursorDirty = true;
     if (!trimSaveCall)
         return;
-    uint64_t delay = 0;
-    uint64_t leeway = 0;
-    nanoseconds_to_absolutetime(kTrimSaveDebounceNs, &delay);
-    nanoseconds_to_absolutetime(kTrimMarginNs, &leeway);
-    thread_call_enter_delayed_with_leeway(trimSaveCall, nullptr, mach_absolute_time() + delay, leeway,
-                                          THREAD_CALL_DELAY_LEEWAY);
+    thread_call_enter_delayed_with_leeway(trimSaveCall, nullptr,
+                                          mach_absolute_time() + switch_abs_from_ns(kTrimSaveDebounceNs),
+                                          switch_abs_from_ns(kTrimMarginNs), THREAD_CALL_DELAY_LEEWAY);
 }
 
 // Under queueLock: there is something to erase and this boot may still erase it.
@@ -3505,9 +3499,7 @@ void NativeSwitchBlock::waitForPipeline(SwitchSdWaitMode wakeMode, uint32_t seen
         return;
     }
     const uint64_t waitNs = left < kInterruptCheckNs ? left : kInterruptCheckNs;
-    uint64_t interval = 0;
-    nanoseconds_to_absolutetime(waitNs, &interval);
-    uint64_t deadline = mach_absolute_time() + interval;
+    uint64_t deadline = mach_absolute_time() + switch_abs_from_ns(waitNs);
 #if DEVELOPMENT || DEBUG
     const uint32_t interruptsBefore = switch_interrupt_count(kInterrupt);
     const uint64_t filtersBefore = __atomic_load_n(&stats.interrupts, __ATOMIC_RELAXED);
@@ -3535,9 +3527,7 @@ void NativeSwitchBlock::waitForPipeline(SwitchSdWaitMode wakeMode, uint32_t seen
     const uint32_t awaited = INT_TRANSFER | ERROR_SIGNALS;
     uint32_t s = r32(STATUS);
     if (s & awaited) {
-        uint64_t grace = 0;
-        nanoseconds_to_absolutetime(kInterruptGraceNs, &grace);
-        deadline = mach_absolute_time() + grace;
+        deadline = mach_absolute_time() + switch_abs_from_ns(kInterruptGraceNs);
         assert_wait_deadline(&workerEvent, THREAD_UNINT, deadline);
         IOSimpleLockUnlockEnableInterrupt(hwLock, istate2);
         result = thread_block(THREAD_CONTINUE_NULL);
@@ -4304,12 +4294,8 @@ void NativeSwitchBlock::armCacheFlushTimer(uint64_t deadlineNs)
         return;
     const uint64_t now = switch_now_ns();
     const uint64_t delayNs = deadlineNs > now ? (deadlineNs - now) : 0ULL;
-    uint64_t delay = 0;
-    uint64_t leeway = 0;
-    nanoseconds_to_absolutetime(delayNs, &delay);
-    nanoseconds_to_absolutetime(10000000ULL, &leeway);
-    thread_call_enter_delayed_with_leeway(cacheFlushCall, nullptr, mach_absolute_time() + delay, leeway,
-                                          THREAD_CALL_DELAY_LEEWAY);
+    thread_call_enter_delayed_with_leeway(cacheFlushCall, nullptr, mach_absolute_time() + switch_abs_from_ns(delayNs),
+                                          switch_abs_from_ms(10), THREAD_CALL_DELAY_LEEWAY);
 }
 
 bool NativeSwitchBlock::checkVmPressureAndShrink()
@@ -4948,9 +4934,7 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                 }
             }
             if (pipeIdle) {
-                uint64_t waitInterval = 0;
-                nanoseconds_to_absolutetime(self->flushPollAtNs - now, &waitInterval);
-                const AbsoluteTime pollDeadline = mach_absolute_time() + waitInterval;
+                const AbsoluteTime pollDeadline = mach_absolute_time() + switch_abs_from_ns(self->flushPollAtNs - now);
                 self->workerSleeping = true;
                 IOLockSleepDeadline(self->queueLock, &self->head, pollDeadline, THREAD_UNINT);
                 self->workerSleeping = false;
@@ -5083,12 +5067,9 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                         trimNow = true;
                         break;
                     }
-                    uint64_t wait = 0;
-                    uint64_t leeway = 0;
-                    nanoseconds_to_absolutetime(until - now, &wait);
-                    nanoseconds_to_absolutetime(kTrimMarginNs, &leeway);
-                    thread_call_enter_delayed_with_leeway(self->trimCall, nullptr, mach_absolute_time() + wait, leeway,
-                                                          THREAD_CALL_DELAY_LEEWAY);
+                    thread_call_enter_delayed_with_leeway(self->trimCall, nullptr,
+                                                          mach_absolute_time() + switch_abs_from_ns(until - now),
+                                                          switch_abs_from_ns(kTrimMarginNs), THREAD_CALL_DELAY_LEEWAY);
                 }
                 self->working = false;
                 if (self->suspendWaiters)
@@ -5098,10 +5079,8 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                 self->prevIrqNs = 0;
 #endif
                 if (wakeDeadlineNs > now) {
-                    uint64_t waitInterval = 0;
-                    nanoseconds_to_absolutetime(wakeDeadlineNs - now, &waitInterval);
-                    IOLockSleepDeadline(self->queueLock, &self->head, mach_absolute_time() + waitInterval,
-                                        THREAD_UNINT);
+                    IOLockSleepDeadline(self->queueLock, &self->head,
+                                        mach_absolute_time() + switch_abs_from_ns(wakeDeadlineNs - now), THREAD_UNINT);
                 } else {
                     IOLockSleep(self->queueLock, &self->head, THREAD_UNINT);
                 }
@@ -5699,8 +5678,7 @@ void NativeSwitchBlock::configurePerfFeatures(bool resume)
 
 void NativeSwitchBlock::configureCache()
 {
-    unsigned noCache = 0;
-    const bool allowCache = !(PE_parse_boot_argn("switch-no-sd-cache", &noCache, sizeof(noCache)) && noCache);
+    const bool allowCache = !switch_boot_flag("switch-no-sd-cache");
     if (allowCache && havePerf && perf.cache && havePower && power.offNotification) {
         if (enableCache(false)) {
             wantCache = true;
@@ -6147,14 +6125,11 @@ bool NativeSwitchBlock::raiseBusSpeed()
     busKHz = divider ? baseKHz / (2 * divider) : baseKHz;
     busMode = "inherited";
     // With switch-no-sd-uhs nothing below runs (no CMD0, no PLLC4, no PMIC access).
-    unsigned off = 0;
-    unsigned noDdr200 = 0;
-    unsigned no208 = 0;
-    ddr200Allowed = !(PE_parse_boot_argn("switch-no-sd-ddr200", &noDdr200, sizeof(noDdr200)) && noDdr200);
-    sd208Allowed = !(PE_parse_boot_argn("switch-no-sd-208", &no208, sizeof(no208)) && no208);
+    ddr200Allowed = !switch_boot_flag("switch-no-sd-ddr200");
+    sd208Allowed = !switch_boot_flag("switch-no-sd-208");
     const char *skip = nullptr;
     uint8_t ldo2 = 0;
-    if (PE_parse_boot_argn("switch-no-sd-uhs", &off, sizeof(off)) && off) {
+    if (switch_boot_flag("switch-no-sd-uhs")) {
         skip = "boot-arg switch-no-sd-uhs";
     } else if (((switch_mmio_read32(apb, APB_GP_HIDREV) >> 4) & 0xf) < 2) {
         skip = "not T210B01 (the pad/tap/trim values are B01's)";
@@ -7106,21 +7081,17 @@ bool NativeSwitchBlock::allocTableBuffer(PipeSlot &slot)
 // have memory too (else the chain bounces whole).
 void NativeSwitchBlock::setupHostCache()
 {
-    uint32_t targetMb = kSwitchSdCacheDefaultMb;
-    (void)PE_parse_boot_argn("switch-sd-cache-mb", &targetMb, sizeof(targetMb));
+    const uint32_t targetMb = switch_boot_u32("switch-sd-cache-mb", kSwitchSdCacheDefaultMb);
     if (!targetMb) {
         IOLog("SwitchSD: host block cache disabled (switch-sd-cache-mb=0)\n");
         return;
     }
-    uint32_t zcacheMb = kSwitchWarmDefaultMb;
-    (void)PE_parse_boot_argn("switch-sd-zcache-mb", &zcacheMb, sizeof(zcacheMb));
+    uint32_t zcacheMb = switch_boot_u32("switch-sd-zcache-mb", kSwitchWarmDefaultMb);
     if (zcacheMb > kSwitchWarmMaxArenas / 4u)
         zcacheMb = kSwitchWarmMaxArenas / 4u;
-    uint32_t wbArg = 1u;
-    (void)PE_parse_boot_argn("switch-sd-wb", &wbArg, sizeof(wbArg));
-    uint32_t strictArg = 0u;
-    (void)PE_parse_boot_argn("switch-sd-strict-flush", &strictArg, sizeof(strictArg));
-    const SwitchSdFlushMode mode = strictArg ? SwitchSdFlushMode::kFlushStrict : SwitchSdFlushMode::kFlushCoalesced;
+    const uint32_t wbArg = switch_boot_u32("switch-sd-wb", 1u);
+    const SwitchSdFlushMode mode = switch_boot_flag("switch-sd-strict-flush") ? SwitchSdFlushMode::kFlushStrict
+                                                                              : SwitchSdFlushMode::kFlushCoalesced;
     auto *const host = static_cast<SwitchSdCacheHost *>(IOMallocZero(sizeof(SwitchSdCacheHost)));
     if (!host)
         return;

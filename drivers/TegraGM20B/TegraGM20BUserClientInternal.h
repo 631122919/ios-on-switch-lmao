@@ -9,6 +9,7 @@
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <mach/vm_region.h>
@@ -139,9 +140,7 @@ extern "C" kern_return_t vm_map_region_recurse_64(vm_map_t map, uint64_t *addres
 #endif
 static inline uint64_t nowNs()
 {
-	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns;
+	return switch_now_ns();
 }
 
 static inline uint64_t statsNowNs()

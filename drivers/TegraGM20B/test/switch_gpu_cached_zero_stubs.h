@@ -1,44 +1,14 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
-#include <cstdlib>
 #include <cstring>
 #include <vector>
-#define IONew(type, count) static_cast<type *>(calloc((count), sizeof(type)))
-#define IODelete(pointer, type, count) free(pointer)
 
-struct IOLock {
-	std::mutex mutex;
-	std::condition_variable changed;
-};
-
-inline IOLock *IOLockAlloc()
-{
-	return new IOLock;
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-	delete lock;
-}
-
-inline void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	lock->mutex.lock();
-}
-
-inline bool IOLockTryLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	return lock->mutex.try_lock();
-}
-
-inline void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	lock->mutex.unlock();
-}
+#define GM20B_STUB_ALLOC 1
+#define GM20B_STUB_IOLOCK 1
+#define GM20B_STUB_THREAD_CALL_MANUAL 1
+#include "gm20b_test_stubs.h"
 
 extern std::atomic<unsigned> switch_zero_sleepers;
 
@@ -57,46 +27,9 @@ inline void IOLockWakeup(IOLock *lock, void *, bool)
 	lock->changed.notify_all();
 }
 
-constexpr int THREAD_UNINT = 0, THREAD_CALL_PRIORITY_KERNEL = 0, THREAD_CALL_OPTIONS_ONCE = 1;
-using thread_call_param_t = void *;
+constexpr int THREAD_UNINT = 0;
 
-struct SwitchZeroCall {
-	void (*fn)(void *, void *);
-	void *arg;
-	std::atomic<bool> pending{false};
-	uint64_t deadline = 0;
-};
-
-using thread_call_t = SwitchZeroCall *;
-extern std::vector<thread_call_t> switch_zero_calls;
-
-inline thread_call_t thread_call_allocate_with_options(void (*fn)(void *, void *), void *arg, int,
-						       int)
-{
-	auto call = new SwitchZeroCall{fn, arg};
-	switch_zero_calls.push_back(call);
-	return call;
-}
-
-inline void thread_call_free(thread_call_t call)
-{
-	delete call;
-}
-
-inline void thread_call_enter(thread_call_t call)
-{
-	call->pending.store(true);
-}
-
-inline void thread_call_enter_delayed(thread_call_t call, uint64_t deadline)
-{
-	call->deadline = deadline;
-}
-
-inline void thread_call_cancel(thread_call_t call)
-{
-	call->deadline = 0;
-}
+inline auto &switch_zero_calls = gm20b_thread_calls;
 
 inline bool thread_call_cancel_wait(thread_call_t call)
 {

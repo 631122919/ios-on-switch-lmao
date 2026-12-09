@@ -12,6 +12,7 @@
 
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
 #include "SwitchThermalDfllLandingMath.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 // The cluster's clock, measured where it runs: chains of dependent adds (one per cycle on the A57) timed by the
 // generic timer with interrupts masked per burst (SwitchThermalDfllLandingMath.h). In kHz.
@@ -47,9 +48,7 @@ static uint32_t probeCpuKhz()
             return t1 > t0 ? t1 - t0 : 0;
         },
         [](uint64_t ticks) -> uint64_t {
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(ticks, &ns);
-            return ns;
+            return switch_abs_to_ns(ticks);
         });
 }
 
@@ -73,17 +72,7 @@ bool gDfllLandingBusy;
 
 IOLock *dfllLandingLock()
 {
-    IOLock *lock = __atomic_load_n(&gDfllLandingLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    IOLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gDfllLandingLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return switch_lazy_lock(gDfllLandingLock);
 }
 
 enum class DfllLandingStepKind {

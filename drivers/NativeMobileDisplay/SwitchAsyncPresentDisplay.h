@@ -2,12 +2,7 @@
 // Dedicated high-priority async present worker and 2-slot pipelined handoff off IOMFB's IOWorkLoop gate.
 // Included in NativeLegacyDisplay class body after SwitchCompletionFlipDisplay.h.
 
-struct AsyncPresentWork {
-    enum Kind : uint8_t {
-        kPrepare = 0,
-        kOffer,
-    } kind = kPrepare;
-
+struct AsyncPresentMeta {
     uint64_t generation = 0;
     int slotIndex = -1;
     const OriginalLegacySwapRequest *request = nullptr;
@@ -21,31 +16,26 @@ struct AsyncPresentWork {
     bool directAllowed = false;
     bool gpuCopyAllowed = false;
     bool gpuBypass = false;
+};
+
+struct AsyncPresentWork : AsyncPresentMeta {
+    enum Kind : uint8_t {
+        kPrepare = 0,
+        kOffer,
+    } kind = kPrepare;
+
     TegraScanoutCopy copy = {};
     switch_gpu_backing_token tokens[kPlaneDependencies] = {};
     int entry = kNoBuffer;
     bool isDirect = false;
 };
 
-struct AsyncPresentResult {
+struct AsyncPresentResult : AsyncPresentMeta {
     enum Kind : uint8_t {
         kPrepared = 0,
         kOfferFailed,
     } kind = kPrepared;
 
-    uint64_t generation = 0;
-    int slotIndex = -1;
-    const OriginalLegacySwapRequest *request = nullptr;
-    OSObject *surface = nullptr;
-    IOMemoryDescriptor *memory = nullptr;
-    uint64_t stride = 0;
-    uint64_t allocation = 0;
-    uint64_t kickAt = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    bool directAllowed = false;
-    bool gpuCopyAllowed = false;
-    bool gpuBypass = false;
     addr64_t firstPa = 0;
     int blockLog2 = -1;
     bool compressed = false;
@@ -232,14 +222,10 @@ void drainPresentWorker()
     if (!asyncPresent)
         return;
     cancelAsyncPreparing();
-    if (asyncPresent->workerLoop) {
-        asyncPresent->workerLoop->runAction(
-            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-                static_cast<NativeLegacyDisplay *>(owner)->presentWorkerRun();
-                return kIOReturnSuccess;
-            },
-            this);
-    }
+    if (asyncPresent->workerLoop)
+        switch_run_on_workloop(asyncPresent->workerLoop, this, [this] {
+            presentWorkerRun();
+        });
     drainStaleResults();
 }
 
@@ -248,14 +234,10 @@ void stopPresentWorker()
     if (!asyncPresent)
         return;
     __atomic_store_n(&asyncPresent->stopping, true, __ATOMIC_RELEASE);
-    if (IOWorkLoop *gateLoop = getWorkLoop()) {
-        gateLoop->runAction(
-            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-                static_cast<NativeLegacyDisplay *>(owner)->cancelAsyncPreparing();
-                return kIOReturnSuccess;
-            },
-            this);
-    }
+    if (IOWorkLoop *gateLoop = getWorkLoop())
+        switch_run_on_workloop(gateLoop, this, [this] {
+            cancelAsyncPreparing();
+        });
     if (asyncPresent->workerLoop && asyncPresent->workerSource)
         asyncPresent->workerLoop->removeEventSource(asyncPresent->workerSource);
     AsyncPresentWork dropped = {};
@@ -346,19 +328,7 @@ void presentWorkerRun()
         }
         AsyncPresentResult res = {};
         res.kind = AsyncPresentResult::kPrepared;
-        res.generation = work.generation;
-        res.slotIndex = work.slotIndex;
-        res.request = work.request;
-        res.surface = work.surface;
-        res.memory = work.memory;
-        res.stride = work.stride;
-        res.allocation = work.allocation;
-        res.kickAt = work.kickAt;
-        res.width = work.width;
-        res.height = work.height;
-        res.directAllowed = work.directAllowed;
-        res.gpuCopyAllowed = work.gpuCopyAllowed;
-        res.gpuBypass = work.gpuBypass;
+        static_cast<AsyncPresentMeta &>(res) = static_cast<const AsyncPresentMeta &>(work);
         res.directEntry = kNoBuffer;
         res.blockLog2 = -1;
         if (__atomic_load_n(&asyncPresent->activeGeneration, __ATOMIC_ACQUIRE) == work.generation) {
@@ -671,6 +641,65 @@ bool enqueueAsyncOffer(const TegraScanoutCopy &copy, const switch_gpu_backing_to
     return true;
 }
 
+bool submitPreparedOffer(AsyncPresentResult &res, int entry, bool isDirect, uint32_t flags, uint32_t sourceBlockLog2)
+{
+    TegraScanoutCopy copy;
+    initScanoutCopy(copy, res.memory, res.stride, res.allocation, res.width, res.height, isDirect ? kNoBuffer : entry);
+    copy.flags = flags;
+    copy.sourceBlockHeightLog2 = sourceBlockLog2;
+    copy.alsoWritten = planeNextAlsoWritten();
+    switch_gpu_backing_token planeTokens[kPlaneDependencies] = {};
+    planeNextDependencies(copy, planeTokens);
+    const bool armed = armCompletionFlip(entry);
+    gpuSequence = copy.sequence;
+    gpuSource = res.memory;
+    res.memory = nullptr;
+    gpuOfferedAt = mach_absolute_time();
+    if (!isDirect)
+        ring.claim(entry);
+    gpuScanout = true;
+    armGpuDeadline();
+    if (!isDirect)
+        native_legacy_swap_stage(1);
+    gpuRequest = res.request;
+    gpuLength = static_cast<uint64_t>(res.width) * res.height * 4;
+    if (isDirect)
+        gpuDirect = entry;
+    readbackOffer();
+    noteTaken(res.request, res.kickAt);
+    if (isDirect) {
+        if (stats)
+            ++stDirect;
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+        noteDirectShown(entry, res.request);
+#endif
+    } else if (!latchRetire && retireSwap(res.request, true)) {
+        gpuRetired = true;
+        native_legacy_early_retires = native_legacy_early_retires + 1;
+    }
+    if (!enqueueAsyncOffer(copy, planeTokens, res.request, gpuSource, entry, isDirect, res.kickAt)) {
+        if (armed)
+            withdrawCompletionFlip();
+        cancelGpuDeadline();
+        if (!isDirect)
+            ring.release();
+        gpuScanout = false;
+        gpuRequest = nullptr;
+        if (isDirect)
+            gpuDirect = kNoBuffer;
+        OSSafeReleaseNULL(gpuSource);
+        if (isDirect || !gpuRetired)
+            untakeOffer(res.request);
+        if (!isDirect)
+            gpuRetired = false;
+        asyncPresent->pipeline.releasePreparing();
+        publishDirectSlotPins();
+        return false;
+    }
+    tryPipelineNextSwap();
+    return true;
+}
+
 bool dispatchPreparedResult()
 {
     if (!asyncPresent || !asyncPresent->hasPreparedResult || asyncPresent->pipeline.hasInFlight())
@@ -778,52 +807,10 @@ bool dispatchPreparedResult()
             const uint32_t watch = (res.slotWatchReady || (planeNextSet && !planeNextAlsoWritten() && directVisible))
                                        ? TEGRA_SCANOUT_COPY_PRODUCER_WATCH
                                        : 0u;
-            TegraScanoutCopy copy = {};
-            copy.version = TEGRA_SCANOUT_COPY_VERSION;
-            copy.width = res.width;
-            copy.height = res.height;
-            copy.sequence = gpuSequence + 1;
-            copy.display = this;
-            copy.source = res.memory;
-            copy.sourceStride = res.stride;
-            copy.sourceBytes = res.allocation;
-            copy.flags = TEGRA_SCANOUT_COPY_FENCE_ONLY | watch | (tiled ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u);
-            copy.sourceBlockHeightLog2 = tiled ? kScanBlockLog2 : 0u;
-            copy.alsoWritten = planeNextAlsoWritten();
-            switch_gpu_backing_token planeTokens[kPlaneDependencies] = {};
-            planeNextDependencies(copy, planeTokens);
-            const bool armed = armCompletionFlip(res.directEntry);
-            gpuSequence = copy.sequence;
-            gpuSource = res.memory;
-            res.memory = nullptr;
-            gpuOfferedAt = mach_absolute_time();
-            gpuScanout = true;
-            armGpuDeadline();
-            gpuRequest = res.request;
-            gpuLength = static_cast<uint64_t>(res.width) * res.height * 4;
-            gpuDirect = res.directEntry;
-            readbackOffer();
-            noteTaken(res.request, kickAt);
-            if (stats)
-                ++stDirect;
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-            noteDirectShown(res.directEntry, res.request);
-#endif
-            if (!enqueueAsyncOffer(copy, planeTokens, res.request, gpuSource, res.directEntry, true, kickAt)) {
-                if (armed)
-                    withdrawCompletionFlip();
-                cancelGpuDeadline();
-                gpuScanout = false;
-                gpuRequest = nullptr;
-                gpuDirect = kNoBuffer;
-                OSSafeReleaseNULL(gpuSource);
-                untakeOffer(res.request);
-                asyncPresent->pipeline.releasePreparing();
-                publishDirectSlotPins();
-                return false;
-            }
-            tryPipelineNextSwap();
-            return true;
+            return submitPreparedOffer(res, res.directEntry, true,
+                                       TEGRA_SCANOUT_COPY_FENCE_ONLY | watch |
+                                           (tiled ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u),
+                                       tiled ? kScanBlockLog2 : 0u);
         }
     }
     if (res.directAllowed && ring.target() == kNoBuffer) {
@@ -836,58 +823,8 @@ bool dispatchPreparedResult()
         doubleBuffer) {
         const int target = ring.target();
         if (target != kNoBuffer) {
-            TegraScanoutCopy copy = {};
-            copy.version = TEGRA_SCANOUT_COPY_VERSION;
-            copy.width = res.width;
-            copy.height = res.height;
-            copy.sequence = gpuSequence + 1;
-            copy.display = this;
-            copy.source = res.memory;
-            copy.sourceStride = res.stride;
-            copy.sourceBytes = res.allocation;
-            copy.target = surfaceAddress(target);
-            copy.targetBytes = kNativeBlockBytes;
-            copy.targetPitch = static_cast<uint32_t>(kNativeBlockStride);
-            copy.blockHeightLog2 = 4;
-            copy.flags = res.blockLog2 >= 0 ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0;
-            copy.sourceBlockHeightLog2 = res.blockLog2 >= 0 ? static_cast<uint32_t>(res.blockLog2) : 0;
-            copy.alsoWritten = planeNextAlsoWritten();
-            switch_gpu_backing_token planeTokens[kPlaneDependencies] = {};
-            planeNextDependencies(copy, planeTokens);
-            const bool armed = armCompletionFlip(target);
-            gpuSequence = copy.sequence;
-            gpuSource = res.memory;
-            res.memory = nullptr;
-            gpuOfferedAt = mach_absolute_time();
-            ring.claim(target);
-            gpuScanout = true;
-            armGpuDeadline();
-            native_legacy_swap_stage(1);
-            gpuRequest = res.request;
-            gpuLength = static_cast<uint64_t>(res.width) * res.height * 4;
-            readbackOffer();
-            noteTaken(res.request, kickAt);
-            if (!latchRetire && retireSwap(res.request, true)) {
-                gpuRetired = true;
-                native_legacy_early_retires = native_legacy_early_retires + 1;
-            }
-            if (!enqueueAsyncOffer(copy, planeTokens, res.request, gpuSource, target, false, kickAt)) {
-                if (armed)
-                    withdrawCompletionFlip();
-                cancelGpuDeadline();
-                ring.release();
-                gpuScanout = false;
-                gpuRequest = nullptr;
-                OSSafeReleaseNULL(gpuSource);
-                if (!gpuRetired)
-                    untakeOffer(res.request);
-                gpuRetired = false;
-                asyncPresent->pipeline.releasePreparing();
-                publishDirectSlotPins();
-                return false;
-            }
-            tryPipelineNextSwap();
-            return true;
+            return submitPreparedOffer(res, target, false, res.blockLog2 >= 0 ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0,
+                                       res.blockLog2 >= 0 ? static_cast<uint32_t>(res.blockLog2) : 0);
         }
     }
     asyncPresent->pipeline.releasePreparing();

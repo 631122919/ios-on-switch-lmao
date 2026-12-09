@@ -3,6 +3,18 @@
 
 #include <string.h>
 
+static uint32_t emit_v16_bitop(struct lift_ctx *c, const char *op, const char *ity, uint32_t lanes, uint32_t v,
+                               const char *imm_str)
+{
+    uint32_t r = ir_tmp(c);
+    ir_emit(c, "  %%t%u = %s %s %%t%u, <", r, op, ity, v);
+    for (uint32_t i = 0; i < lanes; i++) {
+        ir_emit(c, "%si16 %s", i ? ", " : "", imm_str);
+    }
+    ir_emit(c, ">\n");
+    return r;
+}
+
 bool lift_decode_simd_fp_misc(struct lift_ctx *c, uint32_t w)
 {
     if ((w & 0xDFBFFC00u) == 0x5E30D800u) {
@@ -10,34 +22,24 @@ bool lift_decode_simd_fp_misc(struct lift_ctx *c, uint32_t w)
         bool is_d = ((w >> 22) & 1u) != 0;
         uint32_t rn = (w >> 5) & 31u;
         uint32_t rd = w & 31u;
-        if (u == 0 && !is_d) {
-            uint32_t v = ir_rd_v4h_v4f32(c, rn);
-            uint32_t e0 = ir_tmp(c), e1 = ir_tmp(c), s = ir_tmp(c);
-            ir_emit(c, "  %%t%u = extractelement <4 x float> %%t%u, i32 0\n", e0, v);
-            ir_emit(c, "  %%t%u = extractelement <4 x float> %%t%u, i32 1\n", e1, v);
-            ir_emit(c, "  %%t%u = fadd float %%t%u, %%t%u\n", s, e0, e1);
+        if (u == 0 && is_d) {
+            return false;
+        }
+        const char *vty = (u == 0) ? "<4 x float>" : (is_d ? "<2 x double>" : "<2 x float>");
+        const char *ety = (u && is_d) ? "double" : "float";
+        uint32_t v = (u == 0) ? ir_rd_v4h_v4f32(c, rn) : ir_rd_v_as(c, rn, is_d, vty);
+        uint32_t e0 = ir_tmp(c), e1 = ir_tmp(c), s = ir_tmp(c);
+        ir_emit(c, "  %%t%u = extractelement %s %%t%u, i32 0\n", e0, vty, v);
+        ir_emit(c, "  %%t%u = extractelement %s %%t%u, i32 1\n", e1, vty, v);
+        ir_emit(c, "  %%t%u = fadd %s %%t%u, %%t%u\n", s, ety, e0, e1);
+        if (u == 0) {
             ir_wr_h_from_f32(c, rd, s);
-            return true;
-        }
-        if (u == 1 && !is_d) {
-            uint32_t v = ir_rd_v_as(c, rn, false, "<2 x float>");
-            uint32_t e0 = ir_tmp(c), e1 = ir_tmp(c), s = ir_tmp(c);
-            ir_emit(c, "  %%t%u = extractelement <2 x float> %%t%u, i32 0\n", e0, v);
-            ir_emit(c, "  %%t%u = extractelement <2 x float> %%t%u, i32 1\n", e1, v);
-            ir_emit(c, "  %%t%u = fadd float %%t%u, %%t%u\n", s, e0, e1);
+        } else if (!is_d) {
             ir_wr_s(c, rd, s);
-            return true;
-        }
-        if (u == 1 && is_d) {
-            uint32_t v = ir_rd_v_as(c, rn, true, "<2 x double>");
-            uint32_t e0 = ir_tmp(c), e1 = ir_tmp(c), s = ir_tmp(c);
-            ir_emit(c, "  %%t%u = extractelement <2 x double> %%t%u, i32 0\n", e0, v);
-            ir_emit(c, "  %%t%u = extractelement <2 x double> %%t%u, i32 1\n", e1, v);
-            ir_emit(c, "  %%t%u = fadd double %%t%u, %%t%u\n", s, e0, e1);
+        } else {
             ir_wr_d(c, rd, s);
-            return true;
         }
-        return false;
+        return true;
     }
 
     if ((w & 0xDF7E0C00u) == 0x5E780800u) {
@@ -76,30 +78,15 @@ bool lift_decode_simd_fp_misc(struct lift_ctx *c, uint32_t w)
                 ir_wr_v4h_from_v4f32(c, rd, r);
                 return true;
             }
-            uint32_t v = ir_rd_v_as(c, rn, is128, ity), r = ir_tmp(c);
-            if (u == 0) {
-                ir_emit(c, "  %%t%u = and %s %%t%u, <", r, ity, v);
-                for (uint32_t i = 0; i < lanes; i++) {
-                    ir_emit(c, "%si16 32767", i ? ", " : "");
-                }
-                ir_emit(c, ">\n");
-            } else {
-                ir_emit(c, "  %%t%u = xor %s %%t%u, <", r, ity, v);
-                for (uint32_t i = 0; i < lanes; i++) {
-                    ir_emit(c, "%si16 -32768", i ? ", " : "");
-                }
-                ir_emit(c, ">\n");
-            }
+            uint32_t v = ir_rd_v_as(c, rn, is128, ity);
+            uint32_t r = emit_v16_bitop(c, u ? "xor" : "and", ity, lanes, v, u ? "-32768" : "32767");
             ir_wr_v_from(c, rd, is128, ity, r);
             return true;
         }
         if (u == 0 && opc == 13 && !c->spec->fp16_widen) {
-            uint32_t v = ir_rd_v_as(c, rn, is128, ity), ab = ir_tmp(c), cmp = ir_tmp(c), r = ir_tmp(c);
-            ir_emit(c, "  %%t%u = and %s %%t%u, <", ab, ity, v);
-            for (uint32_t i = 0; i < lanes; i++) {
-                ir_emit(c, "%si16 32767", i ? ", " : "");
-            }
-            ir_emit(c, ">\n");
+            uint32_t v = ir_rd_v_as(c, rn, is128, ity);
+            uint32_t ab = emit_v16_bitop(c, "and", ity, lanes, v, "32767");
+            uint32_t cmp = ir_tmp(c), r = ir_tmp(c);
             ir_emit(c, "  %%t%u = icmp eq %s %%t%u, zeroinitializer\n", cmp, ity, ab);
             ir_emit(c, "  %%t%u = sext <%u x i1> %%t%u to %s\n", r, lanes, cmp, ity);
             ir_wr_v_from(c, rd, is128, ity, r);

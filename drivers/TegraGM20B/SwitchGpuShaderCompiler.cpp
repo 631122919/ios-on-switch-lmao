@@ -2,7 +2,7 @@
 // See SwitchGpuShaderCompiler.h and TegraGM20BCompilerABI.h; the requests' life is SwitchGpuShaderCompilerQueue.h's.
 #include "SwitchGpuShaderCompiler.h"
 #include <IOKit/IOMemoryDescriptor.h>
-#include <pexpert/pexpert.h>
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #include "SwitchGpuCompilerScope.h"
 #include "SwitchGpuShaderCompilerPolicy.h"
 #include "SwitchGpuShaderCompilerQueue.h"
@@ -24,10 +24,8 @@ constexpr uint32_t kAttempts = 2;
 bool compilerMayCome()
 {
 	static int noBluetooth = -1;
-	if (noBluetooth < 0) {
-		uint32_t off = 0;
-		noBluetooth = PE_parse_boot_argn("switch-no-bt", &off, sizeof(off)) && off;
-	}
+	if (noBluetooth < 0)
+		noBluetooth = switch_boot_flag("switch-no-bt");
 	return !noBluetooth && !gBroker.declined;
 }
 

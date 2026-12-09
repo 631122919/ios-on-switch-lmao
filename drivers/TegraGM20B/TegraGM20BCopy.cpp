@@ -536,17 +536,37 @@ extern "C" int switch_gpu_copy_l2_flush_queued(void (*fn)(void *arg, int status)
 	return 0;
 }
 
-extern "C" int tegra_gm20b_ce_copy_plane_checked(
-	const tegra_gm20b_ce_plane *src, const tegra_gm20b_ce_plane *dst, uint32_t rowBytes,
-	uint32_t rows, const tegra_gm20b_ce_wait *wait, const tegra_gm20b_ce_done *done,
-	switch_gpu_backing *source, uint64_t sourceOffset, switch_gpu_backing *destination,
-	uint64_t destinationOffset, const switch_gpu_copy_ownership *ownership,
-	const switch_gpu_event_submission *events)
+namespace
 {
-	if (!src || !dst || !source || !destination || !src->memory || !dst->memory || !rowBytes ||
-	    !rows || ((src->offset | dst->offset | sourceOffset | destinationOffset) & 15) ||
-	    !validOwnership(ownership))
+uint64_t planeExtentBytes(const Layout &l, uint32_t pitch, uint32_t rowBytes, uint32_t rows)
+{
+	return l.tiled ? l.value.bytes : uint64_t(pitch) * (rows - 1) + rowBytes;
+}
+
+int mapPlane(const tegra_gm20b_ce_plane *plane, switch_gpu_backing *backing, uint64_t offset,
+	     const Layout &l, uint32_t rowBytes, uint32_t rows, SwitchGpuCopyMapping **out)
+{
+	const uint64_t bytes = planeExtentBytes(l, plane->pitch, rowBytes, rows);
+	return switch_gpu_copy_mapping(queue.space.vm, &queue.mappings,
+				       static_cast<IOMemoryDescriptor *>(plane->memory),
+				       plane->offset, backing, offset, bytes, l.tiled, out);
+}
+
+int submitDwordsLocked(Job &job, uint32_t slot, uint32_t dwords, switch_gpu_backing *source,
+		       switch_gpu_backing *destination, const switch_gpu_copy_ownership *ownership,
+		       const switch_gpu_event_submission *events)
+{
+	if (!dwords || dwords > Page / 4)
 		return -22;
+	const tgm_push push = {PushVa + slot * Page, dwords, 0, 0, 0, 0};
+	const int result = submit(job, push, source, destination, ownership, events);
+	job.dwords = dwords;
+	return result;
+}
+
+template <typename Prepare>
+int runCheckedPlaneLocked(const tegra_gm20b_ce_done *done, Prepare prepare)
+{
 	if (!initialize())
 		return -12;
 	IOLockLock(queue.lock);
@@ -558,59 +578,65 @@ extern "C" int tegra_gm20b_ce_copy_plane_checked(
 		return result;
 	}
 	auto &job = queue.jobs[slot];
-	Layout from, to;
-	result = layout(source, sourceOffset, rowBytes, rows, from);
-	if (!result)
-		result = layout(destination, destinationOffset, rowBytes, rows, to);
-	if (!result &&
-	    ((from.tiled && !tgm_layout_tiles_bpp(from.value.bpp)) ||
-	     (to.tiled && !tgm_layout_tiles_bpp(to.value.bpp)) ||
-	     (from.tiled && to.tiled && from.value.bpp != to.value.bpp) ||
-	     (!from.tiled && src->pitch < rowBytes) || (!to.tiled && dst->pitch < rowBytes) ||
-	     (wait && wait->predicated && (from.tiled || (wait->when & 15)))))
-		result = -22;
-	const uint64_t sourceBytes =
-		from.tiled ? from.value.bytes : uint64_t(src->pitch) * (rows - 1) + rowBytes;
-	const uint64_t destinationBytes =
-		to.tiled ? to.value.bytes : uint64_t(dst->pitch) * (rows - 1) + rowBytes;
-	if (!result)
-		result = switch_gpu_copy_mapping(queue.space.vm, &queue.mappings,
-						 static_cast<IOMemoryDescriptor *>(src->memory),
-						 src->offset, source, sourceOffset, sourceBytes,
-						 from.tiled, &job.source);
-	if (!result)
-		result = switch_gpu_copy_mapping(queue.space.vm, &queue.mappings,
-						 static_cast<IOMemoryDescriptor *>(dst->memory),
-						 dst->offset, destination, destinationOffset,
-						 destinationBytes, to.tiled, &job.destination);
-	if (!result) {
-		const auto *a = job.source->mapping, *b = job.destination->mapping;
-		const tgm_copy_job copy = {(from.tiled ? a->tiled : a->pitch) + sourceOffset,
-					   (to.tiled ? b->tiled : b->pitch) + destinationOffset,
-					   src->pitch,
-					   dst->pitch,
-					   rowBytes,
-					   rows,
-					   from.tiled ? &from.value : nullptr,
-					   to.tiled ? &to.value : nullptr,
-					   wait ? wait->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
-					   wait ? wait->threshold : 0,
-					   done ? done->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
-					   wait && wait->predicated ? a->pitch + wait->when : 0};
-		const uint32_t dwords =
-			tgm_copy_push(queue.space.words + slot * (Page / 4), &copy, nullptr, 0);
-		if (!dwords || dwords > Page / 4) {
-			result = -22;
-		} else {
-			const tgm_push push = {PushVa + slot * Page, dwords, 0, 0, 0, 0};
-			result = submit(job, push, source, destination, ownership, events);
-			job.dwords = dwords;
-		}
-	}
+	result = prepare(slot, job);
 	finishSubmitLocked(job, done, result);
 	IOLockUnlock(queue.lock);
 	copyUnlocked();
 	return result;
+}
+}  // namespace
+
+extern "C" int tegra_gm20b_ce_copy_plane_checked(
+	const tegra_gm20b_ce_plane *src, const tegra_gm20b_ce_plane *dst, uint32_t rowBytes,
+	uint32_t rows, const tegra_gm20b_ce_wait *wait, const tegra_gm20b_ce_done *done,
+	switch_gpu_backing *source, uint64_t sourceOffset, switch_gpu_backing *destination,
+	uint64_t destinationOffset, const switch_gpu_copy_ownership *ownership,
+	const switch_gpu_event_submission *events)
+{
+	if (!src || !dst || !source || !destination || !src->memory || !dst->memory || !rowBytes ||
+	    !rows || ((src->offset | dst->offset | sourceOffset | destinationOffset) & 15) ||
+	    !validOwnership(ownership))
+		return -22;
+	return runCheckedPlaneLocked(done, [&](uint32_t slot, Job &job) {
+		Layout from, to;
+		int result = layout(source, sourceOffset, rowBytes, rows, from);
+		if (!result)
+			result = layout(destination, destinationOffset, rowBytes, rows, to);
+		if (!result && ((from.tiled && !tgm_layout_tiles_bpp(from.value.bpp)) ||
+				(to.tiled && !tgm_layout_tiles_bpp(to.value.bpp)) ||
+				(from.tiled && to.tiled && from.value.bpp != to.value.bpp) ||
+				(!from.tiled && src->pitch < rowBytes) ||
+				(!to.tiled && dst->pitch < rowBytes) ||
+				(wait && wait->predicated && (from.tiled || (wait->when & 15)))))
+			result = -22;
+		if (!result)
+			result = mapPlane(src, source, sourceOffset, from, rowBytes, rows,
+					  &job.source);
+		if (!result)
+			result = mapPlane(dst, destination, destinationOffset, to, rowBytes, rows,
+					  &job.destination);
+		if (!result) {
+			const auto *a = job.source->mapping, *b = job.destination->mapping;
+			const tgm_copy_job copy = {
+				(from.tiled ? a->tiled : a->pitch) + sourceOffset,
+				(to.tiled ? b->tiled : b->pitch) + destinationOffset,
+				src->pitch,
+				dst->pitch,
+				rowBytes,
+				rows,
+				from.tiled ? &from.value : nullptr,
+				to.tiled ? &to.value : nullptr,
+				wait ? wait->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
+				wait ? wait->threshold : 0,
+				done ? done->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
+				wait && wait->predicated ? a->pitch + wait->when : 0};
+			const uint32_t dwords = tgm_copy_push(queue.space.words + slot * (Page / 4),
+							      &copy, nullptr, 0);
+			result = submitDwordsLocked(job, slot, dwords, source, destination,
+						    ownership, events);
+		}
+		return result;
+	});
 }
 
 extern "C" int tegra_gm20b_ce_fill_plane_checked(
@@ -623,67 +649,49 @@ extern "C" int tegra_gm20b_ce_fill_plane_checked(
 	    ((dst->offset | destinationOffset) & 15) || (wait && wait->predicated) ||
 	    !validOwnership(ownership))
 		return -22;
-	if (!initialize())
-		return -12;
-	IOLockLock(queue.lock);
-	uint32_t slot = 0;
-	int result = acquireSlotLocked(slot);
-	if (result) {
-		IOLockUnlock(queue.lock);
-		copyUnlocked();
+	return runCheckedPlaneLocked(done, [&](uint32_t slot, Job &job) {
+		Layout to;
+		int result = layout(destination, destinationOffset, rowBytes, rows, to);
+		if (!result) {
+			if (to.tiled) {
+				if (!tgm_layout_tiles_bpp(to.value.bpp) ||
+				    (!byteFill && to.value.bpp < 4))
+					result = -22;
+			} else if (dst->pitch < rowBytes) {
+				result = -22;
+			} else if (rows == 1 || dst->pitch == rowBytes) {
+				const uint64_t total = uint64_t(rowBytes) * rows;
+				const uint64_t maxBytes =
+					uint64_t(TGM_FILL_MAX_LINE_BYTES) * TGM_FILL_MAX_LINES;
+				if (total > maxBytes || (!byteFill && (total & 3)))
+					result = -22;
+			} else if (rows > TGM_FILL_MAX_LINES ||
+				   rowBytes > TGM_FILL_MAX_LINE_BYTES ||
+				   (!byteFill && ((dst->pitch | rowBytes) & 3))) {
+				result = -22;
+			}
+		}
+		if (!result)
+			result = mapPlane(dst, destination, destinationOffset, to, rowBytes, rows,
+					  &job.destination);
+		if (!result) {
+			const auto *b = job.destination->mapping;
+			const tgm_fill_job fill = {(to.tiled ? b->tiled : b->pitch) +
+							   destinationOffset,
+						   dst->pitch,
+						   rowBytes,
+						   rows,
+						   to.tiled ? &to.value : nullptr,
+						   value,
+						   byteFill ? 1u : 0u,
+						   wait ? wait->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
+						   wait ? wait->threshold : 0,
+						   done ? done->syncpt : TEGRA_GM20B_CE_NO_SYNCPT};
+			const uint32_t dwords = tgm_fill_push(queue.space.words + slot * (Page / 4),
+							      &fill, nullptr, 0);
+			result = submitDwordsLocked(job, slot, dwords, nullptr, destination,
+						    ownership, events);
+		}
 		return result;
-	}
-	auto &job = queue.jobs[slot];
-	Layout to;
-	result = layout(destination, destinationOffset, rowBytes, rows, to);
-	if (!result) {
-		if (to.tiled) {
-			if (!tgm_layout_tiles_bpp(to.value.bpp) || (!byteFill && to.value.bpp < 4))
-				result = -22;
-		} else if (dst->pitch < rowBytes) {
-			result = -22;
-		} else if (rows == 1 || dst->pitch == rowBytes) {
-			const uint64_t total = uint64_t(rowBytes) * rows;
-			const uint64_t maxBytes =
-				uint64_t(TGM_FILL_MAX_LINE_BYTES) * TGM_FILL_MAX_LINES;
-			if (total > maxBytes || (!byteFill && (total & 3)))
-				result = -22;
-		} else if (rows > TGM_FILL_MAX_LINES || rowBytes > TGM_FILL_MAX_LINE_BYTES ||
-			   (!byteFill && ((dst->pitch | rowBytes) & 3))) {
-			result = -22;
-		}
-	}
-	const uint64_t destinationBytes =
-		to.tiled ? to.value.bytes : uint64_t(dst->pitch) * (rows - 1) + rowBytes;
-	if (!result)
-		result = switch_gpu_copy_mapping(queue.space.vm, &queue.mappings,
-						 static_cast<IOMemoryDescriptor *>(dst->memory),
-						 dst->offset, destination, destinationOffset,
-						 destinationBytes, to.tiled, &job.destination);
-	if (!result) {
-		const auto *b = job.destination->mapping;
-		const tgm_fill_job fill = {(to.tiled ? b->tiled : b->pitch) + destinationOffset,
-					   dst->pitch,
-					   rowBytes,
-					   rows,
-					   to.tiled ? &to.value : nullptr,
-					   value,
-					   byteFill ? 1u : 0u,
-					   wait ? wait->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
-					   wait ? wait->threshold : 0,
-					   done ? done->syncpt : TEGRA_GM20B_CE_NO_SYNCPT};
-		const uint32_t dwords =
-			tgm_fill_push(queue.space.words + slot * (Page / 4), &fill, nullptr, 0);
-		if (!dwords || dwords > Page / 4) {
-			result = -22;
-		} else {
-			const tgm_push push = {PushVa + slot * Page, dwords, 0, 0, 0, 0};
-			result = submit(job, push, nullptr, destination, ownership, events);
-			job.dwords = dwords;
-		}
-	}
-	finishSubmitLocked(job, done, result);
-	IOLockUnlock(queue.lock);
-	copyUnlocked();
-	return result;
+	});
 }

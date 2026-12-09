@@ -5,6 +5,7 @@
 #include <arm_neon.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -113,6 +114,59 @@ inline void loadSpecAndVariants(const char *short_name, const LoadedBundle &bund
     char err[256] = {};
     ASSERT_TRUE(a64lift_parse_spec(path.c_str(), &sp, err, sizeof(err))) << path << ": " << err;
     ASSERT_TRUE(v.build(sp, bundle)) << short_name;
+}
+
+template <typename Fn> struct LoadedFn {
+    const char *name = nullptr;
+    a64lift_spec sp{};
+    VariantSet v;
+    Fn nat = nullptr;
+    Fn a64x = nullptr;
+    Fn opt = nullptr;
+    Fn lift = nullptr;
+
+    void load(const char *short_name, const LoadedBundle &bundle)
+    {
+        name = short_name;
+        loadSpecAndVariants(short_name, bundle, sp, v);
+        nat = reinterpret_cast<Fn>(v.native_fn);
+        a64x = reinterpret_cast<Fn>(v.a64x_fn);
+        opt = reinterpret_cast<Fn>(v.opt_fn);
+        lift = reinterpret_cast<Fn>(v.lifted_fn);
+    }
+
+    template <typename Call> BenchTriple bench(Call &&call, int iters) const
+    {
+        return bench3NsPerCall(
+            [&] {
+                call(a64x);
+            },
+            [&] {
+                call(opt);
+            },
+            [&] {
+                call(lift);
+            },
+            iters);
+    }
+
+    void record(const BenchTriple &t, int64_t max_ulp, double max_abs = 0.0) const
+    {
+        recordRow(name, sp, v, t, max_ulp, max_abs);
+    }
+};
+
+inline double f16AbsDiff(uint16_t a, uint16_t b)
+{
+    return std::abs(static_cast<double>(f16ToF32(a)) - static_cast<double>(f16ToF32(b)));
+}
+
+inline int64_t sdfPixelMaxDiff(uint32_t a, uint32_t b)
+{
+    int16_t a0 = static_cast<int16_t>(a & 0xFFFFu), b0 = static_cast<int16_t>(b & 0xFFFFu);
+    int8_t a1 = static_cast<int8_t>((a >> 16) & 0xFFu), b1 = static_cast<int8_t>((b >> 16) & 0xFFu);
+    int8_t a2 = static_cast<int8_t>((a >> 24) & 0xFFu), b2 = static_cast<int8_t>((b >> 24) & 0xFFu);
+    return std::max({std::abs(a0 - b0), std::abs(a1 - b1), std::abs(a2 - b2)});
 }
 
 inline uint16_t f32ToF16Bits(float f)

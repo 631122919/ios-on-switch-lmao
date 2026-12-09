@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "lift_ir.h"
 
+void ir_store_nzcv(struct lift_ctx *c, uint32_t nf, uint32_t zf, uint32_t cf, uint32_t vf)
+{
+    ir_emit(c, "  store i1 %%t%u, ptr %%nf\n  store i1 %%t%u, ptr %%zf\n", nf, zf);
+    ir_emit(c, "  store i1 %%t%u, ptr %%cf\n  store i1 %%t%u, ptr %%vf\n", cf, vf);
+}
+
 void ir_set_flags_sub(struct lift_ctx *c, bool is64, uint32_t a, uint32_t b, uint32_t res)
 {
     c->uses_flags = true;
@@ -17,10 +23,7 @@ void ir_set_flags_sub(struct lift_ctx *c, bool is64, uint32_t a, uint32_t b, uin
     ir_emit(c, "  %%t%u = icmp uge %s %%t%u, %%t%u\n", cf, ty, a, b);
     ir_emit(c, "  %%t%u = call {%s, i1} @llvm.ssub.with.overflow.%s(%s %%t%u, %s %%t%u)\n", ov, ty, ty, ty, a, ty, b);
     ir_emit(c, "  %%t%u = extractvalue {%s, i1} %%t%u, 1\n", vf, ty, ov);
-    ir_emit(c, "  store i1 %%t%u, ptr %%nf\n", nf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%zf\n", zf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%cf\n", cf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%vf\n", vf);
+    ir_store_nzcv(c, nf, zf, cf, vf);
 }
 
 void ir_set_flags_add(struct lift_ctx *c, bool is64, uint32_t a, uint32_t b, uint32_t res)
@@ -38,10 +41,7 @@ void ir_set_flags_add(struct lift_ctx *c, bool is64, uint32_t a, uint32_t b, uin
     ir_emit(c, "  %%t%u = extractvalue {%s, i1} %%t%u, 1\n", cf, ty, uov);
     ir_emit(c, "  %%t%u = call {%s, i1} @llvm.sadd.with.overflow.%s(%s %%t%u, %s %%t%u)\n", sov, ty, ty, ty, a, ty, b);
     ir_emit(c, "  %%t%u = extractvalue {%s, i1} %%t%u, 1\n", vf, ty, sov);
-    ir_emit(c, "  store i1 %%t%u, ptr %%nf\n", nf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%zf\n", zf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%cf\n", cf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%vf\n", vf);
+    ir_store_nzcv(c, nf, zf, cf, vf);
 }
 
 void ir_set_flags_add_imm(struct lift_ctx *c, bool is64, uint32_t a, uint32_t b, uint64_t imm, uint32_t res)
@@ -59,38 +59,36 @@ uint32_t ir_emit_v4f16_fma_exact(struct lift_ctx *c, uint32_t a, uint32_t b, uin
 {
     ir_use_intr(c, INTR_FMA_V2F64);
     ir_use_intr(c, INTR_FCVTXN_V2F32);
-    uint32_t a0 = ir_tmp(c), a1 = ir_tmp(c), b0 = ir_tmp(c), b1 = ir_tmp(c), c0 = ir_tmp(c), c1 = ir_tmp(c);
-    ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n", a0, a);
-    ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 2, i32 3>\n", a1, a);
-    ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n", b0, b);
-    ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 2, i32 3>\n", b1, b);
-    ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n", c0, acc);
-    ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 2, i32 3>\n", c1, acc);
-    uint32_t da0 = ir_tmp(c), da1 = ir_tmp(c), db0 = ir_tmp(c), db1 = ir_tmp(c), dc0 = ir_tmp(c), dc1 = ir_tmp(c);
-    ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", da0, a0);
-    ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", da1, a1);
-    ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", db0, b0);
-    ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", db1, b1);
-    ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", dc0, c0);
-    ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", dc1, c1);
-    if (is_sub) {
-        uint32_t na0 = ir_tmp(c), na1 = ir_tmp(c);
-        ir_emit(c, "  %%t%u = fneg <2 x double> %%t%u\n", na0, da0);
-        ir_emit(c, "  %%t%u = fneg <2 x double> %%t%u\n", na1, da1);
-        da0 = na0;
-        da1 = na1;
+    uint32_t s[2];
+    for (uint32_t h = 0; h < 2; h++) {
+        uint32_t l0 = h * 2u, l1 = l0 + 1u;
+        uint32_t ah = ir_tmp(c), bh = ir_tmp(c), ch = ir_tmp(c);
+        uint32_t da = ir_tmp(c), db = ir_tmp(c), dc = ir_tmp(c);
+        ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 %u, i32 %u>\n", ah, a,
+                l0, l1);
+        ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 %u, i32 %u>\n", bh, b,
+                l0, l1);
+        ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <2 x i32> <i32 %u, i32 %u>\n", ch,
+                acc, l0, l1);
+        ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", da, ah);
+        ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", db, bh);
+        ir_emit(c, "  %%t%u = fpext <2 x float> %%t%u to <2 x double>\n", dc, ch);
+        if (is_sub) {
+            uint32_t na = ir_tmp(c);
+            ir_emit(c, "  %%t%u = fneg <2 x double> %%t%u\n", na, da);
+            da = na;
+        }
+        uint32_t r = ir_tmp(c);
+        s[h] = ir_tmp(c);
+        ir_emit(c,
+                "  %%t%u = call <2 x double> @llvm.fma.v2f64(<2 x double> %%t%u, <2 x double> %%t%u, <2 x double> "
+                "%%t%u)\n",
+                r, da, db, dc);
+        ir_emit(c, "  %%t%u = call <2 x float> @llvm.aarch64.neon.fcvtxn.v2f32.v2f64(<2 x double> %%t%u)\n", s[h], r);
     }
-    uint32_t r0 = ir_tmp(c), r1 = ir_tmp(c), s0 = ir_tmp(c), s1 = ir_tmp(c), out = ir_tmp(c);
-    ir_emit(c,
-            "  %%t%u = call <2 x double> @llvm.fma.v2f64(<2 x double> %%t%u, <2 x double> %%t%u, <2 x double> %%t%u)\n",
-            r0, da0, db0, dc0);
-    ir_emit(c,
-            "  %%t%u = call <2 x double> @llvm.fma.v2f64(<2 x double> %%t%u, <2 x double> %%t%u, <2 x double> %%t%u)\n",
-            r1, da1, db1, dc1);
-    ir_emit(c, "  %%t%u = call <2 x float> @llvm.aarch64.neon.fcvtxn.v2f32.v2f64(<2 x double> %%t%u)\n", s0, r0);
-    ir_emit(c, "  %%t%u = call <2 x float> @llvm.aarch64.neon.fcvtxn.v2f32.v2f64(<2 x double> %%t%u)\n", s1, r1);
+    uint32_t out = ir_tmp(c);
     ir_emit(c, "  %%t%u = shufflevector <2 x float> %%t%u, <2 x float> %%t%u, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n",
-            out, s0, s1);
+            out, s[0], s[1]);
     return out;
 }
 
@@ -103,10 +101,8 @@ void ir_set_flags_logic(struct lift_ctx *c, bool is64, uint32_t res)
     uint32_t nf = ir_tmp(c), zf = ir_tmp(c);
     ir_emit(c, "  %%t%u = icmp slt %s %%t%u, 0\n", nf, ty, res);
     ir_emit(c, "  %%t%u = icmp eq %s %%t%u, 0\n", zf, ty, res);
-    ir_emit(c, "  store i1 %%t%u, ptr %%nf\n", nf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%zf\n", zf);
-    ir_emit(c, "  store i1 false, ptr %%cf\n");
-    ir_emit(c, "  store i1 false, ptr %%vf\n");
+    ir_emit(c, "  store i1 %%t%u, ptr %%nf\n  store i1 %%t%u, ptr %%zf\n", nf, zf);
+    ir_emit(c, "  store i1 false, ptr %%cf\n  store i1 false, ptr %%vf\n");
 }
 
 void ir_set_flags_fcmp(struct lift_ctx *c, const char *fty, uint32_t a, uint32_t b)
@@ -122,10 +118,7 @@ void ir_set_flags_fcmp(struct lift_ctx *c, const char *fty, uint32_t a, uint32_t
     ir_emit(c, "  %%t%u = fcmp oeq %s %%t%u, %%t%u\n", zf, fty, a, b);
     ir_emit(c, "  %%t%u = fcmp uge %s %%t%u, %%t%u\n", cf, fty, a, b);
     ir_emit(c, "  %%t%u = fcmp uno %s %%t%u, %%t%u\n", vf, fty, a, b);
-    ir_emit(c, "  store i1 %%t%u, ptr %%nf\n", nf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%zf\n", zf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%cf\n", cf);
-    ir_emit(c, "  store i1 %%t%u, ptr %%vf\n", vf);
+    ir_store_nzcv(c, nf, zf, cf, vf);
 }
 
 uint32_t ir_eval_cond(struct lift_ctx *c, uint32_t cond)

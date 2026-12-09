@@ -292,8 +292,8 @@ void SwitchMetalRangeEncode::ensureOwnerWrites(size_t to)
     ownerWrites_.resize(out);
 }
 
-bool SwitchMetalRangeEncode::ownerWrittenEarlier(size_t to, size_t beforeAt,
-                                                 __unsafe_unretained SwitchMetalTexture *owner)
+const SwitchMetalRangeEncode::OwnerWriteSpan *
+SwitchMetalRangeEncode::findOwnerWrite(size_t to, __unsafe_unretained SwitchMetalTexture *owner)
 {
     ensureOwnerWrites(to);
     const auto it =
@@ -301,30 +301,40 @@ bool SwitchMetalRangeEncode::ownerWrittenEarlier(size_t to, size_t beforeAt,
                          [](const OwnerWriteSpan &s, __unsafe_unretained SwitchMetalTexture *o) {
                              return uintptr_t((__bridge const void *)s.owner) < uintptr_t((__bridge const void *)o);
                          });
-    return it != ownerWrites_.end() && it->owner == owner && it->firstOp < beforeAt;
+    return it != ownerWrites_.end() && it->owner == owner ? &*it : nullptr;
+}
+
+bool SwitchMetalRangeEncode::ownerWrittenEarlier(size_t to, size_t beforeAt,
+                                                 __unsafe_unretained SwitchMetalTexture *owner)
+{
+    const OwnerWriteSpan *span = findOwnerWrite(to, owner);
+    return span && span->firstOp < beforeAt;
 }
 
 bool SwitchMetalRangeEncode::ownerWrittenElsewhere(size_t to, size_t excludeOp,
                                                    __unsafe_unretained SwitchMetalTexture *owner)
 {
-    ensureOwnerWrites(to);
-    const auto it =
-        std::lower_bound(ownerWrites_.begin(), ownerWrites_.end(), owner,
-                         [](const OwnerWriteSpan &s, __unsafe_unretained SwitchMetalTexture *o) {
-                             return uintptr_t((__bridge const void *)s.owner) < uintptr_t((__bridge const void *)o);
-                         });
-    return it != ownerWrites_.end() && it->owner == owner && (it->firstOp != excludeOp || it->lastOp != excludeOp);
+    const OwnerWriteSpan *span = findOwnerWrite(to, owner);
+    return span && (span->firstOp != excludeOp || span->lastOp != excludeOp);
 }
 
 bool SwitchMetalRangeEncode::ownerWrittenLater(size_t to, size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner)
 {
-    ensureOwnerWrites(to);
-    const auto it =
-        std::lower_bound(ownerWrites_.begin(), ownerWrites_.end(), owner,
-                         [](const OwnerWriteSpan &s, __unsafe_unretained SwitchMetalTexture *o) {
-                             return uintptr_t((__bridge const void *)s.owner) < uintptr_t((__bridge const void *)o);
-                         });
-    return it != ownerWrites_.end() && it->owner == owner && it->lastOp > afterAt;
+    const OwnerWriteSpan *span = findOwnerWrite(to, owner);
+    return span && span->lastOp > afterAt;
+}
+
+static bool backdropEligibleOwner(__unsafe_unretained SwitchMetalTexture *tex,
+                                  __unsafe_unretained SwitchMetalTexture *&owner)
+{
+    if (!tex || !tex->_gm20bOk || tex->_raw.converted() || tex->_raw.standIn || tex->_raw.xrPlanes ||
+        tex->_raw.sampled || tex->_raw.texelRows || tex->_raw.chain || tex->_raw.layers > 1 || tex->_raw.depth > 1 ||
+        tex->_raw.samples > 1 || tex->_raw.rotation)
+        return false;
+    owner = gm20bStorageOwner(tex);
+    return owner && owner->_identity && owner->_raw.va && tex->_raw.va == owner->_raw.va &&
+           tex->_raw.width == owner->_raw.width && tex->_raw.height == owner->_raw.height &&
+           tex->_raw.format == owner->_raw.format;
 }
 
 bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
@@ -355,15 +365,8 @@ bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchM
     const uint32_t dstSlot = uint32_t(__builtin_ctz(writeMask));
     if (dstSlot >= 31)
         return false;
-    __unsafe_unretained SwitchMetalTexture *dstTex = (__bridge SwitchMetalTexture *)texSnap.objects[dstSlot];
-    if (!dstTex || !dstTex->_gm20bOk || dstTex->_raw.converted() || dstTex->_raw.standIn || dstTex->_raw.xrPlanes ||
-        dstTex->_raw.sampled || dstTex->_raw.texelRows || dstTex->_raw.chain || dstTex->_raw.layers > 1 ||
-        dstTex->_raw.depth > 1 || dstTex->_raw.samples > 1 || dstTex->_raw.rotation)
-        return false;
-    __unsafe_unretained SwitchMetalTexture *dstOwner = gm20bStorageOwner(dstTex);
-    if (!dstOwner || !dstOwner->_identity || !dstOwner->_raw.va || dstTex->_raw.va != dstOwner->_raw.va ||
-        dstTex->_raw.width != dstOwner->_raw.width || dstTex->_raw.height != dstOwner->_raw.height ||
-        dstTex->_raw.format != dstOwner->_raw.format)
+    __unsafe_unretained SwitchMetalTexture *dstOwner = nil;
+    if (!backdropEligibleOwner((__bridge SwitchMetalTexture *)texSnap.objects[dstSlot], dstOwner))
         return false;
 
     __unsafe_unretained SwitchMetalTexture *srcOwners[gm20b::kBackdropMemoMaxSources] = {};
@@ -372,15 +375,8 @@ bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchM
         const uint32_t slot = uint32_t(__builtin_ctz(m));
         if (slot >= 31)
             return false;
-        __unsafe_unretained SwitchMetalTexture *st = (__bridge SwitchMetalTexture *)texSnap.objects[slot];
-        if (!st || !st->_gm20bOk || st->_raw.converted() || st->_raw.standIn || st->_raw.xrPlanes || st->_raw.sampled ||
-            st->_raw.texelRows || st->_raw.chain || st->_raw.layers > 1 || st->_raw.depth > 1 || st->_raw.samples > 1 ||
-            st->_raw.rotation)
-            return false;
-        __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(st);
-        if (!owner || !owner->_identity || !owner->_raw.va || owner == dstOwner || st->_raw.va != owner->_raw.va ||
-            st->_raw.width != owner->_raw.width || st->_raw.height != owner->_raw.height ||
-            st->_raw.format != owner->_raw.format)
+        __unsafe_unretained SwitchMetalTexture *owner = nil;
+        if (!backdropEligibleOwner((__bridge SwitchMetalTexture *)texSnap.objects[slot], owner) || owner == dstOwner)
             return false;
         srcOwners[nSrc++] = owner;
     }
@@ -412,6 +408,13 @@ bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchM
             hasher.feed(slot, chunk.cpu + cur.offset, cur.length);
         }
     }
+
+    const auto reopenCompute = [&] {
+        ce_.open(*rc_, *d_);
+        ceActive_ = true;
+        ce_.setSerial(serialCompute_);
+        stateCursor_.reset();
+    };
 
     gm20b::BackdropMemoKey key;
     if (!ahead_ && uniformsExact && gm20b::backdropMemoEnabled()) {
@@ -476,15 +479,25 @@ bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchM
                                                        dstOwner->_raw.width, dstOwner->_raw.height);
                 if (b)
                     b->end();
-                ce_.open(*rc_, *d_);
-                ceActive_ = true;
-                ce_.setSerial(serialCompute_);
-                stateCursor_.reset();
+                reopenCompute();
                 if (copied)
                     return true;
             }
         }
     }
+
+    const auto recordPendingMemo = [&] {
+        if (!uniformsExact || !key.valid())
+            return;
+        PendingBackdropMemo p;
+        p.key = key;
+        p.dst = dstOwner;
+        p.sourceCount = nSrc;
+        for (uint8_t i = 0; i < nSrc; ++i)
+            p.sources[i] = srcOwners[i];
+        p.at = at;
+        pendingBackdropMemos_.push_back(p);
+    };
 
     if (cs->_backdropSimpleDownsample && nSrc == 1 && gm20b::glassHalfResEnabled()) {
         gm20b::GlassScaleRequest req;
@@ -498,37 +511,95 @@ bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchM
             ce_.end();
             ceActive_ = false;
             const bool done = rc_->downsampleGlassBackdrop(srcOwners[0]->_raw, dstOwner->_raw, dec);
-            ce_.open(*rc_, *d_);
-            ceActive_ = true;
-            ce_.setSerial(serialCompute_);
-            stateCursor_.reset();
+            reopenCompute();
             if (done) {
-                if (uniformsExact && key.valid()) {
-                    PendingBackdropMemo p;
-                    p.key = key;
-                    p.dst = dstOwner;
-                    p.sourceCount = nSrc;
-                    for (uint8_t i = 0; i < nSrc; ++i)
-                        p.sources[i] = srcOwners[i];
-                    p.at = at;
-                    pendingBackdropMemos_.push_back(p);
-                }
+                recordPendingMemo();
                 return true;
             }
         }
     }
 
-    if (uniformsExact && key.valid()) {
-        PendingBackdropMemo p;
-        p.key = key;
-        p.dst = dstOwner;
-        p.sourceCount = nSrc;
-        for (uint8_t i = 0; i < nSrc; ++i)
-            p.sources[i] = srcOwners[i];
-        p.at = at;
-        pendingBackdropMemos_.push_back(p);
-    }
+    recordPendingMemo();
     return false;
+}
+
+bool SwitchMetalRangeEncode::openComputeEncoder(size_t at, bool serial, bool own)
+{
+    if (!computeUnit_ || serialCompute_ != serial) {
+        rc_->endPredicationUnit();
+        unitWithheld_ = own && cb_->_predicates.recorded() && gm20bComputeUnitWithheld(cb_, at, serial);
+    }
+    computeUnit_ = true;
+    beginKernelShadows(at);
+    if (__builtin_expect(standIns_, 0) && !standIns(at))
+        return false;
+    ce_.open(*rc_, *d_);
+    ceActive_ = true;
+    serialCompute_ = serial;
+    ce_.setSerial(serialCompute_);
+    counters_->started(at, ce_);
+    return true;
+}
+
+bool SwitchMetalRangeEncode::encodeDispatch(size_t at, bool own)
+{
+    if (__builtin_expect(unitWithheld_, 0))
+        return true;
+    SWITCH_METAL_ENCODE_SPAN(Compute);
+    SwitchMetalCommandBuffer *cb = cb_;
+    const auto &dispatch = own ? cb->_plan.ownDispatch(at) : cb->_plan.dispatch(at);
+    const auto *kernels = static_cast<const gm20b::ComputeKernelSet<gm20b::ComputeState> *>(dispatch.kernel);
+    const auto computeRefused = [&](SwitchMetalPred p, const char *w, uint64_t a) {
+        if (!ahead_)
+            gm20bComputeFails(cb, ce_.failure(), p, a, w);
+        return fail(p, w, a);
+    };
+    if (!beforeKernelDispatch(at, dispatch))
+        return false;
+    encodePlannedKernelState(cb, dispatch.state, *rc_, &ce_, stateCursor_, own, &namedBytesChunk_);
+    const auto &regions = dispatch.regions;
+    ce_.setStageInRegion(dispatch.stageIn);
+    ce_.setStageInRegionIndirect(dispatch.stageInBuffer ? &((__bridge SwitchMetalBuffer *)dispatch.stageInBuffer)->_raw
+                                                        : nullptr,
+                                 dispatch.stageInOffset);
+    // the recording fails a dispatch of no region plan (TegraGM20BMetalCompute.mm), and readiness resolves its kernels
+    if (__builtin_expect(!kernels || kernels->count != regions.count, 0)) {
+        constexpr const char *incomplete =
+            "a dispatch whose kernels are not its region plan's: the driver's error, MTLCommandBufferErrorInternal";
+        if (!ahead_)
+            failCommandBuffer(cb, @(incomplete));
+        return fail(PredCompute, incomplete, OpDispatch, 0, incomplete);
+    }
+    if (__builtin_expect(tryBackdropComputeFastPath(at, dispatch, kernels, own), 0))
+        return true;
+    if (__builtin_expect(dispatch.arguments != nullptr, 0)) {
+        ce_.setState(kernels->jobs[0]->value());
+        if (const char *w = nullptr; !ce_.dispatchIndirect(&((__bridge SwitchMetalBuffer *)dispatch.arguments)->_raw,
+                                                           dispatch.argumentsOffset, regions.nominal, &w))
+            return computeRefused(PredCompute, w, OpDispatch);
+    } else {
+        for (uint8_t region = 0; region < regions.count; ++region) {
+            ce_.setState(kernels->jobs[region]->value());
+            if (const char *w = nullptr; !ce_.dispatchRegion(regions.regions[region], regions.grid, regions.nominal,
+                                                             !region, region + 1 == regions.count, &w))
+                return computeRefused(PredCompute, w, OpDispatch);
+        }
+    }
+    afterKernelDispatch();
+    if (__builtin_expect(standIns_ && !standInFresh_.empty(), 0)) {
+        const auto &state = own ? cb->_plan.kernelStates.own(dispatch.state) : cb->_plan.kernelStates[dispatch.state];
+        const auto &textures = cb->_plan.kernelTextures[state.textures].objects;
+        for (uint8_t region = 0; region < kernels->count; ++region) {
+            const auto &record = *kernels->jobs[region]->value()->rec;
+            for (uint32_t i = 0; i < record.entries; ++i)
+                if ((gm20b::kernelEntryKind(record.entry[i]) == gm20b::KernelTexture ||
+                     gm20b::kernelEntryKind(record.entry[i]) == gm20b::KernelTexturePlane) &&
+                    gm20b::kernelTextureSlot(record.entry[i]) < 31 && gm20b::kernelEntryWrites(record, i))
+                    standInFresh_.erase(
+                        (__bridge SwitchMetalTexture *)textures[gm20b::kernelTextureSlot(record.entry[i])]);
+        }
+    }
+    return true;
 }
 
 bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &op)
@@ -577,65 +648,8 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
         stateCursor_.reset();
         return beginPass(at);
     }
-    if (op.op == OpDispatch && at != from_) {
-        if (__builtin_expect(unitWithheld_, 0))
-            return true;
-        SWITCH_METAL_ENCODE_SPAN(Compute);
-        const auto &dispatch = own ? cb->_plan.ownDispatch(at) : cb->_plan.dispatch(at);
-        const auto *kernels = static_cast<const gm20b::ComputeKernelSet<gm20b::ComputeState> *>(dispatch.kernel);
-        const auto computeRefused = [&](SwitchMetalPred p, const char *w, uint64_t a) {
-            if (!ahead_)
-                gm20bComputeFails(cb, ce_.failure(), p, a, w);
-            return fail(p, w, a);
-        };
-        if (!beforeKernelDispatch(at, dispatch))
-            return false;
-        encodePlannedKernelState(cb, dispatch.state, *rc, &ce_, stateCursor_, own, &namedBytesChunk_);
-        const auto &regions = dispatch.regions;
-        ce_.setStageInRegion(dispatch.stageIn);
-        ce_.setStageInRegionIndirect(
-            dispatch.stageInBuffer ? &((__bridge SwitchMetalBuffer *)dispatch.stageInBuffer)->_raw : nullptr,
-            dispatch.stageInOffset);
-        if (__builtin_expect(!kernels || kernels->count != regions.count, 0)) {
-            constexpr const char *incomplete =
-                "a dispatch whose kernels are not its region plan's: the driver's error, MTLCommandBufferErrorInternal";
-            if (!ahead_)
-                failCommandBuffer(cb, @(incomplete));
-            return fail(PredCompute, incomplete, OpDispatch, 0, incomplete);
-        }
-        if (__builtin_expect(tryBackdropComputeFastPath(at, dispatch, kernels, own), 0))
-            return true;
-        if (__builtin_expect(dispatch.arguments != nullptr, 0)) {
-            ce_.setState(kernels->jobs[0]->value());
-            if (const char *w = nullptr;
-                !ce_.dispatchIndirect(&((__bridge SwitchMetalBuffer *)dispatch.arguments)->_raw,
-                                      dispatch.argumentsOffset, regions.nominal, &w))
-                return computeRefused(PredCompute, w, OpDispatch);
-        } else {
-            for (uint8_t region = 0; region < regions.count; ++region) {
-                ce_.setState(kernels->jobs[region]->value());
-                if (const char *w = nullptr; !ce_.dispatchRegion(regions.regions[region], regions.grid, regions.nominal,
-                                                                 !region, region + 1 == regions.count, &w))
-                    return computeRefused(PredCompute, w, OpDispatch);
-            }
-        }
-        afterKernelDispatch();
-        if (__builtin_expect(standIns_ && !standInFresh_.empty(), 0)) {
-            const auto &state =
-                own ? cb->_plan.kernelStates.own(dispatch.state) : cb->_plan.kernelStates[dispatch.state];
-            const auto &textures = cb->_plan.kernelTextures[state.textures].objects;
-            for (uint8_t region = 0; region < kernels->count; ++region) {
-                const auto &record = *kernels->jobs[region]->value()->rec;
-                for (uint32_t i = 0; i < record.entries; ++i)
-                    if ((gm20b::kernelEntryKind(record.entry[i]) == gm20b::KernelTexture ||
-                         gm20b::kernelEntryKind(record.entry[i]) == gm20b::KernelTexturePlane) &&
-                        gm20b::kernelTextureSlot(record.entry[i]) < 31 && gm20b::kernelEntryWrites(record, i))
-                        standInFresh_.erase(
-                            (__bridge SwitchMetalTexture *)textures[gm20b::kernelTextureSlot(record.entry[i])]);
-            }
-        }
-        return true;
-    }
+    if (op.op == OpDispatch && at != from_)
+        return encodeDispatch(at, own);
     if (op.op == OpCompute && at != from_) {
         encoder_ = at;
 #if SWITCH_METAL_DIAGNOSTICS
@@ -643,21 +657,7 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
 #endif
         stateCursor_.reset();
         const auto &header = own ? cb->_plan.ownBegin(at) : cb->_plan.begin(at);
-        const bool serial = header.dispatchType == MTLDispatchTypeSerial;
-        if (!computeUnit_ || serialCompute_ != serial) {
-            rc->endPredicationUnit();
-            unitWithheld_ = own && cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, serial);
-        }
-        computeUnit_ = true;
-        beginKernelShadows(at);
-        if (__builtin_expect(standIns_, 0) && !standIns(at))
-            return false;
-        ce_.open(*rc, *d_);
-        ceActive_ = true;
-        serialCompute_ = serial;
-        ce_.setSerial(serialCompute_);
-        counters_->started(at, ce_);
-        return true;
+        return openComputeEncoder(at, header.dispatchType == MTLDispatchTypeSerial, own);
     }
     const Cmd c = cb->_plan.legacy(at);
     // a compute command the encode refused fails its command buffer as its encoder names it (gm20b::ComputeFailure);
@@ -681,58 +681,8 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
         traceFreshUses(cb, at);
 #endif
     }
-    if (c.op == OpDispatch && unitWithheld_)
-        return true;
-    if (c.op == OpDispatch) {
-        SWITCH_METAL_ENCODE_SPAN(Compute);
-        const auto &dispatch = cb->_plan.dispatch(at);
-        const auto *kernels = static_cast<const gm20b::ComputeKernelSet<gm20b::ComputeState> *>(dispatch.kernel);
-        const auto &state = cb->_plan.kernelStates[dispatch.state];
-        const auto &textures = cb->_plan.kernelTextures[state.textures].objects;
-        if (!beforeKernelDispatch(at, dispatch))
-            return false;
-        encodePlannedKernelState(cb, dispatch.state, *rc, &ce_, stateCursor_, own, &namedBytesChunk_);
-        const auto &regions = dispatch.regions;
-        ce_.setStageInRegion(dispatch.stageIn);
-        ce_.setStageInRegionIndirect(
-            dispatch.stageInBuffer ? &((__bridge SwitchMetalBuffer *)dispatch.stageInBuffer)->_raw : nullptr,
-            dispatch.stageInOffset);
-        // the recording fails a dispatch of no region plan (TegraGM20BMetalCompute.mm), and readiness resolves its kernels
-        if (!kernels || kernels->count != regions.count) {
-            constexpr const char *incomplete =
-                "a dispatch whose kernels are not its region plan's: the driver's error, MTLCommandBufferErrorInternal";
-            if (!ahead_)
-                failCommandBuffer(cb, @(incomplete));
-            return fail(PredCompute, incomplete, c.op, 0, incomplete);
-        }
-        if (__builtin_expect(tryBackdropComputeFastPath(at, dispatch, kernels, own), 0))
-            return true;
-        if (dispatch.arguments) {
-            ce_.setState(kernels->jobs[0]->value());
-            if (const char *w = nullptr;
-                !ce_.dispatchIndirect(&((__bridge SwitchMetalBuffer *)dispatch.arguments)->_raw,
-                                      dispatch.argumentsOffset, regions.nominal, &w))
-                return computeRefused(PredCompute, w, c.op);
-        }
-        for (uint8_t region = 0; region < regions.count && !dispatch.arguments; ++region) {
-            ce_.setState(kernels->jobs[region]->value());
-            if (const char *w = nullptr; !ce_.dispatchRegion(regions.regions[region], regions.grid, regions.nominal,
-                                                             !region, region + 1 == regions.count, &w))
-                return computeRefused(PredCompute, w, c.op);
-        }
-        afterKernelDispatch();
-        if (standIns_ && !standInFresh_.empty())
-            for (uint8_t region = 0; region < kernels->count; ++region) {
-                const auto &record = *kernels->jobs[region]->value()->rec;
-                for (uint32_t i = 0; i < record.entries; ++i)
-                    if ((gm20b::kernelEntryKind(record.entry[i]) == gm20b::KernelTexture ||
-                         gm20b::kernelEntryKind(record.entry[i]) == gm20b::KernelTexturePlane) &&
-                        gm20b::kernelTextureSlot(record.entry[i]) < 31 && gm20b::kernelEntryWrites(record, i))
-                        standInFresh_.erase(
-                            (__bridge SwitchMetalTexture *)textures[gm20b::kernelTextureSlot(record.entry[i])]);
-            }
-        return true;
-    }
+    if (c.op == OpDispatch)
+        return encodeDispatch(at, own);
     {
         SWITCH_METAL_ENCODE_SPAN(State);
         encodePlannedState(cb, at, *rc, re_, ceActive_ ? &ce_ : nullptr, stateCursor_, own, &namedBytesChunk_);
@@ -750,21 +700,7 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
     }
     switch (c.op) {
     case OpCompute:
-        if (!computeUnit_ || serialCompute_ != (c.a == MTLDispatchTypeSerial)) {
-            rc->endPredicationUnit();
-            unitWithheld_ =
-                own && cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, c.a == MTLDispatchTypeSerial);
-        }
-        computeUnit_ = true;
-        beginKernelShadows(at);
-        if (standIns_ && !standIns(at))
-            return false;
-        ce_.open(*rc, *d_);
-        ceActive_ = true;
-        serialCompute_ = c.a == MTLDispatchTypeSerial;
-        ce_.setSerial(serialCompute_);
-        counters_->started(at, ce_);
-        break;
+        return openComputeEncoder(at, c.a == MTLDispatchTypeSerial, own);
     case OpRender:
         return beginPass(at);
     case OpBlit:

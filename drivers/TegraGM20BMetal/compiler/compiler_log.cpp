@@ -327,6 +327,43 @@ void RequestLog::add(const gm20b::Digest &name, const std::string &request)
         added_.emplace_back(name, span);
 }
 
+bool RequestLog::readReplaySpan(uint64_t generation, const Span &s, std::string &request, bool &stale)
+{
+    std::lock_guard<std::mutex> l(lock_);
+    if (generation != generation_) {
+        stale = true;
+        return false;
+    }
+    return fd_ >= 0 && readSpan(fd_, s, request);
+}
+
+void RequestLog::finishReplay(uint64_t generation, size_t readCount, std::vector<std::pair<gm20b::Digest, Span>> &kept,
+                              std::set<gm20b::Digest> &seen)
+{
+    std::lock_guard<std::mutex> l(lock_);
+    replayed_ = true;
+    // a full log written again meanwhile holds what it kept, at other places than `kept`'s
+    if (fd_ < 0 || generation != generation_) {
+        added_.clear();
+        return;
+    }
+    // the file already holds exactly `kept` then `added_` when the replay dropped nothing
+    bool unchanged = kept.size() == readCount;
+    for (const auto &entry : added_) {
+        if (seen.insert(entry.first).second)
+            kept.push_back(entry);
+        else
+            unchanged = false;
+    }
+    added_.clear();
+    std::vector<Span> spans;
+    spans.reserve(kept.size());
+    for (const auto &entry : kept)
+        spans.push_back(entry.second);
+    if (unchanged || rewriteLocked(spans))
+        names_ = std::move(seen);
+}
+
 void RequestLog::replay(const std::function<bool(const std::string &request, gm20b::Digest &name)> &keep)
 {
     std::vector<Span> read;
@@ -341,39 +378,15 @@ void RequestLog::replay(const std::function<bool(const std::string &request, gm2
     std::string request;
     for (const Span &s : read) {
         gm20b::Digest name{};
-        bool got;
-        {
-            std::lock_guard<std::mutex> l(lock_);
-            if (generation != generation_)
-                break;
-            got = fd_ >= 0 && readSpan(fd_, s, request);
-        }
+        bool stale = false;
+        const bool got = readReplaySpan(generation, s, request, stale);
+        if (stale)
+            break;
         if (got && keep(request, name) && seen.insert(name).second)
             kept.emplace_back(name, s);
     }
     request = std::string();
-    std::lock_guard<std::mutex> l(lock_);
-    replayed_ = true;
-    // a full log written again meanwhile holds what it kept, at other places than `kept`'s
-    if (fd_ < 0 || generation != generation_) {
-        added_.clear();
-        return;
-    }
-    // the file already holds exactly `kept` then `added_` when the replay dropped nothing
-    bool unchanged = kept.size() == read.size();
-    for (const auto &entry : added_) {
-        if (seen.insert(entry.first).second) {
-            kept.push_back(entry);
-        } else {
-            unchanged = false;
-        }
-    }
-    added_.clear();
-    std::vector<Span> spans;
-    for (const auto &entry : kept)
-        spans.push_back(entry.second);
-    if (unchanged || rewriteLocked(spans))
-        names_ = std::move(seen);
+    finishReplay(generation, read.size(), kept, seen);
 }
 
 void RequestLog::replay(const std::function<bool(const std::string &request, gm20b::Digest &name, bool &full,
@@ -391,13 +404,10 @@ void RequestLog::replay(const std::function<bool(const std::string &request, gm2
     entries.reserve(read.size());
     std::string request;
     for (const Span &s : read) {
-        bool got = false;
-        {
-            std::lock_guard<std::mutex> l(lock_);
-            if (generation != generation_)
-                break;
-            got = fd_ >= 0 && readSpan(fd_, s, request);
-        }
+        bool stale = false;
+        const bool got = readReplaySpan(generation, s, request, stale);
+        if (stale)
+            break;
         ReplayEntry entry{};
         if (got)
             entry.valid = inspect(request, entry.name, entry.full, entry.primaryName);
@@ -409,38 +419,15 @@ void RequestLog::replay(const std::function<bool(const std::string &request, gm2
     std::set<gm20b::Digest> seen;
     for (const size_t idx : order) {
         gm20b::Digest name{};
-        bool got = false;
-        {
-            std::lock_guard<std::mutex> l(lock_);
-            if (generation != generation_)
-                break;
-            got = fd_ >= 0 && readSpan(fd_, read[idx], request);
-        }
+        bool stale = false;
+        const bool got = readReplaySpan(generation, read[idx], request, stale);
+        if (stale)
+            break;
         if (got && run(request, name) && seen.insert(name).second)
             kept.emplace_back(name, read[idx]);
     }
     request = std::string();
-    std::lock_guard<std::mutex> l(lock_);
-    replayed_ = true;
-    if (fd_ < 0 || generation != generation_) {
-        added_.clear();
-        return;
-    }
-    bool unchanged = kept.size() == read.size();
-    for (const auto &entry : added_) {
-        if (seen.insert(entry.first).second) {
-            kept.push_back(entry);
-        } else {
-            unchanged = false;
-        }
-    }
-    added_.clear();
-    std::vector<Span> spans;
-    spans.reserve(kept.size());
-    for (const auto &entry : kept)
-        spans.push_back(entry.second);
-    if (unchanged || rewriteLocked(spans))
-        names_ = std::move(seen);
+    finishReplay(generation, read.size(), kept, seen);
 }
 
 }  // namespace switch_compiler

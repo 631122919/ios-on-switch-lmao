@@ -23,7 +23,9 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchSuspend/SwitchWake.h"
 #include "TegraGM20BGpu.h"
 #include "SwitchGpuPackImage.h"
@@ -35,8 +37,6 @@
 #include "shim/include/switch_tiled_cache.h"
 
 extern "C" {
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
-boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 kern_return_t OSKextLoadKextWithIdentifier(const char *kextIdentifier);
 int nvxnu_trace_paced(void);  // shim/xnu_glue.cpp
@@ -294,8 +294,7 @@ void bringup(void *arg, wait_result_t)
 
 bool gpuDisabled()
 {
-	unsigned off = 0;
-	return (PE_parse_boot_argn("switch-no-gpu", &off, sizeof(off)) != 0) && (off != 0u);
+	return switch_boot_flag("switch-no-gpu");
 }
 }  // namespace
 
@@ -315,28 +314,22 @@ extern "C" int tegra_gm20b_bringup_busy(void)
 
 extern "C" int switch_tiled_cache_on(void)
 {
-	unsigned off = 0;
-	return static_cast<int>(
-		(PE_parse_boot_argn("switch-no-tiled-cache", &off, sizeof(off)) == 0) ||
-		(off == 0u));
+	return static_cast<int>(!switch_boot_flag("switch-no-tiled-cache"));
 }
 
 extern "C" uint32_t switch_nvn_golden_skipped(void)
 {
-	unsigned skipped = 0;
 #if DEVELOPMENT || DEBUG
-	if (!PE_parse_boot_argn("switch-no-nvn-golden", &skipped, sizeof(skipped)))
-		skipped = 0;
+	return switch_boot_u32("switch-no-nvn-golden", 0);
+#else
+	return 0;
 #endif
-	return skipped;
 }
 
 extern "C" int switch_gpu_compression_on(void)
 {
 	static bool logged = false;
-	unsigned off = 0;
-	const bool on = (PE_parse_boot_argn("switch-no-gpu-compression", &off, sizeof(off)) == 0) ||
-			(off == 0u);
+	const bool on = !switch_boot_flag("switch-no-gpu-compression");
 	if (!on && !__atomic_exchange_n(&logged, true, __ATOMIC_RELAXED))
 		IOLog("tegra-gm20b: compression off (switch-no-gpu-compression)\n");
 	return static_cast<int>(on);
@@ -435,10 +428,9 @@ void railMove(thread_call_param_t, thread_call_param_t)
 	const bool idle = tgm_idle_now() != 0;
 	uint64_t heldUntil = 0;
 	const uint64_t hold = tgm_rail_hold_ns(__atomic_load_n(&gRailDemands, __ATOMIC_ACQUIRE));
-	if (hold) {
-		nanoseconds_to_absolutetime(hold, &heldUntil);
-		heldUntil += __atomic_load_n(&gRailDemandAt, __ATOMIC_ACQUIRE);
-	}
+	if (hold)
+		heldUntil = switch_abs_from_ns(hold) +
+			    __atomic_load_n(&gRailDemandAt, __ATOMIC_ACQUIRE);
 	const bool held = heldUntil > mach_absolute_time();
 	const enum tgm_rail_move move = tgm_rail_next(
 		static_cast<int>(up), static_cast<int>(displayOn || expected),

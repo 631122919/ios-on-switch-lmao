@@ -5,7 +5,7 @@
 // Short-circuit to nil while no token is present, and defer to Apple's implementation if
 // apsd ever delivers one.
 #import "SwitchPushToken.h"
-#import "SwitchObjCABI.h"
+#import "kits/SwitchObjC/SwitchObjCABI.h"
 
 #include <dispatch/dispatch.h>
 #include <objc/message.h>

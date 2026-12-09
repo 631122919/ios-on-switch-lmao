@@ -20,7 +20,6 @@ namespace {
 using namespace harness;
 
 constexpr uint32_t kSide = 64;
-constexpr uint32_t kCompute = 1, kSendPcasA = 0x02b4;  // NVB1C0_SEND_PCAS_A
 const uint32_t kThreads[3] = {8, 8, 1};
 // the library's kernels the records are made for
 constexpr uint32_t kStore = 0, kLoad = 1, kFloatRead = 2, kHalfRead = 3, kFloatReadSrgb = 4;
@@ -167,26 +166,6 @@ id<MTLTexture> xrTexture(IOSurfaceRef s, MTLTextureUsage usage)
     return [gDevice newTextureWithDescriptor:d iosurface:s plane:0];
 }
 
-// The compute launches of every job submitted from `first` on
-size_t launches(size_t first)
-{
-    size_t n = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, sub = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (op == 4)
-                continue;
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i) {
-                const uint32_t m = op == 1 ? method + 4 * k : op == 5 ? method + (k ? 4 : 0) : method;
-                n += sub == kCompute && m == kSendPcasA;
-            }
-        }
-    }
-    return n;
-}
-
 struct Ran {
     MTLCommandBufferStatus status;
     NSInteger error = 0;
@@ -210,14 +189,14 @@ Ran dispatch(uint32_t kernel, id<MTLTexture> t, id<MTLSamplerState> sampler = ni
     [e endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    return {cb.status, cb.error.code, launches(jobs)};
+    return {cb.status, cb.error.code, computeLaunches(jobs)};
 }
 
 class FacadeKernelXr : public ::testing::Test {
 protected:
     static void SetUpTestSuite()
     {
-        const uint32_t maxThreads = uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
+        const uint32_t maxThreads = defaultMaxThreads();
         const std::string reflections = reflection_blob::section(
             {{kernelFacts(kFloatRead, maxThreads).keyHash, true, readsSlotZero(MTLDataTypeFloat)},
              {kernelFacts(kHalfRead, maxThreads).keyHash, true, readsSlotZero(MTLDataTypeHalf)},
@@ -240,22 +219,7 @@ protected:
              {gm20b::xrConversionOf(uint32_t(MTLPixelFormatBGRA10_XR_sRGB)), MTLPixelFormatRGBA16Float},
              {gm20b::xrConversionOf(uint32_t(MTLPixelFormatBGR10_XR_sRGB)), MTLPixelFormatRGBA16Float}}));
         ASSERT_TRUE(gDevice != nil);
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        for (uint32_t i : {kStore, kLoad, kFloatRead, kHalfRead, kFloatReadSrgb}) {
-            MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-            d.computeFunction = [library newFunctionWithName:@(kernelName(i).c_str())];
-            gStates[i] = [gDevice newComputePipelineStateWithDescriptor:d
-                                                                options:MTLPipelineOptionNone
-                                                             reflection:nil
-                                                                  error:&error];
-            ASSERT_TRUE(gStates[i] != nil) << (error.description.UTF8String ?: "");
-        }
+        openKernelStates(gDevice, gStates, 5);
     }
 
     IOSurfaceRef planes = twoPlanes();

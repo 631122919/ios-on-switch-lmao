@@ -71,6 +71,8 @@ kernel_driver(
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
         "kits/SwitchSysctl",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
 )
 
@@ -95,5 +97,7 @@ kernel_driver(
         "kits/SwitchIdle",
         "kits/SwitchMMIO",
         "kits/SwitchSysctl",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
 )

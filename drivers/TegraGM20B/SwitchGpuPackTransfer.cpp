@@ -17,6 +17,7 @@
 #include "SwitchGpuPackTransfer.h"
 #include "TegraGM20BGpu.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 #ifndef O_NOFOLLOW_ANY
 #define O_NOFOLLOW_ANY 0x20000000
@@ -88,9 +89,7 @@ bool collectDescriptorPages(IOMemoryDescriptor *md, uint64_t bytes, uint64_t *pa
 #if TGM_STATS
 uint64_t switch_gpu_pack_now_ns(void)
 {
-	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns;
+	return switch_now_ns();
 }
 #endif
 

@@ -72,39 +72,18 @@ StateAsks askFixtureState(bool ahead)
 // cheapest of `kProcesses` fresh processes, each of which leaves its two counts in a file named by the test's process
 constexpr int kProcesses = 5;
 
-std::string asksPath(bool ahead, pid_t test)
-{
-    const char *dir = getenv("TEST_TMPDIR");
-    return std::string(dir ? dir : "/tmp") + "/frame_budget_asks_" + (ahead ? "ahead_" : "cold_") +
-           std::to_string(test);
-}
-
 StateAsks fewestAsks(bool ahead)
 {
-    for (int i = 0; i < kProcesses; i++)
-        switch_ios::test::ExpectPassesInFreshProcess([ahead] {
-            const StateAsks asks = askFixtureState(ahead);
-            EXPECT_GT(asks.again, 0u) << "this host counts no instructions";
-            FILE *out = fopen(asksPath(ahead, getppid()).c_str(), "a");
-            EXPECT_TRUE(out != nullptr);
-            if (out) {
-                fprintf(out, "%llu %llu\n", (unsigned long long)asks.first, (unsigned long long)asks.again);
-                fclose(out);
-            }
+    return cheapestOfProcesses<StateAsks>(
+        ahead ? "frame_budget_asks_ahead" : "frame_budget_asks_cold", kProcesses,
+        [ahead](StateAsks &sample) {
+            sample = askFixtureState(ahead);
+            EXPECT_GT(sample.again, 0u) << "this host counts no instructions";
+        },
+        [](StateAsks &best, const StateAsks &sample) {
+            best.first = std::min(best.first, sample.first);
+            best.again = std::min(best.again, sample.again);
         });
-    StateAsks fewest{UINT64_MAX, UINT64_MAX};
-    int processes = 0;
-    if (FILE *in = fopen(asksPath(ahead, getpid()).c_str(), "r")) {
-        unsigned long long first = 0, again = 0;
-        while (fscanf(in, "%llu %llu", &first, &again) == 2) {
-            fewest.first = std::min<uint64_t>(fewest.first, first);
-            fewest.again = std::min<uint64_t>(fewest.again, again);
-            processes++;
-        }
-        fclose(in);
-    }
-    EXPECT_EQ(processes, kProcesses);
-    return fewest;
 }
 
 // A state the render server placed ahead is handed back at Core Animation's first ask for what a later ask costs, under

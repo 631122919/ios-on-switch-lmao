@@ -10,14 +10,14 @@ class SwitchSlab4MTest : public ::testing::Test {
 protected:
     void SetUp() override
     {
-        gSlab = {};
+        gDma = {};
         switch_dcache_forget();
     }
 
     void TearDown() override
     {
-        EXPECT_EQ(gSlab.live, 0);
-        EXPECT_EQ(gSlab.prepared, 0);
+        EXPECT_EQ(gDma.live, 0);
+        EXPECT_EQ(gDma.prepared, 0);
     }
 };
 
@@ -25,54 +25,54 @@ TEST_F(SwitchSlab4MTest, AllocEnforcesFourMiBAlignmentMaskAndSize)
 {
     switch_dma_buffer buf = {};
     ASSERT_TRUE(switch_slab4m_alloc(&buf));
-    EXPECT_EQ(gSlab.lastContigMask, kSwitchSlab4MBelow4G);
-    EXPECT_EQ(gSlab.lastContigOptions, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone);
+    EXPECT_EQ(gDma.lastContigMask, kSwitchSlab4MBelow4G);
+    EXPECT_EQ(gDma.lastContigOptions, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone);
     EXPECT_EQ(buf.pa, 0x80000000ULL);
     EXPECT_EQ(buf.size, kSwitchSlab4MBytes);
     switch_dma_free(&buf);
 
     // Rejects invalid size or non-4 MiB-aligned masks without calling the allocator.
-    const unsigned before = gSlab.contigCalls;
+    const unsigned before = gDma.contigCalls;
     EXPECT_FALSE(switch_slab4m_alloc(&buf, 0));
     EXPECT_FALSE(switch_slab4m_alloc(&buf, 2u << 20));
     EXPECT_FALSE(switch_slab4m_alloc(&buf, kSwitchSlab4MBytes, kSwitchDMABelow4G));
-    EXPECT_EQ(gSlab.contigCalls, before);
+    EXPECT_EQ(gDma.contigCalls, before);
 
     // Rejects unaligned physical address returned by allocator without leaking.
-    gSlab.nextContigPa = 0x80010000ULL;
+    gDma.nextContigPa = 0x80010000ULL;
     EXPECT_FALSE(switch_slab4m_alloc(&buf));
     EXPECT_EQ(buf.memory, nullptr);
-    EXPECT_EQ(gSlab.live, 0);
+    EXPECT_EQ(gDma.live, 0);
 
     // Cleanly handles allocation failure (no Z_NOFAIL).
-    gSlab.nextContigPa = 0x84000000ULL;
-    gSlab.failContiguous = true;
+    gDma.nextContigPa = 0x84000000ULL;
+    gDma.failContiguous = true;
     EXPECT_FALSE(switch_slab4m_alloc(&buf));
     EXPECT_EQ(buf.memory, nullptr);
 }
 
 TEST_F(SwitchSlab4MTest, AllocPagesUsesFourMiBContiguousBackingAndFallsBackWhenFragmented)
 {
-    gSlab.nextContigPa = 0x1'0040'0000ULL;
-    gSlab.extraCapacity = 12288;  // extra tail inside XNU 16 KiB VM page
+    gDma.nextContigPa = 0x1'0040'0000ULL;
+    gDma.extraCapacity = 12288;  // extra tail inside XNU 16 KiB VM page
     switch_dma_pages pages = {};
     ASSERT_TRUE(switch_slab4m_alloc_pages(&pages, (4u << 20) + 4096, kSwitchSlab4M34Bit, kIOMemoryKernelUserShared));
-    EXPECT_EQ(gSlab.contigCalls, 1u);
-    EXPECT_EQ(gSlab.scatteredCalls, 0u);
-    EXPECT_EQ(gSlab.lastContigMask, kSwitchSlab4M34Bit);
+    EXPECT_EQ(gDma.contigCalls, 1u);
+    EXPECT_EQ(gDma.scatteredCalls, 0u);
+    EXPECT_EQ(gDma.lastContigMask, kSwitchSlab4M34Bit);
     EXPECT_EQ(pages.count, 1025u);
     EXPECT_EQ(pages.pages[0], 0x1'0040'0000ULL);
     EXPECT_EQ(pages.pages[1024], 0x1'0080'0000ULL);
-    for (size_t i = pages.size; i < pages.size + gSlab.extraCapacity; ++i)
+    for (size_t i = pages.size; i < pages.size + gDma.extraCapacity; ++i)
         ASSERT_EQ(pages.va[i], 0u) << "tail byte " << i << " must be zeroed for user-shared mapping";
     switch_dma_pages_free(&pages);
 
     // Fragmented memory: contiguous 4 MiB fails -> falls back cleanly to scattered 4 KiB pages.
-    gSlab.extraCapacity = 0;
-    gSlab.failContiguous = true;
-    gSlab.scatteredSegments = {{0x92001000ULL, 2ULL << 20}, {0x1'2000'5000ULL, 2ULL << 20}};
+    gDma.extraCapacity = 0;
+    gDma.failContiguous = true;
+    gDma.scatteredSegments = {{0x92001000ULL, 2ULL << 20}, {0x1'2000'5000ULL, 2ULL << 20}};
     ASSERT_TRUE(switch_slab4m_alloc_pages(&pages, 4u << 20, kSwitchSlab4M34Bit, kIOMemoryKernelUserShared, true));
-    EXPECT_EQ(gSlab.scatteredCalls, 1u);
+    EXPECT_EQ(gDma.scatteredCalls, 1u);
     EXPECT_EQ(pages.count, 1024u);
     EXPECT_EQ(pages.pages[0], 0x92001000ULL);
     EXPECT_EQ(pages.pages[512], 0x1'2000'5000ULL);
@@ -80,14 +80,14 @@ TEST_F(SwitchSlab4MTest, AllocPagesUsesFourMiBContiguousBackingAndFallsBackWhenF
 
     // With fallback = false, fragmentation returns false without touching scattered allocator.
     EXPECT_FALSE(switch_slab4m_alloc_pages(&pages, 4u << 20, kSwitchSlab4M34Bit, 0, false));
-    EXPECT_EQ(gSlab.scatteredCalls, 1u);
+    EXPECT_EQ(gDma.scatteredCalls, 1u);
 
     // Above kSwitchSlab4MMaxContiguous (16 MiB) skips contiguous attempt and uses scattered pages directly.
-    gSlab.failContiguous = false;
-    gSlab.scatteredSegments = {{0x94000000ULL, 20ULL << 20}};
-    const unsigned contigBefore = gSlab.contigCalls;
+    gDma.failContiguous = false;
+    gDma.scatteredSegments = {{0x94000000ULL, 20ULL << 20}};
+    const unsigned contigBefore = gDma.contigCalls;
     ASSERT_TRUE(switch_slab4m_alloc_pages(&pages, 20u << 20, kSwitchSlab4M34Bit, 0, true));
-    EXPECT_EQ(gSlab.contigCalls, contigBefore);
+    EXPECT_EQ(gDma.contigCalls, contigBefore);
     EXPECT_EQ(pages.count, 5120u);
     switch_dma_pages_free(&pages);
 }
@@ -126,18 +126,18 @@ TEST_F(SwitchSlab4MTest, SlabCarvingAlignmentRefcountingAndDeferredRelease)
 
     // Dropping the owner ref while slices are live keeps the backing buffer alive until the final slice frees.
     slab.release();
-    EXPECT_EQ(gSlab.live, 1);
+    EXPECT_EQ(gDma.live, 1);
     EXPECT_FALSE(slab.allocSlice(64u << 10, &bad)) << "must refuse new slices after owner release";
 
     EXPECT_FALSE(slab.freeSlice(&setup));
     EXPECT_FALSE(slab.freeSlice(&setup)) << "double-free rejected";
-    EXPECT_EQ(gSlab.live, 1);
+    EXPECT_EQ(gDma.live, 1);
 
     EXPECT_FALSE(slab.freeSlice(&firmware));
-    EXPECT_EQ(gSlab.live, 1);
+    EXPECT_EQ(gDma.live, 1);
 
     EXPECT_TRUE(slab.freeSlice(&aligned)) << "final slice drops last reference and frees backing DMA";
-    EXPECT_EQ(gSlab.live, 0);
+    EXPECT_EQ(gDma.live, 0);
     EXPECT_FALSE(slab.valid());
 }
 
@@ -176,7 +176,7 @@ TEST_F(SwitchSlab4MTest, BoundedPoolPacksBuffersReclaimsExcessIdleAndRespectsCap
 
     pool.releaseAll();
     EXPECT_EQ(pool.activeSlabs(), 0u);
-    EXPECT_EQ(gSlab.live, 0);
+    EXPECT_EQ(gDma.live, 0);
 }
 
 TEST_F(SwitchSlab4MTest, ExternalSlabSupportsPureHostSuballocationWithoutKernelMemory)

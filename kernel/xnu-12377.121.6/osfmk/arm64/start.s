@@ -38,7 +38,7 @@
 #endif
 #include <arm64/exception_asm.h>
 #if defined(XNU_NATIVE_ARCH_TIMER) && XNU_NATIVE_ARCH_TIMER
-#include <arm64/switch_smp.h>
+#include <switch/smp.h>
 #endif
 #if defined(SWITCH_XNU_BOARD) && SWITCH_XNU_BOARD
 #include <switch/boot_layout.h>

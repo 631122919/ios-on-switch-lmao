@@ -98,6 +98,7 @@ filegroup(
         "own_states.h",
         # a kernel's key (pack/kernel_shapes.h)
         "compute_key.h",
+        "gm20b_util.h",
         "metallib.cpp",
         "metallib.h",
         "pack.h",
@@ -125,6 +126,7 @@ filegroup(
         "render_key.h",
         "gm20b_cache.cpp",
         "gm20b_cache.h",
+        "gm20b_util.h",
         "cache_io.h",
         "cbuf.h",
         "kernel_cache.cpp",

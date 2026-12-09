@@ -5,12 +5,6 @@
 
 #include <string.h>
 
-static int64_t sext64(uint64_t v, unsigned bits)
-{
-    uint64_t m = 1ull << (bits - 1);
-    return (int64_t)((v ^ m) - m);
-}
-
 static uint64_t ror_elem(uint64_t v, unsigned rot, unsigned esize)
 {
     uint64_t mask = (esize == 64) ? ~0ull : ((1ull << esize) - 1ull);
@@ -52,6 +46,8 @@ static bool decode_bitmasks(uint32_t N, uint32_t imms, uint32_t immr, bool is64,
     return true;
 }
 
+static const char *const kShiftOp[3] = {"shl", "lshr", "ashr"};
+
 static uint32_t apply_shift(struct lift_ctx *c, bool is64, uint32_t val, uint32_t shift_type, uint32_t amt)
 {
     if (amt == 0) {
@@ -60,12 +56,8 @@ static uint32_t apply_shift(struct lift_ctx *c, bool is64, uint32_t val, uint32_
     const char *ty = is64 ? "i64" : "i32";
     unsigned bits = is64 ? 64u : 32u;
     uint32_t out = ir_tmp(c);
-    if (shift_type == 0) {
-        ir_emit(c, "  %%t%u = shl %s %%t%u, %u\n", out, ty, val, amt);
-    } else if (shift_type == 1) {
-        ir_emit(c, "  %%t%u = lshr %s %%t%u, %u\n", out, ty, val, amt);
-    } else if (shift_type == 2) {
-        ir_emit(c, "  %%t%u = ashr %s %%t%u, %u\n", out, ty, val, amt);
+    if (shift_type < 3u) {
+        ir_emit(c, "  %%t%u = %s %s %%t%u, %u\n", out, kShiftOp[shift_type], ty, val, amt);
     } else {
         uint32_t lo = ir_tmp(c), hi = ir_tmp(c);
         ir_emit(c, "  %%t%u = lshr %s %%t%u, %u\n", lo, ty, val, amt);
@@ -73,40 +65,6 @@ static uint32_t apply_shift(struct lift_ctx *c, bool is64, uint32_t val, uint32_
         ir_emit(c, "  %%t%u = or %s %%t%u, %%t%u\n", out, ty, lo, hi);
     }
     return out;
-}
-
-static uint32_t apply_extend(struct lift_ctx *c, bool is64, uint32_t rm, uint32_t opt, uint32_t shift)
-{
-    const char *dty = is64 ? "i64" : "i32";
-    uint32_t v = (opt == 3 || opt == 7) ? ir_rd_x(c, rm) : ir_rd_w(c, rm);
-    if (!is64 && (opt == 3 || opt == 7)) {
-        uint32_t tr = ir_tmp(c);
-        ir_emit(c, "  %%t%u = trunc i64 %%t%u to i32\n", tr, v);
-        v = tr;
-    }
-    bool is_signed = (opt & 4u) != 0;
-    uint32_t kind = opt & 3u;
-    if (kind == 0) {
-        uint32_t b = ir_tmp(c), e = ir_tmp(c);
-        ir_emit(c, "  %%t%u = trunc i32 %%t%u to i8\n", b, v);
-        ir_emit(c, "  %%t%u = %s i8 %%t%u to %s\n", e, is_signed ? "sext" : "zext", b, dty);
-        v = e;
-    } else if (kind == 1) {
-        uint32_t h = ir_tmp(c), e = ir_tmp(c);
-        ir_emit(c, "  %%t%u = trunc i32 %%t%u to i16\n", h, v);
-        ir_emit(c, "  %%t%u = %s i16 %%t%u to %s\n", e, is_signed ? "sext" : "zext", h, dty);
-        v = e;
-    } else if (kind == 2 && is64) {
-        uint32_t e = ir_tmp(c);
-        ir_emit(c, "  %%t%u = %s i32 %%t%u to i64\n", e, is_signed ? "sext" : "zext", v);
-        v = e;
-    }
-    if (shift != 0) {
-        uint32_t s = ir_tmp(c);
-        ir_emit(c, "  %%t%u = shl %s %%t%u, %u\n", s, dty, v, shift);
-        v = s;
-    }
-    return v;
 }
 
 bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
@@ -119,7 +77,7 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
         uint32_t rd = w & 31u;
         uint64_t immlo = (w >> 29) & 3u;
         uint64_t immhi = (w >> 5) & 0x7FFFFu;
-        int64_t pages = sext64((immhi << 2) | immlo, 21);
+        int64_t pages = ir_sext64((immhi << 2) | immlo, 21);
         uint64_t pc = c->spec->va + 4ull * idx;
         uint64_t page = (pc & ~0xFFFull) + (uint64_t)(pages << 12);
         if (rd < 31) {
@@ -173,7 +131,7 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
         }
 
         const char *ty = is64 ? "i64" : "i32";
-        uint32_t a = is64 ? ir_rd_xsp(c, rn) : ir_rd_wsp(c, rn);
+        uint32_t a = ir_rd_gprsp(c, is64, rn);
         uint32_t b = ir_tmp(c), res = ir_tmp(c);
         ir_emit(c, "  %%t%u = add %s 0, %llu\n", b, ty, (unsigned long long)imm);
         ir_emit(c, "  %%t%u = %s %s %%t%u, %%t%u\n", res, is_sub ? "sub" : "add", ty, a, b);
@@ -183,11 +141,7 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
             } else {
                 ir_set_flags_add_imm(c, is64, a, b, imm, res);
             }
-            if (is64) {
-                ir_wr_x(c, rd, res);
-            } else {
-                ir_wr_w(c, rd, res);
-            }
+            ir_wr_gpr(c, is64, rd, res);
         } else if (rd == 31) {
             c->uses_sp = true;
             if (!is64) {
@@ -196,10 +150,8 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
                 res = z;
             }
             ir_emit(c, "  store i64 %%t%u, ptr %%sp_off, align 8\n", res);
-        } else if (is64) {
-            ir_wr_x(c, rd, res);
         } else {
-            ir_wr_w(c, rd, res);
+            ir_wr_gpr(c, is64, rd, res);
         }
         return true;
     }
@@ -214,16 +166,11 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
         const char *ty = is64 ? "i64" : "i32";
         uint32_t a, b;
         if (((w >> 21) & 1u) == 0) {
-            uint32_t sh_ty = (w >> 22) & 3u;
-            uint32_t amt = (w >> 10) & 0x3Fu;
-            a = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-            uint32_t raw_b = is64 ? ir_rd_x(c, rm) : ir_rd_w(c, rm);
-            b = apply_shift(c, is64, raw_b, sh_ty, amt);
+            a = ir_rd_gpr(c, is64, rn);
+            b = apply_shift(c, is64, ir_rd_gpr(c, is64, rm), (w >> 22) & 3u, (w >> 10) & 0x3Fu);
         } else {
-            uint32_t opt = (w >> 13) & 7u;
-            uint32_t amt = (w >> 10) & 7u;
-            a = is64 ? ir_rd_xsp(c, rn) : ir_rd_wsp(c, rn);
-            b = apply_extend(c, is64, rm, opt, amt);
+            a = ir_rd_gprsp(c, is64, rn);
+            b = ir_apply_extend(c, is64, rm, (w >> 13) & 7u, (w >> 10) & 7u);
         }
         uint32_t res = ir_tmp(c);
         ir_emit(c, "  %%t%u = %s %s %%t%u, %%t%u\n", res, is_sub ? "sub" : "add", ty, a, b);
@@ -234,58 +181,38 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
                 ir_set_flags_add(c, is64, a, b, res);
             }
         }
-        if (is64) {
-            ir_wr_x(c, rd, res);
-        } else {
-            ir_wr_w(c, rd, res);
-        }
+        ir_wr_gpr(c, is64, rd, res);
         return true;
     }
 
     if ((w & 0x1F800000u) == 0x12000000u) {
         bool is64 = (w >> 31) != 0;
         uint32_t opc = (w >> 29) & 3u;
-        uint32_t N = (w >> 22) & 1u;
-        uint32_t immr = (w >> 16) & 0x3Fu;
-        uint32_t imms = (w >> 10) & 0x3Fu;
-        uint32_t rn = (w >> 5) & 31u;
-        uint32_t rd = w & 31u;
         uint64_t wmask = 0, tmask = 0;
-        if (!decode_bitmasks(N, imms, immr, is64, &wmask, &tmask)) {
+        if (!decode_bitmasks((w >> 22) & 1u, (w >> 10) & 0x3Fu, (w >> 16) & 0x3Fu, is64, &wmask, &tmask)) {
             ir_fail(c, idx, w, "bad logical immediate");
             return true;
         }
         const char *ty = is64 ? "i64" : "i32";
         const char *op = (opc == 0 || opc == 3) ? "and" : (opc == 1) ? "or" : "xor";
-        uint32_t a = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-        uint32_t res = ir_tmp(c);
+        uint32_t a = ir_rd_gpr(c, is64, (w >> 5) & 31u), res = ir_tmp(c);
         ir_emit(c, "  %%t%u = %s %s %%t%u, %llu\n", res, op, ty, a,
                 (unsigned long long)(is64 ? wmask : (wmask & 0xFFFFFFFFull)));
         if (opc == 3) {
             ir_set_flags_logic(c, is64, res);
         }
-        if (is64) {
-            ir_wr_x(c, rd, res);
-        } else {
-            ir_wr_w(c, rd, res);
-        }
+        ir_wr_gpr(c, is64, w & 31u, res);
         return true;
     }
 
     if ((w & 0x1F000000u) == 0x0A000000u) {
         bool is64 = (w >> 31) != 0;
         uint32_t opc = (w >> 29) & 3u;
-        uint32_t sh_ty = (w >> 22) & 3u;
-        bool inv = ((w >> 21) & 1u) != 0;
-        uint32_t rm = (w >> 16) & 31u;
-        uint32_t amt = (w >> 10) & 0x3Fu;
-        uint32_t rn = (w >> 5) & 31u;
-        uint32_t rd = w & 31u;
         const char *ty = is64 ? "i64" : "i32";
         const char *op = (opc == 0 || opc == 3) ? "and" : (opc == 1) ? "or" : "xor";
-        uint32_t a = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-        uint32_t b = apply_shift(c, is64, is64 ? ir_rd_x(c, rm) : ir_rd_w(c, rm), sh_ty, amt);
-        if (inv) {
+        uint32_t a = ir_rd_gpr(c, is64, (w >> 5) & 31u);
+        uint32_t b = apply_shift(c, is64, ir_rd_gpr(c, is64, (w >> 16) & 31u), (w >> 22) & 3u, (w >> 10) & 0x3Fu);
+        if ((w >> 21) & 1u) {
             uint32_t nb = ir_tmp(c);
             ir_emit(c, "  %%t%u = xor %s %%t%u, -1\n", nb, ty, b);
             b = nb;
@@ -295,83 +222,63 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
         if (opc == 3) {
             ir_set_flags_logic(c, is64, res);
         }
-        if (is64) {
-            ir_wr_x(c, rd, res);
-        } else {
-            ir_wr_w(c, rd, res);
-        }
+        ir_wr_gpr(c, is64, w & 31u, res);
         return true;
     }
 
     if ((w & 0x1F800000u) == 0x12800000u) {
         bool is64 = (w >> 31) != 0;
         uint32_t opc = (w >> 29) & 3u;
-        uint32_t hw = (w >> 21) & 3u;
+        uint32_t pos = ((w >> 21) & 3u) * 16u;
         uint64_t imm16 = (w >> 5) & 0xFFFFu;
         uint32_t rd = w & 31u;
-        uint32_t pos = hw * 16u;
         const char *ty = is64 ? "i64" : "i32";
+        uint64_t mask = is64 ? ~0ull : 0xFFFFFFFFull;
         uint32_t res = ir_tmp(c);
-        if (opc == 0) {
-            uint64_t v = ~(imm16 << pos);
-            ir_emit(c, "  %%t%u = add %s 0, %llu\n", res, ty, (unsigned long long)(is64 ? v : (v & 0xFFFFFFFFull)));
-        } else if (opc == 2) {
-            uint64_t v = imm16 << pos;
-            ir_emit(c, "  %%t%u = add %s 0, %llu\n", res, ty, (unsigned long long)(is64 ? v : (v & 0xFFFFFFFFull)));
+        if (opc == 0 || opc == 2) {
+            uint64_t v = (opc == 0) ? ~(imm16 << pos) : (imm16 << pos);
+            ir_emit(c, "  %%t%u = add %s 0, %llu\n", res, ty, (unsigned long long)(v & mask));
         } else if (opc == 3) {
-            uint32_t old = is64 ? ir_rd_x(c, rd) : ir_rd_w(c, rd);
-            uint64_t clr = ~(0xFFFFull << pos);
-            uint32_t m = ir_tmp(c);
-            ir_emit(c, "  %%t%u = and %s %%t%u, %llu\n", m, ty, old,
-                    (unsigned long long)(is64 ? clr : (clr & 0xFFFFFFFFull)));
+            uint32_t old = ir_rd_gpr(c, is64, rd), m = ir_tmp(c);
+            ir_emit(c, "  %%t%u = and %s %%t%u, %llu\n", m, ty, old, (unsigned long long)(~(0xFFFFull << pos) & mask));
             ir_emit(c, "  %%t%u = or %s %%t%u, %llu\n", res, ty, m, (unsigned long long)(imm16 << pos));
         } else {
             return false;
         }
-        if (is64) {
-            ir_wr_x(c, rd, res);
-        } else {
-            ir_wr_w(c, rd, res);
-        }
+        ir_wr_gpr(c, is64, rd, res);
         return true;
     }
 
     if ((w & 0x1F800000u) == 0x13000000u) {
         bool is64 = (w >> 31) != 0;
         uint32_t opc = (w >> 29) & 3u;
-        uint32_t N = (w >> 22) & 1u;
         uint32_t immr = (w >> 16) & 0x3Fu;
         uint32_t imms = (w >> 10) & 0x3Fu;
         uint32_t rn = (w >> 5) & 31u;
         uint32_t rd = w & 31u;
         uint64_t wmask = 0, tmask = 0;
-        if (opc == 3 || !decode_bitmasks(N, imms, immr, is64, &wmask, &tmask)) {
+        if (opc == 3 || !decode_bitmasks((w >> 22) & 1u, imms, immr, is64, &wmask, &tmask)) {
             return false;
         }
         const char *ty = is64 ? "i64" : "i32";
         uint64_t all = is64 ? ~0ull : 0xFFFFFFFFull;
         wmask &= all;
         tmask &= all;
-        uint32_t src = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
+        uint32_t src = ir_rd_gpr(c, is64, rn);
         uint32_t rot = apply_shift(c, is64, src, 3u, immr);
-        uint32_t bot = ir_tmp(c);
+        uint32_t res;
         if (opc == 1) {
-            uint32_t dst = is64 ? ir_rd_x(c, rd) : ir_rd_w(c, rd);
-            uint32_t d1 = ir_tmp(c), r1 = ir_tmp(c);
+            uint32_t dst = ir_rd_gpr(c, is64, rd);
+            uint32_t bot = ir_tmp(c), d1 = ir_tmp(c), r1 = ir_tmp(c);
             ir_emit(c, "  %%t%u = and %s %%t%u, %llu\n", d1, ty, dst, (unsigned long long)((~wmask) & all));
             ir_emit(c, "  %%t%u = and %s %%t%u, %llu\n", r1, ty, rot, (unsigned long long)wmask);
             ir_emit(c, "  %%t%u = or %s %%t%u, %%t%u\n", bot, ty, d1, r1);
-            uint32_t b1 = ir_tmp(c), d2 = ir_tmp(c), res = ir_tmp(c);
+            uint32_t b1 = ir_tmp(c), d2 = ir_tmp(c);
+            res = ir_tmp(c);
             ir_emit(c, "  %%t%u = and %s %%t%u, %llu\n", b1, ty, bot, (unsigned long long)tmask);
             ir_emit(c, "  %%t%u = and %s %%t%u, %llu\n", d2, ty, dst, (unsigned long long)((~tmask) & all));
             ir_emit(c, "  %%t%u = or %s %%t%u, %%t%u\n", res, ty, b1, d2);
-            if (is64) {
-                ir_wr_x(c, rd, res);
-            } else {
-                ir_wr_w(c, rd, res);
-            }
         } else {
-            uint32_t res = 0;
             uint32_t width = is64 ? 64u : 32u;
             if (imms >= immr && imms < width) {
                 uint32_t lsh = width - 1u - imms;
@@ -389,6 +296,7 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
                 }
                 res = cur;
             } else {
+                uint32_t bot = ir_tmp(c);
                 ir_emit(c, "  %%t%u = and %s %%t%u, %llu\n", bot, ty, rot, (unsigned long long)(wmask & tmask));
                 res = bot;
                 if (opc == 0) {
@@ -401,32 +309,21 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
                     ir_emit(c, "  %%t%u = or %s %%t%u, %%t%u\n", res, ty, bot, tm);
                 }
             }
-            if (is64) {
-                ir_wr_x(c, rd, res);
-            } else {
-                ir_wr_w(c, rd, res);
-            }
         }
+        ir_wr_gpr(c, is64, rd, res);
         return true;
     }
 
     if ((w & 0x7FE0FC00u) == 0x1AC02000u) {
         bool is64 = (w >> 31) != 0;
         uint32_t op2 = (w >> 10) & 3u;
-        uint32_t rm = (w >> 16) & 31u;
-        uint32_t rn = (w >> 5) & 31u;
-        uint32_t rd = w & 31u;
         const char *ty = is64 ? "i64" : "i32";
-        uint32_t a = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-        uint32_t b = is64 ? ir_rd_x(c, rm) : ir_rd_w(c, rm);
+        uint32_t a = ir_rd_gpr(c, is64, (w >> 5) & 31u);
+        uint32_t b = ir_rd_gpr(c, is64, (w >> 16) & 31u);
         uint32_t amt = ir_tmp(c), res = ir_tmp(c);
         ir_emit(c, "  %%t%u = and %s %%t%u, %u\n", amt, ty, b, is64 ? 63u : 31u);
-        if (op2 == 0) {
-            ir_emit(c, "  %%t%u = shl %s %%t%u, %%t%u\n", res, ty, a, amt);
-        } else if (op2 == 1) {
-            ir_emit(c, "  %%t%u = lshr %s %%t%u, %%t%u\n", res, ty, a, amt);
-        } else if (op2 == 2) {
-            ir_emit(c, "  %%t%u = ashr %s %%t%u, %%t%u\n", res, ty, a, amt);
+        if (op2 < 3u) {
+            ir_emit(c, "  %%t%u = %s %s %%t%u, %%t%u\n", res, kShiftOp[op2], ty, a, amt);
         } else {
             uint32_t neg = ir_tmp(c), r2 = ir_tmp(c), lo = ir_tmp(c), hi = ir_tmp(c);
             ir_emit(c, "  %%t%u = sub %s 0, %%t%u\n", neg, ty, amt);
@@ -435,11 +332,7 @@ bool lift_decode_int(struct lift_ctx *c, uint32_t idx, uint32_t w)
             ir_emit(c, "  %%t%u = shl %s %%t%u, %%t%u\n", hi, ty, a, r2);
             ir_emit(c, "  %%t%u = or %s %%t%u, %%t%u\n", res, ty, lo, hi);
         }
-        if (is64) {
-            ir_wr_x(c, rd, res);
-        } else {
-            ir_wr_w(c, rd, res);
-        }
+        ir_wr_gpr(c, is64, w & 31u, res);
         return true;
     }
 

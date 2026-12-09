@@ -19,6 +19,12 @@ py_library(
     imports = ["."],
 )
 
+py_library(
+    name = "starlark_flags",
+    srcs = ["starlark_flags.py"],
+    imports = ["."],
+)
+
 # The symbol names an archive defines (corecrypto's and libpthread's namespacing against the kernel's).
 py_library(
     name = "kernel_names",

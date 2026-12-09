@@ -1,4 +1,6 @@
 import Foundation
+import HWTestCore
+import HWTestGPU
 import HWTestKit
 import Metal
 import QuartzCore
@@ -151,5 +153,120 @@ public final class FrameProbe: NSObject, @unchecked Sendable {
         }
         lock.unlock()
         waiter?.resume(true)
+    }
+
+    @MainActor
+    public static func corner(in bounds: CGRect, on stage: UIView) -> FrameProbe {
+        let probe = FrameProbe(frame: CGRect(x: bounds.width - 58, y: 10, width: 48, height: 48))
+        stage.layer.addSublayer(probe.layer)
+        return probe
+    }
+
+    public func presentIntervals(from start: Double, to end: Double) -> [Double] {
+        Stats.intervalsMs(from: presented(from: start, to: end))
+    }
+
+    public func firstPresented(after time: Double) -> Double {
+        all.first { $0.committed >= time && $0.presented > 0 }?.presented ?? 0
+    }
+}
+
+@MainActor
+public final class ProbedLinkDriver: NSObject {
+    public let probe: FrameProbe
+    private let onTick: (CADisplayLink, Int) -> Void
+    private var link: CADisplayLink?
+    private var frame = 0
+
+    public init(stage: UIView, onTick: @escaping (CADisplayLink, Int) -> Void) {
+        probe = FrameProbe.corner(in: stage.screenBounds, on: stage)
+        self.onTick = onTick
+        super.init()
+    }
+
+    public func start() {
+        probe.start()
+        link = CADisplayLink.make60Hz(target: self, selector: #selector(tick))
+    }
+
+    public func stop() async {
+        link?.invalidate()
+        link = nil
+        await probe.stop()
+    }
+
+    public func presentIntervals(from start: Double, to end: Double) -> [Double] {
+        probe.presentIntervals(from: start, to: end)
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        frame += 1
+        onTick(link, frame)
+    }
+}
+
+extension UIVisualEffect {
+    public static func glassOrBlur(blurStyle: UIBlurEffect.Style = .regular) -> UIVisualEffect {
+        if #available(iOS 26.0, *) { return UIGlassEffect(style: .regular) }
+        return UIBlurEffect(style: blurStyle)
+    }
+}
+
+extension CADisplayLink {
+    @MainActor
+    public static func make60Hz(target: Any, selector: Selector) -> CADisplayLink {
+        let link = CADisplayLink(target: target, selector: selector)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+        link.add(to: .main, forMode: .common)
+        return link
+    }
+}
+
+extension UIView {
+    @MainActor
+    public var screenBounds: CGRect {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        return window?.windowScene?.screen.bounds ?? scene?.screen.bounds ?? bounds
+    }
+
+    @MainActor
+    public var screenScale: CGFloat {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        return window?.windowScene?.screen.scale ?? scene?.screen.scale ?? traitCollection.displayScale
+    }
+}
+
+extension CAMetalLayer {
+    @MainActor
+    public static func fullScreen(device: MTLDevice?, on stage: UIView) -> CAMetalLayer {
+        let layer = CAMetalLayer()
+        layer.device = device
+        layer.pixelFormat = .bgra8Unorm
+        layer.framebufferOnly = true
+        layer.frame = stage.screenBounds
+        layer.contentsScale = stage.screenScale
+        stage.layer.addSublayer(layer)
+        return layer
+    }
+}
+
+extension CALayer {
+    @MainActor
+    public static func spinner(
+        frame: CGRect = CGRect(x: 20, y: 20, width: 80, height: 80),
+        color: UIColor,
+        on stage: UIView
+    ) -> CALayer {
+        let spinner = CALayer()
+        spinner.frame = frame
+        spinner.backgroundColor = color.cgColor
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = 0
+        spin.toValue = 2 * Double.pi
+        spin.duration = 1
+        spin.repeatCount = .infinity
+        spinner.add(spin, forKey: "spin")
+        stage.layer.addSublayer(spinner)
+        return spinner
     }
 }

@@ -17,20 +17,5 @@ host_test(
         "-DDEVELOPMENT=1",
         "-DSWITCH_STATS_IO=1",
     ],
-)
-
-host_test(
-    name = "switch_engine_gate_tsan_test",
-    srcs = [
-        "switch_engine_gate_test.cpp",
-        "//kits/SwitchEngineGate:SwitchEngineGate.h",
-        "//kits/SwitchEngineGate:SwitchSharedPartition.h",
-    ],
-    copts = [
-        "-DDEVELOPMENT=1",
-        "-DSWITCH_STATS_IO=1",
-        "-fsanitize=thread",
-    ],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
+    tsan = True,
 )

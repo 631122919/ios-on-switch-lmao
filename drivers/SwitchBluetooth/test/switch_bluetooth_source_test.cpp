@@ -127,16 +127,16 @@ TEST(SwitchBluetoothSource, RailLinkKeysPatchRepliesAndClearOnOtaNotification)
 TEST(SwitchBluetoothSource, LockFreeWorkSignalReplacesSignalInterrupt)
 {
     const std::string bt = SourceText("../SwitchBluetooth.cpp");
-    const std::string hdr = SourceText("../SwitchBluetoothWorkSignal.h");
-    const std::string impl = SourceText("../SwitchBluetoothWorkSignal.cpp");
+    const std::string hdr = SourceText("../../../kits/SwitchLock/SwitchWorkSignal.h");
+    const std::string impl = SourceText("../../../kits/SwitchLock/SwitchWorkSignal.cpp");
 
-    EXPECT_THAT(hdr, HasSubstr("class SwitchBluetoothWorkSignal"));
+    EXPECT_THAT(hdr, HasSubstr("class SwitchWorkSignal"));
     EXPECT_THAT(hdr, HasSubstr("__atomic_fetch_or"));
     EXPECT_THAT(hdr, HasSubstr("signalWorkAvailable()"));
     EXPECT_THAT(impl, HasSubstr("__atomic_exchange_n"));
     EXPECT_THAT(impl, HasSubstr("signalWorkAvailable()"));
 
-    EXPECT_THAT(bt, HasSubstr("#include \"SwitchBluetoothWorkSignal.h\""));
+    EXPECT_THAT(bt, HasSubstr("#include \"../../kits/SwitchLock/SwitchWorkSignal.h\""));
     EXPECT_THAT(bt, Not(HasSubstr("signalInterrupt(")));
     EXPECT_THAT(bt, Not(HasSubstr("actionDue")));
 
@@ -358,9 +358,8 @@ TEST(SwitchBluetoothSource, RxDmaUsesOutwardInvalidateAndDeliverIsBounded)
     EXPECT_THAT(bt, Not(HasSubstr("switch_dcache_clean_invalidate(")));
 
     const auto takeRx = switch_ios::test::Block(bt, "bool SwitchBluetooth::takeRxDmaLocked(");
-    EXPECT_TRUE(takeRx.has("switch_dcache_invalidate_lines("));
+    EXPECT_TRUE(takeRx.has("switch_dcache_invalidate_aligned_lines("));
     EXPECT_TRUE(takeRx.has("switch_dcache_sync()"));
-    EXPECT_TRUE(takeRx.has("SWITCH_DCACHE_LINE"));
 
     const auto deliver = switch_ios::test::Block(bt, "void SwitchBluetooth::deliver(");
     EXPECT_TRUE(deliver.has("kDeliverMaxBytes"));

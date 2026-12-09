@@ -337,46 +337,7 @@ void ComputeEncoder::openStream()
 
 ComputeEncoder::ComputeEncoder(CommandBuffer &cb, Device &dev) : cb_(&cb), dev_(&dev)
 {
-    cb.heldSegment_.lose();
-    uint64_t va;
-    start_ = reinterpret_cast<uint32_t *>(dev.alloc(dev.push_, kEncoderWords * 4, 4, va));
-    p_ = Push{start_, start_ + kEncoderWords};
-    cb.loops_.openSegment(stream());
-    if (tiledCache(dev.k_.info()) && cb.tiledCacheDirty_) {
-        tiledCacheDrain(p_, dev.k_.info());
-        cb.tiledCacheDirty_ = false;
-    }
-    const BarrierForms forms = cb.barrierForms();
-    const bool alreadyIdle = forms.switchForm == SwitchForm::Rule && cb.computeReleased_;
-    const uint64_t chGen = dev.channelGeneration();
-    if (!cb.computeHeaderUpdated_) {
-        cb.computeTicBefore_ = cb.computeTicInvalidated_;
-        cb.computeTscBefore_ = cb.computeTscInvalidated_;
-        cb.computeHeaderGenBefore_ = cb.computeHeaderGen_;
-        cb.computeHeaderUpdated_ = true;
-    }
-    if (cb.computeHeaderGen_ != chGen) {
-        cb.computeTicInvalidated_ = 0;
-        cb.computeTscInvalidated_ = 0;
-        cb.computeHeaderGen_ = chGen;
-    }
-    const uint64_t ticGen = dev.ticWritten_.load(std::memory_order_acquire);
-    const uint64_t tscGen = dev.tscWritten_.load(std::memory_order_acquire);
-    const bool invHeaders = ticGen != cb.computeTicInvalidated_;
-    const bool invSamplers = tscGen != cb.computeTscInvalidated_;
-    if (invHeaders)
-        cb.computeTicInvalidated_ = ticGen;
-    if (invSamplers)
-        cb.computeTscInvalidated_ = tscGen;
-    [[maybe_unused]] const Opened opened = computeEncoderOpening(
-        p_, switchFormFor(forms.switchForm, cb.lastEngine_, BarrierEngine::Compute), entryFormFor(forms.entry),
-        cb.lastEngine_, alreadyIdle, invSamplers, invHeaders, cb.pendingShaderFlush_);
-    cb.pendingShaderFlush_ = false;
-    cb.lastEngine_ = BarrierEngine::Compute;
-    cb.passShaderFlushed_ = false;
-    cb.computeReleased_ = false;
-    cb.encodersOpened_++;
-    SWITCH_METAL_DIAGNOSTIC(cb.taken_.count(opened));
+    openStream();
 }
 
 void ComputeEncoder::open(CommandBuffer &cb, Device &dev)
@@ -685,6 +646,52 @@ const char *ComputeEncoder::pairedSamplerTsc(const Device &dev, const PackKernel
     return nullptr;
 }
 
+inline bool ComputeEncoder::resolveKernelTextureTic(const Texture &t, uint32_t window, const FormatInfo *fmt,
+                                                    uint32_t own, int level, bool oneLevel, bool cubeAsArray,
+                                                    bool useChainStore, uint32_t &tic, const char **why)
+{
+    if (__builtin_expect(fmt != nullptr, 1)) {
+        SlotView view = SlotView::Own;
+        uint32_t targetWord0 = own;
+        if (__builtin_expect(window != 0, 0)) {
+            view = slotView(window, fmt->tic0, own, fmt->bpp, blockCompressed(fmt), fmt->srgb);
+            if (view == SlotView::None) {
+                *why = "a kernel m2v binds a view of another texel size at a texture slot";
+                return false;
+            }
+            const uint32_t word0 = kernelTextureWord0(window);
+            targetWord0 = view == SlotView::Own || word0 == fmt->tic0 ? own : word0;
+        }
+        if (oneLevel) {
+            const bool srgb = view == SlotView::Own && fmt->srgb;
+            if (useChainStore &&
+                __builtin_expect(!srgb && targetWord0 == t.chain->storeWord0 && t.chain->levelStoreTic[level] != 0,
+                                 1)) {
+                tic = t.chain->levelStoreTic[level];
+            } else if (!(tic = dev_->levelViewTic(t, uint32_t(level), targetWord0, srgb))) {
+                *why = "no texture header left for a kernel's view of one level";
+                failure_ = ComputeFailure::OutOfMemory;
+                return false;
+            }
+            return true;
+        }
+        if (view == SlotView::View) {
+            if (!(tic = dev_->viewTic(t, targetWord0, ViewAccess::Texture, cubeAsArray))) {
+                *why = "no texture header left for a kernel's view of another format";
+                failure_ = ComputeFailure::OutOfMemory;
+                return false;
+            }
+            return true;
+        }
+    }
+    if (cubeAsArray && !(tic = dev_->arrayViewTic(t))) {
+        *why = "no texture header left for a kernel's 2D array view of a cube";
+        failure_ = ComputeFailure::OutOfMemory;
+        return false;
+    }
+    return true;
+}
+
 bool ComputeEncoder::prepareDescriptors(const char **why)
 {
     if (setVa_ && describedState_ == state_ && describedRevision_ == bindingRevision_)
@@ -801,46 +808,9 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
                     cachedOwn = cachedFmt ? swizzledWord0(cachedFmt->tic0, t->swizzle) : 0u;
                 }
                 uint32_t tic = t->tic;
-                if (__builtin_expect(cachedFmt != nullptr, 1)) {
-                    SlotView view = SlotView::Own;
-                    uint32_t targetWord0 = cachedOwn;
-                    if (__builtin_expect(e.window != 0, 0)) {
-                        view = slotView(e.window, cachedFmt->tic0, cachedOwn, cachedFmt->bpp,
-                                        blockCompressed(cachedFmt), cachedFmt->srgb);
-                        if (view == SlotView::None) {
-                            *why = "a kernel m2v binds a view of another texel size at a texture slot";
-                            return false;
-                        }
-                        const uint32_t word0 = kernelTextureWord0(e.window);
-                        targetWord0 = view == SlotView::Own || word0 == cachedFmt->tic0 ? cachedOwn : word0;
-                    }
-                    if (oneLevel) {
-                        const bool srgb = view == SlotView::Own && cachedFmt->srgb;
-                        if (__builtin_expect(!srgb && targetWord0 == t->chain->storeWord0 &&
-                                                 t->chain->levelStoreTic[level] != 0,
-                                             1)) {
-                            tic = t->chain->levelStoreTic[level];
-                        } else if (!(tic = dev_->levelViewTic(*t, uint32_t(level), targetWord0, srgb))) {
-                            *why = "no texture header left for a kernel's view of one level";
-                            failure_ = ComputeFailure::OutOfMemory;
-                            return false;
-                        }
-                    } else if (view == SlotView::View) {
-                        if (!(tic = dev_->viewTic(*t, targetWord0, ViewAccess::Texture, cubeAsArray))) {
-                            *why = "no texture header left for a kernel's view of another format";
-                            failure_ = ComputeFailure::OutOfMemory;
-                            return false;
-                        }
-                    } else if (cubeAsArray && !(tic = dev_->arrayViewTic(*t))) {
-                        *why = "no texture header left for a kernel's 2D array view of a cube";
-                        failure_ = ComputeFailure::OutOfMemory;
-                        return false;
-                    }
-                } else if (cubeAsArray && !(tic = dev_->arrayViewTic(*t))) {
-                    *why = "no texture header left for a kernel's 2D array view of a cube";
-                    failure_ = ComputeFailure::OutOfMemory;
+                if (!resolveKernelTextureTic(*t, e.window, cachedFmt, cachedOwn, level, oneLevel, cubeAsArray, true,
+                                             tic, why))
                     return false;
-                }
                 at[0] |= tic;
                 continue;
             }
@@ -885,37 +855,11 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
                     *why = refusal;
                     return false;
                 }
-            if (const FormatInfo *f = t ? formatInfo(t->format) : nullptr) {
-                const uint32_t own = swizzledWord0(f->tic0, t->swizzle);
-                const SlotView view = slotView(e.window, f->tic0, own, f->bpp, blockCompressed(f), f->srgb);
-                if (view == SlotView::None) {
-                    *why = "a kernel m2v binds a view of another texel size at a texture slot";
+            if (t) {
+                const FormatInfo *f = formatInfo(t->format);
+                const uint32_t own = f ? swizzledWord0(f->tic0, t->swizzle) : 0u;
+                if (!resolveKernelTextureTic(*t, e.window, f, own, level, oneLevel, cubeAsArray, false, tic, why))
                     return false;
-                }
-                const uint32_t word0 = kernelTextureWord0(e.window);
-                const uint32_t targetWord0 = view == SlotView::Own || word0 == f->tic0 ? own : word0;
-                if (oneLevel) {
-                    if (!(tic =
-                              dev_->levelViewTic(*t, uint32_t(level), targetWord0, view == SlotView::Own && f->srgb))) {
-                        *why = "no texture header left for a kernel's view of one level";
-                        failure_ = ComputeFailure::OutOfMemory;
-                        return false;
-                    }
-                } else if (view == SlotView::View) {
-                    if (!(tic = dev_->viewTic(*t, targetWord0, ViewAccess::Texture, cubeAsArray))) {
-                        *why = "no texture header left for a kernel's view of another format";
-                        failure_ = ComputeFailure::OutOfMemory;
-                        return false;
-                    }
-                } else if (cubeAsArray && !(tic = dev_->arrayViewTic(*t))) {
-                    *why = "no texture header left for a kernel's 2D array view of a cube";
-                    failure_ = ComputeFailure::OutOfMemory;
-                    return false;
-                }
-            } else if (cubeAsArray && !(tic = dev_->arrayViewTic(*t))) {
-                *why = "no texture header left for a kernel's 2D array view of a cube";
-                failure_ = ComputeFailure::OutOfMemory;
-                return false;
             }
             at[0] |= tic;
         } else if (kind == KernelBuffer) {
@@ -1268,8 +1212,9 @@ bool ComputeEncoder::dispatchRegion(const ComputeRegion &part, const std::array<
         progressVa = dev_->channelProgressVa();
         const bool unmeasured = units >= kMeasureUnits && !measuredOnce(state_->rate);
         const uint32_t maxPieces = progressVa ? kMaxTileBands : kMaxBands;
-        const uint32_t left = progressVa ? kMaxTileBands
-                                         : (cb_->bands < kBandsPerCommandBuffer ? kBandsPerCommandBuffer - cb_->bands : 0);
+        const uint32_t left = progressVa
+                                  ? kMaxTileBands
+                                  : (cb_->bands < kBandsPerCommandBuffer ? kBandsPerCommandBuffer - cb_->bands : 0);
         pieces = pieceCount(estimatedNs(state_->rate, units, workNs(laneWork(units, state_->instructions))),
                             dev_->bandBudgetNs(), grid[axis], left, maxPieces, unmeasured,
                             state_->rate.nsPerBand.load(std::memory_order_relaxed));

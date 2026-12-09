@@ -64,55 +64,9 @@ void a64opt_func_free(struct a64opt_func *fn)
     fn->cap_blks = 0;
 }
 
-static bool decode_branch(uint32_t w, uint64_t pc, uint8_t *br_type, uint64_t *target, bool *uncond)
-{
-    if ((w & 0x7C000000u) == 0x14000000u) {
-        bool is_bl = (w >> 31) != 0;
-        *br_type = is_bl ? BR_BL : BR_B;
-        *target = pc + (uint64_t)(a64opt_sext(w & 0x3FFFFFFu, 26) * 4);
-        *uncond = !is_bl;
-        return true;
-    }
-    if ((w & 0xFF000010u) == 0x54000000u) {
-        *br_type = BR_BCOND;
-        *target = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
-        *uncond = (w & 0xFu) == 0xEu; /* B.AL */
-        return true;
-    }
-    if ((w & 0x7E000000u) == 0x34000000u) {
-        *br_type = BR_CBZ;
-        *target = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
-        *uncond = false;
-        return true;
-    }
-    if ((w & 0x7E000000u) == 0x36000000u) {
-        *br_type = BR_TBZ;
-        *target = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x3FFFu, 14) * 4);
-        *uncond = false;
-        return true;
-    }
-    return false;
-}
-
-static bool is_ldr_literal(uint32_t w, uint64_t pc, uint64_t *target)
-{
-    if ((w & 0x3B000000u) != 0x18000000u) {
-        return false;
-    }
-    *target = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
-    return true;
-}
-
-static bool is_adr_or_adrp(uint32_t w, uint64_t pc, bool *is_adrp, uint64_t *target)
-{
-    if ((w & 0x1F000000u) != 0x10000000u) {
-        return false;
-    }
-    int64_t imm21 = a64opt_sext((((uint64_t)(w >> 5) & 0x7FFFFu) << 2) | ((w >> 29) & 3u), 21);
-    *is_adrp = (w >> 31) != 0;
-    *target = *is_adrp ? ((pc & ~0xFFFull) + (uint64_t)(imm21 * 4096)) : (pc + (uint64_t)imm21);
-    return true;
-}
+#define decode_branch  a64opt_decode_branch
+#define is_ldr_literal a64opt_is_ldr_literal
+#define is_adr_or_adrp a64opt_is_adr_or_adrp
 
 enum a64opt_rc a64opt_build_cfg(const struct a64opt_fn_in *in, struct a64opt_func *fn)
 {

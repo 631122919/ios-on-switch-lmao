@@ -28,6 +28,7 @@
 #include "SwitchSleepDevices.h"
 #include "SwitchSleepSteps.h"
 #include "SwitchWake.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 // The hooks (strong: the kernel link takes no undefined weak references; every one below is in a linked driver).
 extern "C" {
@@ -200,17 +201,7 @@ volatile bool gShutdownPanelDark;
 
 IOLock *onceLock(IOLock *volatile *slot)
 {
-    IOLock *lock = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    IOLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(slot, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return switch_lazy_lock(*slot);
 }
 
 #if DEVELOPMENT || DEBUG

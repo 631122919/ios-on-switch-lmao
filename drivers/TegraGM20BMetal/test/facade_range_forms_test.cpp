@@ -22,11 +22,6 @@ NSDictionary *pipelined(id<MTLCommandBuffer> cb)
     return ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
 }
 
-std::string path(id<MTLCommandBuffer> cb)
-{
-    return [[(id)cb performSelector:@selector(switchMetalPath)] UTF8String];
-}
-
 NSError *failure(id<MTLCommandBuffer> cb)
 {
     std::lock_guard<gm20b::UnfairMutex> l(((SwitchMetalCommandBuffer *)cb)->_lock);

@@ -13,8 +13,8 @@
 #include "bazel/testing/source_text.h"
 
 extern "C" {
-#include "vm/switch_ui_scale.h"
-#include "vm/switch_ui_scale_sites.h"
+#include "switch/ui_scale.h"
+#include "switch/ui_scale_sites.h"
 }
 
 namespace switch_ui_scale_sites {

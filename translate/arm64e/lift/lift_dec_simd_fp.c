@@ -100,6 +100,38 @@ static uint32_t emit_vec_fp_op(struct lift_ctx *c, const char *vty, const char *
     return 0;
 }
 
+static uint32_t emit_v4h_3same(struct lift_ctx *c, uint32_t a, uint32_t b, uint32_t d, uint32_t u, uint32_t bit_a,
+                               uint32_t op3)
+{
+    if (u == 0 && op3 == 1 && !c->spec->fp16_widen) {
+        return ir_emit_v4f16_fma_exact(c, a, b, d, bit_a != 0);
+    }
+    return emit_vec_fp_op(c, "<4 x float>", "v4f32", "<4 x i16>", 4, a, b, d, u, bit_a, op3);
+}
+
+static uint32_t emit_v4f32_idx_op(struct lift_ctx *c, uint32_t a, uint32_t splat, uint32_t acc, bool is_mul,
+                                  bool is_mls)
+{
+    if (is_mul) {
+        uint32_t r = ir_tmp(c);
+        ir_emit(c, "  %%t%u = fmul <4 x float> %%t%u, %%t%u\n", r, a, splat);
+        return r;
+    }
+    if (!c->spec->fp16_widen) {
+        return ir_emit_v4f16_fma_exact(c, a, splat, acc, is_mls);
+    }
+    ir_use_intr(c, INTR_FMA_V4F32);
+    if (is_mls) {
+        uint32_t na = ir_tmp(c);
+        ir_emit(c, "  %%t%u = fneg <4 x float> %%t%u\n", na, a);
+        a = na;
+    }
+    uint32_t r = ir_tmp(c);
+    ir_emit(c, "  %%t%u = call <4 x float> @llvm.fma.v4f32(<4 x float> %%t%u, <4 x float> %%t%u, <4 x float> %%t%u)\n",
+            r, a, splat, acc);
+    return r;
+}
+
 static bool lift_simd_3same_fp(struct lift_ctx *c, uint32_t w)
 {
     if ((w & 0x9F60C400u) == 0x0E400400u) {
@@ -111,17 +143,11 @@ static bool lift_simd_3same_fp(struct lift_ctx *c, uint32_t w)
         uint32_t rn = (w >> 5) & 31u;
         uint32_t rd = w & 31u;
         bool is_cmp = (op3 == 4 && (u || !bit_a));
+        bool need_d = (u == 0 && op3 == 1);
         if (!is128) {
-            uint32_t a = ir_rd_v4h_v4f32(c, rn);
-            uint32_t b = ir_rd_v4h_v4f32(c, rm);
-            uint32_t r;
-            if (u == 0 && op3 == 1 && !c->spec->fp16_widen) {
-                uint32_t d = ir_rd_v4h_v4f32(c, rd);
-                r = ir_emit_v4f16_fma_exact(c, a, b, d, bit_a != 0);
-            } else {
-                uint32_t d = (u == 0 && op3 == 1) ? ir_rd_v4h_v4f32(c, rd) : 0;
-                r = emit_vec_fp_op(c, "<4 x float>", "v4f32", "<4 x i16>", 4, a, b, d, u, bit_a, op3);
-            }
+            uint32_t a = ir_rd_v4h_v4f32(c, rn), b = ir_rd_v4h_v4f32(c, rm);
+            uint32_t d = need_d ? ir_rd_v4h_v4f32(c, rd) : 0;
+            uint32_t r = emit_v4h_3same(c, a, b, d, u, bit_a, op3);
             if (!r) {
                 return false;
             }
@@ -132,47 +158,14 @@ static bool lift_simd_3same_fp(struct lift_ctx *c, uint32_t w)
             }
             return true;
         }
-        uint32_t a = ir_rd_v8h_v8f32(c, rn);
-        uint32_t b = ir_rd_v8h_v8f32(c, rm);
-        uint32_t d = (u == 0 && op3 == 1) ? ir_rd_v8h_v8f32(c, rd) : 0;
-        uint32_t a_lo = ir_tmp(c), a_hi = ir_tmp(c), b_lo = ir_tmp(c), b_hi = ir_tmp(c);
-        ir_emit(
-            c,
-            "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n",
-            a_lo, a);
-        ir_emit(
-            c,
-            "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n",
-            a_hi, a);
-        ir_emit(
-            c,
-            "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n",
-            b_lo, b);
-        ir_emit(
-            c,
-            "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n",
-            b_hi, b);
-        uint32_t d_lo = 0, d_hi = 0;
-        if (d) {
-            d_lo = ir_tmp(c);
-            d_hi = ir_tmp(c);
-            ir_emit(c,
-                    "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, "
-                    "i32 3>\n",
-                    d_lo, d);
-            ir_emit(c,
-                    "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, "
-                    "i32 7>\n",
-                    d_hi, d);
+        uint32_t a_lo, a_hi, b_lo, b_hi, d_lo = 0, d_hi = 0;
+        ir_split_v8f32(c, ir_rd_v8h_v8f32(c, rn), &a_lo, &a_hi);
+        ir_split_v8f32(c, ir_rd_v8h_v8f32(c, rm), &b_lo, &b_hi);
+        if (need_d) {
+            ir_split_v8f32(c, ir_rd_v8h_v8f32(c, rd), &d_lo, &d_hi);
         }
-        uint32_t r_lo, r_hi;
-        if (u == 0 && op3 == 1 && !c->spec->fp16_widen) {
-            r_lo = ir_emit_v4f16_fma_exact(c, a_lo, b_lo, d_lo, bit_a != 0);
-            r_hi = ir_emit_v4f16_fma_exact(c, a_hi, b_hi, d_hi, bit_a != 0);
-        } else {
-            r_lo = emit_vec_fp_op(c, "<4 x float>", "v4f32", "<4 x i16>", 4, a_lo, b_lo, d_lo, u, bit_a, op3);
-            r_hi = emit_vec_fp_op(c, "<4 x float>", "v4f32", "<4 x i16>", 4, a_hi, b_hi, d_hi, u, bit_a, op3);
-        }
+        uint32_t r_lo = emit_v4h_3same(c, a_lo, b_lo, d_lo, u, bit_a, op3);
+        uint32_t r_hi = emit_v4h_3same(c, a_hi, b_hi, d_hi, u, bit_a, op3);
         if (!r_lo || !r_hi) {
             return false;
         }
@@ -246,9 +239,8 @@ static bool lift_simd_indexed_fp(struct lift_ctx *c, uint32_t w)
         if (is_sca) {
             uint32_t an = ir_rd_h_f32(c, rn);
             uint32_t bm_vec = (idx < 4) ? ir_rd_v4h_v4f32(c, rm) : ir_rd_v8h_v8f32(c, rm);
-            uint32_t bm = ir_tmp(c);
+            uint32_t bm = ir_tmp(c), r = ir_tmp(c);
             ir_emit(c, "  %%t%u = extractelement <%u x float> %%t%u, i32 %u\n", bm, (idx < 4) ? 4u : 8u, bm_vec, idx);
-            uint32_t r = ir_tmp(c);
             if (is_mul) {
                 ir_emit(c, "  %%t%u = fmul float %%t%u, %%t%u\n", r, an, bm);
                 ir_wr_h_from_f32(c, rd, r);
@@ -264,12 +256,9 @@ static bool lift_simd_indexed_fp(struct lift_ctx *c, uint32_t w)
                     ir_emit(c, "  %%t%u = fneg double %%t%u\n", na, dan);
                     dan = na;
                 }
-                uint32_t rh = ir_tmp(c), r16 = ir_tmp(c);
                 ir_emit(c, "  %%t%u = call double @llvm.fma.f64(double %%t%u, double %%t%u, double %%t%u)\n", r, dan,
                         dbm, dac);
-                ir_emit(c, "  %%t%u = fptrunc double %%t%u to half\n", rh, r);
-                ir_emit(c, "  %%t%u = bitcast half %%t%u to i16\n", r16, rh);
-                ir_wr_h_i16(c, rd, r16);
+                ir_wr_h_from_f64(c, rd, r);
             } else {
                 ir_use_intr(c, INTR_FMA_F32);
                 uint32_t acc = ir_rd_h_f32(c, rd);
@@ -285,95 +274,29 @@ static bool lift_simd_indexed_fp(struct lift_ctx *c, uint32_t w)
             return true;
         }
         /* Widen Vm before shuffling so LLVM emits native Cortex-A57 fmul.4s/fmla.4s by-element. */
-        uint32_t splat = ir_tmp(c);
+        uint32_t splat;
         if (c->spec->fp16_widen && idx == 0 && c->wide_f32[rm]) {
-            uint32_t ins = ir_tmp(c);
-            ir_emit(c, "  %%t%u = insertelement <4 x float> poison, float %%t%u, i32 0\n", ins, c->wide_f32[rm]);
-            ir_emit(c, "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> poison, <4 x i32> zeroinitializer\n",
-                    splat, ins);
+            splat = ir_splat_elem(c, "<4 x float>", "float", 4, c->wide_f32[rm]);
         } else {
             uint32_t bm_vec = (idx < 4) ? ir_rd_v4h_v4f32(c, rm) : ir_rd_v8h_v8f32(c, rm);
             const char *mty = (idx < 4) ? "<4 x float>" : "<8 x float>";
+            splat = ir_tmp(c);
             ir_emit(c, "  %%t%u = shufflevector %s %%t%u, %s poison, <4 x i32> <i32 %u, i32 %u, i32 %u, i32 %u>\n",
                     splat, mty, bm_vec, mty, idx, idx, idx, idx);
         }
         if (!is128) {
             uint32_t an = ir_rd_v4h_v4f32(c, rn);
-            uint32_t r;
-            if (is_mul) {
-                r = ir_tmp(c);
-                ir_emit(c, "  %%t%u = fmul <4 x float> %%t%u, %%t%u\n", r, an, splat);
-            } else if (!c->spec->fp16_widen) {
-                uint32_t acc = ir_rd_v4h_v4f32(c, rd);
-                r = ir_emit_v4f16_fma_exact(c, an, splat, acc, is_mls);
-            } else {
-                r = ir_tmp(c);
-                ir_use_intr(c, INTR_FMA_V4F32);
-                uint32_t acc = ir_rd_v4h_v4f32(c, rd);
-                if (is_mls) {
-                    uint32_t na = ir_tmp(c);
-                    ir_emit(c, "  %%t%u = fneg <4 x float> %%t%u\n", na, an);
-                    an = na;
-                }
-                ir_emit(c,
-                        "  %%t%u = call <4 x float> @llvm.fma.v4f32(<4 x float> %%t%u, <4 x float> %%t%u, <4 x float> "
-                        "%%t%u)\n",
-                        r, an, splat, acc);
-            }
-            ir_wr_v4h_from_v4f32(c, rd, r);
+            uint32_t acc = is_mul ? 0 : ir_rd_v4h_v4f32(c, rd);
+            ir_wr_v4h_from_v4f32(c, rd, emit_v4f32_idx_op(c, an, splat, acc, is_mul, is_mls));
             return true;
         }
-        uint32_t an = ir_rd_v8h_v8f32(c, rn);
-        uint32_t a_lo = ir_tmp(c), a_hi = ir_tmp(c);
-        ir_emit(
-            c,
-            "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n",
-            a_lo, an);
-        ir_emit(
-            c,
-            "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n",
-            a_hi, an);
-        uint32_t r_lo, r_hi;
-        if (is_mul) {
-            r_lo = ir_tmp(c);
-            r_hi = ir_tmp(c);
-            ir_emit(c, "  %%t%u = fmul <4 x float> %%t%u, %%t%u\n", r_lo, a_lo, splat);
-            ir_emit(c, "  %%t%u = fmul <4 x float> %%t%u, %%t%u\n", r_hi, a_hi, splat);
-        } else {
-            uint32_t acc = ir_rd_v8h_v8f32(c, rd);
-            uint32_t c_lo = ir_tmp(c), c_hi = ir_tmp(c);
-            ir_emit(c,
-                    "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, "
-                    "i32 3>\n",
-                    c_lo, acc);
-            ir_emit(c,
-                    "  %%t%u = shufflevector <8 x float> %%t%u, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, "
-                    "i32 7>\n",
-                    c_hi, acc);
-            if (!c->spec->fp16_widen) {
-                r_lo = ir_emit_v4f16_fma_exact(c, a_lo, splat, c_lo, is_mls);
-                r_hi = ir_emit_v4f16_fma_exact(c, a_hi, splat, c_hi, is_mls);
-            } else {
-                r_lo = ir_tmp(c);
-                r_hi = ir_tmp(c);
-                ir_use_intr(c, INTR_FMA_V4F32);
-                if (is_mls) {
-                    uint32_t n0 = ir_tmp(c), n1 = ir_tmp(c);
-                    ir_emit(c, "  %%t%u = fneg <4 x float> %%t%u\n", n0, a_lo);
-                    ir_emit(c, "  %%t%u = fneg <4 x float> %%t%u\n", n1, a_hi);
-                    a_lo = n0;
-                    a_hi = n1;
-                }
-                ir_emit(c,
-                        "  %%t%u = call <4 x float> @llvm.fma.v4f32(<4 x float> %%t%u, <4 x float> %%t%u, <4 x float> "
-                        "%%t%u)\n",
-                        r_lo, a_lo, splat, c_lo);
-                ir_emit(c,
-                        "  %%t%u = call <4 x float> @llvm.fma.v4f32(<4 x float> %%t%u, <4 x float> %%t%u, <4 x float> "
-                        "%%t%u)\n",
-                        r_hi, a_hi, splat, c_hi);
-            }
+        uint32_t a_lo, a_hi, c_lo = 0, c_hi = 0;
+        ir_split_v8f32(c, ir_rd_v8h_v8f32(c, rn), &a_lo, &a_hi);
+        if (!is_mul) {
+            ir_split_v8f32(c, ir_rd_v8h_v8f32(c, rd), &c_lo, &c_hi);
         }
+        uint32_t r_lo = emit_v4f32_idx_op(c, a_lo, splat, c_lo, is_mul, is_mls);
+        uint32_t r_hi = emit_v4f32_idx_op(c, a_hi, splat, c_hi, is_mul, is_mls);
         uint32_t comb = ir_tmp(c);
         ir_emit(c,
                 "  %%t%u = shufflevector <4 x float> %%t%u, <4 x float> %%t%u, "

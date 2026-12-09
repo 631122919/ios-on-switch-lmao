@@ -16,14 +16,7 @@ protected:
 
     static id<MTLTexture> texture(MTLPixelFormat format = MTLPixelFormatRGBA8Unorm, bool array = false)
     {
-        auto *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:32 height:32 mipmapped:YES];
-        d.storageMode = MTLStorageModePrivate;
-        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
-        if (array) {
-            d.textureType = MTLTextureType2DArray;
-            d.arrayLength = 2;
-        }
-        return [device newTextureWithDescriptor:d];
+        return harness::makeBlitTexture(device, format, 32, 32, true, array);
     }
 
     static id<MTLTexture> view(id<MTLTexture> parent)
@@ -40,41 +33,19 @@ protected:
                        NSUInteger slice = 0, NSUInteger offset = 0)
     {
         const NSUInteger w = 32 >> level;
-        [e copyFromBuffer:b
-                   sourceOffset:offset
-              sourceBytesPerRow:w * 4
-            sourceBytesPerImage:w * w * 4
-                     sourceSize:MTLSizeMake(w, w, 1)
-                      toTexture:t
-               destinationSlice:slice
-               destinationLevel:level
-              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        harness::blitUploadRect(e, b, t, w, w, 4, level, slice, offset);
     }
 
     static void read(id<MTLBlitCommandEncoder> e, id<MTLTexture> t, id<MTLBuffer> b, NSUInteger level = 1,
                      NSUInteger slice = 0, NSUInteger offset = 0)
     {
         const NSUInteger w = 32 >> level;
-        [e copyFromTexture:t
-                         sourceSlice:slice
-                         sourceLevel:level
-                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                          sourceSize:MTLSizeMake(w, w, 1)
-                            toBuffer:b
-                   destinationOffset:offset
-              destinationBytesPerRow:w * 4
-            destinationBytesPerImage:w * w * 4];
+        harness::blitReadRect(e, t, b, w, w, 4, level, slice, offset);
     }
 
     static void execute(id<MTLCommandBuffer> cb, uint32_t mipSteps = 0, bool empty = false)
     {
-        harness::EngineRun run;
-        ASSERT_NO_FATAL_FAILURE(harness::commitOnRaw(cb, run));
-        if (empty)
-            EXPECT_EQ(run.copies, 0u);
-        else
-            EXPECT_GT(run.copies, 0u);
-        EXPECT_EQ(run.twod, mipSteps);
+        harness::executeBlit(cb, mipSteps, empty);
     }
 };
 
@@ -302,31 +273,11 @@ TEST_F(FacadeBlits, BlitWholeCopiesAllViewLevels)
         memset(bytes + l * 4096, int(0x31 + l), 4096);
     auto cb = [[device newCommandQueue] commandBuffer];
     auto e = [cb blitCommandEncoder];
-    for (NSUInteger l = 0; l < 6; ++l) {
-        const NSUInteger w = 32 >> l;
-        [e copyFromBuffer:in
-                   sourceOffset:l * 4096
-              sourceBytesPerRow:w * 4
-            sourceBytesPerImage:w * w * 4
-                     sourceSize:MTLSizeMake(w, w, 1)
-                      toTexture:a
-               destinationSlice:0
-               destinationLevel:l
-              destinationOrigin:MTLOriginMake(0, 0, 0)];
-    }
+    for (NSUInteger l = 0; l < 6; ++l)
+        upload(e, in, a, l, 0, l * 4096);
     [e copyFromTexture:a toTexture:alias];
-    for (NSUInteger l = 0; l < 6; ++l) {
-        const NSUInteger w = 32 >> l;
-        [e copyFromTexture:b
-                         sourceSlice:0
-                         sourceLevel:l
-                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                          sourceSize:MTLSizeMake(w, w, 1)
-                            toBuffer:out
-                   destinationOffset:l * 4096
-              destinationBytesPerRow:w * 4
-            destinationBytesPerImage:w * w * 4];
-    }
+    for (NSUInteger l = 0; l < 6; ++l)
+        read(e, b, out, l, 0, l * 4096);
     [e endEncoding];
     execute(cb);
     for (NSUInteger l = 0; l < 6; ++l) {
@@ -355,43 +306,11 @@ TEST_F(FacadeBlits, NestedViewsKeepTheParentMipAndArraySlice)
     memset(static_cast<uint8_t *>(in.contents) + 64, 0xd2, 64);
     auto cb = [[device newCommandQueue] commandBuffer];
     auto e = [cb blitCommandEncoder];
-    [e copyFromBuffer:in
-               sourceOffset:0
-          sourceBytesPerRow:16
-        sourceBytesPerImage:64
-                 sourceSize:MTLSizeMake(4, 4, 1)
-                  toTexture:parent
-           destinationSlice:0
-           destinationLevel:3
-          destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [e copyFromBuffer:in
-               sourceOffset:64
-          sourceBytesPerRow:16
-        sourceBytesPerImage:64
-                 sourceSize:MTLSizeMake(4, 4, 1)
-                  toTexture:alias
-           destinationSlice:0
-           destinationLevel:1
-          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    harness::blitUploadRect(e, in, parent, 4, 4, 4, 3, 0, 0);
+    harness::blitUploadRect(e, in, alias, 4, 4, 4, 1, 0, 64);
     for (NSUInteger slice = 0; slice < 2; ++slice)
-        [e copyFromTexture:parent
-                         sourceSlice:slice
-                         sourceLevel:3
-                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                          sourceSize:MTLSizeMake(4, 4, 1)
-                            toBuffer:out
-                   destinationOffset:slice * 64
-              destinationBytesPerRow:16
-            destinationBytesPerImage:64];
-    [e copyFromTexture:alias
-                     sourceSlice:0
-                     sourceLevel:1
-                    sourceOrigin:MTLOriginMake(0, 0, 0)
-                      sourceSize:MTLSizeMake(4, 4, 1)
-                        toBuffer:out
-               destinationOffset:128
-          destinationBytesPerRow:16
-        destinationBytesPerImage:64];
+        harness::blitReadRect(e, parent, out, 4, 4, 4, 3, slice, slice * 64);
+    harness::blitReadRect(e, alias, out, 4, 4, 4, 1, 0, 128);
     [e endEncoding];
     execute(cb);
     EXPECT_EQ(memcmp(in.contents, out.contents, 128), 0);

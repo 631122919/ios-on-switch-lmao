@@ -63,6 +63,7 @@ struct ComputeState {
     uint32_t texReadMask = 0, texWriteMask = 0, texWindowMask = 0;
     uint32_t bufReadMask = 0, bufWriteMask = 0;
     uint16_t sampSlotMask = 0;
+
     struct WindowCheck {
         uint32_t word0 = 0;
         uint8_t slot = 0;
@@ -116,15 +117,18 @@ public:
     void setBytes(uint32_t slot, const void *bytes, uint32_t length);
     void setBytesAt(uint32_t slot, uint64_t va, uint32_t length,
                     const Buffer *allocation = nullptr);  // bytes already where the GPU reads them
+
     void setNamedBytesAt(uint32_t slot, uint64_t va, uint32_t length, uint64_t resourceVa)
     {
         if (slot < 31)
             bindBuffer(slot, {va, length, nullptr, 0, resourceVa});
     }
+
     bool hasTouchedStrides() const
     {
         return touchedStrides_ != 0;
     }
+
     // The kernel's own memory mapped for the connection (its clock anchor table): bound, never a job's use, since no BO of
     // the client's holds it and SubmitJob refuses a use it cannot find
     void setKernelBytes(uint32_t slot, uint64_t va, uint32_t length);
@@ -145,6 +149,7 @@ public:
     // nothing encoded
     bool dispatchIndirect(const Buffer *arguments, uint64_t offset, const std::array<uint32_t, 3> &threads,
                           const char **why);
+
     // setStageInRegionWithIndirectBuffer: the dispatches after it take their stage-in origin and size from the six words
     // at `offset` in `region` as the GPU reads them at each dispatch; null: setStageInRegion:'s words again
     void setStageInRegionIndirect(const Buffer *region, uint64_t offset)
@@ -152,6 +157,7 @@ public:
         stageInRegion_ = region;
         stageInRegionOffset_ = offset;
     }
+
     bool dispatchRegion(const ComputeRegion &region, const std::array<uint32_t, 3> &grid,
                         const std::array<uint32_t, 3> &nominal, bool first, bool last, const char **why);
     // memoryBarrier...: the dispatches before have written, and their writes are visible to the ones after
@@ -335,6 +341,8 @@ private:
     uint32_t pendingReadCount_ = 0, pendingWriteCount_ = 0;
     bool pendingUnknownRead_ = false, pendingUnknownWrite_ = false;
     void openStream();
+    bool resolveKernelTextureTic(const Texture &t, uint32_t window, const FormatInfo *fmt, uint32_t own, int level,
+                                 bool oneLevel, bool cubeAsArray, bool useChainStore, uint32_t &tic, const char **why);
     bool dispatchHasHazard(const AccessRange *extraReads = nullptr, uint32_t extraReadCount = 0) const;
     void recordDispatchAccesses(const AccessRange *extraReads = nullptr, uint32_t extraReadCount = 0);
     // `bytes` at `dst` written by the compute class's inline engine from the same bytes at `src`, which the channel

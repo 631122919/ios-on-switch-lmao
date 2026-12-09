@@ -92,7 +92,7 @@ final class PresentAtTimeRun: NSObject, CAMetalDisplayLinkDelegate {
             return nil
         }
         if let screen = requireFullScreen,
-            view.bounds.width < screen.width - 1 || view.bounds.height < screen.height - 1
+           view.bounds.width < screen.width - 1 || view.bounds.height < screen.height - 1
         {
             return nil
         }
@@ -196,11 +196,7 @@ final class PresentAtTimeRun: NSObject, CAMetalDisplayLinkDelegate {
     private func prime(_ drawable: CAMetalDrawable) {
         guard let queue, let commands = queue.makeCommandBuffer() else { return }
         drawableSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.2, blue: 0.4, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(drawable.texture, clear: MTLClearColor(red: 0.2, green: 0.2, blue: 0.4, alpha: 1))
         commands.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
         drawable.addPresentedHandler { [weak self] presented in
             guard presented.presentedTime > 0 else { return }

@@ -380,17 +380,32 @@ extern "C" void switch_gpu_set_destroy(switch_gpu_resource_set *set)
 	put(set);
 }
 
+namespace
+{
+bool setGenerationOpen(const switch_gpu_resource_set *set, uint32_t generation, int order)
+{
+	return !__atomic_load_n(&set->retired, order) && !__atomic_load_n(&set->updating, order) &&
+	       __atomic_load_n(&set->generation, order) == generation;
+}
+
+void wakeIfDrained(switch_gpu_resource_set *set)
+{
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (!__atomic_load_n(&set->waiting, __ATOMIC_ACQUIRE) || any_inside(set))
+		return;
+	IOLockLock(set->lock);
+	IOLockWakeup(set->lock, &set->inside, false);
+	IOLockUnlock(set->lock);
+}
+}  // namespace
+
 extern "C" int switch_gpu_set_enter(switch_gpu_resource_set *set, uint32_t generation)
 {
-	if (!generation || __atomic_load_n(&set->retired, __ATOMIC_RELAXED) ||
-	    __atomic_load_n(&set->updating, __ATOMIC_RELAXED) ||
-	    __atomic_load_n(&set->generation, __ATOMIC_RELAXED) != generation)
+	if (!generation || !setGenerationOpen(set, generation, __ATOMIC_RELAXED))
 		return 0;
 	__atomic_add_fetch(&set->inside, 1u, __ATOMIC_RELAXED);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (!__atomic_load_n(&set->retired, __ATOMIC_ACQUIRE) &&
-	    !__atomic_load_n(&set->updating, __ATOMIC_ACQUIRE) &&
-	    __atomic_load_n(&set->generation, __ATOMIC_ACQUIRE) == generation)
+	if (setGenerationOpen(set, generation, __ATOMIC_ACQUIRE))
 		return 1;
 	switch_gpu_set_leave(set);
 	return 0;
@@ -400,12 +415,7 @@ extern "C" void switch_gpu_set_leave(switch_gpu_resource_set *set)
 {
 	if (__atomic_sub_fetch(&set->inside, 1u, __ATOMIC_RELEASE))
 		return;
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (!__atomic_load_n(&set->waiting, __ATOMIC_ACQUIRE) || any_inside(set))
-		return;
-	IOLockLock(set->lock);
-	IOLockWakeup(set->lock, &set->inside, false);
-	IOLockUnlock(set->lock);
+	wakeIfDrained(set);
 }
 
 extern "C" int switch_gpu_set_enter_slot(switch_gpu_resource_set *set, uint32_t slot,
@@ -413,15 +423,11 @@ extern "C" int switch_gpu_set_enter_slot(switch_gpu_resource_set *set, uint32_t 
 {
 	if (slot >= SWITCH_GPU_SET_SLOTS)
 		return switch_gpu_set_enter(set, generation);
-	if (!generation || __atomic_load_n(&set->retired, __ATOMIC_RELAXED) ||
-	    __atomic_load_n(&set->updating, __ATOMIC_RELAXED) ||
-	    __atomic_load_n(&set->generation, __ATOMIC_RELAXED) != generation)
+	if (!generation || !setGenerationOpen(set, generation, __ATOMIC_RELAXED))
 		return 0;
 	__atomic_store_n(&set->slot_inside[slot], 1u, __ATOMIC_RELAXED);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (!__atomic_load_n(&set->retired, __ATOMIC_ACQUIRE) &&
-	    !__atomic_load_n(&set->updating, __ATOMIC_ACQUIRE) &&
-	    __atomic_load_n(&set->generation, __ATOMIC_ACQUIRE) == generation)
+	if (setGenerationOpen(set, generation, __ATOMIC_ACQUIRE))
 		return 1;
 	switch_gpu_set_leave_slot(set, slot);
 	return 0;
@@ -434,12 +440,7 @@ extern "C" void switch_gpu_set_leave_slot(switch_gpu_resource_set *set, uint32_t
 		return;
 	}
 	__atomic_store_n(&set->slot_inside[slot], 0u, __ATOMIC_RELEASE);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (!__atomic_load_n(&set->waiting, __ATOMIC_ACQUIRE) || any_inside(set))
-		return;
-	IOLockLock(set->lock);
-	IOLockWakeup(set->lock, &set->inside, false);
-	IOLockUnlock(set->lock);
+	wakeIfDrained(set);
 }
 
 extern "C" void switch_gpu_set_note_job(switch_gpu_resource_set *set, uint32_t slot,

@@ -16,18 +16,10 @@ from pathlib import Path
 from unittest import mock
 
 from tools.deploy import deploy, deployed, joycon_pairing, poster_snapshots, pull_logs, ssh_keys, system_apps
-from tools.install import bootstrap, bootstrap_migration, card as cards, renamed
+from tools.install import bootstrap, bootstrap_migration, card as cards, host, renamed
 from tools.trustcache.trustcache import trust_module
 
-
-class Log:
-    def __init__(self) -> None:
-        self.lines = []
-
-    def __call__(self, *parts: object) -> None:
-        self.lines.append(' '.join(map(str, parts)))
-
-    quiet = __call__
+Log = host.MemoryLog
 
 
 def package(root: Path, generation: int = 0):

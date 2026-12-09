@@ -46,11 +46,7 @@ struct X1GpuVicSyncTest: HWTest {
         let counted = Self.promiseCounts(connection)
         let began = DispatchTime.now()
         let draw = try gpu.commit { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .load))!
             encoder.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             var seeded: (UInt32, UInt32, Float, UInt32) = (0, Self.spin, 0, 0)
@@ -145,12 +141,13 @@ struct X1GpuVicSyncTest: HWTest {
         guard let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else {
             throw TestFailure("a pixel buffer without an IOSurface")
         }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
-            mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            CVPixelBufferGetWidth(buffer),
+            CVPixelBufferGetHeight(buffer),
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no texture over the BGRA surface")
         }

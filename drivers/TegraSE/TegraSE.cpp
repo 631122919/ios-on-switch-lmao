@@ -71,6 +71,7 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
@@ -297,17 +298,7 @@ bool isReady()
 
 IOLock *queueLock()
 {
-    IOLock *q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
-    if (q)
-        return q;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return nullptr;
-    IOLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gQueue, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return expected;
+    return switch_lazy_lock(gQueue);
 }
 
 // Only `only` (or none) handed out by the queue, under its lock: the known answers and the timing run.
@@ -522,9 +513,7 @@ bool start(Engine &e, uint32_t in, uint32_t out, bool *started)
         return false;
     }
     const uint32_t seen = __atomic_load_n(&e.seen, __ATOMIC_RELAXED);
-    uint64_t interval = 0;
-    nanoseconds_to_absolutetime(static_cast<uint64_t>(kOpTimeoutMs) * 1000000, &interval);
-    const uint64_t deadline = mach_absolute_time() + interval;
+    const uint64_t deadline = mach_absolute_time() + switch_abs_from_ms(kOpTimeoutMs);
     const IOInterruptState irqState = IOSimpleLockLockDisableInterrupt(e.irqLock);
     assert_wait_deadline(&e.event, THREAD_UNINT, deadline);
     switch_dcache_sync();  // completes cache maintenance before the engine starts

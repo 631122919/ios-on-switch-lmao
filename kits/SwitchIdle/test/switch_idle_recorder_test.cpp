@@ -11,20 +11,18 @@
 #include <csetjmp>
 #include <vector>
 
-extern "C" {
-int idle_test_masked;
-unsigned idle_test_violations;
-const char *idle_test_violation;
-uint64_t idle_test_now = 1'000 * SWITCH_IDLE_TICKS_US(1000);
-uint64_t idle_test_wfi_until;
-unsigned idle_test_thread_call_enters;
-}
+#include "kits/SwitchIdle/test/switch_idle_test_runtime.h"
 
 namespace {
 constexpr uint64_t kMs = SWITCH_IDLE_TICKS_US(1000);
 constexpr uint64_t kRequest = SWITCH_IDLE_TICKS_US(40);
 constexpr uint32_t kCode = SWITCH_RECORDER_KDBG(SWITCH_RECORDER_KDBG_IDLE);
-enum : uint64_t { kInterrupt, kTimer, kReturned };
+
+enum : uint64_t {
+    kInterrupt,
+    kTimer,
+    kReturned
+};
 
 struct Event {
     uint32_t code;
@@ -36,7 +34,6 @@ std::vector<Event> gEvents;
 std::jmp_buf gPoweredDown;
 bool gPowersDown;
 uint64_t gTimerTicks;
-thread_call_func_t gReport;
 
 int64_t powerDown(uint32_t, uint64_t ticks)
 {
@@ -84,57 +81,10 @@ void idle_test_kdbg(uint32_t code, uint64_t a, uint64_t b, uint64_t c, uint64_t 
     gEvents.push_back({code, a, b, c, d});
 }
 
-void idle_test_count_rmw(void)
-{}
-
-uint64_t mach_absolute_time(void)
-{
-    return idle_test_now;
-}
-
 cpu_data_t *getCpuDatap(void)
 {
     return &gCurrent;
 }
-
-cpu_data_t *cpu_datap(int)
-{
-    return nullptr;
-}
-
-int cpu_signal(cpu_data_t *, unsigned int, void *, void *)
-{
-    return 0;
-}
-
-void ClearIdlePop(int)
-{}
-
-void switch_secondary_vectors_leave(void)
-{}
-
-void idle_test_wfi(void)
-{
-    if (idle_test_wfi_until > idle_test_now)
-        idle_test_now = idle_test_wfi_until;
-}
-
-thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t, int, unsigned)
-{
-    gReport = func;
-    return reinterpret_cast<thread_call_t>(&gReport);
-}
-
-bool thread_call_enter(thread_call_t)
-{
-    return true;
-}
-
-void os_log(void *, const char *, ...)
-{}
-
-void os_log_error(void *, const char *, ...)
-{}
 }
 
 TEST(SwitchIdleRecorder, EachPowerDownsEndIsOneEventAndWfiWritesNone)

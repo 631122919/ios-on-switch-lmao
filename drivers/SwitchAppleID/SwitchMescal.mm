@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "SwitchMescal.h"
-#import "SwitchObjCABI.h"
+#import "kits/SwitchObjC/SwitchObjCABI.h"
 #import "drivers/SwitchFairPlay/SAPClient.h"
 
 #include <objc/message.h>

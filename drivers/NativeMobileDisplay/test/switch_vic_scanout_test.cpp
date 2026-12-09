@@ -9,6 +9,7 @@
 #include "../../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../TegraVIC/SwitchVICScanoutConvert.h"
 #include "bazel/testing/source_text.h"
+#include "display_dc_test_model.h"
 
 #define SWITCH_FRAME_TIMELINE          0
 #define IONew(type, count)             static_cast<type *>(std::calloc(count, sizeof(type)))
@@ -33,20 +34,7 @@ struct OriginalLegacySwapRequest {
     int id;
 };
 
-class OSObject {
-public:
-    int refs = 1;
-
-    void retain()
-    {
-        ++refs;
-    }
-
-    void release()
-    {
-        --refs;
-    }
-};
+class OSObject : public display_test::RefCounted {};
 
 using IOByteCount = uint64_t;
 constexpr unsigned kIOMemoryMapperNone = 0x800;

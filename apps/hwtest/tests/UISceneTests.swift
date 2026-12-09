@@ -35,6 +35,84 @@ public enum UISceneTests {
         }
         return reasons.isEmpty ? .pass(metrics) : .fail(LogLine.fitted(reasons), metrics)
     }
+
+    public static func backdropEffectSnapshot(
+        _ context: TestContext, effect: @escaping @MainActor () -> UIVisualEffect, label: String
+    ) async -> (CompositeCheck, Raster) {
+        await staged(context) { stage, screen -> UIView in
+            let root = UIView(frame: Snapshots.aligned(screen))
+            root.addSubview(BackdropStripes(frame: CGRect(x: 0, y: 0, width: screen.width / 2, height: screen.height)))
+            let grey = UIView(frame: CGRect(x: screen.width / 2, y: 0, width: screen.width / 2, height: screen.height))
+            grey.backgroundColor = UIColor(white: 0.5, alpha: 1)
+            root.addSubview(grey)
+            let view = UIVisualEffectView(effect: effect())
+            view.frame = Snapshots.aligned(
+                CGRect(x: 0, y: screen.height / 4, width: screen.width, height: screen.height / 2)
+            )
+            root.addSubview(view)
+            stage.addSubview(root)
+            return root
+        } _: { root -> (CompositeCheck, Raster) in
+            let (composited, cpu) = (Snapshots.composited(root), Snapshots.cpu(root))
+            let band = composited.height / 4
+            return (
+                CompositeCheck(
+                    label: label,
+                    composited: composited.cropped(x: 0, y: 0, width: composited.width, height: band - 2),
+                    cpu: cpu.cropped(x: 0, y: 0, width: cpu.width, height: band - 2)
+                ),
+                composited
+            )
+        }
+    }
+
+    public static func measureBackdrop(
+        _ inside: Raster, inset: Int
+    ) -> (Backdrop.Stripes, (spread: Float, mean: [Float])) {
+        let (top, height, half) = (inside.height / 4 + inset, inside.height / 2 - 2 * inset, inside.width / 2)
+        return (
+            Backdrop.overStripes(inside.cropped(x: inset, y: top, width: half - 2 * inset, height: height)),
+            Backdrop.overUniform(inside.cropped(x: half + inset, y: top, width: half - 2 * inset, height: height))
+        )
+    }
+
+    public static func saveComposited(_ image: Raster, to documents: URL, id: String) {
+        let directory = documents.appendingPathComponent("ui").appendingPathComponent(id)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? image.png()?.place(at: directory.appendingPathComponent("composited.png"))
+    }
+
+    public static func pacingEffectOver(
+        inset: CGFloat = 0, _ effect: @escaping @MainActor @Sendable () -> UIVisualEffect
+    ) -> @MainActor @Sendable (UIView, CGRect) -> (Int) -> Void {
+        { stage, screen in
+            stage.addSubview(BackdropStripes(frame: screen))
+            let view = UIVisualEffectView(effect: effect())
+            view.frame = inset == 0 ? screen : screen.insetBy(dx: inset, dy: inset)
+            stage.addSubview(view)
+            let veil = UIView(frame: screen)
+            stage.addSubview(veil)
+            return { frame in
+                veil.backgroundColor = UIColor(
+                    hue: CGFloat(frame % 120) / 120, saturation: 0.7, brightness: 0.9, alpha: 0.35
+                )
+                veil.transform = CGAffineTransform(translationX: CGFloat(frame % 40) - 20, y: 0)
+            }
+        }
+    }
+
+    public static func pacingEffectUnder(
+        inset: CGFloat = 0, _ effect: @escaping @MainActor @Sendable () -> UIVisualEffect
+    ) -> @MainActor @Sendable (UIView, CGRect) -> (Int) -> Void {
+        { stage, screen in
+            let stripes = BackdropStripes(frame: screen.insetBy(dx: -64, dy: 0))
+            stage.addSubview(stripes)
+            let view = UIVisualEffectView(effect: effect())
+            view.frame = inset == 0 ? screen : screen.insetBy(dx: inset, dy: inset)
+            stage.addSubview(view)
+            return { frame in stripes.transform = CGAffineTransform(translationX: CGFloat(frame % 32) * 2 - 32, y: 0) }
+        }
+    }
 }
 
 /// UILabels at every system text style, dark on light and light on dark, as the render server composites their
@@ -94,40 +172,13 @@ struct UIBlurTest: HWTest {
     let subsystem = Subsystem.compositor
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let (outside, inside) = await UISceneTests.staged(context) { stage, screen -> UIView in
-            let root = UIView(frame: Snapshots.aligned(screen))
-            root.addSubview(BackdropStripes(frame: CGRect(x: 0, y: 0, width: screen.width / 2, height: screen.height)))
-            let grey = UIView(frame: CGRect(x: screen.width / 2, y: 0, width: screen.width / 2, height: screen.height))
-            grey.backgroundColor = UIColor(white: 0.5, alpha: 1)
-            root.addSubview(grey)
-            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
-            blur.frame = Snapshots.aligned(
-                CGRect(x: 0, y: screen.height / 4, width: screen.width, height: screen.height / 2)
-            )
-            root.addSubview(blur)
-            stage.addSubview(root)
-            return root
-        } _: { root -> (CompositeCheck, Raster) in
-            let (composited, cpu) = (Snapshots.composited(root), Snapshots.cpu(root))
-            let band = composited.height / 4
-            return (
-                CompositeCheck(
-                    label: "outside the blur",
-                    composited: composited.cropped(x: 0, y: 0, width: composited.width, height: band - 2),
-                    cpu: cpu.cropped(x: 0, y: 0, width: cpu.width, height: band - 2)
-                ),
-                composited
-            )
-        }
+        let (outside, inside) = await UISceneTests.backdropEffectSnapshot(
+            context, effect: { UIBlurEffect(style: .regular) }, label: "outside the blur"
+        )
         var metrics = Metrics()
         var reasons: [String] = []
         outside.judge(&metrics, &reasons, "outside")
-        let inset = 40
-        let (top, height, half) = (inside.height / 4 + inset, inside.height / 2 - 2 * inset, inside.width / 2)
-        let stripes = Backdrop.overStripes(inside.cropped(x: inset, y: top, width: half - 2 * inset, height: height))
-        let grey = Backdrop.overUniform(
-            inside.cropped(x: half + inset, y: top, width: half - 2 * inset, height: height)
-        )
+        let (stripes, grey) = UISceneTests.measureBackdrop(inside, inset: 40)
         metrics.set("column_spread", Int((stripes.columnSpread * 255).rounded()))
         metrics.set("step", Int((stripes.step * 255).rounded()))
         metrics.set("contrast", Int((stripes.contrast * 255).rounded()))
@@ -141,11 +192,7 @@ struct UIBlurTest: HWTest {
             ("grey not black", grey.mean.prefix(3).reduce(0, +) > 0.12),
         ]
         reasons += checks.filter { !$0.1 }.map(\.0)
-        if !reasons.isEmpty {
-            let directory = context.documents.appendingPathComponent("ui").appendingPathComponent(id)
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try? inside.png()?.place(at: directory.appendingPathComponent("composited.png"))
-        }
+        if !reasons.isEmpty { UISceneTests.saveComposited(inside, to: context.documents, id: id) }
         return reasons.isEmpty ? .pass(metrics) : .fail(LogLine.fitted(reasons), metrics)
     }
 }

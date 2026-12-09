@@ -230,6 +230,13 @@ uint64_t a64x_eval_pacga(uint64_t xn, uint64_t xm)
     return ((uint64_t)crc) << 32;
 }
 
+static inline uint32_t decode_fp8_f16(uint32_t imm8)
+{
+    uint32_t b6 = BIT(imm8, 6);
+    return (BIT(imm8, 7) << 15) | ((b6 ^ 1u) << 14) | ((b6 ? 3u : 0u) << 12) | (BITS(imm8, 5, 4) << 10) |
+           (BITS(imm8, 3, 0) << 6);
+}
+
 bool a64x_rewrite1(uint32_t w, uint32_t *out)
 {
     enum a64x_class c = a64x_classify(w);
@@ -297,10 +304,7 @@ bool a64x_rewrite1(uint32_t w, uint32_t *out)
             return true;
         }
         if ((w & 0xBFF8FC00u) == 0x0F00FC00u) {
-            uint32_t imm8 = (BITS(w, 18, 16) << 5) | BITS(w, 9, 5);
-            uint32_t b6 = BIT(imm8, 6);
-            uint32_t bits = (BIT(imm8, 7) << 15) | ((b6 ^ 1) << 14) | ((b6 ? 3u : 0u) << 12) |
-                            (BITS(imm8, 5, 4) << 10) | (BITS(imm8, 3, 0) << 6);
+            uint32_t bits = decode_fp8_f16((BITS(w, 18, 16) << 5) | BITS(w, 9, 5));
             if ((bits & 0xFFu) == 0) {
                 uint32_t hi = bits >> 8;
                 *out = 0x0F00A400u | (BIT(w, 30) << 30) | (BITS(hi, 7, 5) << 16) | (BITS(hi, 4, 0) << 5) | rt;
@@ -624,6 +628,51 @@ bool a64x_bl_site_ok(uint32_t orig, uint32_t site_word)
  * if every path writes it before reading it, or reaches a call/return with it unread (x16/x17 only). A path that
  * meets anything not understood (indirect branch, unknown instruction, leaving the window) makes nothing dead.
  */
+static inline bool decode_flow_branch(uint32_t e, int i, int64_t *tgt, bool *uncond, uint32_t *tested_rt)
+{
+    *uncond = false;
+    *tested_rt = 31;
+    if ((e & 0xFF000010u) == 0x54000000u) {
+        *tgt = i + ((int32_t)(BITS(e, 23, 5) << 13) >> 13);
+        return true;
+    }
+    if ((e & 0x7E000000u) == 0x34000000u) {
+        *tested_rt = BITS(e, 4, 0);
+        *tgt = i + ((int32_t)(BITS(e, 23, 5) << 13) >> 13);
+        return true;
+    }
+    if ((e & 0x7E000000u) == 0x36000000u) {
+        *tested_rt = BITS(e, 4, 0);
+        *tgt = i + ((int32_t)(BITS(e, 18, 5) << 18) >> 18);
+        return true;
+    }
+    if ((e & 0xFC000000u) == 0x14000000u) {
+        *tgt = i + ((int32_t)(BITS(e, 25, 0) << 6) >> 6);
+        *uncond = true;
+        return true;
+    }
+    return false;
+}
+
+static inline bool is_unknown_gpr_cf(uint32_t e)
+{
+    return (e & 0xFE1FFC00u) == 0xD61F0000u || (e & 0xFF000000u) == 0xD4000000u || e == 0xD69F03E0u;
+}
+
+/*
+ * Fallback for non-control-flow instructions not decoded by a64x_regs: count every register field (Rt, Rn, Rt2/Ra,
+ * Rs/Rm, plus odd pair halves for CASP) as read and nothing as written so liveness stays conservative.
+ */
+static inline uint32_t conservative_gpr_reads(uint32_t e)
+{
+    uint32_t f0 = BITS(e, 4, 0), f1 = BITS(e, 9, 5), f2 = BITS(e, 14, 10), f3 = BITS(e, 20, 16);
+    uint32_t r = XMASK(f0) | XMASK(f1) | XMASK(f2) | XMASK(f3);
+    if ((e & 0xBFA07C00u) == 0x08207C00u) {
+        r |= XMASK(f0 + 1 < 31 ? f0 + 1 : 31) | XMASK(f3 + 1 < 31 ? f3 + 1 : 31);
+    }
+    return r;
+}
+
 struct dfs {
     const uint32_t *w;
     int n, budget, maxdepth;
@@ -637,74 +686,42 @@ static uint32_t dfs_dead(struct dfs *d, int i, uint32_t read, uint32_t written, 
             return 0;
         }
         uint32_t w = d->w[i], c, r, wr;
-        bool pacx = a64x_rewrite1(w, &c);
-        uint32_t e = pacx ? c : w;
-        /* BRK/UDF: this path never continues (a trap): it does not constrain the answer */
+        uint32_t e = a64x_rewrite1(w, &c) ? c : w;
         if ((e & 0xFFE0001Fu) == 0xD4200000u || (e & 0xFFFF0000u) == 0) {
             return all;
         }
         if ((e & 0xFC000000u) == 0x94000000u || (e & 0xFFFFFC1Fu) == 0xD63F0000u || e == RET) {
-            uint32_t extra = 0;
             if ((e & 0xFFFFFC1Fu) == 0xD63F0000u) {
                 read |= XMASK(BITS(e, 9, 5));
             }
-            extra = (XMASK(16) | XMASK(17)) & ~read;
+            uint32_t extra = (XMASK(16) | XMASK(17)) & ~read;
             if (e != RET) {
-                extra |= XMASK(30) & ~read; /* BL/BLR overwrite the link register */
+                extra |= XMASK(30) & ~read;
             } else {
                 read |= XMASK(30);
             }
             return (written | extra) & ~(e == RET ? (read & XMASK(30)) : 0) & all;
         }
-        /* conditional branches: B.cond, CBZ/CBNZ, TBZ/TBNZ */
         int64_t tgt = -1;
-        bool cond = false;
-        if ((e & 0xFF000010u) == 0x54000000u) {
-            tgt = i + ((int32_t)(BITS(e, 23, 5) << 13) >> 13);
-            cond = true;
-        } else if ((e & 0x7E000000u) == 0x34000000u) {
-            read |= XMASK(BITS(e, 4, 0));
-            tgt = i + ((int32_t)(BITS(e, 23, 5) << 13) >> 13);
-            cond = true;
-        } else if ((e & 0x7E000000u) == 0x36000000u) {
-            read |= XMASK(BITS(e, 4, 0));
-            tgt = i + ((int32_t)(BITS(e, 18, 5) << 18) >> 18);
-            cond = true;
-        } else if ((e & 0xFC000000u) == 0x14000000u) {
-            tgt = i + ((int32_t)(BITS(e, 25, 0) << 6) >> 6);
-            if (tgt < 0 || tgt >= d->n || tgt <= i) {
-                return 0; /* out of the window or backwards (loop): unknown */
-            }
-            i = (int)tgt;
-            continue;
-        }
-        if (cond) {
+        bool uncond = false;
+        uint32_t tested_rt = 31;
+        if (decode_flow_branch(e, i, &tgt, &uncond, &tested_rt)) {
+            read |= XMASK(tested_rt);
             if (tgt < 0 || tgt >= d->n || tgt <= i) {
                 return 0;
+            }
+            if (uncond) {
+                i = (int)tgt;
+                continue;
             }
             uint32_t a = dfs_dead(d, i + 1, read, written, depth + 1);
-            if (!a) {
-                return 0;
-            }
-            uint32_t b = dfs_dead(d, (int)tgt, read, written, depth + 1);
-            return a & b;
+            return a ? (a & dfs_dead(d, (int)tgt, read, written, depth + 1)) : 0;
         }
         if (!a64x_regs(e, &r, &wr)) {
-            /* indirect branches, ERET and exception-generating instructions (SVC reads x0-x8, x16): unknown */
-            if ((e & 0xFE1FFC00u) == 0xD61F0000u || (e & 0xFF000000u) == 0xD4000000u ||
-                (e & 0xFFFFFFFFu) == 0xD69F03E0u) {
+            if (is_unknown_gpr_cf(e)) {
                 return 0;
             }
-            /*
-			 * Anything else falls through: count every register field it has (Rt, Rn, Rt2/Ra, Rs/Rm) as read
-			 * and nothing as written. That only ever keeps registers live, so it is safe. CASP also reads the
-			 * odd registers of its pairs.
-			 */
-            uint32_t f0 = BITS(e, 4, 0), f1 = BITS(e, 9, 5), f2 = BITS(e, 14, 10), f3 = BITS(e, 20, 16);
-            r = XMASK(f0) | XMASK(f1) | XMASK(f2) | XMASK(f3);
-            if ((e & 0xBFA07C00u) == 0x08207C00u) {
-                r |= XMASK(f0 + 1 < 31 ? f0 + 1 : 31) | XMASK(f3 + 1 < 31 ? f3 + 1 : 31);
-            }
+            r = conservative_gpr_reads(e);
             wr = 0;
         }
         read |= r & ~written;
@@ -733,14 +750,15 @@ uint32_t a64x_dead_regs_budget(const uint32_t *window, int n, int site, int budg
     return dead & ~XMASK(18) & ~XMASK(29);
 }
 
+#include "a64x_vlive.h"
+
 /*
- * Flow-based deadness for one register: x is dead at `site` if no path from site+1 reaches a read of x without first
- * passing an instruction that writes it. Paths are followed through loops (visited set), conditional and in-window
- * unconditional branches. A call (BL/BLR) writes x30 and clobbers x16/x17; RET reads x30 and ends the path for
- * the others; BRK/UDF end the path; anything that leaves the window or is not understood counts as a read.
+ * Flow-based deadness for one GPR or V register: `reg` is dead at `site` if no path from site+1 reaches a read before
+ * writing it. Follows loops via `walk->visited`, conditional branches and in-window jumps; tail calls (out-of-window
+ * jumps when tail_ok) treat caller-scratch regs (x16/x17 or v16..v31) as dead.
  */
-static bool flow_dead(const uint32_t *w, int n, int site, uint32_t x, int budget, const struct a64x_walk *walk,
-                      bool tail_ok)
+static inline bool flow_dead_any(const uint32_t *w, int n, int site, uint32_t reg, bool is_vreg, int budget,
+                                 const struct a64x_walk *walk, bool tail_ok)
 {
     int *stack = walk->stack, sp = 0;
     uint8_t *visited = walk->visited;
@@ -751,6 +769,8 @@ static bool flow_dead(const uint32_t *w, int n, int site, uint32_t x, int budget
     for (int i = 0; i < (n + 7) / 8; i++) {
         visited[i] = 0;
     }
+    bool scratch = is_vreg ? (reg >= 16) : (reg == 16 || reg == 17);
+    uint32_t mask = is_vreg ? VM(reg) : XMASK(reg);
     while (sp > 0) {
         int i = stack[--sp];
         while (true) {
@@ -762,62 +782,43 @@ static bool flow_dead(const uint32_t *w, int n, int site, uint32_t x, int budget
             }
             visited[i >> 3] |= (uint8_t)(1 << (i & 7));
             if (i == site) {
-                break; /* back at the site: its own effects are the stub's business; this path adds nothing */
+                break;
             }
             uint32_t e = w[i], c, r, wr;
             if (a64x_rewrite1(e, &c)) {
                 e = c;
             }
             if ((e & 0xFFE0001Fu) == 0xD4200000u || (e & 0xFFFF0000u) == 0) {
-                break; /* BRK/UDF: never continues */
+                break;
             }
             bool call = (e & 0xFC000000u) == 0x94000000u || (e & 0xFFFFFC1Fu) == 0xD63F0000u;
             if (call) {
-                if ((e & 0xFFFFFC1Fu) == 0xD63F0000u && BITS(e, 9, 5) == x) {
-                    return false; /* BLR through x */
-                }
-                if (x == 16 || x == 17 || x == 30) {
-                    break; /* written by the call */
-                }
-                return false;
-            }
-            if (e == RET) {
-                if (x == 30) {
+                if (!is_vreg && (e & 0xFFFFFC1Fu) == 0xD63F0000u && BITS(e, 9, 5) == reg) {
                     return false;
                 }
-                if (x == 16 || x == 17) {
+                if (scratch || (!is_vreg && reg == 30)) {
                     break;
                 }
                 return false;
             }
-            int64_t tgt = -1;
-            bool cond = false, uncond = false;
-            if ((e & 0xFF000010u) == 0x54000000u) {
-                tgt = i + ((int32_t)(BITS(e, 23, 5) << 13) >> 13);
-                cond = true;
-            } else if ((e & 0x7E000000u) == 0x34000000u) {
-                if (BITS(e, 4, 0) == x) {
-                    return false;
+            if (e == RET) {
+                if (scratch) {
+                    break;
                 }
-                tgt = i + ((int32_t)(BITS(e, 23, 5) << 13) >> 13);
-                cond = true;
-            } else if ((e & 0x7E000000u) == 0x36000000u) {
-                if (BITS(e, 4, 0) == x) {
-                    return false;
-                }
-                tgt = i + ((int32_t)(BITS(e, 18, 5) << 18) >> 18);
-                cond = true;
-            } else if ((e & 0xFC000000u) == 0x14000000u) {
-                tgt = i + ((int32_t)(BITS(e, 25, 0) << 6) >> 6);
-                uncond = true;
+                return false;
             }
-            if (cond || uncond) {
+            if (is_vreg && (e & 0xFE1FFC00u) == 0xD61F0000u) {
+                return false;
+            }
+            int64_t tgt = -1;
+            bool uncond = false;
+            uint32_t tested_rt = 31;
+            if (decode_flow_branch(e, i, &tgt, &uncond, &tested_rt)) {
+                if (!is_vreg && tested_rt == reg) {
+                    return false;
+                }
                 if (tgt < 0 || tgt >= n) {
-                    /*
-					 * With the window = the whole function, a branch out of it is a tail call: x16/x17 are
-					 * scratch across it, x30 is the return address the callee will use.
-					 */
-                    if (!tail_ok || !(x == 16 || x == 17)) {
+                    if (!tail_ok || !scratch) {
                         return false;
                     }
                     if (uncond) {
@@ -837,21 +838,19 @@ static bool flow_dead(const uint32_t *w, int n, int site, uint32_t x, int budget
                 i++;
                 continue;
             }
-            if (!a64x_regs(e, &r, &wr)) {
-                if ((e & 0xFE1FFC00u) == 0xD61F0000u || (e & 0xFF000000u) == 0xD4000000u || e == 0xD69F03E0u) {
+            if (is_vreg) {
+                a64x_vregs(e, &r, &wr);
+            } else if (!a64x_regs(e, &r, &wr)) {
+                if (is_unknown_gpr_cf(e)) {
                     return false;
                 }
-                uint32_t f0 = BITS(e, 4, 0), f1 = BITS(e, 9, 5), f2 = BITS(e, 14, 10), f3 = BITS(e, 20, 16);
-                r = XMASK(f0) | XMASK(f1) | XMASK(f2) | XMASK(f3);
-                if ((e & 0xBFA07C00u) == 0x08207C00u) {
-                    r |= XMASK(f0 + 1 < 31 ? f0 + 1 : 31) | XMASK(f3 + 1 < 31 ? f3 + 1 : 31);
-                }
+                r = conservative_gpr_reads(e);
                 wr = 0;
             }
-            if (r & XMASK(x)) {
+            if (r & mask) {
                 return false;
             }
-            if (wr & XMASK(x)) {
+            if (wr & mask) {
                 break;
             }
             i++;
@@ -866,26 +865,39 @@ struct a64x_walk a64x_walk_in(void *buf, uint32_t words)
     return walk;
 }
 
-uint32_t a64x_dead_regs_flow(const uint32_t *window, int n, int site, uint32_t candidates, int budget,
-                             const struct a64x_walk *walk)
+static uint32_t dead_regs_flow_impl(const uint32_t *w, int n, int site, uint32_t candidates, int budget,
+                                    const struct a64x_walk *walk, int cap, bool tail_ok)
 {
     uint32_t dead = 0;
-    if (n > 16384) {
-        n = 16384;
+    if (n > cap) {
+        n = cap;
     }
     if (n > (int)walk->words) {
         return 0;
     }
+    candidates &= ~XMASK(18) & ~XMASK(29);
     for (uint32_t x = 0; x < 31; x++) {
-        if ((candidates & (1u << x)) && x != 18 && x != 29 && flow_dead(window, n, site, x, budget, walk, false)) {
+        if ((candidates & (1u << x)) && flow_dead_any(w, n, site, x, false, budget, walk, tail_ok)) {
             dead |= 1u << x;
         }
     }
     return dead;
 }
 
+uint32_t a64x_dead_regs_flow(const uint32_t *window, int n, int site, uint32_t candidates, int budget,
+                             const struct a64x_walk *walk)
+{
+    return dead_regs_flow_impl(window, n, site, candidates, budget, walk, 16384, false);
+}
+
 uint32_t a64x_dead_regs_flow_fn(const uint32_t *fn, int n, int site, uint32_t candidates, int budget,
                                 const struct a64x_walk *walk)
+{
+    return dead_regs_flow_impl(fn, n, site, candidates, budget, walk, 65536, true);
+}
+
+uint32_t a64x_dead_vregs_flow(const uint32_t *fn, int n, int site, uint32_t candidates, int budget, bool whole_function,
+                              const struct a64x_walk *walk)
 {
     uint32_t dead = 0;
     if (n > 65536) {
@@ -894,15 +906,13 @@ uint32_t a64x_dead_regs_flow_fn(const uint32_t *fn, int n, int site, uint32_t ca
     if (n > (int)walk->words) {
         return 0;
     }
-    for (uint32_t x = 0; x < 31; x++) {
-        if ((candidates & (1u << x)) && x != 18 && x != 29 && flow_dead(fn, n, site, x, budget, walk, true)) {
-            dead |= 1u << x;
+    for (uint32_t v = 0; v < 32; v++) {
+        if ((candidates & VM(v)) && flow_dead_any(fn, n, site, v, true, budget, walk, whole_function)) {
+            dead |= VM(v);
         }
     }
     return dead;
 }
-
-#include "a64x_vlive.h"
 
 struct emit {
     uint32_t *out;
@@ -1270,12 +1280,9 @@ static int stub_casp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
 static int stub_ldra(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, bool shared, uint32_t *out, int max)
 {
     uint32_t rn = BITS(w, 9, 5), rt = BITS(w, 4, 0);
-    int32_t imm = (int32_t)((BIT(w, 22) << 9) | BITS(w, 20, 12));
-    if (imm & 0x200) {
-        imm -= 0x400;
-    }
-    imm *= 8;
-    bool wb = BIT(w, 11);
+    int32_t imm = 0;
+    bool wb = false;
+    a64x_decode_ldra(w, &imm, &wb);
     uint32_t mag = (uint32_t)(imm < 0 ? -imm : imm);
     uint32_t dst = wb ? rn : rt; /* register that receives the address */
     if (dst == 31 && !wb) {

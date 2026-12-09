@@ -24,6 +24,8 @@ extern "C" {
 #include "TegraPanelSteps.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOWords.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
 
 extern "C" __attribute__((weak)) void native_legacy_frame_end_hold(void)
 {}
@@ -154,30 +156,12 @@ void watchdogWorker(thread_call_param_t, thread_call_param_t);
 
 IOSimpleLock *ensureCmdLock()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gCmdLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOSimpleLock *created = IOSimpleLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gCmdLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOSimpleLockFree(created);
-    return lock;
+    return switch_lazy_simple_lock(gCmdLock);
 }
 
 IOLock *ensureSeqLock()
 {
-    IOLock *lock = __atomic_load_n(&gSeqLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *created = IOLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gSeqLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOLockFree(created);
-    return lock;
+    return switch_lazy_lock(gSeqLock);
 }
 
 void publishLevel(unsigned level)

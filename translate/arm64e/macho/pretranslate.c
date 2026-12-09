@@ -1,3 +1,4 @@
+#include "macho_util.h"
 #include "pretranslate.h"
 #include "pt_edits.h"
 
@@ -20,37 +21,11 @@
 #define LIVE_BUDGET     2000
 #define FN_MAX_WORDS    65536u
 
-static uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static uint64_t rd64(const uint8_t *p)
-{
-    uint64_t v;
-    memcpy(&v, p, 8);
-    return v;
-}
-
-static void wr32(uint8_t *p, uint32_t v)
-{
-    memcpy(p, &v, 4);
-}
-
-static int fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-
-static int fail(char *err, size_t errlen, const char *fmt, ...)
-{
-    if (err && errlen) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(err, errlen, fmt, ap);
-        va_end(ap);
-    }
-    return -1;
-}
+#define rd32           a64x_rd32
+#define rd64           a64x_rd64
+#define wr32           a64x_wr32
+#define fail           a64x_fail
+#define dead_check_len a64x_dead_check_len
 
 void a64x_pt_tail(const struct a64x_macho *m, uint64_t *lo, uint64_t *hi)
 {
@@ -188,25 +163,17 @@ static bool bit_get(const struct a64x_macho *m, const uint8_t *bits, uint64_t of
 {
     if (!bits || off < m->exec_fileoff || off - m->exec_fileoff >= m->exec_filesize)
         return false;
-    uint64_t k = (off - m->exec_fileoff) / 4;
-    return (bits[k >> 3] & (1u << (k & 7))) != 0;
+    return a64x_bit_get(bits, (off - m->exec_fileoff) / 4);
 }
 
 static void bit_set(const struct a64x_macho *m, uint8_t *bits, uint64_t off)
 {
-    uint64_t k = (off - m->exec_fileoff) / 4;
-    bits[k >> 3] |= (uint8_t)(1u << (k & 7));
+    a64x_bit_set(bits, (off - m->exec_fileoff) / 4);
 }
 
 static void bit_clr(const struct a64x_macho *m, uint8_t *bits, uint64_t off)
 {
-    uint64_t k = (off - m->exec_fileoff) / 4;
-    bits[k >> 3] &= (uint8_t)~(1u << (k & 7));
-}
-
-static uint32_t dead_check_len(uint32_t head_word)
-{
-    return (head_word == 0xD50323FFu || head_word == 0xD50323BFu) ? 4u : 6u;
+    a64x_bit_clr(bits, (off - m->exec_fileoff) / 4);
 }
 
 static void mark_free_check(void *ctx, uint32_t index, uint32_t nwords)
@@ -248,12 +215,6 @@ static bool is_entered(void *ctx, uint64_t off)
     return a64x_pt_entered(p->m, p->entries, off);
 }
 
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return x < y ? -1 : x > y;
-}
-
 uint64_t *a64x_pt_load_fstarts(const struct a64x_macho *m, size_t *nfs_out)
 {
     *nfs_out = 0;
@@ -266,20 +227,14 @@ uint64_t *a64x_pt_load_fstarts(const struct a64x_macho *m, size_t *nfs_out)
     uint64_t addr = m->text_vmaddr;
     for (uint32_t q = 0; q < m->fs_size;) {
         uint64_t v = 0;
-        for (int sh = 0; q < m->fs_size && sh < 64; sh += 7) {
-            uint8_t b = m->base[m->fs_off + q++];
-            v |= (uint64_t)(b & 0x7F) << sh;
-            if (!(b & 0x80))
-                break;
-        }
-        if (!v)
+        if (!a64x_read_uleb128(m->base + m->fs_off, m->fs_size, &q, &v) || !v)
             break;
         addr += v;
         if (addr >= m->exec_vmaddr && addr < m->exec_vmaddr + m->exec_filesize)
             fs[nfs++] = addr - m->exec_vmaddr + m->exec_fileoff;
     }
     if (nfs > 1) {
-        qsort(fs, nfs, sizeof(uint64_t), cmp_u64);
+        qsort(fs, nfs, sizeof(uint64_t), a64x_cmp_u64);
         size_t u = 1;
         for (size_t i = 1; i < nfs; i++) {
             if (fs[i] != fs[u - 1])
@@ -291,74 +246,21 @@ uint64_t *a64x_pt_load_fstarts(const struct a64x_macho *m, size_t *nfs_out)
     return fs;
 }
 
-struct ext_ctx {
-    const struct a64x_macho *m;
-    const uint8_t *data;
-    uint8_t *bits;
-};
+static void ext_mark_va(struct a64x_pt_mark_ctx *e, uint64_t va)
+{
+    a64x_macho_mark_code_va(e->m, e->data, e->bits, va);
+}
 
-static void ext_mark_va(struct ext_ctx *e, uint64_t va)
+static void ext_mark_lsda_fns(struct a64x_pt_mark_ctx *e)
 {
     const struct a64x_macho *m = e->m;
-    if (va < m->exec_vmaddr || va - m->exec_vmaddr >= m->exec_filesize || (va & 3))
-        return;
-    uint64_t k = (va - m->exec_vmaddr) / 4;
-    if (a64x_image_is_code(m, e->data, m->exec_fileoff + 4 * k))
-        e->bits[k >> 3] |= (uint8_t)(1u << (k & 7));
-}
-
-static const uint8_t *pt_at_vm(const struct a64x_macho *m, uint64_t va, uint64_t len)
-{
-    for (uint32_t s = 0; s < m->nsegs; s++) {
-        uint64_t rel = va - m->seg_vmaddr[s];
-        if (va >= m->seg_vmaddr[s] && rel + len <= m->seg_filesize[s] && m->seg_fileoff[s] + rel + len <= m->size)
-            return m->base + m->seg_fileoff[s] + rel;
-    }
-    return NULL;
-}
-
-static const char *ext_mark_rebase(void *ctx, uint64_t loc, uint32_t format, uint64_t raw, const struct a64x_fixup *f)
-{
-    (void)loc;
-    (void)format;
-    (void)raw;
-    struct ext_ctx *e = ctx;
-    if (!f->bind) {
-        ext_mark_va(e, f->target);
-        ext_mark_va(e, e->m->text_vmaddr + f->target);
-    }
-    return NULL;
-}
-
-static void ext_mark_lsda_fns(struct ext_ctx *e)
-{
-    const struct a64x_macho *m = e->m;
-    const uint8_t *p = m->base + 32;
-    uint64_t ui_off = 0, ui_size = 0;
-    for (uint32_t i = 0; i < m->ncmds; i++, p += rd32(p + 4)) {
-        if (rd32(p) != A64X_LC_SEGMENT_64 || strncmp((const char *)(p + 8), "__TEXT", 16) != 0)
-            continue;
-        uint32_t nsects = rd32(p + 64);
-        for (uint32_t s = 0; s < nsects; s++) {
-            const uint8_t *sc = p + 72 + 80 * s;
-            if (strncmp((const char *)sc, "__unwind_info", 16) == 0) {
-                ui_off = rd32(sc + 48);
-                ui_size = rd64(sc + 40);
-                break;
-            }
-        }
-        break;
-    }
-    if (!ui_size || ui_off > m->size || ui_size > m->size - ui_off || ui_size < 28)
+    uint64_t ui_size = 0;
+    uint32_t ui_off = 0, l0 = 0, l1 = 0;
+    if (!a64x_macho_find_sect(m->base, m->ncmds, "__TEXT", "__unwind_info", NULL, &ui_size, &ui_off) || !ui_size ||
+        ui_off > m->size || ui_size > m->size - ui_off)
         return;
     const uint8_t *u = m->base + ui_off;
-    if (rd32(u) != 1)
-        return;
-    uint32_t idx = rd32(u + 20), nidx = rd32(u + 24);
-    if (!nidx || idx > ui_size || 12ull * nidx > ui_size - idx)
-        return;
-    uint32_t l0 = rd32(u + idx + 8), l1 = rd32(u + idx + 12 * (nidx - 1) + 8);
-    if (l1 < l0 || l1 > ui_size)
+    if (!a64x_unwind_lsda_range(u, ui_size, &l0, &l1))
         return;
     for (uint32_t o = l0; o + 8 <= l1; o += 8) {
         uint64_t fstart_va = m->text_vmaddr + rd32(u + o);
@@ -410,7 +312,7 @@ uint8_t *a64x_pt_ext_entries(const struct a64x_macho *m, const uint8_t *data, co
 {
     const uint32_t n = (uint32_t)(m->exec_filesize / 4);
     const bool has_pac = a64x_kind_of(m->cputype, m->cpusubtype, 0) != A64X_KIND_ARM64;
-    struct ext_ctx e = {m, data, calloc(m->exec_filesize / 32 + 1, 1)};
+    struct a64x_pt_mark_ctx e = {m, data, calloc(m->exec_filesize / 32 + 1, 1)};
     uint32_t *w = malloc(4ull * n + 4);
     if (!e.bits || !w) {
         free(e.bits);
@@ -431,7 +333,7 @@ uint8_t *a64x_pt_ext_entries(const struct a64x_macho *m, const uint8_t *data, co
         if (w[k] == 0xD61F0200u && k >= 8) {
             uint64_t table, base, count;
             if (a64x_jump_table(&w[k - 8], va, &table, &base, &count) && count) {
-                const uint8_t *t = pt_at_vm(m, table, 4 * count);
+                const uint8_t *t = a64x_macho_at_vm(m, table, 4 * count);
                 for (uint64_t ti = 0; t && ti < count; ti++) {
                     int32_t d;
                     memcpy(&d, t + 4 * ti, 4);
@@ -456,7 +358,7 @@ uint8_t *a64x_pt_ext_entries(const struct a64x_macho *m, const uint8_t *data, co
             }
         }
     }
-    if (a64x_fixups_each(m, ext_mark_rebase, &e, NULL, 0)) {
+    if (a64x_fixups_each(m, a64x_pt_mark_rebase, &e, NULL, 0)) {
         free(w);
         free(e.bits);
         return NULL;
@@ -547,25 +449,6 @@ static void liveness(const struct pt *p, uint64_t site, bool vtemps, uint32_t *d
         *vdead = a64x_dead_vregs_flow(w, n, 0, 0xFFFFFFFFu, LIVE_BUDGET, false, &p->walk);
 }
 
-/* the V registers a stub of w uses as temporaries */
-static uint32_t vtemps_of(uint32_t w)
-{
-    uint32_t st[A64X_STUB_MAX], m = 0, r, wr;
-    int n = a64x_stub_v(w, 0x100000, 0x200000, (1u << 16) | (1u << 17), 0xFFFF0000u, true, st, A64X_STUB_MAX);
-    for (int k = 0; k < n && k < A64X_STUB_MAX; k++) {
-        a64x_vregs_public(st[k], &r, &wr);
-        m |= r | wr;
-    }
-    uint32_t ops = (1u << (w & 31)) | (1u << ((w >> 5) & 31)) | (1u << ((w >> 16) & 31)) | (1u << ((w >> 16) & 15)) |
-                   (1u << ((w >> 10) & 31));
-    return m & 0xFFFF0000u & ~ops;
-}
-
-static uint64_t abs_diff_u64(uint64_t a, uint64_t b)
-{
-    return a >= b ? a - b : b - a;
-}
-
 static uint64_t take(struct pt *p, uint32_t n)
 {
     if (p->tail + 4ull * n <= p->tail_end) {
@@ -583,7 +466,7 @@ static uint64_t take(struct pt *p, uint32_t n)
 
 static uint64_t take_near(struct pt *p, uint32_t n, uint64_t near, uint64_t max_dist)
 {
-    if (p->tail + 4ull * n <= p->tail_end && abs_diff_u64(p->tail, near) <= max_dist) {
+    if (p->tail + 4ull * n <= p->tail_end && a64x_abs_diff_u64(p->tail, near) <= max_dist) {
         uint64_t at = p->tail;
         p->tail += 4ull * n;
         return at;
@@ -596,7 +479,7 @@ static uint64_t take_near(struct pt *p, uint32_t n, uint64_t near, uint64_t max_
         size_t best = nh;
         uint64_t best_d = UINT64_MAX;
         for (size_t i = 0; i < nh; i++) {
-            uint64_t d = abs_diff_u64(p->holes[cls][i].off, near);
+            uint64_t d = a64x_abs_diff_u64(p->holes[cls][i].off, near);
             if (d <= max_dist && d < best_d) {
                 best = i;
                 best_d = d;
@@ -768,25 +651,6 @@ static uint64_t emit(struct pt *p, uint32_t w, uint64_t site, uint32_t dead, uin
     return at;
 }
 
-static uint32_t enc_bl(uint64_t from, uint64_t to)
-{
-    int64_t d = (int64_t)(to - from);
-    if (d < -(1ll << 27) || d >= (1ll << 27))
-        return 0;
-    return 0x94000000u | (uint32_t)((d >> 2) & 0x3FFFFFF);
-}
-
-static bool needs_stub(enum a64x_class c, uint32_t w)
-{
-    return a64x_needs_stub(c, w);
-}
-
-struct inline_unit {
-    uint64_t lo;
-    uint32_t len;
-    bool is_check;
-};
-
 static bool in_edit_range(const struct pt *p, uint64_t off)
 {
     for (size_t i = 0; i < p->nedits; i++) {
@@ -797,15 +661,49 @@ static bool in_edit_range(const struct pt *p, uint64_t off)
     return false;
 }
 
-static bool inline_range_ok(const struct pt *p, uint64_t lo, uint32_t len)
+static bool pt_win_is_code(void *ctx, uint64_t idx)
 {
-    for (uint32_t j = 0; j < len; j++) {
-        uint64_t a = lo + 4ull * j;
-        if (!is_code((void *)p, a) || bit_get(p->m, p->inlined, a) || bit_get(p->m, p->optimized, a) ||
-            in_edit_range(p, a))
-            return false;
-    }
-    return true;
+    struct pt *p = ctx;
+    return is_code(p, p->m->exec_fileoff + 4ull * idx);
+}
+
+static bool pt_win_is_blocked(void *ctx, uint64_t idx)
+{
+    struct pt *p = ctx;
+    uint64_t off = p->m->exec_fileoff + 4ull * idx;
+    return a64x_bit_get(p->inlined, idx) || a64x_bit_get(p->optimized, idx) || in_edit_range(p, off);
+}
+
+static bool pt_win_is_entered(void *ctx, uint64_t idx)
+{
+    struct pt *p = ctx;
+    return is_entered(p, p->m->exec_fileoff + 4ull * idx);
+}
+
+static bool pt_win_is_chk_head(void *ctx, uint64_t idx)
+{
+    return a64x_bit_get(((struct pt *)ctx)->chk_head, idx);
+}
+
+static bool pt_win_is_chk_body(void *ctx, uint64_t idx)
+{
+    return a64x_bit_get(((struct pt *)ctx)->chk_body, idx);
+}
+
+static uint32_t pt_win_word_at(void *ctx, uint64_t idx)
+{
+    struct pt *p = ctx;
+    return rd32(p->m->base + p->m->exec_fileoff + 4ull * idx);
+}
+
+static bool pt_win_is_absorb_nop(void *ctx, uint64_t idx)
+{
+    return a64x_is_pac_nop(pt_win_word_at(ctx, idx));
+}
+
+static int64_t pt_win_check_token(void *ctx, uint64_t head_idx)
+{
+    return a64x_bit_get(((struct pt *)ctx)->chk_free, head_idx) ? (int64_t)head_idx : -1;
 }
 
 static bool find_inline_window(struct pt *p, uint64_t site_off, int need, uint32_t max_win, bool allow_checks,
@@ -813,140 +711,31 @@ static bool find_inline_window(struct pt *p, uint64_t site_off, int need, uint32
                                int *nconsumed_out)
 {
     const struct a64x_macho *m = p->m;
-    const uint64_t exec_lo = m->exec_fileoff, exec_hi = m->exec_fileoff + m->exec_filesize;
-    struct inline_unit left[A64X_STUB_MAX], right[A64X_STUB_MAX];
-    int nl = 0, nr = 0;
-    uint32_t lw = 0, rw = 0;
-
-    uint64_t cur = site_off + 4;
-    while (rw < (uint32_t)(need - 1) && nr < A64X_STUB_MAX && cur + 4 <= exec_hi) {
-        if (is_entered(p, cur) || !is_code(p, cur) || bit_get(m, p->inlined, cur) || bit_get(m, p->optimized, cur) ||
-            in_edit_range(p, cur))
-            break;
-        if (bit_get(m, p->chk_head, cur)) {
-            if (!allow_checks || !bit_get(m, p->chk_free, cur))
-                break;
-            uint32_t clen = dead_check_len(rd32(m->base + cur));
-            if (cur + 4ull * clen > exec_hi || !inline_range_ok(p, cur, clen))
-                break;
-            bool ok = true;
-            for (uint32_t j = 1; j < clen && ok; j++)
-                ok = !is_entered(p, cur + 4ull * j);
-            if (!ok)
-                break;
-            right[nr++] = (struct inline_unit){cur, clen, true};
-            rw += clen;
-            cur += 4ull * clen;
-            continue;
-        }
-        if (bit_get(m, p->chk_body, cur))
-            break;
-        if (!a64x_is_pac_nop(rd32(m->base + cur)))
-            break;
-        right[nr++] = (struct inline_unit){cur, 1, false};
-        rw += 1;
-        cur += 4;
-    }
-
-    if (!is_entered(p, site_off)) {
-        cur = site_off;
-        while (lw < (uint32_t)(need - 1) && nl < A64X_STUB_MAX && cur >= exec_lo + 4) {
-            uint64_t prev = cur - 4;
-            if (!is_code(p, prev) || bit_get(m, p->inlined, prev) || bit_get(m, p->optimized, prev) ||
-                in_edit_range(p, prev))
-                break;
-            if (bit_get(m, p->chk_body, prev)) {
-                if (!allow_checks)
-                    break;
-                uint64_t head = 0;
-                uint32_t clen = 0;
-                if (prev >= exec_lo + 12 && bit_get(m, p->chk_head, prev - 12) &&
-                    dead_check_len(rd32(m->base + prev - 12)) == 4) {
-                    head = prev - 12;
-                    clen = 4;
-                } else if (prev >= exec_lo + 20 && bit_get(m, p->chk_head, prev - 20) &&
-                           dead_check_len(rd32(m->base + prev - 20)) == 6) {
-                    head = prev - 20;
-                    clen = 6;
-                } else {
-                    break;
-                }
-                if (!bit_get(m, p->chk_free, head) || !inline_range_ok(p, head, clen))
-                    break;
-                bool ok = true;
-                for (uint32_t j = 1; j < clen && ok; j++)
-                    ok = !is_entered(p, head + 4ull * j);
-                if (!ok)
-                    break;
-                left[nl++] = (struct inline_unit){head, clen, true};
-                lw += clen;
-                cur = head;
-                if (is_entered(p, head))
-                    break;
-                continue;
-            }
-            if (!a64x_is_pac_nop(rd32(m->base + prev)))
-                break;
-            left[nl++] = (struct inline_unit){prev, 1, false};
-            lw += 1;
-            cur = prev;
-            if (is_entered(p, prev))
-                break;
-        }
-    }
-
-    if (lw + 1u + rw < (uint32_t)need)
-        return false;
-
-    int best_li = -1, best_ri = -1;
-    uint32_t best_chks = UINT32_MAX, best_w = UINT32_MAX;
-    uint32_t lsum = 0, lchk = 0;
-    for (int li = 0; li <= nl; li++) {
-        if (li > 0) {
-            lsum += left[li - 1].len;
-            lchk += left[li - 1].is_check ? 1u : 0u;
-        }
-        uint32_t rsum = 0, rchk = 0;
-        for (int ri = 0; ri <= nr; ri++) {
-            if (ri > 0) {
-                rsum += right[ri - 1].len;
-                rchk += right[ri - 1].is_check ? 1u : 0u;
-            }
-            uint32_t tot = lsum + 1u + rsum;
-            if (tot < (uint32_t)need || tot > max_win)
-                continue;
-            uint32_t chks = lchk + rchk;
-            if (chks < best_chks || (chks == best_chks && tot < best_w) ||
-                (chks == best_chks && tot == best_w && li < best_li)) {
-                best_chks = chks;
-                best_w = tot;
-                best_li = li;
-                best_ri = ri;
-            }
-        }
-    }
-    if (best_li < 0)
-        return false;
-
+    const struct a64x_inline_win_ops ops = {
+        .ctx = p,
+        .limit = m->exec_filesize / 4,
+        .is_code = pt_win_is_code,
+        .is_blocked = pt_win_is_blocked,
+        .is_entered = pt_win_is_entered,
+        .is_chk_head = pt_win_is_chk_head,
+        .is_chk_body = pt_win_is_chk_body,
+        .is_absorb_nop = pt_win_is_absorb_nop,
+        .word_at = pt_win_word_at,
+        .check_token = pt_win_check_token,
+    };
+    uint64_t win_lo_idx = 0, heads[A64X_STUB_MAX];
     int nc = 0;
-    for (int i = 0; i < best_li; i++) {
-        if (left[i].is_check) {
-            bit_clr(m, p->chk_free, left[i].lo);
-            p->consumed_checks++;
-            if (consumed_out)
-                consumed_out[nc++] = left[i].lo;
-        }
+    if (!a64x_find_inline_window(&ops, (site_off - m->exec_fileoff) / 4, (uint32_t)need, max_win, allow_checks,
+                                 &win_lo_idx, win_words_out, NULL, heads, &nc))
+        return false;
+    for (int i = 0; i < nc; i++) {
+        uint64_t hoff = m->exec_fileoff + 4ull * heads[i];
+        a64x_bit_clr(p->chk_free, heads[i]);
+        p->consumed_checks++;
+        if (consumed_out)
+            consumed_out[i] = hoff;
     }
-    for (int i = 0; i < best_ri; i++) {
-        if (right[i].is_check) {
-            bit_clr(m, p->chk_free, right[i].lo);
-            p->consumed_checks++;
-            if (consumed_out)
-                consumed_out[nc++] = right[i].lo;
-        }
-    }
-    *win_lo_out = best_li ? left[best_li - 1].lo : site_off;
-    *win_words_out = best_w;
+    *win_lo_out = m->exec_fileoff + 4ull * win_lo_idx;
     if (nconsumed_out)
         *nconsumed_out = nc;
     return true;
@@ -1010,38 +799,6 @@ static bool reserve_split_cas(struct pt *p, struct pt_site *s, size_t site_idx, 
     return true;
 }
 
-static uint32_t shared_dead_mask(uint8_t variant)
-{
-    if (variant & 1)
-        return (1u << 16) | (1u << 17);
-    if (variant & 4)
-        return 1u << 16;
-    if (variant & 8)
-        return 1u << 17;
-    return 0;
-}
-
-static uint8_t shared_gvar(uint32_t w, uint32_t dead)
-{
-    if ((dead & ((1u << 16) | (1u << 17))) == ((1u << 16) | (1u << 17)))
-        return 1;
-    uint32_t st[A64X_STUB_MAX];
-    int n0 = a64x_stub_v(w, 0x100000, 0x200000, 0, 0, true, st, A64X_STUB_MAX);
-    if (n0 <= 0 || !a64x_stub_spills(st, n0))
-        return 0;
-    if (dead & (1u << 16)) {
-        int n1 = a64x_stub_v(w, 0x100000, 0x200000, 1u << 16, 0, true, st, A64X_STUB_MAX);
-        if (n1 > 0 && !a64x_stub_spills(st, n1))
-            return 4;
-    }
-    if (dead & (1u << 17)) {
-        int n1 = a64x_stub_v(w, 0x100000, 0x200000, 1u << 17, 0, true, st, A64X_STUB_MAX);
-        if (n1 > 0 && !a64x_stub_spills(st, n1))
-            return 8;
-    }
-    return 0;
-}
-
 static bool place_unique_site(struct pt *p, struct pt_site *s);
 
 static bool try_spillfree_lse(struct pt *p, struct pt_site *s, uint32_t sh_dead)
@@ -1069,9 +826,9 @@ static bool try_spillfree_lse(struct pt *p, struct pt_site *s, uint32_t sh_dead)
 static bool place_shared_site(struct pt *p, struct pt_site *s)
 {
     enum a64x_class c = (enum a64x_class)s->cls;
-    uint32_t need = a64x_class_uses_vtemps(c) ? vtemps_of(s->w) : 0;
-    uint8_t gvar = shared_gvar(s->w, s->dead);
-    uint32_t sh_dead = shared_dead_mask(gvar);
+    uint32_t need = a64x_class_uses_vtemps(c) ? a64x_vtemps_of(s->w) : 0;
+    uint8_t gvar = a64x_shared_gvar(s->w, s->dead);
+    uint32_t sh_dead = a64x_shared_dead_mask(gvar);
     if (try_spillfree_lse(p, s, sh_dead))
         return true;
     bool vfree = need && (s->vdead & need) == need;
@@ -1089,7 +846,7 @@ static bool place_shared_site(struct pt *p, struct pt_site *s)
         }
         p->r->shared_copies++;
     }
-    uint32_t branch = enc_bl(s->off, at);
+    uint32_t branch = a64x_enc_bl(s->off, at);
     if (!branch)
         return false;
     wr32(p->out + s->off, branch);
@@ -1172,17 +929,6 @@ static bool pt_opt_words_safe(const uint32_t *w, uint32_t n, uint32_t map_flags)
     return true;
 }
 
-static bool pt_has_backward_branch(uint32_t w)
-{
-    if ((w & 0xFC000000u) == 0x14000000u)
-        return (int32_t)(w << 6) < 0;
-    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u)
-        return (int32_t)(((w >> 5) & 0x7FFFFu) << 13) < 0;
-    if ((w & 0x7E000000u) == 0x36000000u)
-        return (int32_t)(((w >> 5) & 0x3FFFu) << 18) < 0;
-    return false;
-}
-
 static void run_pt_a64opt(struct pt *p, uint32_t map_flags, struct pt_site *sites, size_t nsites)
 {
     const struct a64x_macho *m = p->m;
@@ -1223,11 +969,11 @@ static void run_pt_a64opt(struct pt *p, uint32_t map_flags, struct pt_site *site
                 safe = false;
                 break;
             }
-            if (pt_has_backward_branch(w))
+            if (a64x_has_backward_branch(w))
                 has_loop = true;
             if (bit_get(m, p->chk_head, off))
                 n_chk++;
-            if (needs_stub(c, w)) {
+            if (a64x_needs_stub(c, w)) {
                 n_stubs++;
                 if (c == A64X_FP16)
                     n_fp16++;
@@ -1395,7 +1141,7 @@ static void run_pt_a64opt(struct pt *p, uint32_t map_flags, struct pt_site *site
             uint64_t coff = lookup_pt_clone(clones, nclones, tgt);
             if (!coff)
                 continue;
-            uint32_t nb = (w >> 31) ? enc_bl(off, coff) : a64x_branch(off, coff);
+            uint32_t nb = (w >> 31) ? a64x_enc_bl(off, coff) : a64x_branch(off, coff);
             if (!nb)
                 continue;
             wr32(p->out + off, nb);
@@ -1467,7 +1213,7 @@ static int translate(struct pt *p, uint32_t map_flags, bool allow_inline_checks,
     for (uint64_t off = m->exec_fileoff; off + 4 <= m->exec_fileoff + m->exec_filesize; off += 4) {
         uint32_t w = rd32(m->base + off);
         enum a64x_class c = a64x_classify(w);
-        if (c == A64X_OK || !needs_stub(c, w) || !is_code(p, off))
+        if (c == A64X_OK || !a64x_needs_stub(c, w) || !is_code(p, off))
             continue;
         if ((map_flags & A64X_MAP_NO_PAC) && a64x_class_is_pac(c))
             continue;

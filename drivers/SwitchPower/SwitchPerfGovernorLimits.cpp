@@ -9,6 +9,7 @@
 #include "SwitchEMC.h"
 #include "SwitchPerfGovernorState.h"
 #include "SwitchPower.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 extern "C" __attribute__((weak)) void switch_gpu_mode_notify(int game_mode, int lpm)
 {
@@ -34,13 +35,6 @@ struct Clip {
     uint32_t khz, capMv, cltm;
     uint64_t at;
 };
-
-uint64_t absUs(uint64_t us)
-{
-    uint64_t abs = 0;
-    nanoseconds_to_absolutetime(us * 1000, &abs);
-    return abs;
-}
 
 // Under gThreadLock: the limits from the DFLL's thermal floor/cap, thermalmonitord's ceiling, the budget and Low Power
 // Mode, published in one store. Every limit is over the sustained points (a share of the sustained top for
@@ -87,8 +81,7 @@ void noteClip(const Clip &clip)
 {
     if (!clip.khz)
         return;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(clip.at, &ns);
+    const uint64_t ns = switch_abs_to_ns(clip.at);
     char cap[16] = "none";
     if (clip.capMv)
         snprintf(cap, sizeof(cap), "%u mV", clip.capMv);
@@ -125,7 +118,8 @@ void switchperf::startLimits(IOLock *lock, uint64_t now)
     gFloorMv = gCapMv = 0;
     gRungThermal = false;  // until SwitchThermal's first limits(): closed while its temperatures are unknown
     // The boot window, once per boot: up to System Boot Complete, at most to kBootFallbackUs of uptime.
-    __atomic_store_n(&gBootUntil, __atomic_load_n(&gBootDone, __ATOMIC_SEQ_CST) ? 0 : absUs(kBootFallbackUs),
+    __atomic_store_n(&gBootUntil,
+                     __atomic_load_n(&gBootDone, __ATOMIC_SEQ_CST) ? 0 : switch_abs_from_us(kBootFallbackUs),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&gBootSettleUntil, 0, __ATOMIC_RELAXED);
     const Clip clip = publishLimits(now);
@@ -249,13 +243,13 @@ void switchperf::bootDone()
     if (__atomic_exchange_n(&gBootDone, true, __ATOMIC_SEQ_CST))
         return;  // the fallback came first
     const uint64_t now = mach_absolute_time();
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(now, &ns);
+    const uint64_t ns = switch_abs_to_ns(now);
     unsigned khz = 0;
     if (IOLock *lock = __atomic_load_n(&gThreadLock, __ATOMIC_SEQ_CST)) {
         IOLockLock(lock);
         __atomic_store_n(&gBootUntil, 0, __ATOMIC_RELAXED);
-        const uint64_t settle = __atomic_load_n(&gShellStarted, __ATOMIC_RELAXED) ? now + absUs(kBootSettleUs) : 0;
+        const uint64_t settle =
+            __atomic_load_n(&gShellStarted, __ATOMIC_RELAXED) ? now + switch_abs_from_us(kBootSettleUs) : 0;
         __atomic_store_n(&gBootSettleUntil, settle, __ATOMIC_RELAXED);
 #if SWITCH_STATS_POWER
         __atomic_store_n(&gBootHints, gBootHints + 1, __ATOMIC_RELAXED);

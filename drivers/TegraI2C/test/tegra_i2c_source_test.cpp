@@ -107,7 +107,10 @@ TEST(TegraI2CSource, AsyncQueueNeverHoldsIOLockAcrossTransfers)
     EXPECT_FALSE(Block(source, "extern \"C\" int tegra_i2c_transfer(").has("IOLockLock("));
 
     const CodeText complete = Block(source, "void completeCallEntry(");
-    EXPECT_TRUE(complete.before("unlockBus(b, s);", "cb(ctx, status);"));
+    EXPECT_TRUE(complete.has("switch_bus_drain_done("));
+    const CodeText drain =
+        Block(SourceText("../../../kits/SwitchLock/SwitchBusQueue.h"), "void switch_bus_drain_done(");
+    EXPECT_TRUE(drain.before("unlockBus(b, s);", "cb(ctx, status);"));
 }
 
 TEST(TegraI2CSource, PrimaryIrqReadsBackIntStatusBeforeCompletion)

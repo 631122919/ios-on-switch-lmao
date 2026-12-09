@@ -13,56 +13,42 @@
  *   a64plan2 [-o PLAN] [-d DUMP_DISTINCT] DIR/dyld_shared_cache_arm64e
  */
 #include "../a64x/a64x.h"
+#include "../macho/macho_util.h"
 #include "../macho/splice.h"
 #include "../macho/stub_split.h"
 #include "../opt/a64opt.h"
 #include "../opt/a64opt_clonemap.h"
 #include "../opt/bolt_pack.h"
-#include <fcntl.h>
+#include "tool_util.h"
 #include <getopt.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
-static uint16_t u16(const uint8_t *p, uint64_t o)
+static inline uint16_t u16(const uint8_t *p, uint64_t o)
 {
-    uint16_t v;
-    memcpy(&v, p + o, 2);
-    return v;
+    return a64x_rd16(p + o);
 }
 
-static uint32_t u32(const uint8_t *p, uint64_t o)
+static inline uint32_t u32(const uint8_t *p, uint64_t o)
 {
-    uint32_t v;
-    memcpy(&v, p + o, 4);
-    return v;
+    return a64x_rd32(p + o);
 }
 
-static uint64_t u64(const uint8_t *p, uint64_t o)
+static inline uint64_t u64(const uint8_t *p, uint64_t o)
 {
-    uint64_t v;
-    memcpy(&v, p + o, 8);
-    return v;
+    return a64x_rd64(p + o);
 }
 
-static const uint8_t *mapfile(const char *path, uint64_t *sz)
-{
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        perror(path);
-        exit(1);
-    }
-    struct stat st;
-    fstat(fd, &st);
-    void *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    *sz = st.st_size;
-    return p;
-}
+#define mapfile             a64x_mapfile
+#define abs_diff_u64        a64x_abs_diff_u64
+#define enc_bl              a64x_enc_bl
+#define shared_dead_mask    a64x_shared_dead_mask
+#define shared_gvar         a64x_shared_gvar
+#define vtemps_of           a64x_vtemps_of
+#define has_backward_branch a64x_has_backward_branch
+#define dead_check_len      a64x_dead_check_len
 
 struct fmap {
     uint64_t addr, size, off;
@@ -259,12 +245,6 @@ static const uint8_t *vmptr(uint64_t va, uint64_t len)
     return fb[fm[q].file] + fm[q].off + (va - fm[q].addr);
 }
 
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return x < y ? -1 : x > y;
-}
-
 static void load_function_starts(const uint8_t *m)
 {
     uint32_t img_off = u32(m, 0x1C0), img_cnt = u32(m, 0x1C4);
@@ -300,22 +280,7 @@ static void load_function_starts(const uint8_t *m)
         uint64_t cur = text_vm;
         for (uint32_t q = 0; q < fs_size;) {
             uint64_t v = 0;
-            int sh = 0;
-            bool ok = false;
-            while (q < fs_size) {
-                uint8_t b = data[q++];
-                if (sh == 63 && b > 1u)
-                    break;
-                v |= (uint64_t)(b & 0x7fu) << sh;
-                if (!(b & 0x80u)) {
-                    ok = true;
-                    break;
-                }
-                if (sh >= 63)
-                    break;
-                sh += 7;
-            }
-            if (!ok || !v || v > UINT64_MAX - cur)
+            if (!a64x_read_uleb128(data, fs_size, &q, &v) || !v || v > UINT64_MAX - cur)
                 break;
             cur += v;
             if (nfstarts == capfs) {
@@ -325,7 +290,7 @@ static void load_function_starts(const uint8_t *m)
             fstarts[nfstarts++] = cur;
         }
     }
-    qsort(fstarts, nfstarts, sizeof(uint64_t), cmp_u64);
+    qsort(fstarts, nfstarts, sizeof(uint64_t), a64x_cmp_u64);
     printf("function starts: %zu\n", nfstarts);
 }
 
@@ -403,15 +368,6 @@ static uint8_t *reachbits[512];
 static uint64_t *dic_lo, *dic_hi;
 static size_t ndic, capdic;
 
-static bool __attribute__((unused)) reached(uint64_t va)
-{
-    int q = map_of(va);
-    if (q < 0)
-        return false;
-    uint64_t x = (fm[q].off + va - fm[q].addr) / 4;
-    return reachbits[fm[q].file][x >> 3] & (1 << (x & 7));
-}
-
 static void load_data_in_code(const uint8_t *m)
 {
     uint32_t img_off = u32(m, 0x1C0), img_cnt = u32(m, 0x1C4);
@@ -467,63 +423,14 @@ static uint64_t *lpads;
 static size_t nlpads, caplpads;
 static uint64_t n_lsda, n_lsda_bad;
 
-static uint64_t read_enc(const uint8_t **pp, const uint8_t *end, uint8_t enc, bool *ok)
+static void push_lpad(void *ctx, uint64_t va)
 {
-    const uint8_t *p = *pp;
-    uint64_t v = 0;
-    int sh = 0;
-    switch (enc & 0x0F) {
-    case 0x01:
-    case 0x09:
-        do {
-            if (p >= end) {
-                *ok = false;
-                return 0;
-            }
-            v |= (uint64_t)(*p & 0x7F) << sh;
-            sh += 7;
-        } while (*p++ & 0x80);
-        if ((enc & 0x0F) == 0x09 && sh < 64 && (p[-1] & 0x40))
-            v |= ~0ull << sh;
-        break;
-    case 0x02:
-    case 0x0A:
-        if (p + 2 > end) {
-            *ok = false;
-            return 0;
-        }
-        v = p[0] | p[1] << 8;
-        if (enc & 8)
-            v = (uint64_t)(int16_t)v;
-        p += 2;
-        break;
-    case 0x03:
-    case 0x0B:
-        if (p + 4 > end) {
-            *ok = false;
-            return 0;
-        }
-        memcpy(&v, p, 4);
-        v &= 0xFFFFFFFFu;
-        if (enc & 8)
-            v = (uint64_t)(int32_t)v;
-        p += 4;
-        break;
-    case 0x04:
-    case 0x0C:
-        if (p + 8 > end) {
-            *ok = false;
-            return 0;
-        }
-        memcpy(&v, p, 8);
-        p += 8;
-        break;
-    default:
-        *ok = false;
-        return 0;
+    (void)ctx;
+    if (nlpads == caplpads) {
+        caplpads = caplpads ? caplpads * 2 : 1 << 20;
+        lpads = realloc(lpads, caplpads * 8);
     }
-    *pp = p;
-    return v;
+    lpads[nlpads++] = va;
 }
 
 static void load_landing_pads(const uint8_t *m)
@@ -534,70 +441,24 @@ static void load_landing_pads(const uint8_t *m)
         const uint8_t *mh = vmptr(base, 32);
         if (!mh)
             continue;
-        uint32_t ncmds = u32(mh, 16);
-        const uint8_t *lc = mh + 32;
         uint64_t ui = 0, uisz = 0;
-        for (uint32_t c = 0; c < ncmds; c++) {
-            if (u32(lc, 0) == 0x19 && !memcmp(lc + 8, "__TEXT\0", 7)) {
-                for (uint32_t k = 0; k < u32(lc, 64); k++) {
-                    const uint8_t *sp = lc + 72 + 80 * k;
-                    if (!strncmp((const char *)sp, "__unwind_info", 16)) {
-                        ui = u64(sp, 32);
-                        uisz = u64(sp, 40);
-                    }
-                }
-            }
-            lc += u32(lc, 4);
-        }
-        const uint8_t *u = ui ? vmptr(ui, uisz) : NULL;
-        if (!u || uisz < 28 || u32(u, 0) != 1)
+        if (!a64x_macho_find_sect(mh, u32(mh, 16), "__TEXT", "__unwind_info", &ui, &uisz, NULL) || !ui)
             continue;
-        uint32_t idx = u32(u, 20), nidx = u32(u, 24);
-        if (!nidx || idx + 12ull * nidx > uisz)
-            continue;
-        uint32_t l0 = u32(u, idx + 8), l1 = u32(u, idx + 12 * (nidx - 1) + 8);
-        if (l1 < l0 || l1 > uisz)
+        const uint8_t *u = vmptr(ui, uisz);
+        uint32_t l0 = 0, l1 = 0;
+        if (!a64x_unwind_lsda_range(u, uisz, &l0, &l1))
             continue;
         for (uint32_t o = l0; o + 8 <= l1; o += 8) {
             uint64_t fstart = base + u32(u, o), lsda = base + u32(u, o + 4);
-            const uint8_t *p = vmptr(lsda, 16), *end;
+            const uint8_t *p = vmptr(lsda, 16);
             if (!p) {
                 n_lsda_bad++;
                 continue;
             }
             int q = map_of(lsda);
-            end = fb[fm[q].file] + fm[q].off + fm[q].size;
-            bool ok = true;
+            const uint8_t *end = fb[fm[q].file] + fm[q].off + fm[q].size;
             n_lsda++;
-            uint8_t lpenc = *p++;
-            uint64_t lpstart = fstart;
-            if (lpenc != 0xFF) {
-                lpstart = read_enc(&p, end, lpenc, &ok);
-            }
-            uint8_t ttenc = *p++;
-            if (ttenc != 0xFF)
-                (void)read_enc(&p, end, 0x01, &ok);
-            uint8_t csenc = *p++;
-            uint64_t cslen = read_enc(&p, end, 0x01, &ok);
-            const uint8_t *cs_end = p + cslen;
-            if (!ok || cs_end > end) {
-                n_lsda_bad++;
-                continue;
-            }
-            while (ok && p < cs_end) {
-                (void)read_enc(&p, cs_end, csenc, &ok);
-                (void)read_enc(&p, cs_end, csenc, &ok);
-                uint64_t lp = read_enc(&p, cs_end, csenc, &ok);
-                (void)read_enc(&p, cs_end, 0x01, &ok);
-                if (ok && lp) {
-                    if (nlpads == caplpads) {
-                        caplpads = caplpads ? caplpads * 2 : 1 << 20;
-                        lpads = realloc(lpads, caplpads * 8);
-                    }
-                    lpads[nlpads++] = lpstart + lp;
-                }
-            }
-            if (!ok)
+            if (!a64x_lsda_walk_lpads(p, end, fstart, lsda, push_lpad, NULL))
                 n_lsda_bad++;
         }
     }
@@ -1258,11 +1119,6 @@ static void dsu_take(struct dsu *d, int64_t i)
     holes[d->idx[i]].used = 1;
 }
 
-static uint64_t abs_diff_u64(uint64_t a, uint64_t b)
-{
-    return a >= b ? a - b : b - a;
-}
-
 static size_t dsu_lower_bound(const struct dsu *d, uint64_t va)
 {
     size_t lo = 0, hi = d->n;
@@ -1311,11 +1167,6 @@ static void add_patch(uint64_t va, uint32_t w)
     patches[npatch].va = va;
     patches[npatch].w = w;
     npatch++;
-}
-
-static uint32_t enc_bl(uint64_t from, uint64_t to)
-{
-    return 0x94000000u | (uint32_t)(((int64_t)(to - from) >> 2) & 0x3FFFFFF);
 }
 
 /*
@@ -1387,6 +1238,21 @@ static uint64_t commit_single_hole(const uint32_t *st, int n, uint64_t dummy, st
         bin_room[bb] -= holes[h].size - 1;
     stat_single++;
     return addr[0];
+}
+
+static uint64_t commit_hole_pieces(const uint32_t *st, int n, uint64_t dummy, const int64_t *used_idx, int nu)
+{
+    uint64_t addr[A64X_STUB_MAX], links[A64X_STUB_MAX];
+    int nl = 0, ki = 0;
+    for (int i = 0; i < nu && ki < n; i++) {
+        int room = holes[used_idx[i]].size, take = n - ki <= room ? n - ki : room - 1;
+        for (int j = 0; j < take; j++)
+            addr[ki + j] = holes[used_idx[i]].va + 4ull * (uint64_t)j;
+        ki += take;
+        if (ki < n)
+            links[nl++] = holes[used_idx[i]].va + 4ull * (uint64_t)take;
+    }
+    return commit(st, n, dummy, addr, links, nl) ? addr[0] : 0;
 }
 
 static uint64_t place_holes_near(const uint32_t *st, int n, uint64_t dummy, uint64_t near, uint64_t range,
@@ -1470,17 +1336,8 @@ static uint64_t place_holes_near(const uint32_t *st, int n, uint64_t dummy, uint
     if (cap < n)
         return 0;
 
-    uint64_t addr[A64X_STUB_MAX], links[A64X_STUB_MAX];
-    int nl = 0, ki = 0;
-    for (int i = 0; i < nu && ki < n; i++) {
-        int room = holes[used_idx[i]].size, take = n - ki <= room ? n - ki : room - 1;
-        for (int j = 0; j < take; j++)
-            addr[ki + j] = holes[used_idx[i]].va + 4ull * (uint64_t)j;
-        ki += take;
-        if (ki < n)
-            links[nl++] = holes[used_idx[i]].va + 4ull * (uint64_t)take;
-    }
-    if (!commit(st, n, dummy, addr, links, nl))
+    uint64_t va0 = commit_hole_pieces(st, n, dummy, used_idx, nu);
+    if (!va0)
         return 0;
 
     for (int i = 0; i < nu; i++) {
@@ -1496,12 +1353,11 @@ static uint64_t place_holes_near(const uint32_t *st, int n, uint64_t dummy, uint
         stat_pieces_sites++;
         stat_pieces_total += (uint64_t)nu;
     }
-    return addr[0];
+    return va0;
 }
 
 static uint64_t place(const uint32_t *st, int n, uint64_t dummy, uint64_t near, uint64_t range, int *pieces_out)
 {
-    uint64_t addr[A64X_STUB_MAX];
     struct dsu *dd = NULL;
     int64_t pos = -1;
     if (nearest_single_hole(n, near, range, &dd, &pos) != UINT64_MAX) {
@@ -1547,17 +1403,8 @@ static uint64_t place(const uint32_t *st, int n, uint64_t dummy, uint64_t near, 
     }
     if (chosen < 0)
         return 0;
-    uint64_t links[A64X_STUB_MAX];
-    int nl = 0, ki = 0;
-    for (int i = 0; i < nu && ki < n; i++) {
-        int room = holes[used[i]].size, take = n - ki <= room ? n - ki : room - 1;
-        for (int j = 0; j < take; j++)
-            addr[ki + j] = holes[used[i]].va + 4 * (uint64_t)j;
-        ki += take;
-        if (ki < n)
-            links[nl++] = holes[used[i]].va + 4 * (uint64_t)take;
-    }
-    if (!commit(st, n, dummy, addr, links, nl))
+    uint64_t va0 = commit_hole_pieces(st, n, dummy, used, nu);
+    if (!va0)
         return 0;
     for (int i = 0; i < nu; i++) {
         holes[used[i]].used = 1;
@@ -1580,7 +1427,7 @@ static uint64_t place(const uint32_t *st, int n, uint64_t dummy, uint64_t near, 
     *pieces_out = nu;
     stat_pieces_sites++;
     stat_pieces_total += (uint64_t)nu;
-    return addr[0];
+    return va0;
 }
 
 struct island {
@@ -1721,38 +1568,6 @@ struct shared {
 #define SH_BUCKETS (1u << 16)
 static struct shared *sh_tab[SH_BUCKETS];
 static uint64_t sh_copies, sh_words;
-
-static uint32_t shared_dead_mask(uint8_t variant)
-{
-    if (variant & 1)
-        return (1u << 16) | (1u << 17);
-    if (variant & 4)
-        return 1u << 16;
-    if (variant & 8)
-        return 1u << 17;
-    return 0;
-}
-
-static uint8_t shared_gvar(uint32_t w, uint32_t dead)
-{
-    if ((dead & ((1u << 16) | (1u << 17))) == ((1u << 16) | (1u << 17)))
-        return 1;
-    uint32_t st[A64X_STUB_MAX];
-    int n0 = a64x_stub_v(w, 0x100000, 0x200000, 0, 0, true, st, A64X_STUB_MAX);
-    if (n0 <= 0 || !a64x_stub_spills(st, n0))
-        return 0;
-    if (dead & (1u << 16)) {
-        int n1 = a64x_stub_v(w, 0x100000, 0x200000, 1u << 16, 0, true, st, A64X_STUB_MAX);
-        if (n1 > 0 && !a64x_stub_spills(st, n1))
-            return 4;
-    }
-    if (dead & (1u << 17)) {
-        int n1 = a64x_stub_v(w, 0x100000, 0x200000, 1u << 17, 0, true, st, A64X_STUB_MAX);
-        if (n1 > 0 && !a64x_stub_spills(st, n1))
-            return 8;
-    }
-    return 0;
-}
 
 static uint64_t shared_stub(uint32_t w, uint8_t variant, uint64_t site, bool hot, int *pieces, bool *spills)
 {
@@ -1922,51 +1737,7 @@ static bool plan_word(const void *ctx, uint64_t va, uint32_t *w)
 /* follow a translated site through planned words: B chains end with a B to site+4, BL chains with RET */
 static int follow(uint64_t site, uint32_t w)
 {
-    /* every path through the stub (conditional branches included) must stay in plan words and end at the return */
-    bool bl = (w & 0xFC000000u) == 0x94000000u;
-    uint64_t work[64], seen[512];
-    int nw = 0, ns = 0;
-    work[nw++] = site + ((int64_t)(int32_t)((w & 0x3FFFFFFu) << 6) >> 4);
-    while (nw) {
-        uint64_t pc = work[--nw];
-        for (int step = 0; step < 512; step++) {
-            bool dup = false;
-            for (int k = 0; k < ns; k++)
-                if (seen[k] == pc)
-                    dup = true;
-            if (dup)
-                break;
-            if (ns == 512)
-                return 0;
-            seen[ns++] = pc;
-            bool f;
-            uint32_t x = patch_at(pc, &f);
-            if (!f)
-                return 0;
-            if (bl && x == 0xD65F03C0u)
-                break;
-            if ((x & 0xFC000000u) == 0x14000000u) {
-                uint64_t t = pc + ((int64_t)(int32_t)((x & 0x3FFFFFFu) << 6) >> 4);
-                if (!bl && t == site + 4)
-                    break;
-                pc = t;
-                continue;
-            }
-            bool isb;
-            int64_t off = a64x_branch_offset(x, &isb);
-            if (isb) { /* conditional: both ways */
-                if (nw == 64)
-                    return 0;
-                work[nw++] = pc + (uint64_t)off;
-            }
-            if (x == 0xD65F03C0u || (x & 0xFFFFFC1Fu) == 0xD61F0000u)
-                return 0; /* stray return / indirect branch */
-            pc += 4;
-            if (step == 511)
-                return 0;
-        }
-    }
-    return 1;
+    return a64x_follow_freed_stub(site, w, plan_word, NULL) ? 1 : 0;
 }
 
 static uint64_t chain_sites, chain_hops;
@@ -2117,31 +1888,6 @@ struct site {
 
 static uint64_t fp_sites, fp_vspill_before, fp_vspill_after, fp_words_before, fp_words_after;
 
-/* V temporaries the stub for w uses when V16-V31 are all free (the shared "V dead" variant) */
-static uint32_t vtemps_of(uint32_t w)
-{
-    uint32_t st[A64X_STUB_MAX], m = 0, r, wr;
-    int n = a64x_stub_v(w, 0x100000, 0x200000, (1u << 16) | (1u << 17), 0xFFFF0000u, true, st, A64X_STUB_MAX);
-    for (int k = 0; k < n && k < A64X_STUB_MAX; k++) {
-        a64x_vregs_public(st[k], &r, &wr);
-        m |= r | wr;
-    }
-    uint32_t ops = (1u << (w & 31)) | (1u << ((w >> 5) & 31)) | (1u << ((w >> 16) & 31)) | (1u << ((w >> 16) & 15)) |
-                   (1u << ((w >> 10) & 31));
-    return m & 0xFFFF0000u & ~ops;
-}
-
-struct inline_unit {
-    uint64_t va;
-    uint32_t len;
-    int64_t hole_idx;
-};
-
-static uint32_t dead_check_len(uint32_t head_word)
-{
-    return (head_word == 0xD50323FFu || head_word == 0xD50323BFu) ? 4u : 6u;
-}
-
 static int64_t find_free_hole(uint64_t hole_va)
 {
     size_t lo = 0, hi = nholes;
@@ -2212,6 +1958,60 @@ static bool has_other_hole_or_island(uint64_t near, uint64_t range, uint32_t nee
     return false;
 }
 
+struct plan_win_ctx {
+    int f;
+    uint64_t map_lo;
+    uint64_t base_x;
+};
+
+static bool pw_is_code(void *ctx, uint64_t idx)
+{
+    const struct plan_win_ctx *w = ctx;
+    return BITV(codebits[w->f], w->base_x + idx) != 0;
+}
+
+static bool pw_is_blocked(void *ctx, uint64_t idx)
+{
+    const struct plan_win_ctx *w = ctx;
+    uint64_t x = w->base_x + idx;
+    return BITV(inline_bits[w->f], x) || (splice_bits[w->f] && BITV(splice_bits[w->f], x));
+}
+
+static bool pw_is_entered(void *ctx, uint64_t idx)
+{
+    const struct plan_win_ctx *w = ctx;
+    return BITV(refbits[w->f], w->base_x + idx) != 0;
+}
+
+static bool pw_is_chk_head(void *ctx, uint64_t idx)
+{
+    const struct plan_win_ctx *w = ctx;
+    return BITV(chk_head[w->f], w->base_x + idx) != 0;
+}
+
+static bool pw_is_chk_body(void *ctx, uint64_t idx)
+{
+    const struct plan_win_ctx *w = ctx;
+    return BITV(chk_body[w->f], w->base_x + idx) != 0;
+}
+
+static uint32_t pw_word_at(void *ctx, uint64_t idx)
+{
+    const struct plan_win_ctx *w = ctx;
+    return u32(fb[w->f], 4 * (w->base_x + idx));
+}
+
+static bool pw_is_absorb_nop(void *ctx, uint64_t idx)
+{
+    return a64x_is_pac_nop(pw_word_at(ctx, idx));
+}
+
+static int64_t pw_check_token(void *ctx, uint64_t head_idx)
+{
+    const struct plan_win_ctx *w = ctx;
+    return find_free_hole(w->map_lo + 4ull * head_idx + 4);
+}
+
 static bool find_inline_window(const struct site *s, uint32_t need, uint32_t max_win, bool allow_checks,
                                uint64_t *win_lo_out, uint32_t *win_w_out, int64_t hole_out[A64X_STUB_MAX],
                                int *nhole_out)
@@ -2219,149 +2019,42 @@ static bool find_inline_window(const struct site *s, uint32_t need, uint32_t max
     int q = map_of(s->va);
     if (q < 0)
         return false;
-    int f = fm[q].file;
-    uint64_t map_lo = fm[q].addr, map_hi = fm[q].addr + fm[q].size;
-    uint64_t sx = (fm[q].off + s->va - map_lo) / 4;
-    if (BITV(inline_bits[f], sx) || (splice_bits[f] && BITV(splice_bits[f], sx)))
+    struct plan_win_ctx w = {fm[q].file, fm[q].addr, fm[q].off / 4};
+    const struct a64x_inline_win_ops ops = {
+        .ctx = &w,
+        .limit = fm[q].size / 4,
+        .is_code = pw_is_code,
+        .is_blocked = pw_is_blocked,
+        .is_entered = pw_is_entered,
+        .is_chk_head = pw_is_chk_head,
+        .is_chk_body = pw_is_chk_body,
+        .is_absorb_nop = pw_is_absorb_nop,
+        .word_at = pw_word_at,
+        .check_token = pw_check_token,
+    };
+    uint64_t win_lo_idx = 0;
+    if (!a64x_find_inline_window(&ops, (s->va - fm[q].addr) / 4, need, max_win, allow_checks, &win_lo_idx, win_w_out,
+                                 hole_out, NULL, nhole_out))
         return false;
-
-    struct inline_unit left[A64X_STUB_MAX], right[A64X_STUB_MAX];
-    int nl = 0, nr = 0;
-    uint32_t lw = 0, rw = 0;
-    uint64_t cur = s->va + 4;
-    while (rw < need - 1 && nr < A64X_STUB_MAX && cur + 4 <= map_hi) {
-        uint64_t cx = (fm[q].off + cur - map_lo) / 4;
-        if (BITV(refbits[f], cx) || !BITV(codebits[f], cx) || BITV(inline_bits[f], cx) ||
-            (splice_bits[f] && BITV(splice_bits[f], cx)))
-            break;
-        if (BITV(chk_head[f], cx)) {
-            if (!allow_checks)
-                break;
-            uint32_t clen = dead_check_len(u32(fb[f], 4 * cx));
-            int64_t hi = find_free_hole(cur + 4);
-            if (hi < 0 || cur + 4ull * clen > map_hi)
-                break;
-            bool ok = true;
-            for (uint32_t j = 0; j < clen && ok; j++) {
-                uint64_t xj = cx + j;
-                if (!BITV(codebits[f], xj) || BITV(inline_bits[f], xj) || BITV(refbits[f], xj) ||
-                    (splice_bits[f] && BITV(splice_bits[f], xj)))
-                    ok = false;
-            }
-            if (!ok)
-                break;
-            right[nr++] = (struct inline_unit){cur, clen, hi};
-            rw += clen;
-            cur += 4ull * clen;
-            continue;
-        }
-        if (BITV(chk_body[f], cx))
-            break;
-        if (!a64x_is_pac_nop(u32(fb[f], 4 * cx)))
-            break;
-        right[nr++] = (struct inline_unit){cur, 1, -1};
-        rw += 1;
-        cur += 4;
-    }
-
-    if (!BITV(refbits[f], sx)) {
-        cur = s->va;
-        while (lw < need - 1 && nl < A64X_STUB_MAX && cur >= map_lo + 4) {
-            uint64_t prev = cur - 4;
-            uint64_t px = (fm[q].off + prev - map_lo) / 4;
-            if (!BITV(codebits[f], px) || BITV(inline_bits[f], px) || (splice_bits[f] && BITV(splice_bits[f], px)))
-                break;
-            if (BITV(chk_body[f], px)) {
-                if (!allow_checks)
-                    break;
-                uint64_t head = 0;
-                uint32_t clen = 0;
-                if (prev >= map_lo + 12 && BITV(chk_head[f], px - 3) && dead_check_len(u32(fb[f], 4 * (px - 3))) == 4) {
-                    head = prev - 12;
-                    clen = 4;
-                } else if (prev >= map_lo + 20 && BITV(chk_head[f], px - 5) &&
-                           dead_check_len(u32(fb[f], 4 * (px - 5))) == 6) {
-                    head = prev - 20;
-                    clen = 6;
-                } else {
-                    break;
-                }
-                int64_t hi = find_free_hole(head + 4);
-                if (hi < 0)
-                    break;
-                uint64_t hx = (fm[q].off + head - map_lo) / 4;
-                bool ok = true;
-                for (uint32_t j = 0; j < clen && ok; j++) {
-                    uint64_t xj = hx + j;
-                    if (!BITV(codebits[f], xj) || BITV(inline_bits[f], xj) ||
-                        (splice_bits[f] && BITV(splice_bits[f], xj)))
-                        ok = false;
-                    if (j > 0 && BITV(refbits[f], xj))
-                        ok = false;
-                }
-                if (!ok)
-                    break;
-                left[nl++] = (struct inline_unit){head, clen, hi};
-                lw += clen;
-                cur = head;
-                if (BITV(refbits[f], hx))
-                    break;
-                continue;
-            }
-            if (!a64x_is_pac_nop(u32(fb[f], 4 * px)))
-                break;
-            left[nl++] = (struct inline_unit){prev, 1, -1};
-            lw += 1;
-            cur = prev;
-            if (BITV(refbits[f], px))
-                break;
-        }
-    }
-
-    if (lw + 1u + rw < need)
-        return false;
-
-    int best_li = -1, best_ri = -1;
-    uint32_t best_chks = UINT32_MAX, best_w = UINT32_MAX;
-    uint32_t lsum = 0, lchk = 0;
-    for (int li = 0; li <= nl; li++) {
-        if (li > 0) {
-            lsum += left[li - 1].len;
-            lchk += left[li - 1].hole_idx >= 0 ? 1u : 0u;
-        }
-        uint32_t rsum = 0, rchk = 0;
-        for (int ri = 0; ri <= nr; ri++) {
-            if (ri > 0) {
-                rsum += right[ri - 1].len;
-                rchk += right[ri - 1].hole_idx >= 0 ? 1u : 0u;
-            }
-            uint32_t tot = lsum + 1u + rsum;
-            if (tot < need || tot > max_win)
-                continue;
-            uint32_t chks = lchk + rchk;
-            if (chks < best_chks || (chks == best_chks && tot < best_w) ||
-                (chks == best_chks && tot == best_w && li < best_li)) {
-                best_chks = chks;
-                best_w = tot;
-                best_li = li;
-                best_ri = ri;
-            }
-        }
-    }
-    if (best_li < 0)
-        return false;
-
-    int nh = 0;
-    for (int i = 0; i < best_li; i++)
-        if (left[i].hole_idx >= 0)
-            hole_out[nh++] = left[i].hole_idx;
-    for (int i = 0; i < best_ri; i++)
-        if (right[i].hole_idx >= 0)
-            hole_out[nh++] = right[i].hole_idx;
-    *win_lo_out = best_li ? left[best_li - 1].va : s->va;
-    *win_w_out = best_w;
-    *nhole_out = nh;
+    *win_lo_out = fm[q].addr + 4ull * win_lo_idx;
     return true;
+}
+
+static void commit_inline_window(uint64_t win_lo, uint32_t win_w, const int64_t *hlist, int nh, const uint32_t *buf,
+                                 int n)
+{
+    for (int i = 0; i < nh; i++)
+        holes[hlist[i]].used = 1;
+    int q = map_of(win_lo);
+    int f = fm[q].file;
+    uint64_t map_lo = fm[q].addr;
+    for (uint32_t k = 0; k < win_w; k++) {
+        uint64_t at = win_lo + 4ull * k;
+        uint64_t ax = (fm[q].off + at - map_lo) / 4;
+        a64x_bit_set(inline_bits[f], ax);
+        if (buf)
+            add_patch(at, k < (uint32_t)n ? buf[k] : 0xD503201Fu);
+    }
 }
 
 static bool place_inline_site(const struct site *s, bool allow_checks)
@@ -2385,19 +2078,7 @@ static bool place_inline_site(const struct site *s, bool allow_checks)
     int nh = 0;
     if (!find_inline_window(s, (uint32_t)n, max_win, allow_checks, &win_lo, &win_w, hlist, &nh))
         return false;
-
-    for (int i = 0; i < nh; i++)
-        holes[hlist[i]].used = 1;
-
-    int q = map_of(win_lo);
-    int f = fm[q].file;
-    uint64_t map_lo = fm[q].addr;
-    for (uint32_t k = 0; k < win_w; k++) {
-        uint64_t at = win_lo + 4ull * k;
-        uint64_t ax = (fm[q].off + at - map_lo) / 4;
-        inline_bits[f][ax >> 3] |= (uint8_t)(1u << (ax & 7));
-        add_patch(at, k < (uint32_t)n ? buf[k] : 0xD503201Fu);
-    }
+    commit_inline_window(win_lo, win_w, hlist, nh, buf, n);
     return true;
 }
 
@@ -2418,18 +2099,7 @@ static bool reserve_split_cas(size_t si, const struct site *s, bool allow_checks
         return false;
     if (!has_other_hole_or_island(win_lo, 960u << 10, (uint32_t)fln, hlist, nh))
         return false;
-
-    for (int i = 0; i < nh; i++)
-        holes[hlist[i]].used = 1;
-
-    int q = map_of(win_lo);
-    int f = fm[q].file;
-    uint64_t map_lo = fm[q].addr;
-    for (uint32_t k = 0; k < win_w; k++) {
-        uint64_t at = win_lo + 4ull * k;
-        uint64_t ax = (fm[q].off + at - map_lo) / 4;
-        inline_bits[f][ax >> 3] |= (uint8_t)(1u << (ax & 7));
-    }
+    commit_inline_window(win_lo, win_w, hlist, nh, NULL, 0);
 
     out->site_idx = si;
     out->win_lo = win_lo;
@@ -2908,6 +2578,27 @@ static uint64_t clonemap_emit_and_link(uint64_t dsc_base)
     return best_va;
 }
 
+static void mark_spliced_sites_done(const struct site *sites, size_t nsites, uint8_t *done, uint64_t *by_splice,
+                                    uint64_t *hot_sites, uint64_t *hot_ok, uint64_t *lr_dead)
+{
+    for (size_t i = 0; i < nsites; i++) {
+        int q = map_of(sites[i].va);
+        if (q < 0)
+            continue;
+        int f = fm[q].file;
+        uint64_t x = (fm[q].off + sites[i].va - fm[q].addr) / 4;
+        if (BITV(splice_bits[f], x) && !done[i]) {
+            done[i] = 1;
+            (*by_splice)++;
+            if (sites[i].hot) {
+                (*hot_sites)++;
+                (*hot_ok)++;
+            }
+            *lr_dead += sites[i].lr_dead;
+        }
+    }
+}
+
 static void apply_splices(const uint8_t *m, const char *splice_path, const struct site *sites, size_t nsites,
                           uint8_t *done, uint64_t *by_splice, uint64_t *hot_sites, uint64_t *hot_ok, uint64_t *lr_dead)
 {
@@ -3098,22 +2789,7 @@ static void apply_splices(const uint8_t *m, const char *splice_path, const struc
     if (n_native_splices > 1)
         qsort(native_splices, n_native_splices, sizeof(*native_splices), cmp_vrange);
 
-    for (size_t i = 0; i < nsites; i++) {
-        int q = map_of(sites[i].va);
-        if (q < 0)
-            continue;
-        int f = fm[q].file;
-        uint64_t x = (fm[q].off + sites[i].va - fm[q].addr) / 4;
-        if (BITV(splice_bits[f], x) && !done[i]) {
-            done[i] = 1;
-            (*by_splice)++;
-            if (sites[i].hot) {
-                (*hot_sites)++;
-                (*hot_ok)++;
-            }
-            *lr_dead += sites[i].lr_dead;
-        }
-    }
+    mark_spliced_sites_done(sites, nsites, done, by_splice, hot_sites, hot_ok, lr_dead);
 
     printf("splices: %u units (%.1f KB in %zu RX gaps), %u entries, %u imports, %u inplace (%" PRIu64 " words)\n",
            sb.nunits, gap_bytes_used / 1024.0, nsgaps, total_entries, total_imports, sb.ninplace, inplace_words);
@@ -3210,23 +2886,18 @@ static void load_unwind_imgs(const uint8_t *m)
         if (!mh)
             continue;
         uint32_t ncmds = u32(mh, 16);
-        const uint8_t *lc = mh + 32;
         uint64_t text_lo = 0, text_hi = 0, ui = 0, uisz = 0;
-        for (uint32_t c = 0; c < ncmds; c++) {
+        if (!a64x_macho_find_sect(mh, ncmds, "__TEXT", "__unwind_info", &ui, &uisz, NULL) || !ui || uisz < 28)
+            continue;
+        const uint8_t *lc = mh + 32;
+        for (uint32_t c = 0; c < ncmds; c++, lc += u32(lc, 4)) {
             if (u32(lc, 0) == 0x19 && !memcmp(lc + 8, "__TEXT\0", 7)) {
                 text_lo = u64(lc, 24);
                 text_hi = text_lo + u64(lc, 32);
-                for (uint32_t k = 0; k < u32(lc, 64); k++) {
-                    const uint8_t *sp = lc + 72 + 80 * k;
-                    if (!strncmp((const char *)sp, "__unwind_info", 16)) {
-                        ui = u64(sp, 32);
-                        uisz = u64(sp, 40);
-                    }
-                }
+                break;
             }
-            lc += u32(lc, 4);
         }
-        const uint8_t *u = (ui && uisz >= 28) ? vmptr(ui, uisz) : NULL;
+        const uint8_t *u = vmptr(ui, uisz);
         if (!u || text_hi <= text_lo || u32(u, 0) != 1)
             continue;
         if (n_unwind_imgs == cap_unwind_imgs) {
@@ -3425,17 +3096,6 @@ static bool in_vranges(const struct vrange *r, size_t n, uint64_t va)
     return lo < n && va >= r[lo].lo && va < r[lo].hi;
 }
 
-static bool has_backward_branch(uint32_t w)
-{
-    if ((w & 0xFC000000u) == 0x14000000u)
-        return (int32_t)(w << 6) < 0;
-    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u)
-        return (int32_t)(((w >> 5) & 0x7FFFFu) << 13) < 0;
-    if ((w & 0x7E000000u) == 0x36000000u)
-        return (int32_t)(((w >> 5) & 0x3FFFu) << 18) < 0;
-    return false;
-}
-
 struct img_tier_range {
     uint64_t lo, hi;
     uint32_t tier;
@@ -3495,19 +3155,6 @@ static int64_t find_cand_exact(const struct cand_va_ref *refs, size_t n, uint64_
             hi = mid;
     }
     return (lo < n && refs[lo].va == va) ? (int64_t)refs[lo].idx : -1;
-}
-
-static int64_t find_cand_containing(const struct cand_va_ref *refs, size_t n, uint64_t va)
-{
-    size_t lo = 0, hi = n;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (refs[mid].end <= va)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return (lo < n && va >= refs[lo].va && va < refs[lo].end) ? (int64_t)refs[lo].idx : -1;
 }
 
 struct raw_cg_edge {
@@ -3670,6 +3317,40 @@ static bool find_main_rx_bolt_slot(uint64_t *hdr_va_out)
         }
     }
     return false;
+}
+
+static void bolt_tbl_add(struct switch_bolt_arena_table *tbl, uint64_t va, uint64_t size, uint32_t flags,
+                         uint32_t clones, uint64_t hot_bytes, uint32_t *cnt, uint64_t *bytes)
+{
+    if (!size || tbl->count >= SWITCH_BOLT_ARENA_MAX)
+        return;
+    tbl->entries[tbl->count++] = (struct switch_bolt_arena_entry){
+        .unslid_va = va,
+        .size = size,
+        .flags = flags,
+        .clone_count = clones,
+        .hot_bytes = hot_bytes,
+    };
+    (*cnt)++;
+    *bytes += size;
+}
+
+static uint64_t redirect_patch_range(size_t base_idx, uint32_t count, const struct opt_clone *clones, size_t nclones)
+{
+    uint64_t redirected = 0;
+    for (uint32_t k = 0; k < count; k++) {
+        struct patch *p = &patches[base_idx + k];
+        if ((p->w & 0x7C000000u) != 0x14000000u)
+            continue;
+        uint64_t tgt = p->va + (uint64_t)((int64_t)((int32_t)(p->w << 6) >> 6) * 4);
+        uint64_t cva = lookup_opt_clone(clones, nclones, tgt);
+        uint32_t new_br = 0;
+        if (!cva || !a64x_splice_patch_branch26(p->va, cva, (p->w >> 31) != 0, &new_br))
+            continue;
+        p->w = new_br;
+        redirected++;
+    }
+    return redirected;
 }
 
 static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char *profile_path,
@@ -3901,30 +3582,8 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                 uint64_t va = q->addr + 4ull * k;
                 uint64_t tgt = va + (uint64_t)((int64_t)((int32_t)(insn << 6) >> 6) * 4);
                 int64_t callee = find_cand_exact(va_refs, ncands, tgt);
-                if (callee < 0)
-                    continue;
-                if (cands[callee].in_callers < UINT32_MAX)
+                if (callee >= 0 && cands[callee].in_callers < UINT32_MAX)
                     cands[callee].in_callers++;
-                int64_t caller = find_cand_containing(va_refs, ncands, va);
-                if (caller >= 0 && caller != callee) {
-                    if (n_cg_edges == cap_cg_edges) {
-                        cap_cg_edges = cap_cg_edges ? cap_cg_edges * 2 : 4096;
-                        cg_edges = realloc(cg_edges, cap_cg_edges * sizeof(*cg_edges));
-                    }
-                    cg_edges[n_cg_edges++] = (struct raw_cg_edge){(uint32_t)caller, (uint32_t)callee, 1ull};
-                }
-            }
-        }
-        for (size_t ei = 0; ei < bprof.nedges; ei++) {
-            int64_t caller = find_cand_exact(va_refs, ncands, bprof.edges[ei].caller_va);
-            int64_t callee = find_cand_exact(va_refs, ncands, bprof.edges[ei].callee_va);
-            if (caller >= 0 && callee >= 0 && caller != callee) {
-                if (n_cg_edges == cap_cg_edges) {
-                    cap_cg_edges = cap_cg_edges ? cap_cg_edges * 2 : 4096;
-                    cg_edges = realloc(cg_edges, cap_cg_edges * sizeof(*cg_edges));
-                }
-                cg_edges[n_cg_edges++] =
-                    (struct raw_cg_edge){(uint32_t)caller, (uint32_t)callee, bprof.edges[ei].weight * 1000ull};
             }
         }
         for (size_t i = 0; i < ncands; i++) {
@@ -3955,43 +3614,25 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         uint64_t hi2m = free_hi & ~(SWITCH_BOLT_L2_BLOCK_BYTES - 1ull);
         uint64_t lo64 = (free_lo + SWITCH_BOLT_HINT64_BYTES - 1ull) & ~(SWITCH_BOLT_HINT64_BYTES - 1ull);
         uint64_t hi64 = free_hi & ~(SWITCH_BOLT_HINT64_BYTES - 1ull);
+        uint64_t hlo = free_lo, hhi = free_lo, pre_hi = free_hi, tail_lo = free_hi;
         if (lo2m + SWITCH_BOLT_L2_BLOCK_BYTES <= hi2m) {
-            a->is_l2_2m = true;
-            a->is_hint64 = true;
-            a->cold_pre_lo = free_lo;
-            a->cold_pre_hi = lo2m;
-            a->cold_pre_cur = free_lo;
-            a->hot_lo = lo2m;
-            a->hot_hi = hi2m;
-            a->hot_cur = lo2m;
-            a->cold_tail_lo = hi2m;
-            a->cold_tail_hi = free_hi;
-            a->cold_tail_cur = hi2m;
+            a->is_l2_2m = a->is_hint64 = true;
+            hlo = pre_hi = lo2m;
+            hhi = tail_lo = hi2m;
         } else if (lo64 + SWITCH_BOLT_HINT64_BYTES <= hi64) {
             a->is_hint64 = true;
-            a->cold_pre_lo = free_lo;
-            a->cold_pre_hi = lo64;
-            a->cold_pre_cur = free_lo;
             if (lo64 == free_lo && hi64 == free_hi && (hi64 - lo64) >= 2ull * SWITCH_BOLT_HINT64_BYTES) {
                 hi64 -= SWITCH_BOLT_HINT64_BYTES;
             }
-            a->hot_lo = lo64;
-            a->hot_hi = hi64;
-            a->hot_cur = lo64;
-            a->cold_tail_lo = hi64;
-            a->cold_tail_hi = free_hi;
-            a->cold_tail_cur = hi64;
-        } else {
-            a->cold_pre_lo = free_lo;
-            a->cold_pre_hi = free_hi;
-            a->cold_pre_cur = free_lo;
-            a->hot_lo = free_lo;
-            a->hot_hi = free_lo;
-            a->hot_cur = free_lo;
-            a->cold_tail_lo = free_hi;
-            a->cold_tail_hi = free_hi;
-            a->cold_tail_cur = free_hi;
+            hlo = pre_hi = lo64;
+            hhi = tail_lo = hi64;
         }
+        a->cold_pre_lo = a->cold_pre_cur = free_lo;
+        a->cold_pre_hi = pre_hi;
+        a->hot_lo = a->hot_cur = hlo;
+        a->hot_hi = hhi;
+        a->cold_tail_lo = a->cold_tail_cur = tail_lo;
+        a->cold_tail_hi = free_hi;
         uint64_t cm_avail = (a->cold_pre_hi - a->cold_pre_lo) >= (128ull << 10) ? (a->cold_pre_hi - a->cold_pre_lo)
                                                                                 : (free_hi - free_lo);
         if (cm_avail > best_cm_space) {
@@ -4000,23 +3641,12 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
         }
     }
 
-    /* Sort candidate indices by descending optimization priority, preserving original indices for call-graph edges. */
-    uint32_t *rank_ord = ncands ? malloc(ncands * sizeof(uint32_t)) : NULL;
-    if (ncands > 0 && rank_ord) {
-        struct opt_cand *orig_cands = cands;
-        uint32_t *old_to_new = malloc(ncands * sizeof(uint32_t));
-        for (size_t i = 0; i < ncands; i++)
-            rank_ord[i] = (uint32_t)i;
-        (void)orig_cands;
-        /* Sort cands directly, remapping cg_edges via sorted orig_va. */
+    if (ncands > 0) {
         qsort(cands, ncands, sizeof(*cands), cmp_opt_cand);
         struct cand_va_ref *sorted_refs = malloc(ncands * sizeof(*sorted_refs));
         for (size_t i = 0; i < ncands; i++)
             sorted_refs[i] = (struct cand_va_ref){cands[i].va, cands[i].va + 4ull * cands[i].nwords, (uint32_t)i};
         qsort(sorted_refs, ncands, sizeof(*sorted_refs), cmp_cand_va_ref);
-        /* Rebuild cg_edges against sorted candidate indices (fast single pass). */
-        free(old_to_new);
-        n_cg_edges = 0;
         for (size_t ci = 0; ci < ncands; ci++) {
             uint64_t fn_va = cands[ci].va;
             int q = map_of(fn_va);
@@ -4025,22 +3655,7 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             int f = fm[q].file;
             uint64_t x0 = (fm[q].off + fn_va - fm[q].addr) / 4;
             const uint32_t *wptr = (const uint32_t *)(fb[f] + 4 * x0);
-            uint32_t out_deg = 0;
-            for (uint32_t k = 0; k < cands[ci].nwords; k++) {
-                uint32_t insn = wptr[k];
-                if ((insn & 0x7C000000u) != 0x14000000u)
-                    continue;
-                uint64_t pc = fn_va + 4ull * k;
-                uint64_t tgt = pc + (uint64_t)((int64_t)((int32_t)(insn << 6) >> 6) * 4);
-                int64_t callee = find_cand_exact(sorted_refs, ncands, tgt);
-                if (callee >= 0 && (size_t)callee != ci)
-                    out_deg++;
-            }
-            if (out_deg == 0)
-                continue;
-            uint64_t ew = cands[ci].bolt_weight / out_deg;
-            if (ew == 0)
-                ew = 1ull;
+            size_t edge_start = n_cg_edges;
             for (uint32_t k = 0; k < cands[ci].nwords; k++) {
                 uint32_t insn = wptr[k];
                 if ((insn & 0x7C000000u) != 0x14000000u)
@@ -4053,8 +3668,16 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                         cap_cg_edges = cap_cg_edges ? cap_cg_edges * 2 : 4096;
                         cg_edges = realloc(cg_edges, cap_cg_edges * sizeof(*cg_edges));
                     }
-                    cg_edges[n_cg_edges++] = (struct raw_cg_edge){(uint32_t)ci, (uint32_t)callee, ew};
+                    cg_edges[n_cg_edges++] = (struct raw_cg_edge){(uint32_t)ci, (uint32_t)callee, 0};
                 }
+            }
+            size_t out_deg = n_cg_edges - edge_start;
+            if (out_deg > 0) {
+                uint64_t ew = cands[ci].bolt_weight / out_deg;
+                if (ew == 0)
+                    ew = 1ull;
+                for (size_t ei = edge_start; ei < n_cg_edges; ei++)
+                    cg_edges[ei].weight = ew;
             }
         }
         for (size_t ei = 0; ei < bprof.nedges; ei++) {
@@ -4083,7 +3706,6 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             n_cg_edges = w;
         }
     }
-    free(rank_ord);
 
     /* Assign top candidates up to budget_kb to reachable 2 MiB / 64 KiB super-arenas. */
     const uint64_t budget_bytes = budget_kb * 1024ull;
@@ -4353,62 +3975,33 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
                     l2_clones = a->hot_clones;
                     cur += SWITCH_BOLT_L2_BLOCK_BYTES;
                 } else {
-                    if (l2_len && tbl.count < SWITCH_BOLT_ARENA_MAX) {
-                        tbl.entries[tbl.count++] = (struct switch_bolt_arena_entry){
-                            .unslid_va = l2_start,
-                            .size = l2_len,
-                            .flags = SWITCH_BOLT_ARENA_FLAG_L2_2M | SWITCH_BOLT_ARENA_FLAG_HINT64,
-                            .clone_count = l2_clones,
-                            .hot_bytes = l2_hot,
-                        };
-                        l2_cnt++;
-                        l2_bytes += l2_len;
+                    if (l2_len) {
+                        bolt_tbl_add(&tbl, l2_start, l2_len,
+                                     SWITCH_BOLT_ARENA_FLAG_L2_2M | SWITCH_BOLT_ARENA_FLAG_HINT64, l2_clones, l2_hot,
+                                     &l2_cnt, &l2_bytes);
                         l2_len = 0;
                     }
                     uint64_t end64 = (used_end + SWITCH_BOLT_HINT64_BYTES - 1ull) & ~(SWITCH_BOLT_HINT64_BYTES - 1ull);
                     if (end64 > a->hot_hi)
                         end64 = a->hot_hi;
-                    if (end64 > cur && tbl.count < SWITCH_BOLT_ARENA_MAX) {
-                        tbl.entries[tbl.count++] = (struct switch_bolt_arena_entry){
-                            .unslid_va = cur,
-                            .size = end64 - cur,
-                            .flags = SWITCH_BOLT_ARENA_FLAG_HINT64,
-                            .clone_count = a->hot_clones,
-                            .hot_bytes = rem,
-                        };
-                        h64_cnt++;
-                        h64_bytes += end64 - cur;
-                    }
+                    if (end64 > cur)
+                        bolt_tbl_add(&tbl, cur, end64 - cur, SWITCH_BOLT_ARENA_FLAG_HINT64, a->hot_clones, rem,
+                                     &h64_cnt, &h64_bytes);
                     cur = end64;
                     break;
                 }
             }
-            if (l2_len && tbl.count < SWITCH_BOLT_ARENA_MAX) {
-                tbl.entries[tbl.count++] = (struct switch_bolt_arena_entry){
-                    .unslid_va = l2_start,
-                    .size = l2_len,
-                    .flags = SWITCH_BOLT_ARENA_FLAG_L2_2M | SWITCH_BOLT_ARENA_FLAG_HINT64,
-                    .clone_count = l2_clones,
-                    .hot_bytes = l2_hot,
-                };
-                l2_cnt++;
-                l2_bytes += l2_len;
-            }
+            if (l2_len)
+                bolt_tbl_add(&tbl, l2_start, l2_len, SWITCH_BOLT_ARENA_FLAG_L2_2M | SWITCH_BOLT_ARENA_FLAG_HINT64,
+                             l2_clones, l2_hot, &l2_cnt, &l2_bytes);
             hot_reserved_end[gi] = cur > a->hot_cur ? cur : a->hot_cur;
         } else {
             uint64_t end64 = (a->hot_cur + SWITCH_BOLT_HINT64_BYTES - 1ull) & ~(SWITCH_BOLT_HINT64_BYTES - 1ull);
             if (end64 > a->hot_hi)
                 end64 = a->hot_hi;
             if (end64 > a->hot_lo && tbl.count < SWITCH_BOLT_ARENA_MAX) {
-                tbl.entries[tbl.count++] = (struct switch_bolt_arena_entry){
-                    .unslid_va = a->hot_lo,
-                    .size = end64 - a->hot_lo,
-                    .flags = SWITCH_BOLT_ARENA_FLAG_HINT64,
-                    .clone_count = a->hot_clones,
-                    .hot_bytes = a->hot_bytes,
-                };
-                h64_cnt++;
-                h64_bytes += end64 - a->hot_lo;
+                bolt_tbl_add(&tbl, a->hot_lo, end64 - a->hot_lo, SWITCH_BOLT_ARENA_FLAG_HINT64, a->hot_clones,
+                             a->hot_bytes, &h64_cnt, &h64_bytes);
                 hot_reserved_end[gi] = end64;
             }
         }
@@ -4481,57 +4074,13 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
             }
         }
         for (size_t ci = 0; ci < nclones; ci++) {
-            size_t base_idx = clones[ci].patch_idx;
-            for (uint32_t k = 0; k < clones[ci].nwords; k++) {
-                struct patch *p = &patches[base_idx + k];
-                if ((p->w & 0x7C000000u) != 0x14000000u)
-                    continue;
-                uint64_t tgt = p->va + (uint64_t)((int64_t)((int32_t)(p->w << 6) >> 6) * 4);
-                uint64_t cva = lookup_opt_clone(clones, nclones, tgt);
-                if (!cva)
-                    continue;
-                uint32_t new_br = 0;
-                if (!a64x_splice_patch_branch26(p->va, cva, (p->w >> 31) != 0, &new_br))
-                    continue;
-                p->w = new_br;
-                redirected++;
-            }
-            if (clones[ci].cold_nwords > 0) {
-                size_t cbase = clones[ci].cold_patch_idx;
-                for (uint32_t k = 0; k < clones[ci].cold_nwords; k++) {
-                    struct patch *p = &patches[cbase + k];
-                    if ((p->w & 0x7C000000u) != 0x14000000u)
-                        continue;
-                    uint64_t tgt = p->va + (uint64_t)((int64_t)((int32_t)(p->w << 6) >> 6) * 4);
-                    uint64_t cva = lookup_opt_clone(clones, nclones, tgt);
-                    if (!cva)
-                        continue;
-                    uint32_t new_br = 0;
-                    if (!a64x_splice_patch_branch26(p->va, cva, (p->w >> 31) != 0, &new_br))
-                        continue;
-                    p->w = new_br;
-                    redirected++;
-                }
-            }
+            redirected += redirect_patch_range(clones[ci].patch_idx, clones[ci].nwords, clones, nclones);
+            if (clones[ci].cold_nwords > 0)
+                redirected += redirect_patch_range(clones[ci].cold_patch_idx, clones[ci].cold_nwords, clones, nclones);
         }
     }
 
-    for (size_t i = 0; i < nsites; i++) {
-        int q = map_of(sites[i].va);
-        if (q < 0)
-            continue;
-        int f = fm[q].file;
-        uint64_t x = (fm[q].off + sites[i].va - fm[q].addr) / 4;
-        if (BITV(splice_bits[f], x) && !done[i]) {
-            done[i] = 1;
-            (*by_splice)++;
-            if (sites[i].hot) {
-                (*hot_sites)++;
-                (*hot_ok)++;
-            }
-            *lr_dead += sites[i].lr_dead;
-        }
-    }
+    mark_spliced_sites_done(sites, nsites, done, by_splice, hot_sites, hot_ok, lr_dead);
 
     printf("a64opt: %zu clones (%.1f KB / %" PRIu64 " KB budget, calls=%s, unwind_skip=%" PRIu64 "), %" PRIu64
            " callers redirected, %" PRIu64 " sites inlined, %" PRIu64 " callees inlined, %" PRIu64
@@ -4556,6 +4105,149 @@ static void apply_a64opt_clones(const uint8_t *m, uint64_t budget_kb, const char
     free(clones);
     free(cands);
     bolt_profile_free(&bprof);
+}
+
+static void build_hole_bins(void)
+{
+    for (int c = 0; c < 4; c++)
+        dsu_build(&dh[c], c + 3);
+    if (nholes > 0) {
+        bin_base = holes[0].va & ~((1ull << BIN_SHIFT) - 1);
+        nbins = (int64_t)((holes[nholes - 1].va - bin_base) >> BIN_SHIFT) + 1;
+    } else {
+        bin_base = 0;
+        nbins = 1;
+    }
+    bin_room = calloc((size_t)nbins, sizeof(int64_t));
+    bin_first = calloc((size_t)nbins, sizeof(int64_t));
+    bin_end = calloc((size_t)nbins, sizeof(int64_t));
+    for (int64_t b = 0; b < nbins; b++)
+        bin_first[b] = -1;
+    for (size_t i = 0; i < nholes; i++) {
+        if (holes[i].used)
+            continue;
+        int64_t b = (int64_t)((holes[i].va - bin_base) >> BIN_SHIFT);
+        if (bin_first[b] < 0)
+            bin_first[b] = (int64_t)i;
+        bin_end[b] = (int64_t)i + 1;
+        bin_room[b] += holes[i].size - 1;
+    }
+    for (int64_t b = 0; b < nbins; b++)
+        if (bin_first[b] < 0)
+            bin_first[b] = 0;
+}
+
+static void verify_plan_inline_pass(int f, uint64_t base, uint64_t n, uint64_t x0, uint8_t *ver_inlined, bool is_tiny,
+                                    uint64_t vcls[A64X_NCLASSES], uint64_t *ok, uint64_t *ok_inline)
+{
+    uint64_t max_win = is_tiny ? 7u : A64X_STUB_MAX;
+    for (uint64_t k = 0; k < n;) {
+        uint64_t va = base + 4 * k;
+        bool fnd;
+        uint32_t nw_w = patch_at(va, &fnd);
+        if (!fnd || !BITV(codebits[f], x0 + k) || (is_tiny && BITV(ver_inlined, x0 + k)) ||
+            (!is_tiny && !a64x_inline_is_start(nw_w))) {
+            k++;
+            continue;
+        }
+        uint32_t ow0 = u32(fb[f], 4 * (x0 + k));
+        bool valid_start = is_tiny ? (a64x_inline_tiny_len(ow0) != 0) : a64x_class_is_lse(a64x_classify(ow0));
+        if (!valid_start && !BITV(chk_head[f], x0 + k) && !a64x_is_pac_nop(ow0)) {
+            k++;
+            continue;
+        }
+        uint64_t p = k;
+        uint32_t site_word = 0;
+        int tiny_len = 0;
+        enum a64x_class site_cls = A64X_OK;
+        bool seen_site = false, seen_ldxr = false;
+        while (p < n && p - k < max_win) {
+            uint64_t xp = x0 + p, pva = base + 4 * p;
+            if ((p > k && BITV(refbits[f], xp)) || !BITV(codebits[f], xp) || (is_tiny && BITV(ver_inlined, xp)))
+                break;
+            bool pf;
+            uint32_t pw = patch_at(pva, &pf);
+            if (!pf)
+                break;
+            if (!is_tiny && p > k && seen_ldxr && a64x_inline_is_start(pw))
+                break;
+            if (is_tiny && tiny_len && p - k >= (uint64_t)tiny_len && pw != 0xD503201Fu)
+                break;
+            uint32_t ow = u32(fb[f], 4 * xp);
+            if (BITV(chk_head[f], xp)) {
+                uint32_t clen = dead_check_len(ow);
+                if (p + clen > n || (is_tiny && p + clen - k > max_win))
+                    break;
+                bool ok_c = true, saw = seen_ldxr;
+                for (uint32_t j = 0; j < clen && ok_c; j++) {
+                    bool jf;
+                    uint32_t jw = patch_at(base + 4 * (p + j), &jf);
+                    if (!jf || !BITV(codebits[f], xp + j) || (is_tiny && BITV(ver_inlined, xp + j)) ||
+                        (j > 0 && BITV(refbits[f], xp + j)))
+                        ok_c = false;
+                    if (!is_tiny) {
+                        if (p + j > k && saw && a64x_inline_is_start(jw))
+                            ok_c = false;
+                        saw |= a64x_inline_is_ldxr(jw);
+                    }
+                }
+                if (!ok_c)
+                    break;
+                seen_ldxr = saw;
+                p += clen;
+                continue;
+            }
+            if (BITV(chk_body[f], xp))
+                break;
+            if (!is_tiny) {
+                enum a64x_class oc = a64x_classify(ow);
+                if (a64x_class_is_lse(oc)) {
+                    if (seen_site)
+                        break;
+                    seen_site = true;
+                    site_word = ow;
+                    site_cls = oc;
+                    seen_ldxr |= a64x_inline_is_ldxr(pw);
+                    p++;
+                    continue;
+                }
+            } else {
+                int tl = a64x_inline_tiny_len(ow);
+                if (tl > 0) {
+                    if (seen_site)
+                        break;
+                    seen_site = true;
+                    tiny_len = tl;
+                    site_cls = a64x_classify(ow);
+                    p++;
+                    continue;
+                }
+            }
+            if (a64x_is_pac_nop(ow)) {
+                if (!is_tiny)
+                    seen_ldxr |= a64x_inline_is_ldxr(pw);
+                p++;
+                continue;
+            }
+            break;
+        }
+        uint64_t win_lo = base + 4 * k, win_hi = base + 4 * p;
+        bool valid = seen_site && (is_tiny ? a64x_inline_tiny_follow(win_lo, win_hi, tiny_len, plan_word, NULL)
+                                           : (a64x_inline_follow_ext(win_lo, win_hi, plan_word, plan_word, NULL) &&
+                                              a64x_inline_ordered(site_word, win_lo, win_hi, plan_word, NULL)));
+        if (!valid) {
+            k++;
+            continue;
+        }
+        for (uint64_t qk = k; qk < p; qk++) {
+            uint64_t xq = x0 + qk;
+            ver_inlined[xq >> 3] |= (uint8_t)(1u << (xq & 7));
+        }
+        vcls[site_cls]++;
+        (*ok)++;
+        (*ok_inline)++;
+        k = p;
+    }
 }
 
 int a64x_cmd_plan2(int argc, char **argv)
@@ -4592,10 +4284,7 @@ int a64x_cmd_plan2(int argc, char **argv)
     uint32_t sub_off = u32(m, 0x188), sub_cnt = u32(m, 0x18C);
     for (uint32_t f = 0; f <= sub_cnt; f++) {
         char path[4096];
-        if (f == 0)
-            snprintf(path, sizeof(path), "%s", mainpath);
-        else
-            snprintf(path, sizeof(path), "%s%.32s", mainpath, (const char *)(m + sub_off + 56 * (f - 1) + 24));
+        a64x_dsc_subcache_path(path, sizeof(path), mainpath, m, sub_off, f);
         fb[f] = mapfile(path, &fsz[f]);
         codebits[f] = calloc(fsz[f] / 32 + 1, 1);
         hotbits[f] = calloc(fsz[f] / 32 + 1, 1);
@@ -4643,13 +4332,6 @@ int a64x_cmd_plan2(int argc, char **argv)
                 if (BITV(fsbits[f], x0 + k))
                     fsl[k >> 3] |= 1 << (k & 7);
             struct a64x_islands is = {data, fsl, 0, 0, false, false, 0, 0, 0, 0};
-
-            struct ctx_t {
-                uint8_t *bits;
-                uint64_t base, x0;
-            } cx = {orig_code[f], fm[q].addr, x0};
-
-            (void)cx;
             for (uint64_t k = 0; k < n; k += 1024) {
                 uint32_t nw = k + 1024 <= n ? 1024 : (uint32_t)(n - k), wbuf[1024];
                 for (uint32_t i = 0; i < nw; i++) {
@@ -5005,32 +4687,7 @@ int a64x_cmd_plan2(int argc, char **argv)
         hoisted_checks++;
     }
 
-    for (int c = 0; c < 4; c++)
-        dsu_build(&dh[c], c + 3);
-    if (nholes > 0) {
-        bin_base = holes[0].va & ~((1ull << BIN_SHIFT) - 1);
-        nbins = (int64_t)((holes[nholes - 1].va - bin_base) >> BIN_SHIFT) + 1;
-    } else {
-        bin_base = 0;
-        nbins = 1;
-    }
-    bin_room = calloc((size_t)nbins, sizeof(int64_t));
-    bin_first = calloc((size_t)nbins, sizeof(int64_t));
-    bin_end = calloc((size_t)nbins, sizeof(int64_t));
-    for (int64_t b = 0; b < nbins; b++)
-        bin_first[b] = -1;
-    for (size_t i = 0; i < nholes; i++) {
-        if (holes[i].used)
-            continue;
-        int64_t b = (int64_t)((holes[i].va - bin_base) >> BIN_SHIFT);
-        if (bin_first[b] < 0)
-            bin_first[b] = (int64_t)i;
-        bin_end[b] = (int64_t)i + 1;
-        bin_room[b] += holes[i].size - 1;
-    }
-    for (int64_t b = 0; b < nbins; b++)
-        if (bin_first[b] < 0)
-            bin_first[b] = 0;
+    build_hole_bins();
     uint64_t hw = 0, hcnt[4] = {0};
     for (size_t i = 0; i < nholes; i++) {
         if (holes[i].used)
@@ -5269,172 +4926,8 @@ int a64x_cmd_plan2(int argc, char **argv)
             continue;
         int f = fm[q].file;
         uint64_t n = fm[q].size / 4, base = fm[q].addr, x0 = fm[q].off / 4;
-        for (uint64_t k = 0; k < n;) {
-            uint64_t va = base + 4 * k;
-            bool fnd;
-            uint32_t nw_w = patch_at(va, &fnd);
-            if (!fnd || !BITV(codebits[f], x0 + k) || !a64x_inline_is_start(nw_w)) {
-                k++;
-                continue;
-            }
-            uint32_t ow0 = u32(fb[f], 4 * (x0 + k));
-            enum a64x_class c0 = a64x_classify(ow0);
-            if (!a64x_class_is_lse(c0) && !BITV(chk_head[f], x0 + k) && !a64x_is_pac_nop(ow0)) {
-                k++;
-                continue;
-            }
-            uint64_t p = k;
-            uint32_t lse_word = 0;
-            enum a64x_class lse_cls = A64X_OK;
-            bool seen_lse = false, seen_ldxr = false;
-            while (p < n && p - k < A64X_STUB_MAX) {
-                uint64_t xp = x0 + p, pva = base + 4 * p;
-                if (p > k && BITV(refbits[f], xp))
-                    break;
-                if (!BITV(codebits[f], xp))
-                    break;
-                bool pf;
-                uint32_t pw = patch_at(pva, &pf);
-                if (!pf)
-                    break;
-                if (p > k && seen_ldxr && a64x_inline_is_start(pw))
-                    break;
-                uint32_t ow = u32(fb[f], 4 * xp);
-                if (BITV(chk_head[f], xp)) {
-                    uint32_t clen = dead_check_len(ow);
-                    if (p + clen > n)
-                        break;
-                    bool ok_c = true, saw = seen_ldxr;
-                    for (uint32_t j = 0; j < clen && ok_c; j++) {
-                        bool jf;
-                        uint32_t jw = patch_at(base + 4 * (p + j), &jf);
-                        if (!jf || !BITV(codebits[f], xp + j))
-                            ok_c = false;
-                        if (j > 0 && BITV(refbits[f], xp + j))
-                            ok_c = false;
-                        if (p + j > k && saw && a64x_inline_is_start(jw))
-                            ok_c = false;
-                        saw |= a64x_inline_is_ldxr(jw);
-                    }
-                    if (!ok_c)
-                        break;
-                    seen_ldxr = saw;
-                    p += clen;
-                    continue;
-                }
-                if (BITV(chk_body[f], xp))
-                    break;
-                enum a64x_class oc = a64x_classify(ow);
-                if (a64x_class_is_lse(oc)) {
-                    if (seen_lse)
-                        break;
-                    seen_lse = true;
-                    lse_word = ow;
-                    lse_cls = oc;
-                    seen_ldxr |= a64x_inline_is_ldxr(pw);
-                    p++;
-                    continue;
-                }
-                if (a64x_is_pac_nop(ow)) {
-                    seen_ldxr |= a64x_inline_is_ldxr(pw);
-                    p++;
-                    continue;
-                }
-                break;
-            }
-            uint64_t win_lo = base + 4 * k, win_hi = base + 4 * p;
-            if (!seen_lse || !a64x_inline_follow_ext(win_lo, win_hi, plan_word, plan_word, NULL) ||
-                !a64x_inline_ordered(lse_word, win_lo, win_hi, plan_word, NULL)) {
-                k++;
-                continue;
-            }
-            for (uint64_t qk = k; qk < p; qk++) {
-                uint64_t xq = x0 + qk;
-                ver_inlined[f][xq >> 3] |= (uint8_t)(1u << (xq & 7));
-            }
-            vcls[lse_cls]++;
-            ok++;
-            ok_inline++;
-            k = p;
-        }
-        for (uint64_t k = 0; k < n;) {
-            uint64_t va = base + 4 * k;
-            bool fnd;
-            (void)patch_at(va, &fnd);
-            if (!fnd || !BITV(codebits[f], x0 + k) || BITV(ver_inlined[f], x0 + k)) {
-                k++;
-                continue;
-            }
-            uint32_t ow0 = u32(fb[f], 4 * (x0 + k));
-            if (!a64x_inline_tiny_len(ow0) && !BITV(chk_head[f], x0 + k) && !a64x_is_pac_nop(ow0)) {
-                k++;
-                continue;
-            }
-            uint64_t p = k;
-            int tiny_len = 0;
-            enum a64x_class tiny_cls = A64X_OK;
-            while (p < n && p - k < 7) {
-                uint64_t xp = x0 + p, pva = base + 4 * p;
-                if (p > k && BITV(refbits[f], xp))
-                    break;
-                if (!BITV(codebits[f], xp) || BITV(ver_inlined[f], xp))
-                    break;
-                bool pf;
-                uint32_t pw = patch_at(pva, &pf);
-                if (!pf)
-                    break;
-                if (tiny_len && p - k >= (uint64_t)tiny_len && pw != 0xD503201Fu)
-                    break;
-                uint32_t ow = u32(fb[f], 4 * xp);
-                if (BITV(chk_head[f], xp)) {
-                    uint32_t clen = dead_check_len(ow);
-                    if (p + clen > n || p + clen - k > 7)
-                        break;
-                    bool ok_c = true;
-                    for (uint32_t j = 0; j < clen && ok_c; j++) {
-                        bool jf;
-                        (void)patch_at(base + 4 * (p + j), &jf);
-                        if (!jf || !BITV(codebits[f], xp + j) || BITV(ver_inlined[f], xp + j))
-                            ok_c = false;
-                        if (j > 0 && BITV(refbits[f], xp + j))
-                            ok_c = false;
-                    }
-                    if (!ok_c)
-                        break;
-                    p += clen;
-                    continue;
-                }
-                if (BITV(chk_body[f], xp))
-                    break;
-                int tl = a64x_inline_tiny_len(ow);
-                if (tl > 0) {
-                    if (tiny_len)
-                        break;
-                    tiny_len = tl;
-                    tiny_cls = a64x_classify(ow);
-                    p++;
-                    continue;
-                }
-                if (a64x_is_pac_nop(ow)) {
-                    p++;
-                    continue;
-                }
-                break;
-            }
-            uint64_t win_lo = base + 4 * k, win_hi = base + 4 * p;
-            if (!tiny_len || !a64x_inline_tiny_follow(win_lo, win_hi, tiny_len, plan_word, NULL)) {
-                k++;
-                continue;
-            }
-            for (uint64_t qk = k; qk < p; qk++) {
-                uint64_t xq = x0 + qk;
-                ver_inlined[f][xq >> 3] |= (uint8_t)(1u << (xq & 7));
-            }
-            vcls[tiny_cls]++;
-            ok++;
-            ok_inline++;
-            k = p;
-        }
+        verify_plan_inline_pass(f, base, n, x0, ver_inlined[f], false, vcls, &ok, &ok_inline);
+        verify_plan_inline_pass(f, base, n, x0, ver_inlined[f], true, vcls, &ok, &ok_inline);
     }
     FILE *d = dump ? fopen(dump, "w") : NULL;
     for (int q = 0; q < nfm; q++) {

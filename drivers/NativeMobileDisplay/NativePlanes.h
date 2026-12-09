@@ -91,13 +91,7 @@ inline unsigned stackPosition(unsigned layer)
 }
 
 // --- Surfaces -----------------------------------------------------------------------------------------------------------
-constexpr uint32_t fourcc(char a, char b, char c, char d)
-{
-    return static_cast<uint32_t>(static_cast<unsigned char>(a)) << 24 |
-           static_cast<uint32_t>(static_cast<unsigned char>(b)) << 16 |
-           static_cast<uint32_t>(static_cast<unsigned char>(c)) << 8 |
-           static_cast<uint32_t>(static_cast<unsigned char>(d));
-}
+using switch_window_caps::fourcc;
 
 // An IOSurface as the kernel's IOSurface describes it (plane fields for planar formats only).
 struct Surface {

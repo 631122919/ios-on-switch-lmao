@@ -184,7 +184,7 @@
 #include <vm/vm_pageout_xnu.h>
 #include <vm/pmap.h>
 #include <vm/vm_reclaim_xnu.h>
-#include <vm/switch_ui_scale.h>
+#include <switch/ui_scale.h>
 
 #include <kdp/kdp_dyld.h>
 

@@ -19,39 +19,9 @@ template <typename T> inline T readPod(const uint8_t *base, ptrdiff_t at)
     return value;
 }
 
-bool privateFields(Class cls, size_t instance, std::vector<gm20b::objc::Field> &fields, ptrdiff_t &base,
-                   bool allowBitfieldUnions = false)
-{
-    Ivar ivar = class_getInstanceVariable(cls, "_private");
-    const char *type = ivar ? ivar_getTypeEncoding(ivar) : nullptr;
-    size_t size = 0;
-    const bool parsed = type && (allowBitfieldUnions
-                                     ? gm20b::objc::structFieldsAllowBitfieldUnions(type, fields, size)
-                                     : gm20b::objc::structFields(type, fields, size));
-    if (!parsed || size_t(ivar_getOffset(ivar)) + size > instance)
-        return false;
-    base = ivar_getOffset(ivar);
-    return true;
-}
-
-bool fieldOffset(const std::vector<gm20b::objc::Field> &fields, ptrdiff_t base, const char *name, char kind,
-                 size_t expectedSize, ptrdiff_t &at)
-{
-    const gm20b::objc::Field *f = gm20b::objc::field(fields, name, kind);
-    if (!f || f->size != expectedSize)
-        return false;
-    at = base + ptrdiff_t(f->offset);
-    return true;
-}
-
-bool ivarOffset(Class cls, const char *name, ptrdiff_t &at)
-{
-    Ivar ivar = class_getInstanceVariable(cls, name);
-    if (!ivar)
-        return false;
-    at = ivar_getOffset(ivar);
-    return true;
-}
+using gm20b::objc::fieldOffset;
+using gm20b::objc::ivarOffset;
+using gm20b::objc::privateFields;
 
 struct BitField {
     uint8_t shift = 0;
@@ -130,9 +100,9 @@ struct TexDescLayout {
     bool hasRotation = false;
     bool hasCompressionType = false;
     Class cls = nil;
-    ptrdiff_t textureTypeAt = 0, pixelFormatAt = 0, widthAt = 0, heightAt = 0, depthAt = 0, levelsAt = 0,
-              samplesAt = 0, arrayAt = 0, rotationAt = 0, swizzleAt = 0, usageAt = 0, resourceOptionsAt = 0,
-              allowOptAt = 0, compressionTypeAt = 0, cpuCacheModeAt = 0, storageModeAt = 0;
+    ptrdiff_t textureTypeAt = 0, pixelFormatAt = 0, widthAt = 0, heightAt = 0, depthAt = 0, levelsAt = 0, samplesAt = 0,
+              arrayAt = 0, rotationAt = 0, swizzleAt = 0, usageAt = 0, resourceOptionsAt = 0, allowOptAt = 0,
+              compressionTypeAt = 0, cpuCacheModeAt = 0, storageModeAt = 0;
     uint8_t swizzleShift[4] = {0, 8, 16, 24};
 };
 
@@ -155,10 +125,9 @@ void readTexDescFromPod(const TexDescLayout &l, __unsafe_unretained MTLTextureDe
     out.compressionType = l.hasCompressionType ? MTLTextureCompressionType(readPod<int64_t>(base, l.compressionTypeAt))
                                                : MTLTextureCompressionTypeLossless;
     const uint32_t sw = readPod<uint32_t>(base, l.swizzleAt);
-    out.swizzle = {MTLTextureSwizzle((sw >> l.swizzleShift[0]) & 0xffu),
-                   MTLTextureSwizzle((sw >> l.swizzleShift[1]) & 0xffu),
-                   MTLTextureSwizzle((sw >> l.swizzleShift[2]) & 0xffu),
-                   MTLTextureSwizzle((sw >> l.swizzleShift[3]) & 0xffu)};
+    out.swizzle = {
+        MTLTextureSwizzle((sw >> l.swizzleShift[0]) & 0xffu), MTLTextureSwizzle((sw >> l.swizzleShift[1]) & 0xffu),
+        MTLTextureSwizzle((sw >> l.swizzleShift[2]) & 0xffu), MTLTextureSwizzle((sw >> l.swizzleShift[3]) & 0xffu)};
     out.cpuCacheMode = MTLCPUCacheMode(readPod<uint64_t>(base, l.cpuCacheModeAt));
     out.hazardTrackingMode = MTLHazardTrackingMode((out.resourceOptions & MTLResourceHazardTrackingModeMask) >>
                                                    MTLResourceHazardTrackingModeShift);
@@ -184,8 +153,7 @@ TexDescLayout makeTexDescLayout()
             fieldOffset(f, base, "mipmapLevelCount", 'Q', 8, l.levelsAt) &&
             fieldOffset(f, base, "sampleCount", 'Q', 8, l.samplesAt) &&
             fieldOffset(f, base, "arrayLength", 'Q', 8, l.arrayAt) &&
-            fieldOffset(f, base, "swizzle", 'I', 4, l.swizzleAt) &&
-            fieldOffset(f, base, "usage", 'Q', 8, l.usageAt) &&
+            fieldOffset(f, base, "swizzle", 'I', 4, l.swizzleAt) && fieldOffset(f, base, "usage", 'Q', 8, l.usageAt) &&
             fieldOffset(f, base, "resourceOptions", 'Q', 8, l.resourceOptionsAt) &&
             fieldOffset(f, base, "allowGPUOptimizedContents", 'B', 1, l.allowOptAt) &&
             fieldOffset(f, base, "cpuCacheMode", 'Q', 8, l.cpuCacheModeAt) &&
@@ -400,12 +368,9 @@ bool readPipelineFromPod(const PipelineDescLayout &l, __unsafe_unretained MTLRen
     f.patchType = patchType;
     f.alphaToCoverage = l.bfAlphaToCov.get(misc) ? 1u : 0u;
     if (patchType) {
-        f.tessellation = {readPod<uint64_t>(base, l.tessPartitionAt),
-                          readPod<uint64_t>(base, l.tessFormatAt),
-                          readPod<uint64_t>(base, l.tessStepAt),
-                          readPod<uint64_t>(base, l.tessWindingAt),
-                          readPod<uint64_t>(base, l.tessIndexTypeAt),
-                          out.maxTessellationFactor,
+        f.tessellation = {readPod<uint64_t>(base, l.tessPartitionAt),     readPod<uint64_t>(base, l.tessFormatAt),
+                          readPod<uint64_t>(base, l.tessStepAt),          readPod<uint64_t>(base, l.tessWindingAt),
+                          readPod<uint64_t>(base, l.tessIndexTypeAt),     out.maxTessellationFactor,
                           readPod<uint8_t>(base, l.tessScaleAt) ? 1u : 0u};
     }
 
@@ -478,26 +443,25 @@ PipelineDescLayout makePipelineDescLayout()
         if (!privateFields(l.descriptor, dBytes, df, dBase, true))
             return l;
 
-        const bool reqDesc =
-            fieldOffset(df, dBase, "attachments", '@', 8, l.attachmentsAt) &&
-            fieldOffset(df, dBase, "depthAttachmentPixelFormat", 'Q', 8, l.depthFormatAt) &&
-            fieldOffset(df, dBase, "stencilAttachmentPixelFormat", 'Q', 8, l.stencilFormatAt) &&
-            fieldOffset(df, dBase, "tessellationPartitionMode", 'Q', 8, l.tessPartitionAt) &&
-            fieldOffset(df, dBase, "maxTessellationFactor", 'Q', 8, l.maxTessFactorAt) &&
-            fieldOffset(df, dBase, "tessellationFactorScaleEnabled", 'B', 1, l.tessScaleAt) &&
-            fieldOffset(df, dBase, "tessellationFactorFormat", 'Q', 8, l.tessFormatAt) &&
-            fieldOffset(df, dBase, "tessellationControlPointIndexType", 'Q', 8, l.tessIndexTypeAt) &&
-            fieldOffset(df, dBase, "tessellationFactorStepFunction", 'Q', 8, l.tessStepAt) &&
-            fieldOffset(df, dBase, "tessellationOutputWindingOrder", 'Q', 8, l.tessWindingAt) &&
-            fieldOffset(df, dBase, "rasterSampleCount", 'Q', 8, l.rasterSamplesAt) &&
-            fieldOffset(df, dBase, "miscHash", '[', 8, l.miscHashAt) &&
-            fieldOffset(df, dBase, "label", '@', 8, l.labelAt) &&
-            fieldOffset(df, dBase, "vertexFunction", '@', 8, l.vertexFuncAt) &&
-            fieldOffset(df, dBase, "fragmentFunction", '@', 8, l.fragmentFuncAt) &&
-            fieldOffset(df, dBase, "vertexDescriptor", '@', 8, l.vertexDescAt) &&
-            fieldOffset(df, dBase, "maxVertexAmplificationCount", 'I', 4, l.maxAmpAt) &&
-            fieldOffset(df, dBase, "vertexLinkedFunctions", '@', 8, l.vertexLinkedAt) &&
-            fieldOffset(df, dBase, "fragmentLinkedFunctions", '@', 8, l.fragmentLinkedAt);
+        const bool reqDesc = fieldOffset(df, dBase, "attachments", '@', 8, l.attachmentsAt) &&
+                             fieldOffset(df, dBase, "depthAttachmentPixelFormat", 'Q', 8, l.depthFormatAt) &&
+                             fieldOffset(df, dBase, "stencilAttachmentPixelFormat", 'Q', 8, l.stencilFormatAt) &&
+                             fieldOffset(df, dBase, "tessellationPartitionMode", 'Q', 8, l.tessPartitionAt) &&
+                             fieldOffset(df, dBase, "maxTessellationFactor", 'Q', 8, l.maxTessFactorAt) &&
+                             fieldOffset(df, dBase, "tessellationFactorScaleEnabled", 'B', 1, l.tessScaleAt) &&
+                             fieldOffset(df, dBase, "tessellationFactorFormat", 'Q', 8, l.tessFormatAt) &&
+                             fieldOffset(df, dBase, "tessellationControlPointIndexType", 'Q', 8, l.tessIndexTypeAt) &&
+                             fieldOffset(df, dBase, "tessellationFactorStepFunction", 'Q', 8, l.tessStepAt) &&
+                             fieldOffset(df, dBase, "tessellationOutputWindingOrder", 'Q', 8, l.tessWindingAt) &&
+                             fieldOffset(df, dBase, "rasterSampleCount", 'Q', 8, l.rasterSamplesAt) &&
+                             fieldOffset(df, dBase, "miscHash", '[', 8, l.miscHashAt) &&
+                             fieldOffset(df, dBase, "label", '@', 8, l.labelAt) &&
+                             fieldOffset(df, dBase, "vertexFunction", '@', 8, l.vertexFuncAt) &&
+                             fieldOffset(df, dBase, "fragmentFunction", '@', 8, l.fragmentFuncAt) &&
+                             fieldOffset(df, dBase, "vertexDescriptor", '@', 8, l.vertexDescAt) &&
+                             fieldOffset(df, dBase, "maxVertexAmplificationCount", 'I', 4, l.maxAmpAt) &&
+                             fieldOffset(df, dBase, "vertexLinkedFunctions", '@', 8, l.vertexLinkedAt) &&
+                             fieldOffset(df, dBase, "fragmentLinkedFunctions", '@', 8, l.fragmentLinkedAt);
         if (!reqDesc)
             return l;
         const bool hasTwrSel = [d respondsToSelector:sel_registerName("textureWriteRoundingMode")];
@@ -510,12 +474,30 @@ PipelineDescLayout makePipelineDescLayout()
         const auto readMisc = [&] {
             return readPod<uint64_t>(dPtr, l.miscHashAt);
         };
-        if (!probeBitField(readMisc, [&](uint64_t v) { d.alphaToCoverageEnabled = v != 0; }, 0, 1, 1, l.bfAlphaToCov) ||
-            !probeBitField(readMisc, [&](uint64_t v) { d.alphaToOneEnabled = v != 0; }, 0, 1, 1, l.bfAlphaToOne) ||
-            !probeBitField(readMisc, [&](uint64_t v) { d.rasterizationEnabled = v != 0; }, 0, 1, 1, l.bfRasterEnabled) ||
+        if (!probeBitField(
+                readMisc,
+                [&](uint64_t v) {
+                    d.alphaToCoverageEnabled = v != 0;
+                },
+                0, 1, 1, l.bfAlphaToCov) ||
             !probeBitField(
-                readMisc, [&](uint64_t v) { d.inputPrimitiveTopology = MTLPrimitiveTopologyClass(v); }, 0, 3, 3,
-                l.bfTopology))
+                readMisc,
+                [&](uint64_t v) {
+                    d.alphaToOneEnabled = v != 0;
+                },
+                0, 1, 1, l.bfAlphaToOne) ||
+            !probeBitField(
+                readMisc,
+                [&](uint64_t v) {
+                    d.rasterizationEnabled = v != 0;
+                },
+                0, 1, 1, l.bfRasterEnabled) ||
+            !probeBitField(
+                readMisc,
+                [&](uint64_t v) {
+                    d.inputPrimitiveTopology = MTLPrimitiveTopologyClass(v);
+                },
+                0, 3, 3, l.bfTopology))
             return l;
         d.rasterizationEnabled = YES;
 
@@ -544,23 +526,60 @@ PipelineDescLayout makePipelineDescLayout()
         const auto readColor = [&] {
             return readPod<uint64_t>(aPtr, l.colorPrivateAt);
         };
-        if (!probeBitField(readColor, [&](uint64_t v) { att0.pixelFormat = MTLPixelFormat(v); }, 0, 555,
-                           (1ull << 22) - 1, l.bfColorFormat) ||
-            !probeBitField(readColor, [&](uint64_t v) { att0.writeMask = MTLColorWriteMask(v); }, 0, 0xf, 0xf,
-                           l.bfColorWriteMask) ||
-            !probeBitField(readColor, [&](uint64_t v) { att0.blendingEnabled = v != 0; }, 0, 1, 1, l.bfColorBlending) ||
-            !probeBitField(readColor, [&](uint64_t v) { att0.sourceRGBBlendFactor = MTLBlendFactor(v); }, 0, 17, 0x1f,
-                           l.bfColorSrcRgb) ||
-            !probeBitField(readColor, [&](uint64_t v) { att0.destinationRGBBlendFactor = MTLBlendFactor(v); }, 0, 17,
-                           0x1f, l.bfColorDstRgb) ||
-            !probeBitField(readColor, [&](uint64_t v) { att0.rgbBlendOperation = MTLBlendOperation(v); }, 0, 4, 0x7,
-                           l.bfColorOpRgb) ||
-            !probeBitField(readColor, [&](uint64_t v) { att0.sourceAlphaBlendFactor = MTLBlendFactor(v); }, 0, 17, 0x1f,
-                           l.bfColorSrcAlpha) ||
-            !probeBitField(readColor, [&](uint64_t v) { att0.destinationAlphaBlendFactor = MTLBlendFactor(v); }, 0, 17,
-                           0x1f, l.bfColorDstAlpha) ||
-            !probeBitField(readColor, [&](uint64_t v) { att0.alphaBlendOperation = MTLBlendOperation(v); }, 0, 4, 0x7,
-                           l.bfColorOpAlpha))
+        if (!probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.pixelFormat = MTLPixelFormat(v);
+                },
+                0, 555, (1ull << 22) - 1, l.bfColorFormat) ||
+            !probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.writeMask = MTLColorWriteMask(v);
+                },
+                0, 0xf, 0xf, l.bfColorWriteMask) ||
+            !probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.blendingEnabled = v != 0;
+                },
+                0, 1, 1, l.bfColorBlending) ||
+            !probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.sourceRGBBlendFactor = MTLBlendFactor(v);
+                },
+                0, 17, 0x1f, l.bfColorSrcRgb) ||
+            !probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.destinationRGBBlendFactor = MTLBlendFactor(v);
+                },
+                0, 17, 0x1f, l.bfColorDstRgb) ||
+            !probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.rgbBlendOperation = MTLBlendOperation(v);
+                },
+                0, 4, 0x7, l.bfColorOpRgb) ||
+            !probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.sourceAlphaBlendFactor = MTLBlendFactor(v);
+                },
+                0, 17, 0x1f, l.bfColorSrcAlpha) ||
+            !probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.destinationAlphaBlendFactor = MTLBlendFactor(v);
+                },
+                0, 17, 0x1f, l.bfColorDstAlpha) ||
+            !probeBitField(
+                readColor,
+                [&](uint64_t v) {
+                    att0.alphaBlendOperation = MTLBlendOperation(v);
+                },
+                0, 4, 0x7, l.bfColorOpAlpha))
             return l;
 
         // Vertex descriptor, attributes and layouts.
@@ -585,8 +604,7 @@ PipelineDescLayout makePipelineDescLayout()
         l.attr = object_getClass(a3);
         l.layout = object_getClass(l5);
         if (!ivarOffset(l.attr, "_vertexFormat", l.attrFormatAt) || !ivarOffset(l.attr, "_offset", l.attrOffsetAt) ||
-            !ivarOffset(l.attr, "_bufferIndex", l.attrBufferAt) ||
-            !ivarOffset(l.layout, "_stride", l.layoutStrideAt) ||
+            !ivarOffset(l.attr, "_bufferIndex", l.attrBufferAt) || !ivarOffset(l.layout, "_stride", l.layoutStrideAt) ||
             !ivarOffset(l.layout, "_stepFunction", l.layoutStepAt) ||
             !ivarOffset(l.layout, "_instanceStepRate", l.layoutRateAt))
             return l;

@@ -15,6 +15,7 @@
 #include "switch_gpu_cached_zero_stubs.h"
 #endif
 
+#include "SwitchGpuKqueueSync.h"
 #include "TegraGM20BGpu.h"
 
 #ifdef KERNEL
@@ -44,11 +45,6 @@ constexpr uint64_t kDstVa = 0x101000000ULL;
 constexpr uint32_t kShaderPages = (SWITCH_GPU_VM_COMP_CODE_BYTES + 4095u) / 4096u;
 constexpr uint32_t kMaxHwPages = SWITCH_GPU_VM_COMPRESS_MAX_BATCH * 4u;
 
-struct Sync {
-	IOLock *lock;
-	thread_call_t retirement, watchdog;
-};
-
 struct Waiter {
 	bool active, done;
 	int error;
@@ -57,7 +53,7 @@ struct Waiter {
 };
 
 struct State {
-	Sync *sync;
+	SwitchGpuKqueueSync *sync;
 	tgm_vm *vm;
 	tgm_chan *channel;
 	tgm_mem *pushMem, *ctrlMem, *shaderMem, *fenceMem;
@@ -128,36 +124,7 @@ void fenced(void *)
 
 bool initialize()
 {
-	if (__atomic_load_n(&state.sync, __ATOMIC_ACQUIRE))
-		return true;
-	auto *made = IONew(Sync, 1);
-	if (!made)
-		return false;
-	*made = {};
-	made->lock = IOLockAlloc();
-	made->retirement = thread_call_allocate_with_options(
-		retire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-	made->watchdog = thread_call_allocate_with_options(
-		timeout, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-	if (!made->lock || !made->retirement || !made->watchdog) {
-		if (made->lock)
-			IOLockFree(made->lock);
-		if (made->retirement)
-			thread_call_free(made->retirement);
-		if (made->watchdog)
-			thread_call_free(made->watchdog);
-		IODelete(made, Sync, 1);
-		return false;
-	}
-	Sync *expected = nullptr;
-	if (!__atomic_compare_exchange_n(&state.sync, &expected, made, false, __ATOMIC_ACQ_REL,
-					 __ATOMIC_ACQUIRE)) {
-		thread_call_free(made->watchdog);
-		thread_call_free(made->retirement);
-		IOLockFree(made->lock);
-		IODelete(made, Sync, 1);
-	}
-	return true;
+	return switchGpuKqueueSyncInit(&state.sync, retire, timeout);
 }
 
 void discardSpace()

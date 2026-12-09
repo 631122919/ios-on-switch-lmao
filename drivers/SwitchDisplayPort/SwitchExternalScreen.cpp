@@ -17,6 +17,7 @@
 #include "../TegraGM20B/TegraGM20BLayout.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *), native_legacy_surface_height(OSObject *);
@@ -38,9 +39,7 @@ void setIdentityMatrix(int64_t matrix[9])
 uint64_t periodTicks(uint64_t period)
 {
     const uint64_t ns = (period >> 32) * 1000000000u + ((uint64_t(uint32_t(period)) * 1000000000u) >> 32);
-    uint64_t ticks = 0;
-    nanoseconds_to_absolutetime(ns, &ticks);
-    return ticks;
+    return switch_abs_from_ns(ns);
 }
 
 IOService *createPlatformNub()

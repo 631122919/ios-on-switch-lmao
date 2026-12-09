@@ -51,6 +51,12 @@ IDLE_HEADERS = [
 ]
 
 host_library(
+    name = "idle_test_runtime",
+    hdrs = ["switch_idle_test_runtime.h"],
+    visibility = ["//kernel/tests:__pkg__"],
+)
+
+host_library(
     name = "idle",
     srcs = ["//kernel/switch:idle/idle.c"] + IDLE_HEADERS,
     copts = ["-Ikernel/switch/include"],
@@ -64,6 +70,7 @@ host_test(
     copts = ["-Ikernel/switch/include"],
     deps = [
         ":idle",
+        ":idle_test_runtime",
         ":kernel",
     ],
 )
@@ -107,6 +114,7 @@ host_test(
     copts = ["-Ikernel/switch/include"],
     deps = [
         ":idle_recorder",
+        ":idle_test_runtime",
         ":kernel_recorder",
     ],
 )
@@ -127,6 +135,7 @@ host_test(
     copts = ["-Ikernel/switch/include"],
     deps = [
         ":idle",
+        ":idle_test_runtime",
         ":kernel",
     ],
 )

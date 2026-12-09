@@ -1,184 +1,21 @@
 #include <gtest/gtest.h>
 
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
-#include <sys/mman.h>
-
 #include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <map>
 #include <string>
 #include <thread>
 #include <vector>
 
-extern "C" {
-#include "translate/arm64e/a64x/a64x.h"
-#include "translate/arm64e/macho/splice.h"
-}
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
 
+using namespace switch_test;
+
 constexpr const char *kUnitPath = "translate/arm64e/native/sqlite/sqlite.a64xsplice";
-
-std::vector<uint8_t> slurp(const char *path)
-{
-    std::ifstream f(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-}
-
-uint32_t readU32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-void writeU32(uint8_t *p, uint32_t v)
-{
-    memcpy(p, &v, sizeof(v));
-}
-
-struct LoadedUnit {
-    uint8_t *mem = nullptr;
-    size_t map_size = 0;
-    uint8_t *data_mem = nullptr;
-    size_t data_size = 0;
-    const a64x_splice_bundle *bundle = nullptr;
-    uint32_t unit_idx = 0;
-
-    LoadedUnit() = default;
-    LoadedUnit(const LoadedUnit &) = delete;
-    LoadedUnit &operator=(const LoadedUnit &) = delete;
-
-    ~LoadedUnit()
-    {
-        if (data_mem)
-            munmap(data_mem, data_size);
-        if (mem)
-            munmap(mem, map_size);
-    }
-
-    bool allocDataArena(size_t bytes)
-    {
-        data_size = (bytes + 16383u) & ~16383u;
-        void *hint = mem ? static_cast<void *>(mem + map_size) : nullptr;
-        void *p = mmap(hint, data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED)
-            return false;
-        data_mem = static_cast<uint8_t *>(p);
-        memset(data_mem, 0, data_size);
-        return true;
-    }
-
-    bool load(const a64x_splice_bundle &b, const char *unit_name,
-              const std::map<std::string, const void *> &import_mocks)
-    {
-        bundle = &b;
-        unit_idx = UINT32_MAX;
-        for (uint32_t i = 0; i < b.nunits; i++) {
-            if (strcmp(a64x_splice_str(&b, b.units[i].name_off), unit_name) == 0) {
-                unit_idx = i;
-                break;
-            }
-        }
-        if (unit_idx == UINT32_MAX)
-            return false;
-        const a64x_splice_unit &u = b.units[unit_idx];
-        const size_t tramp_bytes = static_cast<size_t>(u.nimports) * 20u;
-        const size_t need = ((u.total_size + 15u) & ~15u) + tramp_bytes;
-        map_size = (need + 16383u) & ~16383u;
-        void *p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-        if (p == MAP_FAILED)
-            return false;
-        mem = static_cast<uint8_t *>(p);
-        pthread_jit_write_protect_np(0);
-        memcpy(mem, b.code + u.code_off, u.total_size);
-        const uint64_t base = reinterpret_cast<uint64_t>(mem);
-        for (uint32_t i = 0; i < u.nrelocs; i++) {
-            const a64x_splice_reloc &r = b.relocs[u.first_reloc + i];
-            uint32_t orig = readU32(mem + r.insn_off), out = 0;
-            bool ok = false;
-            if (r.kind == A64X_SPLICE_RELOC_PAGE21)
-                ok = a64x_splice_patch_adrp(orig, base + r.insn_off, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_PAGEOFF12)
-                ok = a64x_splice_patch_pageoff12(orig, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_ADR21)
-                ok = a64x_splice_patch_adr(orig, base + r.insn_off, base + r.target_off, &out);
-            if (!ok) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + r.insn_off, out);
-        }
-        size_t tramp_off = (u.total_size + 15u) & ~15u;
-        for (uint32_t i = 0; i < u.nimports; i++) {
-            const a64x_splice_import &im = b.imports[u.first_import + i];
-            const char *sym = a64x_splice_str(&b, im.sym_off);
-            char key[128];
-            if (sym[0])
-                snprintf(key, sizeof(key), "%s+%lld", sym, static_cast<long long>(im.addend));
-            else
-                snprintf(key, sizeof(key), "0x%llx", static_cast<unsigned long long>(im.target_va));
-            auto it = import_mocks.find(key);
-            if (it == import_mocks.end()) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            const uint64_t target = reinterpret_cast<uint64_t>(it->second);
-            uint32_t patched = 0;
-            bool ok = false;
-            if (im.is_call == A64X_SPLICE_IMP_B || im.is_call == A64X_SPLICE_IMP_BL) {
-                const uint64_t tramp_va = base + tramp_off;
-                writeU32(mem + tramp_off + 0, 0xD2800010u | (static_cast<uint32_t>((target >> 0) & 0xFFFFu) << 5));
-                writeU32(mem + tramp_off + 4, 0xF2A00010u | (static_cast<uint32_t>((target >> 16) & 0xFFFFu) << 5));
-                writeU32(mem + tramp_off + 8, 0xF2C00010u | (static_cast<uint32_t>((target >> 32) & 0xFFFFu) << 5));
-                writeU32(mem + tramp_off + 12, 0xF2E00010u | (static_cast<uint32_t>((target >> 48) & 0xFFFFu) << 5));
-                writeU32(mem + tramp_off + 16, 0xD61F0200u);
-                tramp_off += 20;
-                ok = a64x_splice_patch_branch26(base + im.insn_off, tramp_va, im.is_call == A64X_SPLICE_IMP_BL,
-                                                &patched);
-            } else if (im.is_call == A64X_SPLICE_IMP_PAGE21) {
-                ok = a64x_splice_patch_adrp(readU32(mem + im.insn_off), base + im.insn_off, target, &patched);
-            } else if (im.is_call == A64X_SPLICE_IMP_PAGEOFF12) {
-                ok = a64x_splice_patch_pageoff12(readU32(mem + im.insn_off), target, &patched);
-            }
-            if (!ok) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + im.insn_off, patched);
-        }
-        sys_icache_invalidate(mem, map_size);
-        pthread_jit_write_protect_np(1);
-        return true;
-    }
-
-    template <typename Fn> Fn entry(const char *sym) const
-    {
-        const a64x_splice_unit &u = bundle->units[unit_idx];
-        for (uint32_t i = 0; i < u.nentries; i++) {
-            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
-            if (strcmp(a64x_splice_str(bundle, e.sym_off), sym) == 0)
-                return reinterpret_cast<Fn>(mem + e.code_off);
-        }
-        return nullptr;
-    }
-
-    template <typename Fn> Fn entryByVa(uint64_t va) const
-    {
-        const a64x_splice_unit &u = bundle->units[unit_idx];
-        for (uint32_t i = 0; i < u.nentries; i++) {
-            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
-            if (e.target_va == va)
-                return reinterpret_cast<Fn>(mem + e.code_off);
-        }
-        return nullptr;
-    }
-};
 
 struct AppleSqliteLock {
     uint32_t unfair_lock;
@@ -382,19 +219,14 @@ unsigned int sqliteStrHash(const char *z)
     return h;
 }
 
-struct SqliteFixture : ::testing::Test {
-    std::vector<uint8_t> raw;
-    a64x_splice_bundle b{};
+struct SqliteFixture : SpliceBundleFixture {
     LoadedUnit u;
     int32_t *is_init = nullptr;
 
     void SetUp() override
     {
         resetMock();
-        raw = slurp(kUnitPath);
-        ASSERT_GT(raw.size(), sizeof(a64x_splice_hdr)) << kUnitPath;
-        char err[256] = {};
-        ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+        openBundleFile(kUnitPath);
         ASSERT_TRUE(u.allocDataArena(4096));
         is_init = reinterpret_cast<int32_t *>(u.data_mem);
         *is_init = 0;
@@ -418,18 +250,7 @@ TEST_F(SqliteFixture, PureArmv80AndExpectedCounts)
     ASSERT_EQ(b.nunits, 1u);
     EXPECT_EQ(b.nentries, 15u);
     EXPECT_EQ(b.ninplace, 3u);
-    const a64x_splice_unit &su = b.units[0];
-    for (uint32_t off = 0; off < su.text_size; off += 4) {
-        uint32_t w = readU32(b.code + su.code_off + off);
-        ASSERT_EQ(a64x_classify(w), A64X_OK) << "off=0x" << std::hex << off << " word=0x" << w;
-    }
-    for (uint32_t i = 0; i < b.ninplace; i++) {
-        const a64x_splice_inplace &p = b.inplace[i];
-        for (uint32_t k = 0; k < p.nwords; k++) {
-            uint32_t w = readU32(b.code + p.patch_off + 4u * k);
-            ASSERT_EQ(a64x_classify(w), A64X_OK) << "inplace " << i << " word " << k << " word=0x" << std::hex << w;
-        }
-    }
+    ASSERT_EQ(verifyStrictArmv80(b), "");
 }
 
 TEST_F(SqliteFixture, InitializeAndMutexConcurrency)

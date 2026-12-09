@@ -8,15 +8,12 @@
 #include <string.h>
 #include "drivers/TegraGM20B/TegraGM20BGpu.h"
 #include "drivers/TegraGM20B/SwitchGpuLiveDir.h"
+#define GM20B_STUB_LINUX_TYPES 1
+#include "gm20b_test_stubs.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef int32_t s32;
 typedef unsigned int gfp_t;
 
 #define GFP_KERNEL 0x01u
@@ -25,19 +22,6 @@ typedef unsigned int gfp_t;
 #define TGM_SYNC_MAX 512
 #define TGM_FENCE_BYTES ((size_t)65 * 16 * 1024)
 #define TGM_ISOLATE_NS (500 * NSEC_PER_MSEC)
-
-#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
-#define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
-
-struct list_head {
-	struct list_head *next, *prev;
-};
-
-#define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
-#define list_for_each_entry(pos, head, member)                               \
-	for ((pos) = container_of((head)->next, __typeof__(*(pos)), member); \
-	     &(pos)->member != (head);                                       \
-	     (pos) = container_of((pos)->member.next, __typeof__(*(pos)), member))
 
 struct mutex {
 	void *impl;
@@ -151,14 +135,10 @@ u32 tgm_chan_completed(struct tgm_chan *chan);
 static inline int sync_done(u64 id, u32 seqno)
 {
 	struct switch_gpu_live_info info;
-	const volatile u32 *fc;
 
 	if (!switch_gpu_live_dir_find_id(&tgm_live_dir, id, &info))
 		return 1;
-	if (info.error)
-		return 1;
-	fc = switch_gpu_live_dir_fence_cpu(&info, tgm_fence_pages.va, TGM_FENCE_BYTES);
-	return !fc || (s32)(READ_ONCE(*fc) - seqno) >= 0;
+	return switch_gpu_live_dir_info_done(&info, tgm_fence_pages.va, TGM_FENCE_BYTES, seqno);
 }
 
 #ifdef __cplusplus

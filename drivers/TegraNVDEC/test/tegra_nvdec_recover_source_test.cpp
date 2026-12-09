@@ -69,7 +69,11 @@ TEST(NVDECRecoverWiring, SuspendDrainsQueueAndCompletionsBeforeGateSuspendAndBri
 // A connection closing while NVDEC is wedged waits for nothing: the parked engine touches no memory.
 TEST(NVDECRecoverWiring, QuiesceAsksWhetherTheEngineIsWedged)
 {
-    EXPECT_THAT(Body(SourceText("../TegraNVDECUserClient.cpp"), "bool AppleD5500UserClient::quiesce() const"),
-                HasSubstr("tegra_nvdec_wedged()"));
+    const std::string quiesce = Body(SourceText("../TegraNVDECUserClient.cpp"), "bool AppleD5500UserClient::quiesce() const");
+    EXPECT_THAT(quiesce, HasSubstr("switch_engine_quiesce_fence("));
+    EXPECT_THAT(quiesce, HasSubstr("tegra_nvdec_wedged"));
+    EXPECT_THAT(Body(SourceText("../../../kits/SwitchEngineIO/SwitchEngineBufferTable.h"),
+                     "inline bool switch_engine_quiesce_fence("),
+                HasSubstr("wedged()"));
 }
 }  // namespace

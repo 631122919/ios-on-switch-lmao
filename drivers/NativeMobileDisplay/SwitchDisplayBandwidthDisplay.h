@@ -23,18 +23,7 @@ static inline DisplayMemoryAsync displayMemoryAsync = {};
 
 static bool displayMemoryHeadSame(const switch_display_memory_head &a, const switch_display_memory_head &b)
 {
-    if (a.head != b.head || a.bandwidth_envelope != b.bandwidth_envelope || a.pixel_clock_hz != b.pixel_clock_hz ||
-        a.active_width != b.active_width || a.active_height != b.active_height || a.total_width != b.total_width ||
-        a.total_height != b.total_height || a.peak_bytes_per_second != b.peak_bytes_per_second)
-        return false;
-    for (unsigned i = 0; i != 3; ++i) {
-        const auto &x = a.windows[i], &y = b.windows[i];
-        if (x.active != y.active || x.peak_bytes_per_second != y.peak_bytes_per_second ||
-            x.required_buffering_bytes != y.required_buffering_bytes ||
-            x.latency_buffering_bytes != y.latency_buffering_bytes)
-            return false;
-    }
-    return true;
+    return switch_display::MemoryEnvelope::same(a, b);
 }
 
 static bool displayMemoryHeadCovers(const switch_display_memory_head &held, const switch_display_memory_head &need)
@@ -202,6 +191,18 @@ void displayMemoryWorkerRun()
     }
 }
 
+void enqueueDisplayMemoryLocked(const switch_display_memory_head &head, bool &schedule)
+{
+    displayMemoryAsync.desired = head;
+    displayMemoryAsync.desiredValid = true;
+    displayMemoryAsync.refusedValid = false;
+    if (!displayMemoryAsync.scheduled) {
+        displayMemoryAsync.scheduled = true;
+        retain();
+        schedule = true;
+    }
+}
+
 int reserveDisplayMemory(const switch_display_memory_head *head)
 {
     if (!head)
@@ -220,27 +221,12 @@ int reserveDisplayMemory(const switch_display_memory_head *head)
         } else if (displayMemoryAsync.refusedValid && displayMemoryHeadSame(displayMemoryAsync.refused, *head)) {
             result = displayMemoryAsync.lastError ? displayMemoryAsync.lastError : -1;
         } else {
-            displayMemoryAsync.desired = *head;
-            displayMemoryAsync.desiredValid = true;
-            displayMemoryAsync.refusedValid = false;
-            if (!displayMemoryAsync.scheduled) {
-                displayMemoryAsync.scheduled = true;
-                retain();
-                schedule = true;
-            }
+            enqueueDisplayMemoryLocked(*head, schedule);
             result = -11;
         }
     } else {
-        if (!displayMemoryAsync.committedValid || !displayMemoryHeadSame(displayMemoryAsync.committed, *head)) {
-            displayMemoryAsync.desired = *head;
-            displayMemoryAsync.desiredValid = true;
-            displayMemoryAsync.refusedValid = false;
-            if (!displayMemoryAsync.scheduled) {
-                displayMemoryAsync.scheduled = true;
-                retain();
-                schedule = true;
-            }
-        }
+        if (!displayMemoryAsync.committedValid || !displayMemoryHeadSame(displayMemoryAsync.committed, *head))
+            enqueueDisplayMemoryLocked(*head, schedule);
         result = 0;
     }
     IOSimpleLockUnlock(displayMemoryAsync.lock);

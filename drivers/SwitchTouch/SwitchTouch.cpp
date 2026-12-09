@@ -57,6 +57,7 @@
 #include "SwitchHID.h"
 #include "SwitchTouch.h"
 #include "SwitchTouchFilter.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #define SWITCH_TOUCH_STATS 1
 #include "SwitchTouchTrace.h"
@@ -173,9 +174,7 @@ unsigned strength(const uint8_t *event)
 
 uint64_t ticksToUs(uint64_t ticks)
 {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(ticks, &ns);
-    return ns / 1000;
+    return switch_abs_to_us(ticks);
 }
 
 #if SWITCH_TOUCH_STATS
@@ -2140,9 +2139,7 @@ extern "C" uint64_t switch_touch_take_report(uint64_t before)
         return 0;
     if (!__atomic_compare_exchange_n(&gUnansweredReport, &stamp, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return 0;
-    uint64_t stale = 0;
-    nanoseconds_to_absolutetime(250000000ULL, &stale);
-    return before - stamp < stale ? stamp : 0;
+    return before - stamp < switch_abs_from_ms(250) ? stamp : 0;
 #else
     (void)before;
     return 0;

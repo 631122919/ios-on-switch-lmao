@@ -6,12 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int64_t sext_off(uint64_t v, unsigned bits)
-{
-    uint64_t m = 1ull << (bits - 1);
-    return (int64_t)((v ^ m) - m);
-}
-
 static bool mark_leaders(struct lift_ctx *c)
 {
     const struct a64lift_spec *sp = c->spec;
@@ -25,15 +19,15 @@ static bool mark_leaders(struct lift_ctx *c)
         if (w == 0xD65F03C0u || w == 0xD65F0BFFu || w == 0xD65F0FFFu || (w & 0xFFE0001Fu) == 0xD4200000u) {
             is_term = true;
         } else if ((w & 0xFC000000u) == 0x14000000u) {
-            off = sext_off(w & 0x3FFFFFFu, 26);
+            off = ir_sext64(w & 0x3FFFFFFu, 26);
             has_tgt = true;
             is_term = true;
         } else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) {
-            off = sext_off((w >> 5) & 0x7FFFFu, 19);
+            off = ir_sext64((w >> 5) & 0x7FFFFu, 19);
             has_tgt = true;
             is_term = true;
         } else if ((w & 0x7E000000u) == 0x36000000u) {
-            off = sext_off((w >> 5) & 0x3FFFu, 14);
+            off = ir_sext64((w >> 5) & 0x3FFFu, 14);
             has_tgt = true;
             is_term = true;
         }

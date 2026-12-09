@@ -60,51 +60,70 @@ NSDictionary *pipelined(id<MTLCommandBuffer> cb)
     return ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
 }
 
+struct PendingVariantEnv {
+    RenderCompiler compiler;
+    std::shared_ptr<HeldCompile> held;
+    id<MTLDevice> device = nil;
+    id<MTLRenderPipelineState> state = nil;
+    id<MTLTexture> sampled = nil;
+    id<MTLSamplerState> cubic = nil;
+    bool ok = false;
+
+    void init(const char *tag)
+    {
+        const std::string directory = dir() + "/" + tag + "-" + std::to_string(getpid());
+        mkdir(directory.c_str(), 0700);
+        ASSERT_TRUE(compiler.serve(directory));
+        held = std::make_shared<HeldCompile>();
+        kernel_model::model.compiler = [held = held, compile = kernel_model::model.compiler](const std::string &bytes) {
+            gm20b::CompileRequest request;
+            if (gm20b::decodeRequest(bytes, request) && !request.variant.cubic.empty()) {
+                std::unique_lock<std::mutex> l(held->lock);
+                held->opened.wait(l, [&] {
+                    return !held->held;
+                });
+            }
+            return compile(bytes);
+        };
+        NSString *why = nil;
+        device = metal_device_open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {}, kSampled).c_str(),
+                                   0, 0, &why);
+        ASSERT_TRUE(device != nil) << (why ? why.UTF8String : "");
+        const std::string cache = directory + "/cache";
+        mkdir(cache.c_str(), 0700);
+        metal_complete_states(cache.c_str(), nullptr);
+        id<MTLLibrary> library =
+            [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
+        ASSERT_TRUE(library != nil);
+        state = [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatBGRA8Unorm) error:nil];
+        sampled = image(device, MTLTextureUsageShaderRead);
+        cubic = cubicSampler(device);
+        ASSERT_TRUE(state != nil && sampled != nil && cubic != nil);
+        ok = true;
+    }
+};
+
 // A pass binding a variant still being made: it and the passes after it are encoded at the commit, those before it
 // ahead of it
 void aPendingVariantIsNotEncodedAhead(unsigned cubicPass)
 {
-    RenderCompiler compiler;
-    const std::string directory = dir() + "/pending-variant-" + std::to_string(getpid());
-    mkdir(directory.c_str(), 0700);
-    ASSERT_TRUE(compiler.serve(directory));
-    const auto held = std::make_shared<HeldCompile>();
-    kernel_model::model.compiler = [held, compile = kernel_model::model.compiler](const std::string &bytes) {
-        gm20b::CompileRequest request;
-        if (gm20b::decodeRequest(bytes, request) && !request.variant.cubic.empty()) {
-            std::unique_lock<std::mutex> l(held->lock);
-            held->opened.wait(l, [&] {
-                return !held->held;
-            });
-        }
-        return compile(bytes);
-    };
-    NSString *why = nil;
-    id<MTLDevice> device = metal_device_open(
-        writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {}, kSampled).c_str(), 0, 0, &why);
-    ASSERT_TRUE(device != nil) << (why ? why.UTF8String : "");
-    const std::string cache = directory + "/cache";
-    mkdir(cache.c_str(), 0700);
-    metal_complete_states(cache.c_str(), nullptr);
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
-    ASSERT_TRUE(library != nil);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatBGRA8Unorm) error:nil];
-    id<MTLTexture> sampled = image(device, MTLTextureUsageShaderRead);
-    id<MTLTexture> target = image(device, MTLTextureUsageRenderTarget);
-    id<MTLSamplerState> cubic = cubicSampler(device);
-    ASSERT_TRUE(state != nil && sampled != nil && target != nil && cubic != nil);
-    __unsafe_unretained SwitchMetalPipeline *pipeline = (SwitchMetalPipeline *)state;
+    PendingVariantEnv env;
+    env.init("pending-variant");
+    if (!env.ok)
+        return;
+    id<MTLTexture> target = image(env.device, MTLTextureUsageRenderTarget);
+    ASSERT_TRUE(target != nil);
+    __unsafe_unretained SwitchMetalPipeline *pipeline = (SwitchMetalPipeline *)env.state;
     const uint32_t base = program(pipeline->_raw->methods, 2);
     const size_t firstJob = kernel_model::model.jobs.size();
-    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    id<MTLCommandBuffer> commands = [[env.device newCommandQueue] commandBuffer];
     for (unsigned pass = 0; pass < kPasses; pass++) {
         id<MTLRenderCommandEncoder> encoder = [commands
             renderCommandEncoderWithDescriptor:colourPass(target, pass ? MTLLoadActionLoad : MTLLoadActionClear)];
-        [encoder setRenderPipelineState:state];
-        texture(encoder, 2, sampled);
+        [encoder setRenderPipelineState:env.state];
+        texture(encoder, 2, env.sampled);
         if (pass == cubicPass)
-            sampler(encoder, 2, cubic);
+            sampler(encoder, 2, env.cubic);
         for (unsigned d = 0; d < kDraws; d++)
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
@@ -115,7 +134,7 @@ void aPendingVariantIsNotEncodedAhead(unsigned cubicPass)
     ASSERT_EQ(pipeline->_variants.size(), 1u);
     gm20b::Variant<gm20b::Pipeline> &variant = *pipeline->_variants.begin()->second;
     EXPECT_EQ(variant.state(), gm20b::Variant<gm20b::Pipeline>::State::Pending);
-    held->open();
+    env.held->open();
     [commands commit];
     [commands waitUntilCompleted];
     EXPECT_EQ(commands.status, MTLCommandBufferStatusCompleted) << commands.error.description.UTF8String;
@@ -142,47 +161,23 @@ void aPendingVariantIsNotEncodedAhead(unsigned cubicPass)
 // to submit unrelated queues' command buffers.
 void waitingOnParkedVariantEntersCompileWaitWithoutBlockingAnotherQueue()
 {
-    RenderCompiler compiler;
+    PendingVariantEnv env;
     AsyncCompileTracker tracker;
-    const std::string directory = dir() + "/compile-wait-" + std::to_string(getpid());
-    mkdir(directory.c_str(), 0700);
-    ASSERT_TRUE(compiler.serve(directory));
-    const auto held = std::make_shared<HeldCompile>();
-    kernel_model::model.compiler = [held, compile = kernel_model::model.compiler](const std::string &bytes) {
-        gm20b::CompileRequest request;
-        if (gm20b::decodeRequest(bytes, request) && !request.variant.cubic.empty()) {
-            std::unique_lock<std::mutex> l(held->lock);
-            held->opened.wait(l, [&] {
-                return !held->held;
-            });
-        }
-        return compile(bytes);
-    };
-    NSString *why = nil;
-    id<MTLDevice> device = metal_device_open(
-        writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {}, kSampled).c_str(), 0, 0, &why);
-    ASSERT_TRUE(device != nil) << (why ? why.UTF8String : "");
-    const std::string cache = directory + "/cache";
-    mkdir(cache.c_str(), 0700);
-    metal_complete_states(cache.c_str(), nullptr);
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
-    ASSERT_TRUE(library != nil);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatBGRA8Unorm) error:nil];
-    id<MTLTexture> sampled = image(device, MTLTextureUsageShaderRead);
-    id<MTLTexture> targetA = image(device, MTLTextureUsageRenderTarget);
-    id<MTLTexture> targetB = image(device, MTLTextureUsageRenderTarget);
-    id<MTLSamplerState> cubic = cubicSampler(device);
-    ASSERT_TRUE(state != nil && sampled != nil && targetA != nil && targetB != nil && cubic != nil);
+    env.init("compile-wait");
+    if (!env.ok)
+        return;
+    id<MTLTexture> targetA = image(env.device, MTLTextureUsageRenderTarget);
+    id<MTLTexture> targetB = image(env.device, MTLTextureUsageRenderTarget);
+    ASSERT_TRUE(targetA != nil && targetB != nil);
 
-    id<MTLCommandQueue> queueA = [device newCommandQueue];
-    id<MTLCommandQueue> queueB = [device newCommandQueue];
+    id<MTLCommandQueue> queueA = [env.device newCommandQueue];
+    id<MTLCommandQueue> queueB = [env.device newCommandQueue];
 
     id<MTLCommandBuffer> cbA = [queueA commandBuffer];
     id<MTLRenderCommandEncoder> encA = [cbA renderCommandEncoderWithDescriptor:colourPass(targetA, MTLLoadActionClear)];
-    [encA setRenderPipelineState:state];
-    texture(encA, 2, sampled);
-    sampler(encA, 2, cubic);
+    [encA setRenderPipelineState:env.state];
+    texture(encA, 2, env.sampled);
+    sampler(encA, 2, env.cubic);
     [encA drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encA endEncoding];
     [cbA commit];
@@ -194,8 +189,8 @@ void waitingOnParkedVariantEntersCompileWaitWithoutBlockingAnotherQueue()
     // While queueA is parked waiting on the held cubic compile, an unrelated queue must complete immediately.
     id<MTLCommandBuffer> cbB = [queueB commandBuffer];
     id<MTLRenderCommandEncoder> encB = [cbB renderCommandEncoderWithDescriptor:colourPass(targetB, MTLLoadActionClear)];
-    [encB setRenderPipelineState:state];
-    texture(encB, 2, sampled);
+    [encB setRenderPipelineState:env.state];
+    texture(encB, 2, env.sampled);
     [encB drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encB endEncoding];
     [cbB commit];
@@ -204,7 +199,7 @@ void waitingOnParkedVariantEntersCompileWaitWithoutBlockingAnotherQueue()
 
     // waiterA must enter kernel CompileWait for cbA's pending cubic variant while the compile is held.
     const bool enteredCompileWait = tracker.waitForCompileWait(1, std::chrono::milliseconds(1500));
-    held->open();
+    env.held->open();
     waiterA.join();
     [cbA waitUntilCompleted];
     EXPECT_TRUE(enteredCompileWait)
@@ -214,35 +209,11 @@ void waitingOnParkedVariantEntersCompileWaitWithoutBlockingAnotherQueue()
 
 void pendingVariantWritingIOSurfacePromisesAtCommitBeforeCompileFinishes()
 {
-    RenderCompiler compiler;
+    PendingVariantEnv env;
     AsyncCompileTracker tracker;
-    const std::string directory = dir() + "/pending-surface-promise-" + std::to_string(getpid());
-    mkdir(directory.c_str(), 0700);
-    ASSERT_TRUE(compiler.serve(directory));
-    const auto held = std::make_shared<HeldCompile>();
-    kernel_model::model.compiler = [held, compile = kernel_model::model.compiler](const std::string &bytes) {
-        gm20b::CompileRequest request;
-        if (gm20b::decodeRequest(bytes, request) && !request.variant.cubic.empty()) {
-            std::unique_lock<std::mutex> l(held->lock);
-            held->opened.wait(l, [&] {
-                return !held->held;
-            });
-        }
-        return compile(bytes);
-    };
-    NSString *why = nil;
-    id<MTLDevice> device = metal_device_open(
-        writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {}, kSampled).c_str(), 0, 0, &why);
-    ASSERT_TRUE(device != nil) << (why ? why.UTF8String : "");
-    const std::string cache = directory + "/cache";
-    mkdir(cache.c_str(), 0700);
-    metal_complete_states(cache.c_str(), nullptr);
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
-    ASSERT_TRUE(library != nil);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatBGRA8Unorm) error:nil];
-    id<MTLTexture> sampled = image(device, MTLTextureUsageShaderRead);
-    id<MTLSamplerState> cubic = cubicSampler(device);
+    env.init("pending-surface-promise");
+    if (!env.ok)
+        return;
     IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
         (id)kIOSurfaceWidth : @64,
         (id)kIOSurfaceHeight : @64,
@@ -258,19 +229,19 @@ void pendingVariantWritingIOSurfacePromisesAtCommitBeforeCompileFinishes()
                                                                               mipmapped:NO];
     td.storageMode = MTLStorageModeShared;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+    id<MTLTexture> target = [env.device newTextureWithDescriptor:td iosurface:surface plane:0];
     CFRelease(surface);
-    ASSERT_TRUE(state != nil && sampled != nil && target != nil && cubic != nil);
+    ASSERT_TRUE(target != nil);
 
     kernel_model::Model &m = kernel_model::model;
-    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandQueue> queue = [env.device newCommandQueue];
     // Warm the channel so canCommitDirect() is true and only the pending cubic variant forces cb off tryCommitDirect.
     {
         id<MTLCommandBuffer> warm = [queue commandBuffer];
         id<MTLRenderCommandEncoder> enc =
             [warm renderCommandEncoderWithDescriptor:colourPass(target, MTLLoadActionClear)];
-        [enc setRenderPipelineState:state];
-        texture(enc, 2, sampled);
+        [enc setRenderPipelineState:env.state];
+        texture(enc, 2, env.sampled);
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
         [warm commit];
@@ -287,9 +258,9 @@ void pendingVariantWritingIOSurfacePromisesAtCommitBeforeCompileFinishes()
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:colourPass(target, MTLLoadActionClear)];
-    [enc setRenderPipelineState:state];
-    texture(enc, 2, sampled);
-    sampler(enc, 2, cubic);
+    [enc setRenderPipelineState:env.state];
+    texture(enc, 2, env.sampled);
+    sampler(enc, 2, env.cubic);
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     [cb commit];
@@ -303,7 +274,7 @@ void pendingVariantWritingIOSurfacePromisesAtCommitBeforeCompileFinishes()
         EXPECT_EQ(m.imports.count(m.promiseCalls.back().handles[0]), 1u);
     }
 
-    held->open();
+    env.held->open();
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
     {

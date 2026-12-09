@@ -614,6 +614,7 @@ public:
     }
 
     void destroyTexture(Texture &t);
+
     // Precomputed layout and VA=0 TIC templates for a private heap texture shape (patched with ticAt on creation).
     struct PreparedHeapTexture {
         bool ok = false;
@@ -642,6 +643,7 @@ public:
         uint32_t storeTic0[8] = {};
         uint32_t storeTicLater[8] = {};
     };
+
     static bool prepareHeapTexture(const TextureAsk &ask, uint32_t compressKind, PreparedHeapTexture &out);
     // Private render targets on compressed memory (private_comp.h): made when compressed memory of the size is
     // ready
@@ -650,8 +652,8 @@ public:
     bool createPreparedHeapCompressed(const PreparedHeapTexture &prepared, Texture &t, uint32_t arena = UINT32_MAX,
                                       uint64_t usedAfter = 0, uint64_t heapLimit = 0, bool *roomExceeded = nullptr,
                                       RecycledHeapShell *shell = nullptr, bool alreadyZeroed = false);
-    bool createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &prepared, Texture &t,
-                                 uint64_t heapUsed = 0, uint64_t heapLimit = 0, RecycledHeapShell *shell = nullptr,
+    bool createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &prepared, Texture &t, uint64_t heapUsed = 0,
+                                 uint64_t heapLimit = 0, RecycledHeapShell *shell = nullptr,
                                  bool alreadyZeroed = false);
     bool recycleHeapTexture(Texture &t, RecycledHeapShell &out);
     void destroyRecycledShell(RecycledHeapShell &shell);
@@ -2101,6 +2103,7 @@ private:
     size_t keptSweep_ = 0;
     std::vector<std::unique_ptr<NativeSurface>> nativeSurfaces_;
     uint64_t nativeGeneration_ = 0;
+    template <bool Writable> const Texture *nativeAccess(const Texture &source, NativeSurface *&owner, int &error);
     const Texture *nativeRead(const Texture &source, NativeSurface *&owner, int &error);
     const Texture *nativeWrite(const Texture &source, NativeSurface *&owner, int &error);
     // What teardown, trim, purge or creation rollback detaches under lock_ and frees synchronously once lock_ is let go
@@ -2467,6 +2470,10 @@ private:
     std::thread grower_;
     uint32_t clientStalls_ = 0;
     bool newChunk(uint64_t size, bool dedicated, std::unique_lock<gm20b::Mutex> &l, uint32_t &index);
+    bool finishOffLockAlloc(std::unique_lock<gm20b::Mutex> &l, bool made, Bo &bo);
+    static uint32_t takeChunkSlot(std::vector<Chunk> &chunks);
+    void finishPreparedHeapTexture(const PreparedHeapTexture &p, Texture &t, uint32_t tic, Texture::Chain *chain,
+                                   bool reuseChain, RecycledHeapShell *shell, bool reuseTic);
     void growLoop();
     void giveBackGrown(std::vector<Chunk> &chunks, uint32_t index, bool shared, std::unique_lock<gm20b::Mutex> &l);
     void startGrower();
@@ -2545,6 +2552,7 @@ private:
     std::array<Killed, 4> killedKept_{};
     uint32_t killedNext_ = 0;
     mutable std::atomic<uint32_t> killedError_{0};
+
     uint8_t *alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
     {
         const uint64_t at = (r.head + align - 1) & ~uint64_t(align - 1);
@@ -2555,6 +2563,7 @@ private:
         }
         return allocSlow(r, bytes, align, va);
     }
+
     uint8_t *allocSlow(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va);
     void retire(Ring &r, uint32_t seqno);
     bool ownWords(const Ring &r, uint64_t at, uint64_t bytes) const;

@@ -37,6 +37,7 @@ cc_library(
         "a64opt.h",
         "a64opt_clonemap.h",
         "bolt_pack.h",
+        "//kernel/switch:include/switch/bolt_arena.h",
     ],
     copts = COPTS,
     deps = ["//translate/arm64e:a64x"],

@@ -7,6 +7,7 @@
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "SwitchUSB.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 OSReturn switch_kernel_classes(void (*initialize)());
@@ -21,17 +22,10 @@ IOLock *gRunningLock;
 
 IOLock *runningLock()
 {
-    IOLock *lock = __atomic_load_n(&gRunningLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(lock != nullptr, 1))
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
+    IOLock *lock = switch_lazy_lock(gRunningLock);
+    if (__builtin_expect(!lock, 0))
         panic("SwitchUSB: no memory for SwitchXUDC running lock");
-    IOLock *none = nullptr;
-    if (__atomic_compare_exchange_n(&gRunningLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return lock;
 }
 }  // namespace
 

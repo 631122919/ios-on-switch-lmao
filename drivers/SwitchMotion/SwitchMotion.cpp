@@ -88,6 +88,7 @@
 #include "../TegraSPI/TegraSPI.h"
 #include "SwitchMotion.h"
 #include "SwitchMotionFusion.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #define SWITCH_MOTION_STATS 1
 #include "SwitchMotionStats.h"
@@ -467,9 +468,7 @@ SwitchMotionReport deviceReport(const FamilyInfo &info, Sensor sensor, const int
 
 uint64_t msToAbs(uint32_t ms)
 {
-    uint64_t abs = 0;
-    nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * 1000000, &abs);
-    return abs;
+    return switch_abs_from_ms(ms);
 }
 
 constexpr uint64_t packConfig(uint32_t intervalUS, uint32_t batchUS)
@@ -1636,7 +1635,7 @@ void SwitchMotion::apply(bool allowStepDown)
             on[Accel] = want[Accel];
             on[Gyro] = want[Gyro];
             rate = next;
-            nanoseconds_to_absolutetime(1000000000000ULL / info->rates[rate].milliHz, &periodAbs);
+            periodAbs = switch_abs_from_ns(1000000000000ULL / info->rates[rate].milliHz);
             pendingLogProgram = true;
             pendingLogBatch = batch;
             pendingLogInterval[Accel] = interval[Accel];
@@ -1715,11 +1714,9 @@ void SwitchMotion::fuse(Sensor sensor, const SwitchMotionReport &report, uint64_
         fusion.addAccel(sample);
         return;
     }
-    uint64_t gapNS = 0;
-    if (lastGyro && now > lastGyro)
-        absolutetime_to_nanoseconds(now - lastGyro, &gapNS);
+    const uint64_t gapUS = (lastGyro && now > lastGyro) ? switch_abs_to_us(now - lastGyro) : 0;
     lastGyro = now;
-    fusion.addGyro(sample, switchGyroGapMicros(gapNS / 1000, periodUS));
+    fusion.addGyro(sample, switchGyroGapMicros(gapUS, periodUS));
     if (++motionCount < motionEvery)
         return;
     motionCount = 0;

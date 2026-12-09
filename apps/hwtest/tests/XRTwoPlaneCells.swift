@@ -144,14 +144,10 @@ final class XRTwoPlaneCells {
         let r = (6, 4, 50, 33), color = SIMD4<Float>(1.125, -0.25, 0.375, 0.625)
         XRTwoPlaneTest.paint(&want, r, XRTwoPlaneTest.texel(color), width: width)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(
-                red: Double(c.x), green: Double(c.y), blue: Double(c.z), alpha: Double(c.w)
-            )
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                clear: MTLClearColor(red: Double(c.x), green: Double(c.y), blue: Double(c.z), alpha: Double(c.w))
+            ))!
             encoder.setRenderPipelineState(draw)
             GPU.draw(encoder, corners: GPU.pixelQuad(r.0, r.1, r.2, r.3, width: width, height: height), color: color)
             encoder.endEncoding()
@@ -165,11 +161,7 @@ final class XRTwoPlaneCells {
         let (width, height) = (XRTwoPlaneTest.width, XRTwoPlaneTest.height)
         let du = shift / Float(width), dv = shift / Float(height)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             encoder.setRenderPipelineState(pipeline)
             var corners = GPU.fullScreen
             var uvs: [SIMD2<Float>] = [SIMD2(du, 1 + dv), SIMD2(1 + du, 1 + dv), SIMD2(du, dv), SIMD2(1 + du, dv)]
@@ -202,11 +194,7 @@ final class XRTwoPlaneCells {
         }
         let target = try gpu.texture(.rgba16Float, XRTwoPlaneTest.width, XRTwoPlaneTest.height)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             var corners = GPU.fullScreen
             var uvs: [SIMD2<Float>] = [SIMD2(0, 1), SIMD2(1, 1), SIMD2(0, 0), SIMD2(1, 0)]
             encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

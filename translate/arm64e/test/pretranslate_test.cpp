@@ -73,6 +73,48 @@ void name16(std::vector<uint8_t> &b, size_t at, const char *n)
 
 // __TEXT (0x4000: __text, and __fips_hmacs before it with s.fips), __LINKEDIT (function starts, then an ad hoc
 // SHA-256 signature).
+void write_linkedit_cmd(std::vector<uint8_t> &b, size_t &at)
+{
+    put32(b, at, 0x19);
+    put32(b, at + 4, 72);
+    name16(b, at + 8, "__LINKEDIT");
+    put64(b, at + 24, kBase + kSeg);
+    put64(b, at + 32, kSeg);
+    put64(b, at + 40, kSeg);
+    put64(b, at + 48, b.size() - kSeg);
+    put32(b, at + 56, 1);
+    put32(b, at + 60, 1);
+    at += 72;
+}
+
+void write_adhoc_sig(std::vector<uint8_t> &b, size_t at, uint32_t sig_off, uint32_t sig_len, uint32_t cd_len,
+                     uint32_t hash_off, uint32_t ident_off, uint32_t pages, char ident_ch)
+{
+    put32(b, at, 0x1D);
+    put32(b, at + 4, 16);
+    put32(b, at + 8, sig_off);
+    put32(b, at + 12, sig_len);
+    putbe32(b, sig_off, 0xFADE0CC0);
+    putbe32(b, sig_off + 4, sig_len);
+    putbe32(b, sig_off + 8, 1);
+    putbe32(b, sig_off + 16, 20);
+    const size_t cd = sig_off + 20;
+    putbe32(b, cd, 0xFADE0C02);
+    putbe32(b, cd + 4, cd_len);
+    putbe32(b, cd + 8, 0x20400);
+    putbe32(b, cd + 12, 2);
+    putbe32(b, cd + 16, hash_off);
+    putbe32(b, cd + 20, ident_off);
+    putbe32(b, cd + 28, pages);
+    putbe32(b, cd + 32, sig_off);
+    b[cd + 36] = 32;
+    b[cd + 37] = 2;
+    b[cd + 39] = 12;
+    b[cd + ident_off] = static_cast<uint8_t>(ident_ch);
+    uint8_t h[A64X_CDHASH_SIZE];
+    EXPECT_EQ(a64x_cs_rehash(b.data(), b.size(), sig_off, sig_len, h, nullptr, 0), 0);
+}
+
 std::vector<uint8_t> build(const Spec &s)
 {
     const uint32_t text_cmd = s.fips ? 232 : 152;
@@ -114,16 +156,7 @@ std::vector<uint8_t> build(const Spec &s)
     put32(b, at + 124, 2);
     put32(b, at + 136, 0x80000400);
     at += 152;
-    put32(b, at, 0x19);
-    put32(b, at + 4, 72);
-    name16(b, at + 8, "__LINKEDIT");
-    put64(b, at + 24, kBase + kSeg);
-    put64(b, at + 32, kSeg);
-    put64(b, at + 40, kSeg);
-    put64(b, at + 48, b.size() - kSeg);
-    put32(b, at + 56, 1);
-    put32(b, at + 60, 1);
-    at += 72;
+    write_linkedit_cmd(b, at);
     std::vector<uint8_t> fs;
     uint64_t last = kBase;
     for (uint32_t k : s.starts) {
@@ -149,29 +182,7 @@ std::vector<uint8_t> build(const Spec &s)
         b[kFipsOff] ^= 1;
     if (!s.sign)
         return b;
-    put32(b, at, 0x1D);
-    put32(b, at + 4, 16);
-    put32(b, at + 8, sig_off);
-    put32(b, at + 12, sig_len);
-    putbe32(b, sig_off, 0xFADE0CC0);
-    putbe32(b, sig_off + 4, sig_len);
-    putbe32(b, sig_off + 8, 1);
-    putbe32(b, sig_off + 16, 20);
-    const size_t cd = sig_off + 20;
-    putbe32(b, cd, 0xFADE0C02);
-    putbe32(b, cd + 4, cd_len);
-    putbe32(b, cd + 8, 0x20400);
-    putbe32(b, cd + 12, 2);
-    putbe32(b, cd + 16, hash_off);
-    putbe32(b, cd + 20, ident_off);
-    putbe32(b, cd + 28, pages);
-    putbe32(b, cd + 32, sig_off);
-    b[cd + 36] = 32;
-    b[cd + 37] = 2;
-    b[cd + 39] = 12;
-    b[cd + ident_off] = 't';
-    uint8_t h[A64X_CDHASH_SIZE];
-    EXPECT_EQ(a64x_cs_rehash(b.data(), b.size(), sig_off, sig_len, h, nullptr, 0), 0);
+    write_adhoc_sig(b, at, sig_off, sig_len, cd_len, hash_off, ident_off, pages, 't');
     return b;
 }
 
@@ -179,6 +190,7 @@ struct Result {
     std::vector<uint8_t> in, out;
     a64x_macho m{};
     a64x_pt_result r{};
+    a64x_pt_check v{};
     long verified = -2;
     char err[256] = {};
 };
@@ -189,10 +201,22 @@ void run(const Spec &s, Result &x)
     x.out.assign(x.in.size(), 0);
     ASSERT_EQ(a64x_macho_parse(x.in.data(), x.in.size(), &x.m, x.err, sizeof(x.err)), 0) << x.err;
     ASSERT_EQ(a64x_pretranslate(&x.m, x.out.data(), &x.r, x.err, sizeof(x.err)), 0) << x.err;
-    if (x.r.status == A64X_PT_TRANSLATED) {
-        a64x_pt_check v;
-        x.verified = a64x_pt_verify(&x.m, x.out.data(), &v, x.err, sizeof(x.err));
-    }
+    if (x.r.status == A64X_PT_TRANSLATED)
+        x.verified = a64x_pt_verify(&x.m, x.out.data(), &x.v, x.err, sizeof(x.err));
+}
+
+void run_opt(const Spec &s, Result &x, uint64_t clone_budget_bytes = 0)
+{
+    x.in = build(s);
+    x.out.assign(x.in.size(), 0);
+    ASSERT_EQ(a64x_macho_parse(x.in.data(), x.in.size(), &x.m, x.err, sizeof(x.err)), 0) << x.err;
+    a64x_pt_opts opts{};
+    opts.optimize = true;
+    opts.require_adhoc_cs = true;
+    opts.clone_budget_bytes = clone_budget_bytes;
+    ASSERT_EQ(a64x_pretranslate_opts(&x.m, x.out.data(), &opts, &x.r, x.err, sizeof(x.err)), 0) << x.err;
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    x.verified = a64x_pt_verify(&x.m, x.out.data(), &x.v, x.err, sizeof(x.err));
 }
 
 uint32_t text(const Result &x, size_t k)
@@ -910,16 +934,7 @@ TEST(Pretranslate, UnwindInfoLandingPadBlocksInlineOverwrite)
     put32(b, sc + 52, 2);
     put32(b, sc + 64, 0x80000400);
     at += text_cmd;
-    put32(b, at, 0x19);
-    put32(b, at + 4, 72);
-    name16(b, at + 8, "__LINKEDIT");
-    put64(b, at + 24, kBase + kSeg);
-    put64(b, at + 32, kSeg);
-    put64(b, at + 40, kSeg);
-    put64(b, at + 48, b.size() - kSeg);
-    put32(b, at + 56, 1);
-    put32(b, at + 60, 1);
-    at += 72;
+    write_linkedit_cmd(b, at);
     // LC_FUNCTION_STARTS: single function at kTextOff (0x1000 -> ULEB128 0x80 0x20)
     b[fs_off] = 0x80;
     b[fs_off + 1] = 0x20;
@@ -928,10 +943,6 @@ TEST(Pretranslate, UnwindInfoLandingPadBlocksInlineOverwrite)
     put32(b, at + 8, fs_off);
     put32(b, at + 12, 3);
     at += 16;
-    put32(b, at, 0x1D);
-    put32(b, at + 4, 16);
-    put32(b, at + 8, sig_off);
-    put32(b, at + 12, sig_len);
     // __unwind_info v1: index at +28 (2 entries = 24 bytes), LSDA table at +52 (1 entry = 8 bytes)
     put32(b, kUiOff + 0, 1);
     put32(b, kUiOff + 20, 28);
@@ -946,26 +957,7 @@ TEST(Pretranslate, UnwindInfoLandingPadBlocksInlineOverwrite)
     const uint8_t lsda[] = {0xFF, 0xFF, 0x01, 0x04, 0x00, 0x04, 0x08, 0x00};
     memcpy(&b[kLsdaOff], lsda, sizeof(lsda));
     memcpy(&b[kTextOff], code, sizeof(code));
-    // Ad hoc SHA-256 signature
-    putbe32(b, sig_off, 0xFADE0CC0);
-    putbe32(b, sig_off + 4, sig_len);
-    putbe32(b, sig_off + 8, 1);
-    putbe32(b, sig_off + 16, 20);
-    const size_t cd = sig_off + 20;
-    putbe32(b, cd, 0xFADE0C02);
-    putbe32(b, cd + 4, cd_len);
-    putbe32(b, cd + 8, 0x20400);
-    putbe32(b, cd + 12, 2);
-    putbe32(b, cd + 16, hash_off);
-    putbe32(b, cd + 20, ident_off);
-    putbe32(b, cd + 28, pages);
-    putbe32(b, cd + 32, sig_off);
-    b[cd + 36] = 32;
-    b[cd + 37] = 2;
-    b[cd + 39] = 12;
-    b[cd + ident_off] = 'u';
-    uint8_t h[A64X_CDHASH_SIZE];
-    ASSERT_EQ(a64x_cs_rehash(b.data(), b.size(), sig_off, sig_len, h, nullptr, 0), 0);
+    write_adhoc_sig(b, at, sig_off, sig_len, cd_len, hash_off, ident_off, pages, 'u');
 
     a64x_macho m{};
     char err[256] = {};
@@ -1213,76 +1205,51 @@ TEST(Pretranslate, OptInPlaceTailCloneCallerRedirectAndVerifierRejection)
     };
     s.starts = {0, 6, 9};
 
-    std::vector<uint8_t> in = build(s);
-    a64x_macho m{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_macho_parse(in.data(), in.size(), &m, err, sizeof(err)), 0) << err;
+    Result x;
+    run_opt(s, x);
+    EXPECT_EQ(x.r.opt_fns, 2u);
+    EXPECT_EQ(x.r.opt_inplace_fns, 1u);
+    EXPECT_EQ(x.r.opt_clone_fns, 1u);
+    EXPECT_GT(x.r.opt_clone_words, 0u);
+    EXPECT_EQ(x.r.opt_inlined_sites, 1u);
+    EXPECT_EQ(x.r.opt_callers_redirected, 1u);
+    ASSERT_EQ(x.verified, 1) << x.err;
+    EXPECT_EQ(x.v.opt_fns, 2u);
+    EXPECT_EQ(x.v.left_baseline, 0u);
+    EXPECT_EQ(x.v.entered_stub_words, 0u);
 
-    std::vector<uint8_t> out(in.size(), 0);
-    a64x_pt_opts opts{};
-    opts.optimize = true;
-    opts.require_adhoc_cs = true;
-    a64x_pt_result r{};
-    ASSERT_EQ(a64x_pretranslate_opts(&m, out.data(), &opts, &r, err, sizeof(err)), 0) << err;
-    ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
-    EXPECT_EQ(r.opt_fns, 2u);
-    EXPECT_EQ(r.opt_inplace_fns, 1u);
-    EXPECT_EQ(r.opt_clone_fns, 1u);
-    EXPECT_GT(r.opt_clone_words, 0u);
-    EXPECT_EQ(r.opt_inlined_sites, 1u);
-    EXPECT_EQ(r.opt_callers_redirected, 1u);
-
-    a64x_pt_check v{};
-    ASSERT_EQ(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 1) << err;
-    EXPECT_EQ(v.opt_fns, 2u);
-    EXPECT_EQ(v.left_baseline, 0u);
-    EXPECT_EQ(v.entered_stub_words, 0u);
-
-    EXPECT_EQ(get32(out.data() + kTextOff + 0), kAdd);
-    EXPECT_EQ(get32(out.data() + kTextOff + 4), kRet);
-    EXPECT_EQ(get32(out.data() + kTextOff + 8), kNop);
+    EXPECT_EQ(text(x, 0), kAdd);
+    EXPECT_EQ(text(x, 1), kRet);
+    EXPECT_EQ(text(x, 2), kNop);
 
     uint64_t tail_lo = 0, tail_hi = 0;
-    a64x_pt_tail(&m, &tail_lo, &tail_hi);
-    const uint32_t f1_br = get32(out.data() + kTextOff + 6 * 4);
+    a64x_pt_tail(&x.m, &tail_lo, &tail_hi);
+    const uint32_t f1_br = text(x, 6);
     ASSERT_EQ(f1_br & 0xFC000000u, 0x14000000u);
     const uint64_t clone_off = target(f1_br, kTextOff + 6 * 4);
     EXPECT_GE(clone_off, tail_lo);
     EXPECT_LT(clone_off, tail_hi);
-    EXPECT_EQ(get32(out.data() + kTextOff + 7 * 4), kNop);
-    EXPECT_EQ(get32(out.data() + kTextOff + 8 * 4), kNop);
-    const uint32_t caller_bl = get32(out.data() + kTextOff + 10 * 4);
+    EXPECT_EQ(text(x, 7), kNop);
+    EXPECT_EQ(text(x, 8), kNop);
+    const uint32_t caller_bl = text(x, 10);
     ASSERT_EQ(caller_bl & 0xFC000000u, 0x94000000u);
     EXPECT_EQ(target(caller_bl, kTextOff + 10 * 4), clone_off);
 
     uint64_t so = 0, ss = 0;
-    ASSERT_EQ(a64x_cs_find(out.data(), out.size(), &so, &ss), 0);
+    ASSERT_EQ(a64x_cs_find(x.out.data(), x.out.size(), &so, &ss), 0);
     auto rehash_and_fail = [&](std::vector<uint8_t> bad) {
         uint8_t h[A64X_CDHASH_SIZE];
-        ASSERT_EQ(a64x_cs_rehash(bad.data(), bad.size(), so, ss, h, err, sizeof(err)), 0);
+        ASSERT_EQ(a64x_cs_rehash(bad.data(), bad.size(), so, ss, h, x.err, sizeof(x.err)), 0);
         a64x_pt_check bv{};
-        EXPECT_LT(a64x_pt_verify(&m, bad.data(), &bv, err, sizeof(err)), 0);
+        EXPECT_LT(a64x_pt_verify(&x.m, bad.data(), &bv, x.err, sizeof(x.err)), 0);
     };
 
-    {
-        std::vector<uint8_t> bad = out;
-        put32(bad, clone_off, kNop);
-        rehash_and_fail(std::move(bad));
-    }
-    {
-        std::vector<uint8_t> bad = out;
-        put32(bad, kTextOff + 0, kNop);
-        rehash_and_fail(std::move(bad));
-    }
-    {
-        std::vector<uint8_t> bad = out;
-        put32(bad, kTextOff + 7 * 4, kAdd);
-        rehash_and_fail(std::move(bad));
-    }
-    {
-        std::vector<uint8_t> bad = out;
-        const int64_t diff = static_cast<int64_t>((clone_off + 4) - (kTextOff + 10 * 4));
-        put32(bad, kTextOff + 10 * 4, 0x94000000u | (static_cast<uint32_t>(diff >> 2) & 0x3FFFFFFu));
+    const uint64_t bad_offs[] = {clone_off, kTextOff + 0, kTextOff + 7 * 4, kTextOff + 10 * 4};
+    const int64_t bad_diff = static_cast<int64_t>((clone_off + 4) - (kTextOff + 10 * 4));
+    const uint32_t bad_words[] = {kNop, kNop, kAdd, 0x94000000u | (static_cast<uint32_t>(bad_diff >> 2) & 0x3FFFFFFu)};
+    for (size_t i = 0; i < 4; i++) {
+        std::vector<uint8_t> bad = x.out;
+        put32(bad, bad_offs[i], bad_words[i]);
         rehash_and_fail(std::move(bad));
     }
 }
@@ -1295,24 +1262,13 @@ TEST(Pretranslate, OptCloneBudgetCapAndExternalEntryGuardAndZeroTailRetry)
             kLdaddal, kAdd, kRet, kLdaddal, kAdd, kRet, kLdaddal, kAdd, kRet,
         };
         s.starts = {0, 3, 6};
-        std::vector<uint8_t> in = build(s);
-        a64x_macho m{};
-        char err[256] = {};
-        ASSERT_EQ(a64x_macho_parse(in.data(), in.size(), &m, err, sizeof(err)), 0) << err;
-        std::vector<uint8_t> out(in.size(), 0);
-        a64x_pt_opts opts{};
-        opts.optimize = true;
-        opts.require_adhoc_cs = true;
-        opts.clone_budget_bytes = 36;
-        a64x_pt_result r{};
-        ASSERT_EQ(a64x_pretranslate_opts(&m, out.data(), &opts, &r, err, sizeof(err)), 0) << err;
-        ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
-        EXPECT_EQ(r.opt_clone_fns, 1u);
-        EXPECT_LE(r.opt_clone_words * 4u, 36u);
-        a64x_pt_check v{};
-        ASSERT_EQ(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 3) << err;
-        EXPECT_EQ(v.opt_fns, 1u);
-        EXPECT_EQ(v.left_baseline, 0u);
+        Result x;
+        run_opt(s, x, 36);
+        EXPECT_EQ(x.r.opt_clone_fns, 1u);
+        EXPECT_LE(x.r.opt_clone_words * 4u, 36u);
+        ASSERT_EQ(x.verified, 3) << x.err;
+        EXPECT_EQ(x.v.opt_fns, 1u);
+        EXPECT_EQ(x.v.left_baseline, 0u);
     }
 
     {
@@ -1323,39 +1279,18 @@ TEST(Pretranslate, OptCloneBudgetCapAndExternalEntryGuardAndZeroTailRetry)
             kRet,
         };
         s.starts = {0, 6};
-        std::vector<uint8_t> in = build(s);
-        a64x_macho m{};
-        char err[256] = {};
-        ASSERT_EQ(a64x_macho_parse(in.data(), in.size(), &m, err, sizeof(err)), 0) << err;
-        std::vector<uint8_t> out(in.size(), 0);
-        a64x_pt_opts opts{};
-        opts.optimize = true;
-        opts.require_adhoc_cs = true;
-        a64x_pt_result r{};
-        ASSERT_EQ(a64x_pretranslate_opts(&m, out.data(), &opts, &r, err, sizeof(err)), 0) << err;
-        ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
-        EXPECT_EQ(r.opt_fns, 0u) << "externally entered interior word must block a64opt";
-        EXPECT_EQ(get32(out.data() + kTextOff + 3 * 4), kAdd);
-        a64x_pt_check v{};
-        ASSERT_GE(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 0) << err;
+        Result x;
+        run_opt(s, x);
+        EXPECT_EQ(x.r.opt_fns, 0u) << "externally entered interior word must block a64opt";
+        EXPECT_EQ(text(x, 3), kAdd);
+        ASSERT_GE(x.verified, 0) << x.err;
     }
 
     {
-        Spec s = split_casal();
-        std::vector<uint8_t> in = build(s);
-        a64x_macho m{};
-        char err[256] = {};
-        ASSERT_EQ(a64x_macho_parse(in.data(), in.size(), &m, err, sizeof(err)), 0) << err;
-        std::vector<uint8_t> out(in.size(), 0);
-        a64x_pt_opts opts{};
-        opts.optimize = true;
-        opts.require_adhoc_cs = true;
-        a64x_pt_result r{};
-        ASSERT_EQ(a64x_pretranslate_opts(&m, out.data(), &opts, &r, err, sizeof(err)), 0) << err;
-        ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
-        a64x_pt_check v{};
-        ASSERT_EQ(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 1) << err;
-        EXPECT_EQ(v.left_baseline, 0u);
+        Result x;
+        run_opt(split_casal(), x);
+        ASSERT_EQ(x.verified, 1) << x.err;
+        EXPECT_EQ(x.v.left_baseline, 0u);
     }
 }
 

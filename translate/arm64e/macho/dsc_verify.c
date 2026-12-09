@@ -1,12 +1,12 @@
 #include "dsc.h"
 #include "macho.h"
+#include "macho_util.h"
 #include "splice.h"
 #include "stub_split.h"
 
 #include "../a64x/a64x.h"
 #include "../opt/bolt_pack.h"
 
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,33 +14,9 @@
 #define PAGE  4096u
 #define WORDS (PAGE / 4)
 #define RET   0xD65F03C0u
-
-static int fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-
-static int fail(char *err, size_t errlen, const char *fmt, ...)
-{
-    if (err && errlen) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(err, errlen, fmt, ap);
-        va_end(ap);
-    }
-    return -1;
-}
-
-static uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static uint64_t rd64(const uint8_t *p)
-{
-    uint64_t v;
-    memcpy(&v, p, 8);
-    return v;
-}
+#define rd32  a64x_rd32
+#define rd64  a64x_rd64
+#define fail  a64x_fail
 
 /*
  * every executable mapping of the cache, sorted by address, with per-word verification bitmaps
@@ -55,6 +31,12 @@ struct xmap {
 
 #define MAX_FIPS 16
 
+struct va_set {
+    uint64_t *tab;
+    size_t cap;
+    size_t len;
+};
+
 struct cache {
     struct xmap *maps;
     int n;
@@ -62,9 +44,7 @@ struct cache {
     uint64_t fips[MAX_FIPS]; /* the FIPS integrity MACs' addresses, each the one a64x_fips_rewrite leaves */
     int nfips, bad_fips;
     const uint8_t *orig, *out; /* the file a64x_dsc_fips_each is walking, before and after */
-    uint64_t *splice_ok_tab;   /* open-addressed memo set of verified splice/clone entry VAs */
-    size_t splice_ok_cap;
-    size_t splice_ok_len;
+    struct va_set splice_ok;   /* open-addressed memo set of verified splice/clone entry VAs */
     uint64_t bolt_table_lo, bolt_table_hi;
 };
 
@@ -220,76 +200,14 @@ static void mark_hole(void *ctx, uint32_t index, uint32_t nwords)
         h->freed[k >> 3] |= (uint8_t)(1u << (k & 7));
 }
 
-/* PC-relative branch: 1 = B, 3 = BL, 2 = conditional (falls through too), 0 = none */
-static int branch(uint32_t w, uint64_t pc, uint64_t *t)
+static bool freed_word_cb(const void *ctx, uint64_t addr, uint32_t *out)
 {
-    if ((w & 0x7C000000u) == 0x14000000u) {
-        *t = pc + (uint64_t)((int64_t)((int32_t)(w << 6) >> 6) * 4);
-        return (w & 0x80000000u) ? 3 : 1;
-    }
-    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) {
-        *t = pc + (uint64_t)((int64_t)((int32_t)(w << 8) >> 13) * 4);
-        return (w & 0xFF00000Fu) == 0x5400000Eu ? 1 : 2;
-    }
-    if ((w & 0x7E000000u) == 0x36000000u) {
-        *t = pc + (uint64_t)((int64_t)((int32_t)(w << 13) >> 18) * 4);
-        return 2;
-    }
-    return 0;
+    return freed_at((const struct cache *)ctx, addr, out);
 }
 
-/* every path from the site's branch stays in freed words until it reaches site + 4 (B form) or RET (BL form) */
 static bool follow(const struct cache *c, uint64_t site, uint32_t w)
 {
-    uint64_t start, work[64], seen[1024];
-    int kind = branch(w, site, &start), nw = 0, ns = 0;
-    if (kind != 1 && kind != 3)
-        return false;
-    bool bl = kind == 3;
-    work[nw++] = start;
-    while (nw) {
-        uint64_t pc = work[--nw];
-        for (;;) {
-            bool dup = false;
-            for (int i = 0; i < ns && !dup; i++)
-                dup = seen[i] == pc;
-            if (dup)
-                break;
-            if (ns == 1024)
-                return false;
-            seen[ns++] = pc;
-            uint32_t x;
-            if (!freed_at(c, pc, &x))
-                return false;
-            if (a64x_class_is_baseline(a64x_classify(x)))
-                return false;
-            if (bl && x == RET)
-                break;
-            if ((x & 0xFE000000u) == 0xD6000000u)
-                return false;
-            uint64_t t;
-            int k = branch(x, pc, &t);
-            if (k == 3)
-                return false;
-            if (k == 0) {
-                pc += 4;
-                continue;
-            }
-            if (!bl && t == site + 4) {
-                if (k == 1)
-                    break;
-                pc += 4;
-                continue;
-            }
-            if (k == 2) {
-                if (nw == 64)
-                    return false;
-                work[nw++] = pc + 4;
-            }
-            pc = t;
-        }
-    }
-    return true;
+    return a64x_follow_freed_stub(site, w, freed_word_cb, c);
 }
 
 static bool is_stub_class(enum a64x_class c, uint32_t w)
@@ -325,14 +243,14 @@ static bool splice_ext_target_ok(const struct cache *c, uint64_t t)
            !a64x_class_is_baseline(a64x_classify(tw));
 }
 
-static bool splice_memo_has(const struct cache *c, uint64_t va)
+static bool va_set_has(const struct va_set *s, uint64_t va)
 {
-    if (!c->splice_ok_cap || va == 0)
+    if (!s->cap || va == 0)
         return false;
-    size_t mask = c->splice_ok_cap - 1;
+    size_t mask = s->cap - 1;
     size_t idx = (size_t)((va >> 2) * 0x9E3779B97F4A7C15ull) & mask;
     for (;;) {
-        uint64_t k = c->splice_ok_tab[idx];
+        uint64_t k = s->tab[idx];
         if (k == 0)
             return false;
         if (k == va)
@@ -340,46 +258,6 @@ static bool splice_memo_has(const struct cache *c, uint64_t va)
         idx = (idx + 1) & mask;
     }
 }
-
-static void splice_memo_put(struct cache *c, uint64_t va)
-{
-    if (va == 0)
-        return;
-    if ((c->splice_ok_len + 1) * 2 > c->splice_ok_cap) {
-        size_t nc = c->splice_ok_cap ? c->splice_ok_cap * 2 : 1024;
-        uint64_t *nt = calloc(nc, sizeof(*nt));
-        if (!nt)
-            return;
-        size_t mask = nc - 1;
-        for (size_t i = 0; i < c->splice_ok_cap; i++) {
-            uint64_t k = c->splice_ok_tab[i];
-            if (!k)
-                continue;
-            size_t idx = (size_t)((k >> 2) * 0x9E3779B97F4A7C15ull) & mask;
-            while (nt[idx])
-                idx = (idx + 1) & mask;
-            nt[idx] = k;
-        }
-        free(c->splice_ok_tab);
-        c->splice_ok_tab = nt;
-        c->splice_ok_cap = nc;
-    }
-    size_t mask = c->splice_ok_cap - 1;
-    size_t idx = (size_t)((va >> 2) * 0x9E3779B97F4A7C15ull) & mask;
-    while (c->splice_ok_tab[idx]) {
-        if (c->splice_ok_tab[idx] == va)
-            return;
-        idx = (idx + 1) & mask;
-    }
-    c->splice_ok_tab[idx] = va;
-    c->splice_ok_len++;
-}
-
-struct va_set {
-    uint64_t *tab;
-    size_t cap;
-    size_t len;
-};
 
 static bool va_set_put(struct va_set *s, uint64_t va)
 {
@@ -434,7 +312,7 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
 {
     if (why && whylen)
         why[0] = '\0';
-    if (splice_memo_has(c, start))
+    if (va_set_has(&c->splice_ok, start))
         return true;
     uint32_t tmp;
     if (!splice_gap_at(c, start, &tmp)) {
@@ -449,7 +327,7 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
     while (nw && ok) {
         uint64_t pc = work[--nw];
         for (;;) {
-            if (splice_memo_has(c, pc))
+            if (va_set_has(&c->splice_ok, pc))
                 break;
             if (!va_set_put(&seen, pc))
                 break;
@@ -474,14 +352,14 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
                 break;
             }
             uint64_t t;
-            int k = branch(x, pc, &t);
+            int k = a64x_decode_branch(x, pc, &t);
             if (k == 0) {
                 pc += 4;
                 continue;
             }
             if (k == 3) {
                 if (splice_gap_at(c, t, &tmp)) {
-                    if (!splice_memo_has(c, t) &&
+                    if (!va_set_has(&c->splice_ok, t) &&
                         (!va_push(&work, &nw, &wcap, t) || !va_push(&gap_entries, &ng, &gcap, t))) {
                         ok = false;
                         break;
@@ -498,7 +376,7 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
             }
             if (k == 1) {
                 if (splice_gap_at(c, t, &tmp)) {
-                    if (splice_memo_has(c, t))
+                    if (va_set_has(&c->splice_ok, t))
                         break;
                     if (!va_push(&gap_entries, &ng, &gcap, t)) {
                         ok = false;
@@ -535,7 +413,7 @@ static bool follow_splice(struct cache *c, uint64_t start, char *why, size_t why
     free(work);
     if (ok) {
         for (size_t i = 0; i < ng; i++)
-            splice_memo_put(c, gap_entries[i]);
+            (void)va_set_put(&c->splice_ok, gap_entries[i]);
     }
     free(gap_entries);
     return ok;
@@ -819,211 +697,52 @@ static int mark_spliced_inplace(struct cache *c, const struct a64x_dsc_file *ori
     return 0;
 }
 
-struct inline_ctx {
+struct dsc_iv_ctx {
     const struct cache *c;
     const struct xmap *m;
+    struct a64x_dsc_verify *v;
 };
 
-static bool inline_out_word(const void *ctx, uint64_t va, uint32_t *w)
+static bool dsc_iv_eligible(const void *ctx, uint64_t idx)
 {
-    const struct inline_ctx *ic = ctx;
-    return map_out_word(ic->m, va, w);
+    const struct dsc_iv_ctx *ic = ctx;
+    return map_is_code(ic->c, ic->m, ic->m->addr + 4 * idx);
 }
 
-static bool inline_freed_word(const void *ctx, uint64_t va, uint32_t *w)
+static bool dsc_iv_freed_word(const void *ctx, uint64_t va, uint32_t *w)
 {
-    const struct inline_ctx *ic = ctx;
+    const struct dsc_iv_ctx *ic = ctx;
     return freed_at(ic->c, va, w);
+}
+
+static void dsc_iv_on_site(void *ctx, int cls)
+{
+    struct dsc_iv_ctx *ic = ctx;
+    ic->v->sites_ok++;
+    ic->v->inline_sites++;
+    ic->v->sites[cls]++;
 }
 
 static int check_inline_map(const struct cache *c, const struct xmap *m, struct a64x_dsc_verify *v, char *err,
                             size_t errlen)
 {
-    const uint64_t nw = m->size / 4;
-    struct inline_ctx ictx = {c, m};
-    for (uint64_t k = 0; k < nw;) {
-        uint64_t va = m->addr + 4 * k;
-        uint32_t was = rd32(m->in + 4 * k), now = rd32(m->out + 4 * k), one;
-        if (!map_is_code(c, m, va) || (m->freed[k >> 3] & (1u << (k & 7))) ||
-            (m->hoisted_head[k >> 3] & (1u << (k & 7))) || was == now || !a64x_inline_is_start(now)) {
-            k++;
-            continue;
-        }
-        enum a64x_class cw = a64x_classify(was);
-        bool head = (m->dead_head[k >> 3] & (1u << (k & 7))) != 0;
-        if (!a64x_class_is_lse(cw) && !head && !a64x_is_pac_nop(was)) {
-            k++;
-            continue;
-        }
-        if (head && now == (0x14000000u | ((was == 0xD50323FFu || was == 0xD50323BFu) ? 4u : 6u))) {
-            k++;
-            continue;
-        }
-        if (a64x_rewrite1(was, &one) && one == now) {
-            k++;
-            continue;
-        }
-        uint64_t p = k, lse_va = 0;
-        uint32_t lse_word = 0;
-        enum a64x_class lse_cls = A64X_OK;
-        bool seen_lse = false, seen_ldxr = false;
-        while (p < nw && p - k < A64X_STUB_MAX) {
-            uint64_t pva = m->addr + 4 * p;
-            if (p > k && (m->entered[p >> 3] & (1u << (p & 7))))
-                break;
-            if (!map_is_code(c, m, pva) || (m->hoisted_head[p >> 3] & (1u << (p & 7))))
-                break;
-            uint32_t ow = rd32(m->in + 4 * p), nw_w = rd32(m->out + 4 * p);
-            if (p > k && seen_ldxr && a64x_inline_is_start(nw_w))
-                break;
-            if (m->dead_head[p >> 3] & (1u << (p & 7))) {
-                uint32_t clen = (ow == 0xD50323FFu || ow == 0xD50323BFu) ? 4u : 6u;
-                if (p + clen > nw || nw_w == (0x14000000u | clen))
-                    break;
-                bool ok = true, saw = seen_ldxr;
-                for (uint32_t j = 0; j < clen && ok; j++) {
-                    uint64_t pj = p + j;
-                    uint32_t cwj = rd32(m->out + 4 * pj);
-                    if (!map_is_code(c, m, m->addr + 4 * pj))
-                        ok = false;
-                    if (j > 0 && (m->entered[pj >> 3] & (1u << (pj & 7))))
-                        ok = false;
-                    if (pj > k && saw && a64x_inline_is_start(cwj))
-                        ok = false;
-                    saw |= a64x_inline_is_ldxr(cwj);
-                }
-                if (!ok)
-                    break;
-                seen_ldxr = saw;
-                p += clen;
-                continue;
-            }
-            if (m->freed[p >> 3] & (1u << (p & 7)))
-                break;
-            enum a64x_class oc = a64x_classify(ow);
-            if (a64x_class_is_lse(oc)) {
-                if (seen_lse)
-                    break;
-                seen_lse = true;
-                lse_va = pva;
-                lse_word = ow;
-                lse_cls = oc;
-                seen_ldxr |= a64x_inline_is_ldxr(nw_w);
-                p++;
-                continue;
-            }
-            if (a64x_is_pac_nop(ow)) {
-                if (p > k && (ow == nw_w || (a64x_rewrite1(ow, &one) && one == nw_w)))
-                    break;
-                seen_ldxr |= a64x_inline_is_ldxr(nw_w);
-                p++;
-                continue;
-            }
-            break;
-        }
-        uint64_t win_lo = m->addr + 4 * k, win_hi = m->addr + 4 * p;
-        if (!seen_lse || !a64x_inline_follow_ext(win_lo, win_hi, inline_out_word, inline_freed_word, &ictx)) {
-            k++;
-            continue;
-        }
-        if (!a64x_inline_ordered(lse_word, win_lo, win_hi, map_out_word, m))
-            return fail(err, errlen,
-                        "site at 0x%llx: the inline sequence of %08x has no DMB ISH after its store-exclusive",
-                        (unsigned long long)lse_va, lse_word);
-        for (uint64_t q = k; q < p; q++) {
-            m->inlined[q >> 3] |= (uint8_t)(1u << (q & 7));
-            m->freed[q >> 3] &= (uint8_t)~(1u << (q & 7));
-        }
-        v->sites_ok++;
-        v->inline_sites++;
-        v->sites[lse_cls]++;
-        k = p;
-    }
-    for (uint64_t k = 0; k < nw;) {
-        uint64_t va = m->addr + 4 * k;
-        uint32_t was = rd32(m->in + 4 * k), now = rd32(m->out + 4 * k), one;
-        if (!map_is_code(c, m, va) || (m->freed[k >> 3] & (1u << (k & 7))) || (m->inlined[k >> 3] & (1u << (k & 7))) ||
-            (m->hoisted_head[k >> 3] & (1u << (k & 7))) || was == now) {
-            k++;
-            continue;
-        }
-        bool head = (m->dead_head[k >> 3] & (1u << (k & 7))) != 0;
-        if (!a64x_inline_tiny_len(was) && !head && !a64x_is_pac_nop(was)) {
-            k++;
-            continue;
-        }
-        if (head && now == (0x14000000u | ((was == 0xD50323FFu || was == 0xD50323BFu) ? 4u : 6u))) {
-            k++;
-            continue;
-        }
-        if (a64x_rewrite1(was, &one) && one == now) {
-            k++;
-            continue;
-        }
-        uint64_t p = k;
-        int tiny_len = 0;
-        enum a64x_class tiny_cls = A64X_OK;
-        while (p < nw && p - k < 7) {
-            uint64_t pva = m->addr + 4 * p;
-            if (p > k && (m->entered[p >> 3] & (1u << (p & 7))))
-                break;
-            if (!map_is_code(c, m, pva) || (m->inlined[p >> 3] & (1u << (p & 7))) ||
-                (m->hoisted_head[p >> 3] & (1u << (p & 7))))
-                break;
-            uint32_t ow = rd32(m->in + 4 * p), nw_w = rd32(m->out + 4 * p);
-            if (tiny_len && p - k >= (uint64_t)tiny_len && nw_w != 0xD503201Fu)
-                break;
-            if (m->dead_head[p >> 3] & (1u << (p & 7))) {
-                uint32_t clen = (ow == 0xD50323FFu || ow == 0xD50323BFu) ? 4u : 6u;
-                if (p + clen > nw || p + clen - k > 7 || nw_w == (0x14000000u | clen))
-                    break;
-                bool ok = true;
-                for (uint32_t j = 0; j < clen && ok; j++) {
-                    uint64_t pj = p + j;
-                    if (!map_is_code(c, m, m->addr + 4 * pj) || (m->inlined[pj >> 3] & (1u << (pj & 7))))
-                        ok = false;
-                    if (j > 0 && (m->entered[pj >> 3] & (1u << (pj & 7))))
-                        ok = false;
-                }
-                if (!ok)
-                    break;
-                p += clen;
-                continue;
-            }
-            if (m->freed[p >> 3] & (1u << (p & 7)))
-                break;
-            int tl = a64x_inline_tiny_len(ow);
-            if (tl > 0) {
-                if (tiny_len)
-                    break;
-                tiny_len = tl;
-                tiny_cls = a64x_classify(ow);
-                p++;
-                continue;
-            }
-            if (a64x_is_pac_nop(ow)) {
-                if (p > k && (ow == nw_w || (a64x_rewrite1(ow, &one) && one == nw_w)))
-                    break;
-                p++;
-                continue;
-            }
-            break;
-        }
-        uint64_t win_lo = m->addr + 4 * k, win_hi = m->addr + 4 * p;
-        if (!tiny_len || !a64x_inline_tiny_follow(win_lo, win_hi, tiny_len, map_out_word, m)) {
-            k++;
-            continue;
-        }
-        for (uint64_t q = k; q < p; q++) {
-            m->inlined[q >> 3] |= (uint8_t)(1u << (q & 7));
-            m->freed[q >> 3] &= (uint8_t)~(1u << (q & 7));
-        }
-        v->sites_ok++;
-        v->inline_sites++;
-        v->sites[tiny_cls]++;
-        k = p;
-    }
-    return 0;
+    struct dsc_iv_ctx ic = {c, m, v};
+    const struct a64x_inline_verify_ops ops = {
+        .ctx = &ic,
+        .base_addr = m->addr,
+        .nwords = m->size / 4,
+        .in_bytes = m->in,
+        .out_bytes = m->out,
+        .freed = m->freed,
+        .entered = m->entered,
+        .dead_head = m->dead_head,
+        .hoisted_head = m->hoisted_head,
+        .inlined = m->inlined,
+        .is_eligible = dsc_iv_eligible,
+        .freed_word_at = dsc_iv_freed_word,
+        .on_site = dsc_iv_on_site,
+    };
+    return a64x_verify_inline_windows(&ops, err, errlen);
 }
 
 static int check_bolt_arena_table(struct cache *c, char *err, size_t errlen)
@@ -1190,19 +909,10 @@ int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_
                             struct a64x_dsc_verify *v, char *err, size_t errlen)
 {
     memset(v, 0, sizeof(*v));
-    struct cache c = {calloc((size_t)nfiles * A64X_DSC_MAX_MAPPINGS, sizeof(struct xmap)),
-                      0,
-                      plan,
-                      {0},
-                      0,
-                      0,
-                      NULL,
-                      NULL,
-                      NULL,
-                      0,
-                      0,
-                      0,
-                      0};
+    struct cache c = {
+        .maps = calloc((size_t)nfiles * A64X_DSC_MAX_MAPPINGS, sizeof(struct xmap)),
+        .plan = plan,
+    };
     int rc = c.maps ? 0 : fail(err, errlen, "out of memory");
     for (int f = 0; f < nfiles && !rc; f++) {
         if (orig[f].size != out[f].size || orig[f].nmaps != out[f].nmaps)
@@ -1261,7 +971,7 @@ int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_
             if (!(c.maps[i].dead_head[k >> 3] & (1u << (k & 7))))
                 continue;
             uint32_t was = rd32(c.maps[i].in + 4 * k), now = rd32(c.maps[i].out + 4 * k);
-            uint32_t clen = (was == 0xD50323FFu || was == 0xD50323BFu) ? 4u : 6u;
+            uint32_t clen = a64x_dead_check_len(was);
             uint64_t term = k + clen;
             if (term >= nw || !map_is_code(&c, &c.maps[i], c.maps[i].addr + 4 * term))
                 continue;
@@ -1329,7 +1039,7 @@ int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_
         free(c.maps[i].spliced_inplace);
     }
     free(c.maps);
-    free(c.splice_ok_tab);
+    free(c.splice_ok.tab);
     if (!rc && v->entered_stub_words)
         rc = fail(err, errlen, "%llu stub words where the original code branches",
                   (unsigned long long)v->entered_stub_words);

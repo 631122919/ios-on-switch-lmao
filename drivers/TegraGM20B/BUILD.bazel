@@ -27,6 +27,11 @@ filegroup(
 )
 
 filegroup(
+    name = "driver_headers",
+    srcs = glob(["*.h"]),
+)
+
+filegroup(
     name = "all_files",
     srcs = glob(
         ["**"],
@@ -243,6 +248,7 @@ kernel_driver(
         "drivers/TegraI2C",
         "drivers/TegraHost1x",
         "drivers/TegraSMMU",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchGM20BEmit",
@@ -252,6 +258,7 @@ kernel_driver(
         "kits/SwitchRefusal",
         "kits/SwitchScratch",
         "kits/SwitchSysctl",
+        "kits/SwitchTime",
     ],
     late = ["TegraGM20BAccelerator.cpp"],
     object_names = "path",

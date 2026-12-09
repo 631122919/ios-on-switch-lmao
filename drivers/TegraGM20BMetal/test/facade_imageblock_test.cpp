@@ -97,7 +97,7 @@ class FacadeImageblock : public ::testing::Test {
 protected:
     static void SetUpTestSuite()
     {
-        const uint32_t maxThreads = uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
+        const uint32_t maxThreads = defaultMaxThreads();
         std::vector<gm20b::PackKernel> kernels = {blockRecord(maxThreads), blurRecord(maxThreads, kThreads, kBlock),
                                                   maskedRecord(maxThreads)};
         gm20b::PackComputeFacts maskedFacts = kernelFacts(1, maxThreads);
@@ -114,23 +114,10 @@ protected:
             refused.key = "kernel | " + keyAt(maxThreads, block);
             ASSERT_TRUE(cache.storeKernel(refused, nullptr, "plan: InvalidImageblockSize"));
         }
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-        d.computeFunction = [library newFunctionWithName:@(kernelName(0).c_str())];
-        gState =
-            [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gState != nil) << (error.description.UTF8String ?: "");
-        MTLComputePipelineDescriptor *md = [MTLComputePipelineDescriptor new];
-        md.computeFunction = [library newFunctionWithName:@(kernelName(1).c_str())];
-        gMaskedState =
-            [gDevice newComputePipelineStateWithDescriptor:md options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gMaskedState != nil) << (error.description.UTF8String ?: "");
+        id<MTLComputePipelineState> states[2] = {};
+        openKernelStates(gDevice, states, 2);
+        gState = states[0];
+        gMaskedState = states[1];
     }
 };
 
@@ -202,6 +189,7 @@ TEST_F(FacadeImageblock, MaskedEdgeDispatchRunsArbitraryGridSizesWithOnePackedKe
         std::array<uint32_t, 3> grid;
         std::array<uint32_t, 3> groups;
     };
+
     const std::array<Case, 3> cases = {{
         {{50, 40, 1}, {2, 2, 1}},
         {{307, 195, 1}, {10, 7, 1}},
@@ -213,8 +201,7 @@ TEST_F(FacadeImageblock, MaskedEdgeDispatchRunsArbitraryGridSizesWithOnePackedKe
         std::vector<std::array<uint32_t, 8>> regions;
         model_gpu::Gpu gpu([&](uint32_t *qmd, predication_model::Gpu &g) {
             launched.push_back({qmd[kRasterWidth], qmd[kRasterHeightDepth] & 0xffff, qmd[kRasterHeightDepth] >> 16});
-            locals.push_back(
-                {qmd[kThreadsWord] >> 16, qmd[kThreadsWord + 1] & 0xffff, qmd[kThreadsWord + 1] >> 16});
+            locals.push_back({qmd[kThreadsWord] >> 16, qmd[kThreadsWord + 1] & 0xffff, qmd[kThreadsWord + 1] >> 16});
             const uint64_t root = uint64_t(qmd[kQmdRootLo + 1] & 0xff) << 32 | qmd[kQmdRootLo];
             std::array<uint32_t, 8> words{};
             memcpy(words.data(), g.at(root + kRootPush + 4 * kMaskedRegionWord), sizeof words);

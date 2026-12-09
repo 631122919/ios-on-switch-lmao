@@ -54,7 +54,6 @@ static constexpr unsigned kFlipTotals = 9;
 // completion, gate, lead us, withdrawn, refused, filter, filter lead us, filter waiters declined, filter calls
 static inline uint32_t flipTotals[kFlipTotals] = {};
 static inline struct sysctl_oid flipTotalOids[kFlipTotals] = {};
-static inline bool flipTotalsRegistered = false;
 #endif
 
 void startCompletionFlip()
@@ -434,44 +433,25 @@ static void noteFlipTotal(unsigned which, uint32_t n)
     __atomic_fetch_add(&flipTotals[which], n, __ATOMIC_RELAXED);
 }
 
-static int flipTotalSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
-{
-    const int value =
-        static_cast<int>(__atomic_load_n(&flipTotals[static_cast<unsigned>(which) % kFlipTotals], __ATOMIC_RELAXED));
-    return SYSCTL_OUT(req, &value, sizeof(value));
-}
-
 static void flipTotalsRegister()
 {
-    if (flipTotalsRegistered)
-        return;
     static const char *const names[kFlipTotals] = {"switch_flips_completion",     "switch_flips_gate",
                                                    "switch_flips_lead_us",        "switch_flips_withdrawn",
                                                    "switch_flips_refused",        "switch_flips_filter",
                                                    "switch_flips_filter_lead_us", "switch_flips_filter_declined",
                                                    "switch_flips_filter_calls"};
-    for (unsigned i = 0; i < kFlipTotals; ++i) {
-        switch_sysctl_oid(&flipTotalOids[i], &sysctl__kern_children, names[i],
-                          static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), flipTotalSysctl, "I",
-                          "window A since boot: flips its producers' completions wrote, flips the display's gate "
-                          "wrote, microseconds the completions' writes came before the gate took them, completion "
-                          "flips withdrawn, completion flips window A did not latch as written, flips their "
-                          "producers' interrupt filters wrote, microseconds those came before their completions, VIC "
-                          "copies whose job was done or whose waiter host1x refused at the arm, calls from the "
-                          "producers' filters whatever they found");
-        flipTotalOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&flipTotalOids[i]);
-    }
-    flipTotalsRegistered = true;
+    switch_sysctl_register_u32_batch(
+        flipTotalOids, names, flipTotals,
+        "window A since boot: flips its producers' completions wrote, flips the display's gate wrote, microseconds the "
+        "completions' writes came before the gate took them, completion flips withdrawn, completion flips window A did "
+        "not latch as written, flips their producers' interrupt filters wrote, microseconds those came before their "
+        "completions, VIC copies whose job was done or whose waiter host1x refused at the arm, calls from the "
+        "producers' filters whatever they found");
 }
 
 static void flipTotalsUnregister()
 {
-    if (!flipTotalsRegistered)
-        return;
-    for (unsigned i = 0; i < kFlipTotals; ++i)
-        sysctl_unregister_oid(&flipTotalOids[i]);
-    flipTotalsRegistered = false;
+    switch_sysctl_unregister_batch(flipTotalOids);
 }
 #else
 static uint32_t flipClaims()

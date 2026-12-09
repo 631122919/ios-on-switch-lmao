@@ -158,8 +158,9 @@ TEST(GM20BMemSource, RetirementFreesWhatLeftTheTablesAfterEverySubmitLock)
 	const CodeText batch = Block(retirement, "void AGXDeviceUserClient::retireBatch()");
 	EXPECT_TRUE(batch.before("Left left = {release, boIndex_.takeRetired(), "
 				 "bindTable_.takeRetired()",
-				 "IOLockUnlock(lock_); if (!left.bos && !left.indexes && "
-				 "!left.bindings)"));
+				 "IOLockWakeup(lock_, &retired_, false); IOLockUnlock(lock_);"));
+	EXPECT_TRUE(batch.before("IOLockWakeup(lock_, &retired_, false); IOLockUnlock(lock_);",
+				 "if (!left.bos && !left.indexes && !left.bindings)"));
 	EXPECT_TRUE(batch.has("const bool mutation = submitGate_.mutating();"));
 	EXPECT_TRUE(
 		batch.has("if (!mutation && passSubmitters(false)) { dropLeft(left); return; }"));

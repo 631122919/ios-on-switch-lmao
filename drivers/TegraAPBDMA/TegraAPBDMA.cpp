@@ -16,6 +16,7 @@
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchDMA/SwitchDMABuffer.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
@@ -90,19 +91,7 @@ char gWhy[96];
 IOLock *openLock()
 {
     static IOLock *created = nullptr;
-    IOLock *lock = __atomic_load_n(&created, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return nullptr;
-    // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange writes it
-    IOLock *expected = nullptr;
-    if (!__atomic_compare_exchange_n(&created, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        IOLockFree(fresh);
-        return expected;
-    }
-    return fresh;
+    return switch_lazy_lock(created);
 }
 }  // namespace
 

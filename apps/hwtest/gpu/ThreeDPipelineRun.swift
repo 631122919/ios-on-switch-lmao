@@ -88,14 +88,7 @@ public enum ThreeDPipelineRun {
             vertex: "td_mesh_vertex", fragment: "td_pipeline_fragment", format: .rgba8Unorm, depth: .depth32Float
         ) { desc in
             desc.vertexDescriptor = ThreeDMath.vertexDescriptor()
-            if blend {
-                let c = desc.colorAttachments[0]!
-                c.isBlendingEnabled = true
-                c.sourceRGBBlendFactor = .sourceAlpha
-                c.destinationRGBBlendFactor = .oneMinusSourceAlpha
-                c.sourceAlphaBlendFactor = .one
-                c.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            }
+            if blend { GPU.enableAlphaBlend(desc) }
         }
     }
 
@@ -224,26 +217,14 @@ public enum ThreeDPipelineRun {
         )
     }
 
-    private static func makePass(
-        color: MTLTexture, depth: MTLTexture, clearColor: MTLClearColor, clearDepth: Double
-    ) -> MTLRenderPassDescriptor {
-        let p = MTLRenderPassDescriptor()
-        p.colorAttachments[0].texture = color
-        p.colorAttachments[0].loadAction = .clear
-        p.colorAttachments[0].clearColor = clearColor
-        p.colorAttachments[0].storeAction = .store
-        p.depthAttachment.texture = depth
-        p.depthAttachment.loadAction = .clear
-        p.depthAttachment.clearDepth = clearDepth
-        p.depthAttachment.storeAction = .store
-        return p
-    }
-
     private static func encodePassA(_ cb: MTLCommandBuffer, ctx: PipelineContext) {
         let bg = MTLClearColor(red: 0.05, green: 0.08, blue: 0.14, alpha: 1)
-        let enc = cb.makeRenderCommandEncoder(
-            descriptor: makePass(color: ctx.colorA, depth: ctx.depthA, clearColor: bg, clearDepth: 1.0)
-        )!
+        let enc = cb.makeRenderCommandEncoder(descriptor: GPU.pass(
+            ctx.colorA,
+            clear: bg,
+            depth: ctx.depthA,
+            clearDepth: 1.0
+        ))!
         enc.setRenderPipelineState(ctx.opaquePipe)
         enc.setDepthStencilState(ctx.depthLess)
         enc.setFrontFacing(.counterClockwise)
@@ -265,9 +246,12 @@ public enum ThreeDPipelineRun {
 
     private static func encodePassB(_ cb: MTLCommandBuffer, ctx: PipelineContext) {
         let bg = MTLClearColor(red: 0.04, green: 0.04, blue: 0.06, alpha: 1)
-        let enc = cb.makeRenderCommandEncoder(
-            descriptor: makePass(color: ctx.colorB, depth: ctx.depthB, clearColor: bg, clearDepth: 0.0)
-        )!
+        let enc = cb.makeRenderCommandEncoder(descriptor: GPU.pass(
+            ctx.colorB,
+            clear: bg,
+            depth: ctx.depthB,
+            clearDepth: 0.0
+        ))!
         enc.setRenderPipelineState(ctx.opaquePipe)
         enc.setDepthStencilState(ctx.depthGreater)
         enc.setFrontFacing(.counterClockwise)
@@ -287,9 +271,12 @@ public enum ThreeDPipelineRun {
 
     private static func encodePassC(_ cb: MTLCommandBuffer, ctx: PipelineContext) {
         let bg = MTLClearColor(red: 0.05, green: 0.08, blue: 0.14, alpha: 1)
-        let enc = cb.makeRenderCommandEncoder(
-            descriptor: makePass(color: ctx.colorC, depth: ctx.depthC, clearColor: bg, clearDepth: 1.0)
-        )!
+        let enc = cb.makeRenderCommandEncoder(descriptor: GPU.pass(
+            ctx.colorC,
+            clear: bg,
+            depth: ctx.depthC,
+            clearDepth: 1.0
+        ))!
         enc.setRenderPipelineState(ctx.opaquePipe)
         enc.setDepthStencilState(ctx.depthLess)
         enc.setFrontFacing(.counterClockwise)
@@ -303,9 +290,12 @@ public enum ThreeDPipelineRun {
 
     private static func encodePassD(_ cb: MTLCommandBuffer, ctx: PipelineContext) {
         let bg = MTLClearColor(red: 0.05, green: 0.08, blue: 0.14, alpha: 1)
-        let enc = cb.makeRenderCommandEncoder(
-            descriptor: makePass(color: ctx.colorD, depth: ctx.depthD, clearColor: bg, clearDepth: 1.0)
-        )!
+        let enc = cb.makeRenderCommandEncoder(descriptor: GPU.pass(
+            ctx.colorD,
+            clear: bg,
+            depth: ctx.depthD,
+            clearDepth: 1.0
+        ))!
         enc.setFrontFacing(.counterClockwise)
         enc.setCullMode(.back)
         enc.setRenderPipelineState(ctx.opaquePipe)
@@ -330,16 +320,15 @@ public enum ThreeDPipelineRun {
     private static func msaaPassDesc(
         msaa: MTLTexture, resolve: MTLTexture, depth: MTLTexture, clear: MTLClearColor
     ) -> MTLRenderPassDescriptor {
-        let p = MTLRenderPassDescriptor()
-        p.colorAttachments[0].texture = msaa
-        p.colorAttachments[0].resolveTexture = resolve
-        p.colorAttachments[0].loadAction = .clear
-        p.colorAttachments[0].clearColor = clear
-        p.colorAttachments[0].storeAction = .multisampleResolve
-        p.depthAttachment.texture = depth
-        p.depthAttachment.loadAction = .clear
-        p.depthAttachment.clearDepth = 1.0
-        p.depthAttachment.storeAction = .dontCare
+        let p = GPU.pass(
+            msaa,
+            store: .multisampleResolve,
+            clear: clear,
+            resolve: resolve,
+            depth: depth,
+            depthStore: .dontCare,
+            clearDepth: 1.0
+        )
         return p
     }
 

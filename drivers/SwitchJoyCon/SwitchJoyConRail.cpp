@@ -43,6 +43,7 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
@@ -287,8 +288,7 @@ alignas(8) uint64_t gLastTouchMs;
 
 bool bluetoothDisabled()
 {
-    unsigned off = 0;
-    return (PE_parse_boot_argn("switch-no-bt", &off, sizeof(off)) != 0) && (off != 0u);
+    return switch_boot_flag("switch-no-bt");
 }
 
 unsigned flag(uint32_t value, uint32_t mask)
@@ -976,13 +976,9 @@ bool SwitchJoyConRail::takeDma(Side &s)
         for (uint32_t done = 0; done < take.count;) {
             const uint32_t start = (take.from + done) % words;
             const uint32_t run = take.count - done < words - start ? take.count - done : words - start;
-            const size_t startByte = static_cast<size_t>(start) * 4;
-            const size_t alignedStart = startByte & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
-            const size_t endByte = startByte + static_cast<size_t>(run) * 4;
-            const size_t alignedEnd =
-                (endByte + SWITCH_DCACHE_LINE - 1) & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
             // dmaRing is DMA-RX-only; outward line alignment guarantees pure dc ivac with no dirty writeback.
-            switch_dcache_invalidate_lines(s.dmaRing.va + alignedStart, alignedEnd - alignedStart);
+            switch_dcache_invalidate_aligned_lines(s.dmaRing.va, static_cast<size_t>(start) * 4,
+                                                   static_cast<size_t>(run) * 4);
             done += run;
         }
         switch_dcache_sync();

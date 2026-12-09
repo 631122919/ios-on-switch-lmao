@@ -75,6 +75,7 @@
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../../kernel/switch/include/switch/heartbeat.h"
 #include "../../kernel/switch/include/switch/idle.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchBrightness/TegraPanel.h"
 #include "../TegraBPMP/TegraBPMP.h"
 #include "../TegraI2C/TegraI2C.h"
@@ -539,8 +540,7 @@ void SwitchRTC::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs)
     const uint64_t ns = baseNS;
     const uint64_t stamp = baseStamp;
     IOSimpleLockUnlockEnableInterrupt(clockLock, state);
-    uint64_t elapsed = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - stamp, &elapsed);
+    const uint64_t elapsed = switch_ns_since(stamp);
     *secs = static_cast<clock_sec_t>((ns + elapsed) / NSEC_PER_SEC);
     *nsecs = static_cast<clock_nsec_t>((ns + elapsed) % NSEC_PER_SEC);
 }
@@ -765,8 +765,7 @@ unsigned int SwitchRTC::resume(bool socAlarmFired)
         // Mach time stood still in SC7 for both the wall clock and the RTC's extrapolation, so their difference (the
         // offset settimeofday() gave the wall clock) is unchanged and carries over to the new reading.
         const uint64_t now = mach_absolute_time();
-        uint64_t elapsed = 0;
-        absolutetime_to_nanoseconds(now - rtcStamp, &elapsed);
+        const uint64_t elapsed = switch_abs_to_ns(now - rtcStamp);
         clock_sec_t wall = 0;
         clock_nsec_t nsecs = 0;
         getUTCTimeOfDay(&wall, &nsecs);

@@ -167,27 +167,32 @@ void passReadFastHitsMipLevelAndRotatedTargets()
     runAndCheck(arrayTex, 0, 1, false);
 }
 
-void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
-{
-    const std::string metallib = writeMetallib();
-    const std::string pack = writePack(packKey(kPacked), {}, {}, true, "", {}, fragmentTexEntry());
-    NSString *why = nil;
-    id<MTLDevice> device = open(pack, &why);
-    ASSERT_NE(device, nil) << (why.UTF8String ?: "?");
-    metal_complete_states(dir().c_str());
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
-    ASSERT_NE(library, nil) << text(error);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:descriptor(library, kPacked) error:&error];
-    ASSERT_NE(state, nil) << text(error);
-    id<MTLCommandQueue> queue = [device newCommandQueue];
-    id<MTLTexture> target = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-    id<MTLTexture> source = makeTexture(device, 64, 64, false, MTLTextureUsageShaderRead);
-    id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
-    ASSERT_TRUE(target != nil && source != nil && sampler != nil);
+struct WarmSampledEnv {
+    id<MTLDevice> device = nil;
+    id<MTLRenderPipelineState> state = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLTexture> target = nil, source = nil;
+    id<MTLSamplerState> sampler = nil;
+    bool ok = false;
 
+    void init()
     {
+        const std::string metallib = writeMetallib();
+        const std::string pack = writePack(packKey(kPacked), {}, {}, true, "", {}, fragmentTexEntry());
+        NSString *why = nil;
+        device = open(pack, &why);
+        ASSERT_NE(device, nil) << (why.UTF8String ?: "?");
+        metal_complete_states(dir().c_str());
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
+        ASSERT_NE(library, nil) << text(error);
+        state = [device newRenderPipelineStateWithDescriptor:descriptor(library, kPacked) error:&error];
+        ASSERT_NE(state, nil) << text(error);
+        queue = [device newCommandQueue];
+        target = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        source = makeTexture(device, 64, 64, false, MTLTextureUsageShaderRead);
+        sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+        ASSERT_TRUE(target != nil && source != nil && sampler != nil);
         id<MTLCommandBuffer> warm = [queue commandBuffer];
         drawPass(warm, target, state, MTLLoadActionClear, 0, 0, source, sampler);
         [warm commit];
@@ -197,7 +202,25 @@ void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
         for (int i = 0; i < 200 && rawQueue->_queuedOnSubmit.load(std::memory_order_acquire) != 0; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         ASSERT_EQ(rawQueue->_queuedOnSubmit.load(std::memory_order_acquire), 0u);
+        ok = true;
     }
+};
+
+void dispatchUnit(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> computeState, id<MTLBuffer> buf)
+{
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:computeState];
+    [ce setBuffer:buf offset:0 atIndex:0];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [ce endEncoding];
+}
+
+void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
+{
+    WarmSampledEnv env;
+    env.init();
+    if (!env.ok)
+        return;
 
     const auto jobCount = [] {
         std::lock_guard<std::mutex> l(kernel_model::callLock);
@@ -206,14 +229,14 @@ void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
 
     {
         const size_t jobsBefore = jobCount();
-        const long long fusedBefore = counterValue(device, @"fused_passes");
+        const long long fusedBefore = counterValue(env.device, @"fused_passes");
 #if SWITCH_METAL_DIAGNOSTICS
         const uint64_t deferredBefore = gRM->stats.deferred.load(std::memory_order_relaxed);
 #endif
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        drawPass(cb, target, state, MTLLoadActionClear, 0, 0, source, sampler);
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        drawPass(cb, env.target, env.state, MTLLoadActionClear, 0, 0, env.source, env.sampler);
         for (int i = 0; i < 3; ++i)
-            drawPass(cb, target, state, MTLLoadActionLoad, 0, 0, source, sampler);
+            drawPass(cb, env.target, env.state, MTLLoadActionLoad, 0, 0, env.source, env.sampler);
         [cb commit];
         [cb waitUntilCompleted];
         ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
@@ -222,25 +245,25 @@ void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
 #if SWITCH_METAL_DIAGNOSTICS
         EXPECT_EQ(gRM->stats.deferred.load(std::memory_order_relaxed), deferredBefore)
             << "4-pass load chain must stay on direct commit";
-        EXPECT_EQ(counterValue(device, @"fused_passes") - fusedBefore, 3);
+        EXPECT_EQ(counterValue(env.device, @"fused_passes") - fusedBefore, 3);
 #endif
     }
 
     {
-        const long long fusedBefore = counterValue(device, @"fused_passes");
+        const long long fusedBefore = counterValue(env.device, @"fused_passes");
 #if SWITCH_METAL_DIAGNOSTICS
         const uint64_t deferredBefore = gRM->stats.deferred.load(std::memory_order_relaxed);
 #endif
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        drawPass(cb, target, state, MTLLoadActionClear, 0, 0, source, sampler);
-        drawPass(cb, target, state, MTLLoadActionLoad, 0, 0, target, sampler);
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        drawPass(cb, env.target, env.state, MTLLoadActionClear, 0, 0, env.source, env.sampler);
+        drawPass(cb, env.target, env.state, MTLLoadActionLoad, 0, 0, env.target, env.sampler);
         [cb commit];
         [cb waitUntilCompleted];
         ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
         EXPECT_EQ(pathOf(cb), "gm20b");
 #if SWITCH_METAL_DIAGNOSTICS
         EXPECT_EQ(gRM->stats.deferred.load(std::memory_order_relaxed), deferredBefore);
-        EXPECT_EQ(counterValue(device, @"fused_passes") - fusedBefore, 0)
+        EXPECT_EQ(counterValue(env.device, @"fused_passes") - fusedBefore, 0)
             << "direct fusion must stop when the following pass samples the render target";
 #endif
     }
@@ -248,38 +271,14 @@ void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
 
 void clientCommitsDirectlyWhileAnUnrelatedTextureWaits()
 {
-    const std::string metallib = writeMetallib();
-    const std::string pack = writePack(packKey(kPacked), {}, {}, true, "", {}, fragmentTexEntry());
-    NSString *why = nil;
-    id<MTLDevice> device = open(pack, &why);
-    ASSERT_NE(device, nil) << (why.UTF8String ?: "?");
-    metal_complete_states(dir().c_str());
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
-    ASSERT_NE(library, nil) << text(error);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:descriptor(library, kPacked) error:&error];
-    ASSERT_NE(state, nil) << text(error);
-    id<MTLCommandQueue> queue = [device newCommandQueue];
-    id<MTLTexture> target = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-    id<MTLTexture> source = makeTexture(device, 64, 64, false, MTLTextureUsageShaderRead);
-    id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
-    ASSERT_TRUE(target != nil && source != nil && sampler != nil);
-
-    {
-        id<MTLCommandBuffer> warm = [queue commandBuffer];
-        drawPass(warm, target, state, MTLLoadActionClear, 0, 0, source, sampler);
-        [warm commit];
-        [warm waitUntilCompleted];
-        ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted) << text(warm.error);
-        SwitchMetalQueue *rawQueue = (SwitchMetalQueue *)queue;
-        for (int i = 0; i < 200 && rawQueue->_queuedOnSubmit.load(std::memory_order_acquire) != 0; ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        ASSERT_EQ(rawQueue->_queuedOnSubmit.load(std::memory_order_acquire), 0u);
-    }
+    WarmSampledEnv env;
+    env.init();
+    if (!env.ok)
+        return;
     ASSERT_FALSE(gm20bHasFreshPending());
 
-    id<MTLTexture> waiting = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> waiting =
+        makeTexture(env.device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     ASSERT_NE(waiting, nil);
     ASSERT_TRUE(gm20bHasFreshPending());
 
@@ -287,8 +286,8 @@ void clientCommitsDirectlyWhileAnUnrelatedTextureWaits()
 #if SWITCH_METAL_DIAGNOSTICS
         const uint64_t deferredBefore = gRM->stats.deferred.load(std::memory_order_relaxed);
 #endif
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        drawPass(cb, target, state, MTLLoadActionClear, 0, 0, source, sampler);
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        drawPass(cb, env.target, env.state, MTLLoadActionClear, 0, 0, env.source, env.sampler);
         [cb commit];
         [cb waitUntilCompleted];
         ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
@@ -304,8 +303,8 @@ void clientCommitsDirectlyWhileAnUnrelatedTextureWaits()
 #if SWITCH_METAL_DIAGNOSTICS
         const uint64_t deferredBefore = gRM->stats.deferred.load(std::memory_order_relaxed);
 #endif
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        drawPass(cb, target, state, MTLLoadActionClear, 0, 0, waiting, sampler);
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        drawPass(cb, env.target, env.state, MTLLoadActionClear, 0, 0, waiting, env.sampler);
         [cb commit];
         [cb waitUntilCompleted];
         ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
@@ -391,11 +390,7 @@ void packReadyComputeEncodesAheadAndEarlySchedules()
     {
         id<MTLCommandBuffer> warm = [queue commandBuffer];
         drawPass(warm, scratch, renderState, MTLLoadActionClear);
-        id<MTLComputeCommandEncoder> ce = [warm computeCommandEncoder];
-        [ce setComputePipelineState:computeState];
-        [ce setBuffer:buf offset:0 atIndex:0];
-        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [ce endEncoding];
+        dispatchUnit(warm, computeState, buf);
         [warm commit];
         [warm waitUntilCompleted];
         ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted) << text(warm.error);
@@ -405,11 +400,7 @@ void packReadyComputeEncodesAheadAndEarlySchedules()
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         for (int i = 0; i < 6; ++i)
             drawPass(cb, scratch, renderState, i ? MTLLoadActionLoad : MTLLoadActionClear, 0, 0, nil, nil, 4);
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        [ce setComputePipelineState:computeState];
-        [ce setBuffer:buf offset:0 atIndex:0];
-        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [ce endEncoding];
+        dispatchUnit(cb, computeState, buf);
         drawPass(cb, scratch, renderState, MTLLoadActionLoad, 0, 0, nil, nil, 4);
         drawPass(cb, scratch, renderState, MTLLoadActionLoad, 0, 0, nil, nil, 4);
 
@@ -428,11 +419,7 @@ void packReadyComputeEncodesAheadAndEarlySchedules()
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         for (int i = 0; i < 4; ++i)
             drawPass(cb, target, renderState, i ? MTLLoadActionLoad : MTLLoadActionClear, 0, 0, nil, nil, 4);
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        [ce setComputePipelineState:computeState];
-        [ce setBuffer:buf offset:0 atIndex:0];
-        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [ce endEncoding];
+        dispatchUnit(cb, computeState, buf);
         drawPass(cb, target, renderState, MTLLoadActionLoad, 0, 0, nil, nil, 4);
 
         id<MTLCommandBuffer> blocker = [otherQueue commandBuffer];

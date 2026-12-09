@@ -20,6 +20,7 @@
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOWords.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr vm_offset_t kDisplayAPA = 0x54200000, kDsiPA = 0x54300000, kMipiCalPA = 0x700E3000;
@@ -379,20 +380,10 @@ template <size_t N> void write(SwitchMMIOWords base, const Reg (&table)[N])
 
 IOLock *mapLock()
 {
-    IOLock *value = __atomic_load_n(&gMapLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(value != nullptr, 1))
-        return value;
-    IOLock *made = IOLockAlloc();
-    if (!made) {
-        value = __atomic_load_n(&gMapLock, __ATOMIC_ACQUIRE);
-        if (value)
-            return value;
+    IOLock *lock = switch_lazy_lock(gMapLock);
+    if (__builtin_expect(!lock, 0))
         panic("TegraDisplay: no memory for map lock");
-    }
-    if (__atomic_compare_exchange_n(&gMapLock, &value, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return made;
-    IOLockFree(made);
-    return value;
+    return lock;
 }
 
 void map()

@@ -1,91 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <gtest/gtest.h>
 
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
-#include <sys/mman.h>
-
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <vector>
 
+#include "translate/arm64e/native/splice_test_harness.h"
+
 extern "C" {
-#include "translate/arm64e/a64x/a64x.h"
 #include "translate/arm64e/macho/fips.h"
-#include "translate/arm64e/macho/splice.h"
 }
 
 namespace {
 
+using namespace switch_test;
+
 constexpr const char *kBundlePath = "translate/arm64e/native/crypto/crypto_24b119.a64xsplice";
-
-std::vector<uint8_t> slurp(const char *path)
-{
-    std::ifstream f(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-}
-
-uint32_t readU32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-struct LoadedUnit {
-    uint8_t *mem = nullptr;
-    size_t map_size = 0;
-    const a64x_splice_bundle *bundle = nullptr;
-    uint32_t unit_idx = 0;
-
-    LoadedUnit() = default;
-    LoadedUnit(const LoadedUnit &) = delete;
-    LoadedUnit &operator=(const LoadedUnit &) = delete;
-
-    ~LoadedUnit()
-    {
-        if (mem)
-            munmap(mem, map_size);
-    }
-
-    bool load(const a64x_splice_bundle &b, const char *unit_name)
-    {
-        bundle = &b;
-        unit_idx = UINT32_MAX;
-        for (uint32_t i = 0; i < b.nunits; i++) {
-            if (strcmp(a64x_splice_str(&b, b.units[i].name_off), unit_name) == 0) {
-                unit_idx = i;
-                break;
-            }
-        }
-        if (unit_idx == UINT32_MAX)
-            return false;
-        const a64x_splice_unit &u = b.units[unit_idx];
-        map_size = (u.total_size + 16383u) & ~16383u;
-        void *p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-        if (p == MAP_FAILED)
-            return false;
-        mem = static_cast<uint8_t *>(p);
-        pthread_jit_write_protect_np(0);
-        memcpy(mem, b.code + u.code_off, u.total_size);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(mem, map_size);
-        return true;
-    }
-
-    void *entryByVa(uint64_t target_va) const
-    {
-        const a64x_splice_unit &u = bundle->units[unit_idx];
-        for (uint32_t i = 0; i < u.nentries; i++) {
-            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
-            if (e.target_va == target_va)
-                return mem + e.code_off;
-        }
-        return nullptr;
-    }
-};
 
 uint32_t refCrc32(uint32_t crc, const uint8_t *buf, size_t len)
 {
@@ -99,17 +29,19 @@ uint32_t refCrc32(uint32_t crc, const uint8_t *buf, size_t len)
     return ~c;
 }
 
-TEST(CryptoSplice24B119, BundleLayoutArmv80OnlyAndInplacePatches)
+struct CryptoSplice24B119 : SpliceBundleFixture {
+    void SetUp() override
+    {
+        openBundleFile(kBundlePath);
+    }
+};
+
+TEST_F(CryptoSplice24B119, BundleLayoutArmv80OnlyAndInplacePatches)
 {
-    auto raw = slurp(kBundlePath);
-    ASSERT_FALSE(raw.empty());
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
     ASSERT_EQ(b.nunits, 2u);
     ASSERT_EQ(b.ninplace, 4u);
+    EXPECT_EQ(verifyStrictArmv80(b), "");
 
-    // Every word in every unit must be ARMv8.0+CRC32 (A64X_OK), and each unit must stay within one dylib's +-124 MiB.
     for (uint32_t ui = 0; ui < b.nunits; ui++) {
         const a64x_splice_unit &u = b.units[ui];
         uint64_t lo = UINT64_MAX, hi = 0;
@@ -121,10 +53,6 @@ TEST(CryptoSplice24B119, BundleLayoutArmv80OnlyAndInplacePatches)
                 hi = va;
         }
         EXPECT_LE(hi - lo, 124ull << 20);
-        for (uint32_t off = 0; off < u.text_size; off += 4) {
-            const uint32_t w = readU32(b.code + u.code_off + off);
-            EXPECT_EQ(a64x_classify(w), A64X_OK) << "non-ARMv8.0 word in unit " << ui << " +0x" << std::hex << off;
-        }
     }
 
     // Verify all 4 libcorecrypto inplace patch words are valid ARMv8.0 and match expected VAs.
@@ -132,9 +60,6 @@ TEST(CryptoSplice24B119, BundleLayoutArmv80OnlyAndInplacePatches)
     for (uint32_t i = 0; i < b.ninplace; i++) {
         const a64x_splice_inplace &ip = b.inplace[i];
         EXPECT_STREQ(a64x_splice_str(&b, ip.dylib_off), "/usr/lib/system/libcorecrypto.dylib");
-        for (uint32_t k = 0; k < ip.nwords; k++) {
-            EXPECT_EQ(a64x_classify(readU32(b.code + ip.patch_off + 4u * k)), A64X_OK);
-        }
         if (ip.target_va == 0x1d3cee70cULL) {
             ASSERT_EQ(ip.nwords, 4u);
             EXPECT_EQ(readU32(b.code + ip.stock_off + 0), 0xd503237fu);
@@ -163,14 +88,8 @@ TEST(CryptoSplice24B119, BundleLayoutArmv80OnlyAndInplacePatches)
     EXPECT_EQ(matched, 0xFu);
 }
 
-TEST(CryptoSplice24B119, CorecryptoRngAtomicFlagReadMatchesSwpSemantics)
+TEST_F(CryptoSplice24B119, CorecryptoRngAtomicFlagReadMatchesSwpSemantics)
 {
-    auto raw = slurp(kBundlePath);
-    ASSERT_FALSE(raw.empty());
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "corecrypto_24b119"));
     using FlagReadFn = uint32_t (*)(void *);
@@ -194,14 +113,8 @@ TEST(CryptoSplice24B119, CorecryptoRngAtomicFlagReadMatchesSwpSemantics)
     EXPECT_EQ(st.guard, 0xCAFEBABEu);
 }
 
-TEST(CryptoSplice24B119, CompressionHardwareCrc32MatchesReferenceAcrossAllAlignmentsAndSizes)
+TEST_F(CryptoSplice24B119, CompressionHardwareCrc32MatchesReferenceAcrossAllAlignmentsAndSizes)
 {
-    auto raw = slurp(kBundlePath);
-    ASSERT_FALSE(raw.empty());
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "compression_crc32_24b119"));
     using ZlibCrcFn = uint32_t (*)(uint32_t, const uint8_t *, uint32_t);
@@ -252,7 +165,7 @@ TEST(CryptoSplice24B119, CompressionHardwareCrc32MatchesReferenceAcrossAllAlignm
     EXPECT_EQ(chained, refCrc32(0u, buf.data() + 1, 37u + 129u + 515u));
 }
 
-TEST(CryptoSplice24B119, CorecryptoPatchesRemainFipsHmacCompatible)
+TEST_F(CryptoSplice24B119, CorecryptoPatchesRemainFipsHmacCompatible)
 {
     // Verify a64x_fips_rewrite / a64x_fips_kept recompute corecrypto's __TEXT.__fips_hmacs
     // cleanly after splicing both inplace patches and entry trampolines into __text.

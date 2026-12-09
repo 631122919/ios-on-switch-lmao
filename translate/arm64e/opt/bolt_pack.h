@@ -6,41 +6,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kernel/switch/include/switch/bolt_arena.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define SWITCH_BOLT_ARENA_MAGIC   0x544C4F4231415357ull /* "WSA1BOLT" little-endian */
-#define SWITCH_BOLT_ARENA_VERSION 1u
-#define SWITCH_BOLT_ARENA_MAX     64u
-
-#define SWITCH_BOLT_ARENA_FLAG_L2_2M  (1u << 0)
-#define SWITCH_BOLT_ARENA_FLAG_HINT64 (1u << 1)
-
-#define SWITCH_BOLT_L2_BLOCK_BYTES (2ull << 20)
-#define SWITCH_BOLT_HINT64_BYTES   (64ull << 10)
-#define SWITCH_BOLT_MAX_CLUSTER    (128ull << 10)
-#define SWITCH_BOLT_BUCKET_BYTES   64ull
-
-struct switch_bolt_arena_entry {
-    uint64_t unslid_va;
-    uint64_t size;
-    uint32_t flags;
-    uint32_t clone_count;
-    uint64_t hot_bytes;
-};
-
-struct switch_bolt_arena_table {
-    uint64_t magic;
-    uint32_t version;
-    uint32_t count;
-    uint64_t hdr_unslid_va;
-    uint64_t total_hot_bytes;
-    uint64_t total_cold_bytes;
-    uint32_t total_hot_funcs;
-    uint32_t total_cold_sunk;
-    struct switch_bolt_arena_entry entries[SWITCH_BOLT_ARENA_MAX];
-};
+#define SWITCH_BOLT_MAX_CLUSTER  (128ull << 10)
+#define SWITCH_BOLT_BUCKET_BYTES 64ull
 
 struct bolt_prof_node {
     uint64_t va;

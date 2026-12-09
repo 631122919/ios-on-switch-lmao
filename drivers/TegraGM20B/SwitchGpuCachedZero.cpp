@@ -10,6 +10,7 @@
 #include "TegraGM20BGpu.h"
 #include "TegraGM20BRelayout.h"
 #include "SwitchGpuKqueue.h"
+#include "SwitchGpuKqueueSync.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 
 struct switch_gpu_cached_mapping {
@@ -40,13 +41,8 @@ struct Job {
 constexpr SwitchGpuKqueueShape kShape = {
 	"cached-scrub", TGM_FENCE_KERNEL_CACHED_ZERO, 1, kPushVa, 1, 0};
 
-struct QueueSync {
-	IOLock *lock;
-	thread_call_t retirement, watchdog;
-};
-
 struct Queue {
-	QueueSync *sync;
+	SwitchGpuKqueueSync *sync;
 	SwitchGpuKqueue space;
 	uint64_t mappedBytes, slots, armed, uses;
 	switch_gpu_cached_mapping *owners[64];  // by slot: what each mapped window holds
@@ -193,36 +189,7 @@ void fenced(void *)
 
 bool initialize()
 {
-	if (__atomic_load_n(&queue.sync, __ATOMIC_ACQUIRE))
-		return true;
-	auto *made = IONew(QueueSync, 1);
-	if (!made)
-		return false;
-	*made = {};
-	made->lock = IOLockAlloc();
-	made->retirement = thread_call_allocate_with_options(
-		retire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-	made->watchdog = thread_call_allocate_with_options(
-		timeout, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-	if (!made->lock || !made->retirement || !made->watchdog) {
-		if (made->lock)
-			IOLockFree(made->lock);
-		if (made->retirement)
-			thread_call_free(made->retirement);
-		if (made->watchdog)
-			thread_call_free(made->watchdog);
-		IODelete(made, QueueSync, 1);
-		return false;
-	}
-	QueueSync *expected = nullptr;
-	if (!__atomic_compare_exchange_n(&queue.sync, &expected, made, false, __ATOMIC_ACQ_REL,
-					 __ATOMIC_ACQUIRE)) {
-		thread_call_free(made->watchdog);
-		thread_call_free(made->retirement);
-		IOLockFree(made->lock);
-		IODelete(made, QueueSync, 1);
-	}
-	return true;
+	return switchGpuKqueueSyncInit(&queue.sync, retire, timeout);
 }
 
 int channel(OpTurn &turn)
@@ -490,6 +457,47 @@ void switch_gpu_cached_mapping_drop(switch_gpu_cached_mapping **mapping)
 	IOLockUnlock(queue.sync->lock);
 }
 
+namespace
+{
+int runSyncJobLocked(OpTurn &turn, tgm_chan *chan, unsigned slot,
+		     switch_gpu_cached_mapping *dstMap, switch_gpu_cached_mapping *srcMap,
+		     uint64_t bytes, uint32_t sequence)
+{
+	struct SyncWait {
+		bool done;
+		int error;
+	};
+
+	SyncWait wait = {false, 0};
+	const auto completed = [](void *ctx, int err) {
+		auto *w = static_cast<SyncWait *>(ctx);
+		IOLockLock(queue.sync->lock);
+		w->error = err;
+		w->done = true;
+		IOLockWakeup(queue.sync->lock, w, false);
+		IOLockUnlock(queue.sync->lock);
+	};
+	uint64_t deadline = 0;
+	clock_interval_to_deadline(1, 1000000000, &deadline);
+	dstMap->pending = true;
+	queue.jobs[slot] = {};
+	queue.jobs[slot].mapping = dstMap;
+	queue.jobs[slot].completed = completed;
+	queue.jobs[slot].context = &wait;
+	queue.jobs[slot].bytes = bytes;
+	queue.jobs[slot].deadline = deadline;
+	queue.jobs[slot].sequence = sequence;
+	queue.jobs[slot].srcMapping = srcMap;
+	arm();
+	wakeIfSettledLocked(chan, sequence);
+	turn.release();
+	while (!wait.done)
+		IOLockSleep(queue.sync->lock, &wait, THREAD_UNINT);
+	turn.acquire();
+	return wait.error;
+}
+}  // namespace
+
 int switch_gpu_cached_copy(const uint64_t *srcPages, const uint64_t *dstPages, uint32_t count)
 {
 	const uint64_t bytes = uint64_t(count) * kPage;
@@ -562,40 +570,9 @@ int switch_gpu_cached_copy(const uint64_t *srcPages, const uint64_t *dstPages, u
 			result = turn.unlocked([&] {
 				return tgm_chan_exec(chan, &push, 1, &sequence, nullptr);
 			});
-			if (!result) {
-				struct CopyWait {
-					bool done;
-					int error;
-				};
-
-				CopyWait wait = {false, 0};
-				const auto completed = [](void *ctx, int err) {
-					auto *w = static_cast<CopyWait *>(ctx);
-					IOLockLock(queue.sync->lock);
-					w->error = err;
-					w->done = true;
-					IOLockWakeup(queue.sync->lock, w, false);
-					IOLockUnlock(queue.sync->lock);
-				};
-				uint64_t deadline = 0;
-				clock_interval_to_deadline(1, 1000000000, &deadline);
-				dstMap.pending = true;
-				queue.jobs[slot] = {};
-				queue.jobs[slot].mapping = &dstMap;
-				queue.jobs[slot].completed = completed;
-				queue.jobs[slot].context = &wait;
-				queue.jobs[slot].bytes = bytes;
-				queue.jobs[slot].deadline = deadline;
-				queue.jobs[slot].sequence = sequence;
-				queue.jobs[slot].srcMapping = &srcMap;
-				arm();
-				wakeIfSettledLocked(chan, sequence);
-				turn.release();
-				while (!wait.done)
-					IOLockSleep(queue.sync->lock, &wait, THREAD_UNINT);
-				turn.acquire();
-				result = wait.error;
-			}
+			if (!result)
+				result = runSyncJobLocked(turn, chan, slot, &dstMap, &srcMap, bytes,
+							  sequence);
 		}
 		srcMap.pending = false;
 		dstMap.pending = false;
@@ -652,39 +629,8 @@ int switch_gpu_cached_zero_phys(const uint64_t *pages, uint32_t count)
 		result = turn.unlocked([&] {
 			return tgm_chan_exec(chan, &push, 1, &sequence, nullptr);
 		});
-		if (!result) {
-			struct ZeroWait {
-				bool done;
-				int error;
-			};
-
-			ZeroWait wait = {false, 0};
-			const auto completed = [](void *ctx, int err) {
-				auto *w = static_cast<ZeroWait *>(ctx);
-				IOLockLock(queue.sync->lock);
-				w->error = err;
-				w->done = true;
-				IOLockWakeup(queue.sync->lock, w, false);
-				IOLockUnlock(queue.sync->lock);
-			};
-			uint64_t deadline = 0;
-			clock_interval_to_deadline(1, 1000000000, &deadline);
-			dstMap.pending = true;
-			queue.jobs[0] = {};
-			queue.jobs[0].mapping = &dstMap;
-			queue.jobs[0].completed = completed;
-			queue.jobs[0].context = &wait;
-			queue.jobs[0].bytes = bytes;
-			queue.jobs[0].deadline = deadline;
-			queue.jobs[0].sequence = sequence;
-			arm();
-			wakeIfSettledLocked(chan, sequence);
-			turn.release();
-			while (!wait.done)
-				IOLockSleep(queue.sync->lock, &wait, THREAD_UNINT);
-			turn.acquire();
-			result = wait.error;
-		}
+		if (!result)
+			result = runSyncJobLocked(turn, chan, 0, &dstMap, nullptr, bytes, sequence);
 		dstMap.pending = false;
 		unmapWindow(&dstMap, turn);
 		IOLockWakeup(queue.sync->lock, &queue.jobs, false);

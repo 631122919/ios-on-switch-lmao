@@ -1,6 +1,7 @@
 """Hermetic, profile-independent Cortex-A57 native DSC splice rules (//translate/arm64e/native)."""
 
 load("@xcode//:defs.bzl", "DEVELOPER_DIR", "IPHONEOS_SDK", "XCODE_TOOLCHAIN")
+load("//bazel/testing:defs.bzl", "host_test")
 
 _REQUIREMENTS = {"requires-darwin": ""}
 
@@ -188,3 +189,55 @@ a64x_dsc_splice_bundle = rule(
         "_packer": attr.label(default = "//translate/arm64e/native:splice_pack", executable = True, cfg = "exec"),
     },
 )
+
+ARM_MATH_BASE_HDRS = [
+    "@arm_optimized_routines//:math/include/mathlib.h",
+    "@arm_optimized_routines//:math/include/test_defs.h",
+    "@arm_optimized_routines//:math/include/test_sig.h",
+    "@arm_optimized_routines//:math/math_config.h",
+    "@arm_optimized_routines//:math/poly_generic.h",
+    "@arm_optimized_routines//:math/poly_scalar_f32.h",
+    "@arm_optimized_routines//:math/poly_scalar_f64.h",
+    "@arm_optimized_routines//:math/pow_common.h",
+    "@arm_optimized_routines//:math/powf_common.h",
+    "@arm_optimized_routines//:math/sincosf.h",
+]
+
+def a64x_sym_entries(dylib, items, default_stock = "d503237f"):
+    """Build splice entry specs for named symbols in one dylib.
+
+    Each item is either:
+      - "sym" -> "<dylib> sym 0 <default_stock> sym"
+      - ("sym", "stock") -> "<dylib> sym 0 stock sym"
+      - ("sym", "stock", "obj_sym") -> "<dylib> sym 0 stock obj_sym"
+    """
+    out = []
+    for item in items:
+        if type(item) == "string":
+            out.append("{} {} 0 {} {}".format(dylib, item, default_stock, item))
+        elif len(item) == 2:
+            out.append("{} {} 0 {} {}".format(dylib, item[0], item[1], item[0]))
+        else:
+            out.append("{} {} 0 {} {}".format(dylib, item[0], item[1], item[2]))
+    return out
+
+def a64x_splice_host_test(name, srcs, data = [], copts = [], deps = [], **kwargs):
+    """Host test for a DSC splice unit or bundle using the shared JIT harness."""
+    base_deps = [
+        "//translate/arm64e/native:splice_test_harness",
+        "//translate/arm64e/test:a64x",
+        "//translate/arm64e/test:macho",
+    ]
+    all_deps = list(base_deps)
+    for d in deps:
+        if d not in all_deps:
+            all_deps.append(d)
+    all_copts = ["-fno-sanitize=function"] + [c for c in copts if c != "-fno-sanitize=function"]
+    host_test(
+        name = name,
+        srcs = srcs,
+        copts = all_copts,
+        data = data,
+        deps = all_deps,
+        **kwargs
+    )

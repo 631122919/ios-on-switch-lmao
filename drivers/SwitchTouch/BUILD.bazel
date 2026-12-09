@@ -53,6 +53,8 @@ kernel_driver(
         "drivers/TegraI2C",
         "kits/SwitchMath",
         "kits/SwitchRefusal",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
     late = ["SwitchHIDDevice.cpp"],
 )

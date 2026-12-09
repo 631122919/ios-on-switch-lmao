@@ -649,7 +649,6 @@ TEST(SwitchEngineGate, ConcurrentDrainAndSuspendWaitsForUsers)
     gate.stop();
     EXPECT_EQ(gate.platform().stopCount.load(std::memory_order_relaxed), 1u);
 }
-
 TEST(SwitchEngineGate, SuspendCallsCancelWaitUnlockedSoInFlightExpireExitsBeforeSuspendReturns)
 {
     Fixture f;
@@ -705,4 +704,23 @@ TEST(SwitchSharedPartition, PowersOffOnlyWhenLastOwnerReleasesInAnyOrder)
     EXPECT_TRUE(p.any());
     EXPECT_TRUE(p.release(kNvjpg));
     EXPECT_FALSE(p.any());
+}
+
+TEST(SwitchEngineGate, HoldIfPoweredHoldsOnlyWhilePoweredAndPreventsIdlePowerOff)
+{
+    Fixture f;
+    EXPECT_TRUE(f.gate.holdIfPowered());
+    f.model().fire();
+    EXPECT_TRUE(f.gate.powered());
+    EXPECT_EQ(f.engine.offs, 0u);
+
+    f.gate.release();
+    f.model().advanceUs(static_cast<uint64_t>(SwitchEngineGate<Model>::kIdleMs) * 1000);
+    f.model().fire();
+    EXPECT_FALSE(f.gate.powered());
+    EXPECT_EQ(f.engine.offs, 1u);
+
+    EXPECT_FALSE(f.gate.holdIfPowered());
+    EXPECT_FALSE(f.gate.powered());
+    EXPECT_EQ(f.engine.ons, 0u);
 }

@@ -39,34 +39,10 @@ void switch_gpu_backing_drop_held(const switch_gpu_backing_token &token, const v
 
 void switch_gpu_backing_sort_uses(switch_gpu_backing_use *uses, uint32_t count)
 {
-	uint32_t sorted = 1;
-	while (sorted < count && uses[sorted - 1].backing->id <= uses[sorted].backing->id)
-		++sorted;
-	if (sorted >= count)
-		return;
-	const auto swap = [&](uint32_t a, uint32_t b) {
-		const auto value = uses[a];
-		uses[a] = uses[b];
-		uses[b] = value;
-	};
-	const auto sift = [&](uint32_t root, uint32_t end) {
-		while (root < end / 2) {
-			uint32_t child = root * 2 + 1;
-			if (child + 1 < end &&
-			    uses[child].backing->id < uses[child + 1].backing->id)
-				++child;
-			if (uses[root].backing->id >= uses[child].backing->id)
-				break;
-			swap(root, child);
-			root = child;
-		}
-	};
-	for (uint32_t root = count / 2; root; --root)
-		sift(root - 1, count);
-	for (uint32_t end = count; end > 1; --end) {
-		swap(0, end - 1);
-		sift(0, end - 1);
-	}
+	switch_gpu_ownership::heap_sort(
+		uses, count, [](const switch_gpu_backing_use &a, const switch_gpu_backing_use &b) {
+			return a.backing->id < b.backing->id;
+		});
 }
 
 namespace
@@ -189,7 +165,8 @@ int prepare_access_slot_locked(switch_gpu_backing *backing,
 					       : switch_gpu_backing_access_status(entry);
 			if (st == 0) {
 				pending = true;
-				if (!same && (is_write || (entry.access & SWITCH_GPU_BACKING_WRITE)))
+				if (!same &&
+				    (is_write || (entry.access & SWITCH_GPU_BACKING_WRITE)))
 					has_conflict = true;
 			} else {
 				if (st < 0)
@@ -332,10 +309,9 @@ int begin(switch_gpu_backing_use *uses, uint32_t count, switch_gpu_cpu_lease *co
 		uint32_t slot = backing->access_count;
 		bool no_conflict = false;
 		if (!result)
-			result = prepare_access_slot_locked(backing, *completion, uses[i].access,
-							    ops->value_bits == 32,
-							    transaction->timeline, &slot,
-							    &no_conflict);
+			result = prepare_access_slot_locked(
+				backing, *completion, uses[i].access, ops->value_bits == 32,
+				transaction->timeline, &slot, &no_conflict);
 		if (completion->engine == SWITCH_GPU_ENGINE_GM20B &&
 		    backing->host_visible_epoch != backing->host_epoch)
 			transaction->host_written = 1;

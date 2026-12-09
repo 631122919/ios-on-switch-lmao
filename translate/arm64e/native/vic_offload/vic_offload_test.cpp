@@ -5,15 +5,17 @@ namespace {
 
 using namespace switch_vic_test;
 
-TEST(VicOffload, BundleIntegrityArmv80NoIndirectBranchesAndGapReach)
-{
-    const auto raw = slurp(kBundlePath);
-    ASSERT_FALSE(raw.empty());
+struct VicOffload : SpliceBundleFixture {
+    void SetUp() override
+    {
+        openBundleFile(kBundlePath);
+    }
+};
 
-    a64x_splice_bundle b = {};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+TEST_F(VicOffload, BundleIntegrityArmv80NoIndirectBranchesAndGapReach)
+{
     ASSERT_EQ(b.nunits, 2u);
+    EXPECT_EQ(verifyStrictArmv80(b, false), "");
 
     for (uint32_t ui = 0; ui < b.nunits; ++ui) {
         const a64x_splice_unit &u = b.units[ui];
@@ -21,7 +23,6 @@ TEST(VicOffload, BundleIntegrityArmv80NoIndirectBranchesAndGapReach)
         EXPECT_GT(u.text_size, 0u) << name;
         for (uint32_t off = 0; off < u.text_size; off += 4) {
             const uint32_t w = readU32(b.code + u.code_off + off);
-            EXPECT_EQ(a64x_classify(w), A64X_OK) << name << " +" << off;
             if ((w & 0xFE000000u) == 0xD6000000u)
                 EXPECT_EQ(w, 0xD65F03C0u) << name << " emitted forbidden indirect branch at +" << off;
         }
@@ -39,13 +40,8 @@ TEST(VicOffload, BundleIntegrityArmv80NoIndirectBranchesAndGapReach)
     }
 }
 
-TEST(VicOffload, VImageScaleYuvPermuteAndRgb888)
+TEST_F(VicOffload, VImageScaleYuvPermuteAndRgb888)
 {
-    const auto raw = slurp(kBundlePath);
-    a64x_splice_bundle b = {};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
     LoadedUnit unit;
     ASSERT_TRUE(unit.allocDataArena(4096));
     uint8_t *cfInit = unit.data_mem + 0x3c2u;
@@ -53,7 +49,7 @@ TEST(VicOffload, VImageScaleYuvPermuteAndRgb888)
     *cfInit = 1u;
     *taskSelf = kFakeTaskPort;
 
-    std::map<std::string, const void *> mocks = {
+    MockMap mocks = {
         {"0x1edd9f3c2", cfInit},
         {"_mach_task_self_+0", taskSelf},
         {"0x2480d5fd0", reinterpret_cast<const void *>(mockIOObjectRelease)},
@@ -312,13 +308,8 @@ TEST(VicOffload, VImageScaleYuvPermuteAndRgb888)
     }
 }
 
-TEST(VicOffload, CoreGraphicsCGBltCopyAndFill)
+TEST_F(VicOffload, CoreGraphicsCGBltCopyAndFill)
 {
-    const auto raw = slurp(kBundlePath);
-    a64x_splice_bundle b = {};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
     LoadedUnit unit;
     ASSERT_TRUE(unit.allocDataArena(4096));
     uint8_t *cfInit = unit.data_mem + 0x3c2u;
@@ -326,7 +317,7 @@ TEST(VicOffload, CoreGraphicsCGBltCopyAndFill)
     *cfInit = 1u;
     *taskSelf = kFakeTaskPort;
 
-    std::map<std::string, const void *> mocks = {
+    MockMap mocks = {
         {"0x1edd9f3c2", cfInit},
         {"_mach_task_self_+0", taskSelf},
         {"0x188148100", reinterpret_cast<const void *>(mockIOServiceClose)},

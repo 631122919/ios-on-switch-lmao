@@ -180,31 +180,24 @@ constexpr SwitchEngineProd kProd[] = {
 
 bool powerUp(bool *wasOn)
 {
-    const auto failed = [](unsigned partition) {
-        snprintf(gLine, sizeof(gLine),
-                 "N1 FAIL partition %u did not come up (PWRGATE_TOGGLE %#x STATUS %#x REMOVE_CLAMPING_CMD %#x "
-                 "CLAMP_STATUS %#x CLK_OUT_ENB_Y %#x RST_DEVICES_Y %#x)",
-                 partition, switch_pmc_read(PWRGATE_TOGGLE), switch_pmc_read(PWRGATE_STATUS),
-                 switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
-                 switch_pmc_read(switch_engine_power::kPmcClampStatus), switch_car_read(CLK_OUT_ENB_Y),
-                 switch_car_read(RST_DEVICES_Y));
-        return false;
-    };
     if (!switch_pmc_partition_is_on(kNvjpgPartition)) {
         bool nvjpgWasOn = false;
-        if (!switch_engine_power_up(kNvjpgPower, &nvjpgWasOn))
-            return failed(kNvjpgPartition);
+        if (!switch_engine_power_up(kNvjpgPower, &nvjpgWasOn)) {
+            switch_engine_power_fail_line(gLine, sizeof(gLine), "N1", kNvjpgPartition, CLK_OUT_ENB_Y, RST_DEVICES_Y,
+                                          "Y");
+            return false;
+        }
         switch_car_clock_disable(kNvjpgClock);
     }
     tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVDEC);
-    switch_car_write(CLK_SOURCE_NVDEC, switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz));
-    IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn)) {
+    if (!switch_engine_power_up_stage(kPower, wasOn, CLK_SOURCE_NVDEC,
+                                      switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz), gNvdec, kProd,
+                                      sizeof(kProd) / sizeof(kProd[0]), "N1", CLK_OUT_ENB_Y, RST_DEVICES_Y, "Y", gLine,
+                                      sizeof(gLine))) {
         if (tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC) && switch_pmc_partition_is_on(kNvjpgPartition))
             (void)switch_engine_power_down(kNvjpgPower);
-        return failed(kPartition);
+        return false;
     }
-    switch_engine_prod(gNvdec, kProd, sizeof(kProd) / sizeof(kProd[0]));
     return true;
 }
 
@@ -650,12 +643,7 @@ void switch_nvdec_power_done()
 
 bool switch_nvdec_power_hold()
 {
-    gGate.platform().lock();
-    const bool powered = gGate.powered();
-    if (powered)
-        gGate.holdLocked();
-    gGate.platform().unlock();
-    return powered;
+    return gGate.holdIfPowered();
 }
 
 void switch_nvdec_power_release()
@@ -692,14 +680,9 @@ extern "C" int tegra_nvdec_probe(void)
         settle(-1);
         return 0;
     }
-    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
-        return 0;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
-        IOLog("TegraNVDEC: could not start the bring-up thread\n");
+    if (switch_engine_probe_start(&started, bringUp, "TegraNVDEC") != 0) {
         settle(-1);
         return -1;
     }
-    thread_deallocate(thread);
     return 0;
 }

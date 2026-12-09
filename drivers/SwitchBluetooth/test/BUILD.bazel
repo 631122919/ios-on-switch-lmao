@@ -116,8 +116,8 @@ host_test(
         "//drivers/SwitchBluetooth:SwitchBluetooth.h",
         "//drivers/SwitchBluetooth:SwitchBluetoothHci.h",
         "//drivers/SwitchBluetooth:SwitchBluetoothLinks.h",
-        "//drivers/SwitchBluetooth:SwitchBluetoothWorkSignal.cpp",
-        "//drivers/SwitchBluetooth:SwitchBluetoothWorkSignal.h",
+        "//kits/SwitchLock:SwitchWorkSignal.cpp",
+        "//kits/SwitchLock:SwitchWorkSignal.h",
     ],
 )
 

@@ -55,6 +55,12 @@ uint32_t EncB(int32_t word_off)
     return 0x14000000u | (static_cast<uint32_t>(word_off) & 0x03FFFFFFu);
 }
 
+uint32_t EncBl(uint64_t pc, uint64_t tgt)
+{
+    int64_t off = static_cast<int64_t>(tgt - pc) >> 2;
+    return 0x94000000u | (static_cast<uint32_t>(off) & 0x03FFFFFFu);
+}
+
 uint32_t EncBCond(uint32_t cond, int32_t word_off)
 {
     return 0x54000000u | ((static_cast<uint32_t>(word_off) & 0x7FFFFu) << 5) | (cond & 0xFu);
@@ -87,6 +93,71 @@ void AssertStrictlyArmv80(const struct a64opt_fn_out &out)
     }
 }
 
+struct OptOut {
+    a64opt_fn_out out{};
+
+    ~OptOut()
+    {
+        a64opt_fn_out_free(&out);
+    }
+
+    a64opt_fn_out *operator->()
+    {
+        return &out;
+    }
+
+    operator a64opt_fn_out &()
+    {
+        return out;
+    }
+};
+
+a64opt_fn_in MakeOptIn(const uint32_t *words, uint32_t nwords, uint64_t orig_va = 0x100000000ull,
+                       uint64_t clone_va = 0x100100000ull, bool allow_calls = false)
+{
+    a64opt_fn_in in{};
+    in.words = words;
+    in.nwords = nwords;
+    in.orig_va = orig_va;
+    in.clone_va = clone_va;
+    in.allow_calls = allow_calls;
+    in.enable_fp16_loop = true;
+    in.enable_cold_split = true;
+    return in;
+}
+
+void OptimizeOk(const a64opt_fn_in &in, OptOut &res)
+{
+    ASSERT_EQ(a64opt_optimize_fn(&in, &res.out), A64OPT_OK);
+    AssertStrictlyArmv80(res.out);
+}
+
+#if defined(__aarch64__)
+struct DiffJit {
+    JitCode jit{32768};
+    OptOut res;
+
+    template <size_t N> void Prepare(const uint32_t (&fn)[N])
+    {
+        ASSERT_NE(jit.base, nullptr);
+        const uint64_t orig_va = reinterpret_cast<uint64_t>(jit.base);
+        OptimizeOk(MakeOptIn(fn, N, orig_va, orig_va + 4096), res);
+        jit.Write(0, fn, N);
+        jit.Write(4096, res->words, res->nwords);
+    }
+
+    template <typename Fn> Fn Orig() const
+    {
+        return jit.As<Fn>(0);
+    }
+
+    template <typename Fn> Fn Opt() const
+    {
+        return jit.As<Fn>(4096);
+    }
+};
+#endif
+
 TEST(A64Opt, DeletesPacNopsDeadChecksAndUnusedDiscriminatorSetup)
 {
     // Function:
@@ -118,43 +189,25 @@ TEST(A64Opt, DeletesPacNopsDeadChecksAndUnusedDiscriminatorSetup)
         0xD65F03C0u,  // ret
     };
 
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = 0x100000000ull;
-    in.clone_va = 0x100100000ull;
-    in.allow_calls = false;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(MakeOptIn(fn, sizeof(fn) / sizeof(fn[0])), res));
 
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-
-    EXPECT_EQ(out.stats.pac_nops_deleted, 3u);
-    EXPECT_EQ(out.stats.dead_checks_deleted, 1u);
-    EXPECT_EQ(out.stats.pac_disc_deleted, 2u);
-    // Only: movz x16, #0x99; add x0, x0, x16; ret -> 3 instructions (down from 12)!
-    EXPECT_EQ(out.nwords, 3u);
+    EXPECT_EQ(res->stats.pac_nops_deleted, 3u);
+    EXPECT_EQ(res->stats.dead_checks_deleted, 1u);
+    EXPECT_EQ(res->stats.pac_disc_deleted, 2u);
+    EXPECT_EQ(res->nwords, 3u);
 
 #if defined(__aarch64__)
     JitCode jit(16384);
     ASSERT_NE(jit.base, nullptr);
-    jit.Write(0, out.words, out.nwords);
+    jit.Write(0, res->words, res->nwords);
     using Fn = uint64_t (*)(uint64_t);
     EXPECT_EQ(jit.As<Fn>()(100), 100u + 0x99u);
 #endif
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64Opt, ZeroBranchInlineLseAndJscvtDifferential)
 {
-    // uint64_t fn(uint64_t *ptr, uint64_t delta, double d)
-    //   pacibsp
-    //   ldaddal x1, x9, [x0]     ; LSE atomic add, old value in x9
-    //   fjcvtzs w10, d0          ; JSCVT double -> int32 in w10
-    //   add x0, x9, x10
-    //   retab
     const uint32_t fn[] = {
         0xD503237Fu,  // pacibsp
         0xF8E10009u,  // ldaddal x1, x9, [x0]
@@ -163,42 +216,27 @@ TEST(A64Opt, ZeroBranchInlineLseAndJscvtDifferential)
         0xD65F0FFFu,  // retab
     };
 
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = 0x100000000ull;
-    in.clone_va = 0x100080000ull;
-    in.allow_calls = false;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.inlined_sites, 2u);
-    EXPECT_EQ(out.stats.pac_nops_deleted, 1u);
-    EXPECT_EQ(out.stats.rewrite1_count, 1u);  // retab -> ret
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(MakeOptIn(fn, sizeof(fn) / sizeof(fn[0]), 0x100000000ull, 0x100080000ull), res));
+    EXPECT_EQ(res->stats.inlined_sites, 2u);
+    EXPECT_EQ(res->stats.pac_nops_deleted, 1u);
+    EXPECT_EQ(res->stats.rewrite1_count, 1u);
 
 #if defined(__aarch64__)
     JitCode jit(16384);
     ASSERT_NE(jit.base, nullptr);
-    jit.Write(0, out.words, out.nwords);
+    jit.Write(0, res->words, res->nwords);
     using Fn = uint64_t (*)(uint64_t *, uint64_t, double);
     uint64_t val = 1000;
     uint64_t r = jit.As<Fn>()(&val, 77, 42.75);
     EXPECT_EQ(val, 1077u);
     EXPECT_EQ(r, 1000u + 42u);
 #endif
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64Opt, RelocatesAdrpAndSinksColdBrkBlock)
 {
 #if defined(__aarch64__)
-    // Allocate a single 128 KiB MAP_JIT arena:
-    //   offset 0x00000: data page holding uint64_t kMagic = 0x1122334455667788
-    //   offset 0x04000: original function (orig_va)
-    //   offset 0x14000: cloned function (clone_va, +64 KiB away!)
     JitCode arena(128 * 1024);
     ASSERT_NE(arena.base, nullptr);
 
@@ -211,15 +249,6 @@ TEST(A64Opt, RelocatesAdrpAndSinksColdBrkBlock)
     memcpy(magic_words, &kMagic, sizeof(kMagic));
     arena.Write(0x0000u, magic_words, 2);
 
-    // Function:
-    //   0: pacibsp
-    //   1: cbz x0, +2           ; if (x0 == 0) jump to cold brk (index 3)
-    //   2: b +2                 ; jump to hot return (index 4)
-    //   3: brk #1               ; COLD block in the middle of the function!
-    //   4: adrp x8, data_va
-    //   5: add x8, x8, #(data_va & 0xfff)
-    //   6: ldr x0, [x8]
-    //   7: retab
     const uint32_t fn[] = {
         0xD503237Fu,                          // 0: pacibsp
         EncCbz64(0, 2),                       // 1: cbz x0, #3 (cold)
@@ -231,26 +260,14 @@ TEST(A64Opt, RelocatesAdrpAndSinksColdBrkBlock)
         0xD65F0FFFu,                          // 7: retab
     };
 
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.allow_calls = false;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(MakeOptIn(fn, sizeof(fn) / sizeof(fn[0]), orig_va, clone_va), res));
+    EXPECT_EQ(res->stats.cold_blocks_sunk, 1u);
+    EXPECT_EQ(res->words[res->nwords - 1], 0xD4200020u);
 
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.cold_blocks_sunk, 1u);
-    // Cold BRK must be the very last word, and redundant `b #4` dropped!
-    EXPECT_EQ(out.words[out.nwords - 1], 0xD4200020u);
-
-    arena.Write(0x14000u, out.words, out.nwords);
+    arena.Write(0x14000u, res->words, res->nwords);
     using Fn = uint64_t (*)(uint64_t);
     EXPECT_EQ(arena.As<Fn>(0x14000u)(1), kMagic);
-    a64opt_fn_out_free(&out);
 #endif
 }
 
@@ -261,22 +278,16 @@ TEST(A64Opt, RejectsUnsafeCallsAndIndirectBr)
         0x94000100u,  // bl +0x400
         0xD65F0FFFu,  // retab
     };
-    struct a64opt_fn_in in = {};
-    in.words = with_bl;
-    in.nwords = 3;
-    in.orig_va = 0x100000000ull;
-    in.clone_va = 0x100010000ull;
-    in.allow_calls = false;
+    a64opt_fn_in in = MakeOptIn(with_bl, 3, 0x100000000ull, 0x100010000ull, false);
+    in.enable_fp16_loop = false;
+    in.enable_cold_split = false;
 
-    struct a64opt_fn_out out = {};
-    EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_REJECT_UNSAFE);
+    OptOut res;
+    EXPECT_EQ(a64opt_optimize_fn(&in, &res.out), A64OPT_REJECT_UNSAFE);
 
-    // Same function allowed when allow_calls == true.
     in.allow_calls = true;
-    EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    a64opt_fn_out_free(&out);
+    EXPECT_EQ(a64opt_optimize_fn(&in, &res.out), A64OPT_OK);
 
-    // Indirect BR always rejected.
     const uint32_t with_br[] = {
         0xD503237Fu,  // pacibsp
         0xD61F0200u,  // br x16
@@ -284,21 +295,13 @@ TEST(A64Opt, RejectsUnsafeCallsAndIndirectBr)
     in.words = with_br;
     in.nwords = 2;
     in.allow_calls = true;
-    EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_REJECT_UNSAFE);
+    OptOut res2;
+    EXPECT_EQ(a64opt_optimize_fn(&in, &res2.out), A64OPT_REJECT_UNSAFE);
 }
 
 #if defined(__aarch64__)
 TEST(A64OptFp16Loop, Lifts8hFmlaDotProductLoopLiveDifferential)
 {
-    // void dot8h(const _Float16 *a, const _Float16 *b, uint64_t count_vecs, _Float16 *out8)
-    //   0: movi v0.16b, #0              (0x4F000400) ; v0 = 0
-    //   1: ldr q1, [x0], #16            (0x3CC10401) ; loop header (block 1): load a[i]
-    //   2: ldr q2, [x1], #16            (0x3CC10422) ; load b[i]
-    //   3: fmla v0.8h, v1.8h, v2.8h     (0x4E420C20) ; ARMv8.2 FP16 FMLA!
-    //   4: subs x2, x2, #1              (0xF1000442)
-    //   5: b.ne -4                      (EncBCond(1, -4)) -> back to 1
-    //   6: str q0, [x3]                 (0x3D800060) ; store accumulated .8h result
-    //   7: ret                          (0xD65F03C0)
     const uint32_t fn[] = {
         0x4F000400u,      // 0: movi v0.4s, #0
         0x3CC10401u,      // 1: ldr q1, [x0], #16
@@ -310,29 +313,11 @@ TEST(A64OptFp16Loop, Lifts8hFmlaDotProductLoopLiveDifferential)
         0xD65F03C0u,      // 7: ret
     };
 
-    JitCode jit(32768);
-    ASSERT_NE(jit.base, nullptr);
-    const uint64_t orig_va = reinterpret_cast<uint64_t>(jit.base);
-    const uint64_t clone_va = orig_va + 4096;
-
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.allow_calls = false;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.fp16_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_loop_ops_lifted, 1u);
-    EXPECT_EQ(out.stats.inlined_sites, 0u);  // Zero per-op FP16 fallback stubs!
-
-    jit.Write(0, fn, sizeof(fn) / sizeof(fn[0]));
-    jit.Write(4096, out.words, out.nwords);
+    DiffJit dj;
+    ASSERT_NO_FATAL_FAILURE(dj.Prepare(fn));
+    EXPECT_EQ(dj.res->stats.fp16_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_loop_ops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.inlined_sites, 0u);
 
     constexpr size_t kVecs = 32;
     alignas(16) _Float16 a[kVecs * 8];
@@ -345,29 +330,18 @@ TEST(A64OptFp16Loop, Lifts8hFmlaDotProductLoopLiveDifferential)
     alignas(16) _Float16 ref_out[8] = {};
     alignas(16) _Float16 opt_out[8] = {};
     using DotFn = void (*)(const _Float16 *, const _Float16 *, uint64_t, _Float16 *);
-    jit.As<DotFn>(0)(a, b, kVecs, ref_out);
-    jit.As<DotFn>(4096)(a, b, kVecs, opt_out);
+    dj.Orig<DotFn>()(a, b, kVecs, ref_out);
+    dj.Opt<DotFn>()(a, b, kVecs, opt_out);
 
     for (int lane = 0; lane < 8; lane++) {
         float rf = static_cast<float>(ref_out[lane]);
         float of = static_cast<float>(opt_out[lane]);
         EXPECT_NEAR(of, rf, std::fabs(rf) * 0.005f + 0.002f) << "lane " << lane;
     }
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64OptFp16Loop, Lifts4hStreamingFilterLoopWithByElementFmla)
 {
-    // void filter4h(const _Float16 *src, _Float16 *dst, const _Float16 *coeffs4, uint64_t nvecs)
-    //   0: ldr d3, [x2]                 (0xFD400043) ; loop-invariant coeffs4 (.4h)
-    //   1: ldr d0, [x0], #8             (0xFC408400) ; loop header: load 4 half-floats
-    //   2: fmul v0.4h, v0.4h, v3.h[0]   (0x0F039000) ; scale by coeffs[0]
-    //   3: fadd v0.4h, v0.4h, v3.4h     (0x0E431400) ; add coeffs[0..3]
-    //   4: fneg v0.4h, v0.4h            (0x2EF8F800) ; negate
-    //   5: str d0, [x1], #8             (0xFC008420) ; store 4 half-floats
-    //   6: subs x3, x3, #1              (0xF1000463)
-    //   7: b.ne -6                      (EncBCond(1, -6)) -> back to 1
-    //   8: ret                          (0xD65F03C0)
     const uint32_t fn[] = {
         0xFD400043u,      // 0: ldr d3, [x2]
         0xFC408400u,      // 1: ldr d0, [x0], #8
@@ -380,29 +354,11 @@ TEST(A64OptFp16Loop, Lifts4hStreamingFilterLoopWithByElementFmla)
         0xD65F03C0u,      // 8: ret
     };
 
-    JitCode jit(32768);
-    ASSERT_NE(jit.base, nullptr);
-    const uint64_t orig_va = reinterpret_cast<uint64_t>(jit.base);
-    const uint64_t clone_va = orig_va + 4096;
-
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.allow_calls = false;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.fp16_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_loop_ops_lifted, 3u);
-    EXPECT_EQ(out.stats.inlined_sites, 0u);
-
-    jit.Write(0, fn, sizeof(fn) / sizeof(fn[0]));
-    jit.Write(4096, out.words, out.nwords);
+    DiffJit dj;
+    ASSERT_NO_FATAL_FAILURE(dj.Prepare(fn));
+    EXPECT_EQ(dj.res->stats.fp16_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_loop_ops_lifted, 3u);
+    EXPECT_EQ(dj.res->stats.inlined_sites, 0u);
 
     constexpr size_t kVecs = 16;
     alignas(16) _Float16 src[kVecs * 4];
@@ -414,18 +370,16 @@ TEST(A64OptFp16Loop, Lifts4hStreamingFilterLoopWithByElementFmla)
     }
 
     using FilterFn = void (*)(const _Float16 *, _Float16 *, const _Float16 *, uint64_t);
-    jit.As<FilterFn>(0)(src, ref_dst, coeffs, kVecs);
-    jit.As<FilterFn>(4096)(src, opt_dst, coeffs, kVecs);
+    dj.Orig<FilterFn>()(src, ref_dst, coeffs, kVecs);
+    dj.Opt<FilterFn>()(src, opt_dst, coeffs, kVecs);
 
     for (size_t i = 0; i < kVecs * 4; i++) {
         EXPECT_NEAR(static_cast<float>(opt_dst[i]), static_cast<float>(ref_dst[i]), 0.005f) << "idx " << i;
     }
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64OptFp16Loop, MixedIntegerOpFallsBackSoundlyToInlineFp16)
 {
-    // Loop mixes FP16 FADD with integer ADD on v0 -> must NOT lift loop, must still inline soundly!
     const uint32_t fn[] = {
         0xFD400041u,      // 0: ldr d1, [x2]
         0xFC408400u,      // 1: ldr d0, [x0], #8
@@ -437,49 +391,25 @@ TEST(A64OptFp16Loop, MixedIntegerOpFallsBackSoundlyToInlineFp16)
         0xD65F03C0u,      // 7: ret
     };
 
-    JitCode jit(32768);
-    ASSERT_NE(jit.base, nullptr);
-    const uint64_t orig_va = reinterpret_cast<uint64_t>(jit.base);
-    const uint64_t clone_va = orig_va + 4096;
-
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.fp16_loops_lifted, 0u);
-    EXPECT_EQ(out.stats.inlined_sites, 1u);
-
-    jit.Write(0, fn, sizeof(fn) / sizeof(fn[0]));
-    jit.Write(4096, out.words, out.nwords);
+    DiffJit dj;
+    ASSERT_NO_FATAL_FAILURE(dj.Prepare(fn));
+    EXPECT_EQ(dj.res->stats.fp16_loops_lifted, 0u);
+    EXPECT_EQ(dj.res->stats.inlined_sites, 1u);
 
     alignas(16) uint16_t src[8] = {0x3C00, 0x4000, 0x4200, 0x4400, 0x3800, 0xBC00, 0x4500, 0x0000};
     alignas(16) uint16_t c4[4] = {0x3800, 0x3C00, 0x0001, 0x4000};
     alignas(16) uint16_t ref_dst[8] = {};
     alignas(16) uint16_t opt_dst[8] = {};
     using MixFn = void (*)(const uint16_t *, uint16_t *, const uint16_t *, uint64_t);
-    jit.As<MixFn>(0)(src, ref_dst, c4, 2);
-    jit.As<MixFn>(4096)(src, opt_dst, c4, 2);
+    dj.Orig<MixFn>()(src, ref_dst, c4, 2);
+    dj.Opt<MixFn>()(src, opt_dst, c4, 2);
     for (int i = 0; i < 8; i++) {
         EXPECT_EQ(opt_dst[i], ref_dst[i]) << "lane " << i;
     }
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64Opt, ZeroBranchInlineCasalAndSwpalLiveDifferential)
 {
-    // uint64_t cas_and_swp(uint64_t *p, uint64_t expected, uint64_t desired, uint64_t *q, uint64_t swp_val)
-    //   pacibsp
-    //   casal x1, x2, [x0]      ; 0xC8E1FC02 -> x1 gets old value
-    //   swpal x4, x9, [x3]      ; 0xF8E48069 -> x9 gets old *q
-    //   add x0, x1, x9
-    //   retab
     const uint32_t fn[] = {
         0xD503237Fu,  // pacibsp
         0xC8E1FC02u,  // casal x1, x2, [x0]
@@ -488,49 +418,27 @@ TEST(A64Opt, ZeroBranchInlineCasalAndSwpalLiveDifferential)
         0xD65F0FFFu,  // retab
     };
 
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = 0x100000000ull;
-    in.clone_va = 0x100040000ull;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.inlined_sites, 2u);
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(MakeOptIn(fn, sizeof(fn) / sizeof(fn[0]), 0x100000000ull, 0x100040000ull), res));
+    EXPECT_EQ(res->stats.inlined_sites, 2u);
 
     JitCode jit(16384);
     ASSERT_NE(jit.base, nullptr);
-    jit.Write(0, out.words, out.nwords);
+    jit.Write(0, res->words, res->nwords);
     using Fn = uint64_t (*)(uint64_t *, uint64_t, uint64_t, uint64_t *, uint64_t);
 
-    // CAS succeeds
     uint64_t a = 10, b = 200;
     EXPECT_EQ(jit.As<Fn>()(&a, 10, 55, &b, 999), 210u);
     EXPECT_EQ(a, 55u);
     EXPECT_EQ(b, 999u);
 
-    // CAS fails (must leave *p untouched and return actual *p)
     EXPECT_EQ(jit.As<Fn>()(&a, 10, 77, &b, 333), 55u + 999u);
     EXPECT_EQ(a, 55u);
     EXPECT_EQ(b, 333u);
-
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64OptFp16Loop, LiftsLoopStartingAtBlockZero)
 {
-    // Loop header IS instruction 0 (no separate preheader block in input!):
-    // void acc4h(const _Float16 *src, uint64_t nvecs, _Float16 *inout4)
-    // Wait: v0 is passed in as argument 0 (live-in to block 0!) and returned in v0!
-    // _Float16x4 acc(v0 = init, x0 = src, x1 = nvecs)
-    //   0: ldr d1, [x0], #8           (0xFC408401)
-    //   1: fadd v0.4h, v0.4h, v1.4h   (0x0E411400)
-    //   2: subs x1, x1, #1            (0xF1000421)
-    //   3: b.ne -3                    (EncBCond(1, -3)) -> back to 0!
-    //   4: ret                        (0xD65F03C0)
     const uint32_t fn[] = {
         0xFC408401u,      // 0: ldr d1, [x0], #8
         0x0E411400u,      // 1: fadd v0.4h, v0.4h, v1.4h
@@ -539,28 +447,11 @@ TEST(A64OptFp16Loop, LiftsLoopStartingAtBlockZero)
         0xD65F03C0u,      // 4: ret
     };
 
-    JitCode jit(32768);
-    ASSERT_NE(jit.base, nullptr);
-    const uint64_t orig_va = reinterpret_cast<uint64_t>(jit.base);
-    const uint64_t clone_va = orig_va + 4096;
-
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.fp16_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_loop_ops_lifted, 1u);
-    EXPECT_EQ(out.stats.inlined_sites, 0u);
-
-    jit.Write(0, fn, sizeof(fn) / sizeof(fn[0]));
-    jit.Write(4096, out.words, out.nwords);
+    DiffJit dj;
+    ASSERT_NO_FATAL_FAILURE(dj.Prepare(fn));
+    EXPECT_EQ(dj.res->stats.fp16_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_loop_ops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.inlined_sites, 0u);
 
     typedef _Float16 float16x4_t __attribute__((ext_vector_type(4)));
     float16x4_t init = {1.0f16, 2.0f16, 3.0f16, 4.0f16};
@@ -570,12 +461,11 @@ TEST(A64OptFp16Loop, LiftsLoopStartingAtBlockZero)
     };
 
     using AccFn = float16x4_t (*)(float16x4_t, const _Float16 *, uint64_t);
-    float16x4_t ref = jit.As<AccFn>(0)(init, vals, 4);
-    float16x4_t opt = jit.As<AccFn>(4096)(init, vals, 4);
+    float16x4_t ref = dj.Orig<AccFn>()(init, vals, 4);
+    float16x4_t opt = dj.Opt<AccFn>()(init, vals, 4);
     for (int lane = 0; lane < 4; lane++) {
         EXPECT_NEAR(static_cast<float>(opt[lane]), static_cast<float>(ref[lane]), 0.005f) << "lane " << lane;
     }
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64OptFp16Loop, Lifts8hUnrolledLdpStpDupLd1Loop)
@@ -592,28 +482,11 @@ TEST(A64OptFp16Loop, Lifts8hUnrolledLdpStpDupLd1Loop)
         0xD65F03C0u,      // 8: ret
     };
 
-    JitCode jit(32768);
-    ASSERT_NE(jit.base, nullptr);
-    const uint64_t orig_va = reinterpret_cast<uint64_t>(jit.base);
-    const uint64_t clone_va = orig_va + 4096;
-
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.fp16_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_loop_ops_lifted, 2u);
-    EXPECT_EQ(out.stats.inlined_sites, 0u);
-
-    jit.Write(0, fn, sizeof(fn) / sizeof(fn[0]));
-    jit.Write(4096, out.words, out.nwords);
+    DiffJit dj;
+    ASSERT_NO_FATAL_FAILURE(dj.Prepare(fn));
+    EXPECT_EQ(dj.res->stats.fp16_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_loop_ops_lifted, 2u);
+    EXPECT_EQ(dj.res->stats.inlined_sites, 0u);
 
     constexpr size_t kPairs = 8;
     alignas(16) _Float16 src[kPairs * 16];
@@ -625,13 +498,12 @@ TEST(A64OptFp16Loop, Lifts8hUnrolledLdpStpDupLd1Loop)
     }
 
     using PairFn = void (*)(const _Float16 *, _Float16 *, const _Float16 *, uint64_t);
-    jit.As<PairFn>(0)(src, ref_dst, scale, kPairs);
-    jit.As<PairFn>(4096)(src, opt_dst, scale, kPairs);
+    dj.Orig<PairFn>()(src, ref_dst, scale, kPairs);
+    dj.Opt<PairFn>()(src, opt_dst, scale, kPairs);
 
     for (size_t i = 0; i < kPairs * 16; i++) {
         EXPECT_NEAR(static_cast<float>(opt_dst[i]), static_cast<float>(ref_dst[i]), 0.005f) << "idx " << i;
     }
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64Opt, NonLeafBlAndBlraaCloningLiveDifferentialAndRangeGate)
@@ -639,10 +511,6 @@ TEST(A64Opt, NonLeafBlAndBlraaCloningLiveDifferentialAndRangeGate)
     JitCode arena(128 * 1024);
     ASSERT_NE(arena.base, nullptr);
 
-    // Layout inside MAP_JIT arena:
-    //   0x0000: callee_add(x0, x1) -> x0 + x1 + 7
-    //   0x1000: orig caller
-    //   0x12000: cloned caller (+68 KiB away)
     const uint64_t callee_va = reinterpret_cast<uint64_t>(arena.base) + 0x0000u;
     const uint64_t orig_va = reinterpret_cast<uint64_t>(arena.base) + 0x1000u;
     const uint64_t clone_va = reinterpret_cast<uint64_t>(arena.base) + 0x12000u;
@@ -654,89 +522,43 @@ TEST(A64Opt, NonLeafBlAndBlraaCloningLiveDifferentialAndRangeGate)
     };
     arena.Write(0x0000u, callee, 3);
 
-    auto enc_bl = [](uint64_t pc, uint64_t tgt) -> uint32_t {
-        int64_t off = static_cast<int64_t>(tgt - pc) >> 2;
-        return 0x94000000u | (static_cast<uint32_t>(off) & 0x03FFFFFFu);
-    };
-
-    // uint64_t caller(uint64_t a, uint64_t b, uint64_t (*cb)(uint64_t, uint64_t))
-    //   0: pacibsp
-    //   1: stp x20, x19, [sp, #-32]!
-    //   2: stp x29, x30, [sp, #16]
-    //   3: add x29, sp, #16
-    //   4: mov x19, x2               ; save callback
-    //   5: bl callee_va              ; direct BL -> x0 = a + b + 7
-    //   6: mov x20, x0               ; save first result
-    //   7: mov x1, #3
-    //   8: movz x17, #0x4321         ; dead PAC discriminator for BLRAA -> MUST BE DCE'D!
-    //   9: blraa x19, x17            ; rewritten to blr x19
-    //  10: add x0, x0, x20
-    //  11: ldp x29, x30, [sp, #16]
-    //  12: ldp x20, x19, [sp], #32
-    //  13: retab
     const uint32_t caller[] = {
-        0xD503237Fu,                      // 0: pacibsp
-        0xA9BE4FF4u,                      // 1: stp x20, x19, [sp, #-32]!
-        0xA9017BFDu,                      // 2: stp x29, x30, [sp, #16]
-        0x910043FDu,                      // 3: add x29, sp, #16
-        0xAA0203F3u,                      // 4: mov x19, x2
-        enc_bl(orig_va + 20, callee_va),  // 5: bl callee_va
-        0xAA0003F4u,                      // 6: mov x20, x0
-        0xD2800061u,                      // 7: mov x1, #3
-        0xD2886431u,                      // 8: movz x17, #0x4321
-        0xD73F0A71u,                      // 9: blraa x19, x17
-        0x8B140000u,                      // 10: add x0, x0, x20
-        0xA9417BFDu,                      // 11: ldp x29, x30, [sp, #16]
-        0xA8C24FF4u,                      // 12: ldp x20, x19, [sp], #32
-        0xD65F0FFFu,                      // 13: retab
+        0xD503237Fu,                     // 0: pacibsp
+        0xA9BE4FF4u,                     // 1: stp x20, x19, [sp, #-32]!
+        0xA9017BFDu,                     // 2: stp x29, x30, [sp, #16]
+        0x910043FDu,                     // 3: add x29, sp, #16
+        0xAA0203F3u,                     // 4: mov x19, x2
+        EncBl(orig_va + 20, callee_va),  // 5: bl callee_va
+        0xAA0003F4u,                     // 6: mov x20, x0
+        0xD2800061u,                     // 7: mov x1, #3
+        0xD2886431u,                     // 8: movz x17, #0x4321
+        0xD73F0A71u,                     // 9: blraa x19, x17
+        0x8B140000u,                     // 10: add x0, x0, x20
+        0xA9417BFDu,                     // 11: ldp x29, x30, [sp, #16]
+        0xA8C24FF4u,                     // 12: ldp x20, x19, [sp], #32
+        0xD65F0FFFu,                     // 13: retab
     };
 
-    struct a64opt_fn_in in = {};
-    in.words = caller;
-    in.nwords = sizeof(caller) / sizeof(caller[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.allow_calls = true;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
+    a64opt_fn_in in = MakeOptIn(caller, sizeof(caller) / sizeof(caller[0]), orig_va, clone_va, true);
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(in, res));
+    EXPECT_EQ(res->stats.pac_nops_deleted, 1u);
+    EXPECT_EQ(res->stats.pac_disc_deleted, 1u);
+    EXPECT_EQ(res->stats.rewrite1_count, 2u);
 
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.pac_nops_deleted, 1u);
-    EXPECT_EQ(out.stats.pac_disc_deleted, 1u);
-    EXPECT_EQ(out.stats.rewrite1_count, 2u);  // blraa -> blr, retab -> ret
-
-    arena.Write(0x12000u, out.words, out.nwords);
+    arena.Write(0x12000u, res->words, res->nwords);
     using Cb = uint64_t (*)(uint64_t, uint64_t);
     using CallerFn = uint64_t (*)(uint64_t, uint64_t, Cb);
     Cb cb = arena.As<Cb>(0x0000u);
-    // First call: 10 + 20 + 7 = 37; second call: 37 + 3 + 7 = 47; sum = 84.
     EXPECT_EQ(arena.As<CallerFn>(0x12000u)(10, 20, cb), 84u);
-    a64opt_fn_out_free(&out);
 
-    // Out-of-range BL target (> +-128 MiB from clone_va) must reject cleanly with A64OPT_REJECT_RELOC.
     in.clone_va = orig_va + (140ull << 20);
-    EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_REJECT_RELOC);
+    OptOut res_bad;
+    EXPECT_EQ(a64opt_optimize_fn(&in, &res_bad.out), A64OPT_REJECT_RELOC);
 }
 
 TEST(A64OptFp16Loop, LiftsMultiBlockDiamond4hLoopLiveDifferential)
 {
-    // Multi-block natural loop (4 blocks: header -> then / else -> latch -> header; exit on count == 0):
-    // void diamond4h(const _Float16 *a, const _Float16 *b, uint64_t n, _Float16 *out4)
-    //   0: movi v0.8b, #0              (0x0F000400) ; preheader
-    //   1: cbz x2, #10                 (EncCbz64(2, 10)) -> exit at 11
-    //   2: ldr d1, [x0], #8            (0xFC408401) ; loop header (blk 2)
-    //   3: ldr d2, [x1], #8            (0xFC408422)
-    //   4: tbz w2, #0, #3              (0x36000062) ; if even -> else (idx 7)
-    //   5: fadd v0.4h, v0.4h, v1.4h    (0x0E411400) ; then (blk 3)
-    //   6: b #2                        (EncB(2))    -> latch (idx 8)
-    //   7: fsub v0.4h, v0.4h, v2.4h    (0x0EC21400) ; else (blk 4)
-    //   8: fmul v0.4h, v0.4h, v1.4h    (0x2E411C00) ; latch (blk 5)
-    //   9: subs x2, x2, #1             (0xF1000442)
-    //  10: b.ne -8                     (EncBCond(1, -8)) -> back to 2
-    //  11: str d0, [x3]                (0xFD000060) ; exit
-    //  12: ret                         (0xD65F03C0)
     const uint32_t fn[] = {
         0x0F000400u,      // 0: movi v0.2s, #0
         EncCbz64(2, 10),  // 1: cbz x2, #11
@@ -753,29 +575,12 @@ TEST(A64OptFp16Loop, LiftsMultiBlockDiamond4hLoopLiveDifferential)
         0xD65F03C0u,      // 12: ret
     };
 
-    JitCode jit(32768);
-    ASSERT_NE(jit.base, nullptr);
-    const uint64_t orig_va = reinterpret_cast<uint64_t>(jit.base);
-    const uint64_t clone_va = orig_va + 4096;
-
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.fp16_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_multiblock_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_loop_ops_lifted, 3u);
-    EXPECT_EQ(out.stats.inlined_sites, 0u);
-
-    jit.Write(0, fn, sizeof(fn) / sizeof(fn[0]));
-    jit.Write(4096, out.words, out.nwords);
+    DiffJit dj;
+    ASSERT_NO_FATAL_FAILURE(dj.Prepare(fn));
+    EXPECT_EQ(dj.res->stats.fp16_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_multiblock_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_loop_ops_lifted, 3u);
+    EXPECT_EQ(dj.res->stats.inlined_sites, 0u);
 
     constexpr size_t kN = 12;
     alignas(16) _Float16 a[kN * 4];
@@ -787,31 +592,15 @@ TEST(A64OptFp16Loop, LiftsMultiBlockDiamond4hLoopLiveDifferential)
     alignas(16) _Float16 ref_out[4] = {};
     alignas(16) _Float16 opt_out[4] = {};
     using Fn = void (*)(const _Float16 *, const _Float16 *, uint64_t, _Float16 *);
-    jit.As<Fn>(0)(a, b, kN, ref_out);
-    jit.As<Fn>(4096)(a, b, kN, opt_out);
+    dj.Orig<Fn>()(a, b, kN, ref_out);
+    dj.Opt<Fn>()(a, b, kN, opt_out);
     for (int lane = 0; lane < 4; lane++) {
         EXPECT_NEAR(static_cast<float>(opt_out[lane]), static_cast<float>(ref_out[lane]), 0.01f) << "lane " << lane;
     }
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64OptFp16Loop, LiftsScalarHdMultiBlockLoopWithFcmpFmaddLiveDifferential)
 {
-    // Scalar-Hd multi-block loop using fadd/fsub/fmul/fmadd/fcmp/ldr h/str h:
-    // _Float16 scalar_accum(const _Float16 *a, const _Float16 *b, uint64_t n, _Float16 *dst)
-    //   0: fmov h0, wzr              (0x1EE703E0) ; acc = 0.0h
-    //   1: ldr h1, [x0], #2          (0x7C402401) ; loop header
-    //   2: ldr h2, [x1], #2          (0x7C402422)
-    //   3: fcmp h1, #0.0             (0x1EE02028)
-    //   4: b.lt #3                   (EncBCond(11, 3)) -> neg branch (idx 7)
-    //   5: fmadd h0, h1, h2, h0      (0x1FC20020) ; acc += a[i] * b[i]
-    //   6: b #3                      (EncB(3))    -> merge (idx 9)
-    //   7: fsub h3, h1, h2           (0x1EE23823) ; diff = a[i] - b[i]
-    //   8: fadd h0, h0, h3           (0x1EE32800) ; acc += diff
-    //   9: str h0, [x3], #2          (0x7C002460) ; dst[i] = acc
-    //  10: subs x2, x2, #1           (0xF1000442)
-    //  11: b.ne -10                  (EncBCond(1, -10)) -> header (idx 1)
-    //  12: ret                       (0xD65F03C0)
     const uint32_t fn[] = {
         0x1EE703E0u,       // 0: fmov h0, wzr
         0x7C402401u,       // 1: ldr h1, [x0], #2
@@ -828,31 +617,13 @@ TEST(A64OptFp16Loop, LiftsScalarHdMultiBlockLoopWithFcmpFmaddLiveDifferential)
         0xD65F03C0u,       // 12: ret
     };
 
-    JitCode jit(32768);
-    ASSERT_NE(jit.base, nullptr);
-    const uint64_t orig_va = reinterpret_cast<uint64_t>(jit.base);
-    const uint64_t clone_va = orig_va + 4096;
-
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.fp16_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_scalar_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_multiblock_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_loop_ops_lifted, 4u);
-    // Word 0 (fmov h0, wzr) outside the loop may be inlined; zero FP16 stubs inside loop.
-    EXPECT_LE(out.stats.inlined_sites, 1u);
-
-    jit.Write(0, fn, sizeof(fn) / sizeof(fn[0]));
-    jit.Write(4096, out.words, out.nwords);
+    DiffJit dj;
+    ASSERT_NO_FATAL_FAILURE(dj.Prepare(fn));
+    EXPECT_EQ(dj.res->stats.fp16_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_scalar_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_multiblock_loops_lifted, 1u);
+    EXPECT_EQ(dj.res->stats.fp16_loop_ops_lifted, 4u);
+    EXPECT_LE(dj.res->stats.inlined_sites, 1u);
 
     constexpr size_t kN = 20;
     _Float16 a[kN], b[kN], ref_dst[kN] = {}, opt_dst[kN] = {};
@@ -862,13 +633,12 @@ TEST(A64OptFp16Loop, LiftsScalarHdMultiBlockLoopWithFcmpFmaddLiveDifferential)
     }
 
     using ScalarFn = _Float16 (*)(const _Float16 *, const _Float16 *, uint64_t, _Float16 *);
-    _Float16 ref_r = jit.As<ScalarFn>(0)(a, b, kN, ref_dst);
-    _Float16 opt_r = jit.As<ScalarFn>(4096)(a, b, kN, opt_dst);
+    _Float16 ref_r = dj.Orig<ScalarFn>()(a, b, kN, ref_dst);
+    _Float16 opt_r = dj.Opt<ScalarFn>()(a, b, kN, opt_dst);
     EXPECT_NEAR(static_cast<float>(opt_r), static_cast<float>(ref_r), 0.02f);
     for (size_t i = 0; i < kN; i++) {
         EXPECT_NEAR(static_cast<float>(opt_dst[i]), static_cast<float>(ref_dst[i]), 0.02f) << "idx " << i;
     }
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64OptInline, InlinesStraightAndEarlyReturnTinyLeafCalleesAndRejectsUnsafe)
@@ -919,84 +689,54 @@ TEST(A64OptInline, InlinesStraightAndEarlyReturnTinyLeafCalleesAndRejectsUnsafe)
         return nullptr;
     };
 
-    auto enc_bl = [](uint64_t pc, uint64_t tgt) -> uint32_t {
-        int64_t off = static_cast<int64_t>(tgt - pc) >> 2;
-        return 0x94000000u | (static_cast<uint32_t>(off) & 0x03FFFFFFu);
-    };
-
-    // uint64_t caller(const uint64_t *p, uint64_t delta, const uint64_t *q)
-    //   0: pacibsp
-    //   1: stp x20, x19, [sp, #-32]!
-    //   2: stp x29, x30, [sp, #16]
-    //   3: add x29, sp, #16
-    //   4: mov x19, x2
-    //   5: bl c_straight_va          ; x0 = p[1] + delta
-    //   6: mov x20, x0
-    //   7: mov x0, x19
-    //   8: bl c_early_va             ; x0 = q ? q[2] : 0
-    //   9: add x0, x0, x20
-    //  10: ldp x29, x30, [sp, #16]
-    //  11: ldp x20, x19, [sp], #32
-    //  12: retab
     const uint32_t caller[] = {
         0xD503237Fu, 0xA9BE4FF4u, 0xA9017BFDu,
-        0x910043FDu, 0xAA0203F3u, enc_bl(orig_va + 20, c_straight_va),
-        0xAA0003F4u, 0xAA1303E0u, enc_bl(orig_va + 32, c_early_va),
+        0x910043FDu, 0xAA0203F3u, EncBl(orig_va + 20, c_straight_va),
+        0xAA0003F4u, 0xAA1303E0u, EncBl(orig_va + 32, c_early_va),
         0x8B140000u, 0xA9417BFDu, 0xA8C24FF4u,
         0xD65F0FFFu,
     };
 
-    struct a64opt_fn_in in = {};
-    in.words = caller;
-    in.nwords = sizeof(caller) / sizeof(caller[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.allow_calls = true;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
+    a64opt_fn_in in = MakeOptIn(caller, sizeof(caller) / sizeof(caller[0]), orig_va, clone_va, true);
     in.enable_tiny_inline = true;
     in.lookup_callee = lookup;
     in.lookup_ctx = &table;
 
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.callees_inlined, 2u);
-    for (uint32_t i = 0; i < out.nwords; i++) {
-        EXPECT_NE(out.words[i] & 0xFC000000u, 0x94000000u) << "unexpected BL left at word " << i;
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(in, res));
+    EXPECT_EQ(res->stats.callees_inlined, 2u);
+    for (uint32_t i = 0; i < res->nwords; i++) {
+        EXPECT_NE(res->words[i] & 0xFC000000u, 0x94000000u) << "unexpected BL left at word " << i;
     }
 
     JitCode jit(16384);
     ASSERT_NE(jit.base, nullptr);
-    jit.Write(0, out.words, out.nwords);
+    jit.Write(0, res->words, res->nwords);
     using Fn = uint64_t (*)(const uint64_t *, uint64_t, const uint64_t *);
     uint64_t p[3] = {10, 100, 1000};
     uint64_t q[3] = {20, 200, 2000};
     EXPECT_EQ(jit.As<Fn>()(p, 5, q), 100u + 5u + 2000u);
     EXPECT_EQ(jit.As<Fn>()(p, 5, nullptr), 100u + 5u);
-    a64opt_fn_out_free(&out);
 
-    // Callee modifying SP must NOT be inlined.
     const uint32_t call_sp[] = {
-        0xD503237Fu, 0xA9BF7BFDu, enc_bl(orig_va + 8, c_sp_va), 0xA8C17BFDu, 0xD65F0FFFu,
+        0xD503237Fu, 0xA9BF7BFDu, EncBl(orig_va + 8, c_sp_va), 0xA8C17BFDu, 0xD65F0FFFu,
     };
     in.words = call_sp;
     in.nwords = sizeof(call_sp) / sizeof(call_sp[0]);
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    EXPECT_EQ(out.stats.callees_inlined, 0u);
-    a64opt_fn_out_free(&out);
+    OptOut res_sp;
+    ASSERT_EQ(a64opt_optimize_fn(&in, &res_sp.out), A64OPT_OK);
+    EXPECT_EQ(res_sp->stats.callees_inlined, 0u);
 
-    // Caller that reads x30 after BL must NOT inline the callee (would lose x30 = return PC).
     const uint32_t call_x30_live[] = {
-        0xD503237Fu, 0xA9BF7BFDu, enc_bl(orig_va + 8, c_straight_va),
+        0xD503237Fu, 0xA9BF7BFDu, EncBl(orig_va + 8, c_straight_va),
         0xAA1E03E0u,  // mov x0, x30
         0xA8C17BFDu, 0xD65F0FFFu,
     };
     in.words = call_x30_live;
     in.nwords = sizeof(call_x30_live) / sizeof(call_x30_live[0]);
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    EXPECT_EQ(out.stats.callees_inlined, 0u);
-    a64opt_fn_out_free(&out);
+    OptOut res_lr;
+    ASSERT_EQ(a64opt_optimize_fn(&in, &res_lr.out), A64OPT_OK);
+    EXPECT_EQ(res_lr->stats.callees_inlined, 0u);
 }
 
 TEST(A64Opt, TinyInlineUnlocksFp16LoopLifting)
@@ -1005,7 +745,6 @@ TEST(A64Opt, TinyInlineUnlocksFp16LoopLifting)
     const uint64_t clone_va = 0x190020000ull;
     const uint64_t step_va = 0x19000F000ull;
 
-    // Tiny leaf helper: add x0, x0, #2; ret
     const uint32_t step_callee[] = {
         0x91000800u,  // add x0, x0, #2
         0xD65F03C0u,  // ret
@@ -1024,52 +763,30 @@ TEST(A64Opt, TinyInlineUnlocksFp16LoopLifting)
         *max_w = c->n;
         return c->words;
     };
-    auto enc_bl = [](uint64_t pc, uint64_t tgt) -> uint32_t {
-        int64_t off = static_cast<int64_t>(tgt - pc) >> 2;
-        return 0x94000000u | (static_cast<uint32_t>(off) & 0x03FFFFFFu);
-    };
 
-    // Scalar-Hd accumulation loop calling tiny leaf helper to advance pointer.
-    //   0: stp x29, x30, [sp, #-16]!
-    //   1: ldr h1, [x0]
-    //   2: fadd h0, h0, h1
-    //   3: bl step_va               ; x0 += 2 (inlined -> unlocks FP16 loop lifting!)
-    //   4: subs x1, x1, #1
-    //   5: b.ne #1
-    //   6: ldp x29, x30, [sp], #16
-    //   7: ret
     const uint32_t fn[] = {
-        0xA9BF7BFDu, 0x7D400001u,     0x1EE12800u, enc_bl(orig_va + 12, step_va),
+        0xA9BF7BFDu, 0x7D400001u,     0x1EE12800u, EncBl(orig_va + 12, step_va),
         0xF1000421u, EncBCond(1, -4), 0xA8C17BFDu, 0xD65F03C0u,
     };
 
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = orig_va;
-    in.clone_va = clone_va;
-    in.allow_calls = true;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
+    a64opt_fn_in in = MakeOptIn(fn, sizeof(fn) / sizeof(fn[0]), orig_va, clone_va, true);
     in.enable_tiny_inline = true;
     in.lookup_callee = lookup;
     in.lookup_ctx = &lctx;
 
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.callees_inlined, 1u);
-    EXPECT_EQ(out.stats.fp16_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.fp16_scalar_loops_lifted, 1u);
-    EXPECT_EQ(out.stats.inlined_sites, 0u);
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(in, res));
+    EXPECT_EQ(res->stats.callees_inlined, 1u);
+    EXPECT_EQ(res->stats.fp16_loops_lifted, 1u);
+    EXPECT_EQ(res->stats.fp16_scalar_loops_lifted, 1u);
+    EXPECT_EQ(res->stats.inlined_sites, 0u);
 
     JitCode jit(16384);
     ASSERT_NE(jit.base, nullptr);
-    jit.Write(0, out.words, out.nwords);
+    jit.Write(0, res->words, res->nwords);
     alignas(16) _Float16 data[4] = {1.5f16, 2.25f16, -0.75f16, 4.0f16};
     using SumInitFn = _Float16 (*)(_Float16, const _Float16 *, uint64_t);
     EXPECT_NEAR(static_cast<float>(jit.As<SumInitFn>()(0.5f16, data, 4)), 7.5f, 0.01f);
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64Opt, RejectsFallthroughOffEndOnTrailingCondBranch)
@@ -1079,18 +796,9 @@ TEST(A64Opt, RejectsFallthroughOffEndOnTrailingCondBranch)
         0xF1000400u,  // subs x0, x0, #1
         EncBCond(1, -1),
     };
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = 0x190010000ull;
-    in.clone_va = 0x190020000ull;
-    in.allow_calls = true;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_REJECT_UNSAFE);
-    a64opt_fn_out_free(&out);
+    a64opt_fn_in in = MakeOptIn(fn, sizeof(fn) / sizeof(fn[0]), 0x190010000ull, 0x190020000ull, true);
+    OptOut res;
+    EXPECT_EQ(a64opt_optimize_fn(&in, &res.out), A64OPT_REJECT_UNSAFE);
 }
 
 TEST(A64Opt, AllowLayoutOnlyClonesPureArm64Function)
@@ -1099,38 +807,20 @@ TEST(A64Opt, AllowLayoutOnlyClonesPureArm64Function)
         0x91000400u,  // add x0, x0, #1
         0xD65F03C0u,  // ret
     };
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = 0x190010000ull;
-    in.clone_va = 0x190020000ull;
+    a64opt_fn_in in = MakeOptIn(fn, sizeof(fn) / sizeof(fn[0]), 0x190010000ull, 0x190020000ull, false);
+    in.enable_fp16_loop = false;
+    in.enable_cold_split = false;
 
-    struct a64opt_fn_out out = {};
-    EXPECT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_REJECT_NO_BENEFIT);
+    OptOut res;
+    EXPECT_EQ(a64opt_optimize_fn(&in, &res.out), A64OPT_REJECT_NO_BENEFIT);
 
     in.allow_layout_only = true;
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.nwords, 2u);
-    a64opt_fn_out_free(&out);
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(in, res));
+    EXPECT_EQ(res->nwords, 2u);
 }
 
 TEST(A64Opt, PreservesOutlinedReturnRegistersAcrossPacAndDce)
 {
-    // Exact LLVM MachineOutliner sequence (AppleMediaServices async function pointer resolver):
-    //   mov   x16, x8
-    //   mov   x17, #0x720f             ; overwritten by ldrsw x17 -> dead discriminator, deleted
-    //   autda x16, x17                 ; 6-word dead PAC check -> deleted
-    //   mov   x17, x16
-    //   xpacd x17
-    //   cmp   x16, x17
-    //   b.eq  +8
-    //   brk   #0xc472
-    //   ldrsw x17, [x16, #0]!
-    //   add   x16, x16, x17            ; live outlined return value in x16 -> MUST survive
-    //   mov   x17, #0x720f             ; live across plain RET -> MUST survive
-    //   pacia x16, x17                 ; PAC NOP -> deleted
-    //   ret
     const uint32_t fn[] = {
         0xAA0803F0u,  // mov x16, x8
         0xD28E41F1u,  // mov x17, #0x720f
@@ -1147,24 +837,15 @@ TEST(A64Opt, PreservesOutlinedReturnRegistersAcrossPacAndDce)
         0xD65F03C0u,  // ret
     };
 
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = 0x18c829d70ull;
-    in.clone_va = 0x18ffe5000ull;
-    in.enable_fp16_loop = true;
-    in.enable_cold_split = true;
-
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.dead_checks_deleted, 1u);
-    EXPECT_EQ(out.stats.pac_nops_deleted, 1u);
-    EXPECT_EQ(out.stats.pac_disc_deleted, 1u);
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(MakeOptIn(fn, sizeof(fn) / sizeof(fn[0]), 0x18c829d70ull, 0x18ffe5000ull), res));
+    EXPECT_EQ(res->stats.dead_checks_deleted, 1u);
+    EXPECT_EQ(res->stats.pac_nops_deleted, 1u);
+    EXPECT_EQ(res->stats.pac_disc_deleted, 1u);
 
     bool has_add_x16 = false;
-    for (uint32_t i = 0; i < out.nwords; i++) {
-        if (out.words[i] == 0x8B110210u) {
+    for (uint32_t i = 0; i < res->nwords; i++) {
+        if (res->words[i] == 0x8B110210u) {
             has_add_x16 = true;
         }
     }
@@ -1172,18 +853,17 @@ TEST(A64Opt, PreservesOutlinedReturnRegistersAcrossPacAndDce)
 
     JitCode jit(16384);
     ASSERT_NE(jit.base, nullptr);
-    jit.Write(0x1000u, out.words, out.nwords);
+    jit.Write(0x1000u, res->words, res->nwords);
 
     const uint64_t wrap_va = reinterpret_cast<uint64_t>(jit.base);
     const uint64_t opt_va = wrap_va + 0x1000u;
-    const int64_t bl_off = static_cast<int64_t>(opt_va - (wrap_va + 8u)) >> 2;
     const uint32_t wrapper[] = {
-        0xA9BF7BFDu,                                                 // stp x29, x30, [sp, #-16]!
-        0xAA0003E8u,                                                 // mov x8, x0
-        0x94000000u | (static_cast<uint32_t>(bl_off) & 0x3FFFFFFu),  // bl opt_va
-        0xAA1003E0u,                                                 // mov x0, x16
-        0xA8C17BFDu,                                                 // ldp x29, x30, [sp], #16
-        0xD65F03C0u,                                                 // ret
+        0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+        0xAA0003E8u,  // mov x8, x0
+        EncBl(wrap_va + 8u, opt_va),
+        0xAA1003E0u,  // mov x0, x16
+        0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+        0xD65F03C0u,  // ret
     };
     jit.Write(0, wrapper, sizeof(wrapper) / sizeof(wrapper[0]));
 
@@ -1191,32 +871,19 @@ TEST(A64Opt, PreservesOutlinedReturnRegistersAcrossPacAndDce)
     using WrapFn = uint64_t (*)(const int32_t *);
     const uint64_t expected = static_cast<uint64_t>(reinterpret_cast<intptr_t>(&rel_slot) + rel_slot);
     EXPECT_EQ(jit.As<WrapFn>(0)(&rel_slot), expected);
-    a64opt_fn_out_free(&out);
 }
 
 TEST(A64Opt, PreservesNonAapcsRegistersAcrossInlineLse)
 {
     auto verify_preserved = [](const uint32_t *fn_words, uint32_t nwords, bool check_x16_x17) {
-        struct a64opt_fn_in in = {};
-        in.words = fn_words;
-        in.nwords = nwords;
-        in.orig_va = 0x190010000ull;
-        in.clone_va = 0x190020000ull;
-        in.enable_fp16_loop = true;
-        in.enable_cold_split = true;
-
-        struct a64opt_fn_out out = {};
-        ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-        AssertStrictlyArmv80(out);
-        EXPECT_EQ(out.stats.inlined_sites, 1u);
+        OptOut res;
+        ASSERT_NO_FATAL_FAILURE(OptimizeOk(MakeOptIn(fn_words, nwords, 0x190010000ull, 0x190020000ull), res));
+        EXPECT_EQ(res->stats.inlined_sites, 1u);
 
         JitCode jit(16384);
         ASSERT_NE(jit.base, nullptr);
-        jit.Write(0x1000u, out.words, out.nwords);
+        jit.Write(0x1000u, res->words, res->nwords);
 
-        // Wrapper(uint64_t *ptr, uint64_t delta, uint64_t out_regs[9]):
-        // loads distinct sentinels into x9..x17, calls optimized fn(x0=ptr, x1=delta),
-        // and stores x9..x17 into out_regs[0..8].
         const uint64_t wrap_va = reinterpret_cast<uint64_t>(jit.base);
         const uint64_t opt_va = wrap_va + 0x1000u;
         std::vector<uint32_t> wrap = {
@@ -1225,18 +892,15 @@ TEST(A64Opt, PreservesNonAapcsRegistersAcrossInlineLse)
             0xAA0203F3u,  // mov x19, x2 (out_regs)
         };
         for (uint32_t r = 9; r <= 17; r++) {
-            wrap.push_back(0xD2800000u | (((0x100u + r) & 0xFFFFu) << 5) | r);  // movz xR, #(0x100 + r)
+            wrap.push_back(0xD2800000u | (((0x100u + r) & 0xFFFFu) << 5) | r);
         }
-        const uint64_t bl_pc = wrap_va + 4ull * wrap.size();
-        const int64_t bl_off = static_cast<int64_t>(opt_va - bl_pc) >> 2;
-        wrap.push_back(0x94000000u | (static_cast<uint32_t>(bl_off) & 0x3FFFFFFu));
+        wrap.push_back(EncBl(wrap_va + 4ull * wrap.size(), opt_va));
         for (uint32_t r = 9; r <= 17; r++) {
-            uint32_t imm = (r - 9u);
-            wrap.push_back(0xF9000260u | (imm << 10) | r);  // str xR, [x19, #8*(r-9)]
+            wrap.push_back(0xF9000260u | ((r - 9u) << 10) | r);
         }
-        wrap.push_back(0xA9417BFDu);  // ldp x29, x30, [sp, #16]
-        wrap.push_back(0xA8C24FF4u);  // ldp x20, x19, [sp], #32
-        wrap.push_back(0xD65F03C0u);  // ret
+        wrap.push_back(0xA9417BFDu);
+        wrap.push_back(0xA8C24FF4u);
+        wrap.push_back(0xD65F03C0u);
         jit.Write(0, wrap.data(), wrap.size());
 
         uint64_t val = 41;
@@ -1251,10 +915,8 @@ TEST(A64Opt, PreservesNonAapcsRegistersAcrossInlineLse)
             EXPECT_EQ(saved[16 - 9], 0x110u) << "clobbered x16";
             EXPECT_EQ(saved[17 - 9], 0x111u) << "clobbered x17";
         }
-        a64opt_fn_out_free(&out);
     };
 
-    // preserve_most with PAC-LR: x9..x15 must be preserved across inline LSE.
     const uint32_t preserve_most_fn[] = {
         0xD503237Fu,  // pacibsp
         0xF8E10000u,  // ldaddal x1, x0, [x0]
@@ -1262,7 +924,6 @@ TEST(A64Opt, PreservesNonAapcsRegistersAcrossInlineLse)
     };
     verify_preserved(preserve_most_fn, 3, false);
 
-    // Outlined plain-RET function: x9..x17 must all be preserved across inline LSE.
     const uint32_t outlined_fn[] = {
         0xF8E10000u,  // ldaddal x1, x0, [x0]
         0xD65F03C0u,  // ret
@@ -1272,7 +933,6 @@ TEST(A64Opt, PreservesNonAapcsRegistersAcrossInlineLse)
 
 TEST(A64Opt, KeepsPacgaOperandsAndExpandsInline)
 {
-    // Mirrors libobjc's namedClassTableHash: chains PACGA across two 64-bit chunks and returns top 32 bits.
     const uint32_t fn[] = {
         0xD503237Fu,  // pacibsp
         0xD2800008u,  // mov x8, #0
@@ -1281,20 +941,17 @@ TEST(A64Opt, KeepsPacgaOperandsAndExpandsInline)
         0xD360FD00u,  // lsr x0, x8, #32
         0xD65F0FFFu,  // retab
     };
-    struct a64opt_fn_in in = {};
-    in.words = fn;
-    in.nwords = sizeof(fn) / sizeof(fn[0]);
-    in.orig_va = 0x18040e528ull;
-    in.clone_va = 0x187fe8000ull;
+    a64opt_fn_in in = MakeOptIn(fn, sizeof(fn) / sizeof(fn[0]), 0x18040e528ull, 0x187fe8000ull, false);
+    in.enable_fp16_loop = false;
+    in.enable_cold_split = false;
 
-    struct a64opt_fn_out out = {};
-    ASSERT_EQ(a64opt_optimize_fn(&in, &out), A64OPT_OK);
-    AssertStrictlyArmv80(out);
-    EXPECT_EQ(out.stats.pac_disc_deleted, 0u);
+    OptOut res;
+    ASSERT_NO_FATAL_FAILURE(OptimizeOk(in, res));
+    EXPECT_EQ(res->stats.pac_disc_deleted, 0u);
 
     JitCode jit(16384);
     ASSERT_NE(jit.base, nullptr);
-    jit.Write(0, out.words, out.nwords);
+    jit.Write(0, res->words, res->nwords);
     using HashFn = uint64_t (*)(uint64_t, uint64_t);
     const uint64_t c0 = 0x676E69727453534Eull;  // "NSString"
     const uint64_t c1 = 0x0000007765695649ull;  // "IView\0\0\0"
@@ -1302,7 +959,6 @@ TEST(A64Opt, KeepsPacgaOperandsAndExpandsInline)
     EXPECT_NE(expected, 0u);
     EXPECT_EQ(jit.As<HashFn>(0)(c0, c1), expected);
     EXPECT_NE(jit.As<HashFn>(0)(c0, c1), jit.As<HashFn>(0)(c1, c0));
-    a64opt_fn_out_free(&out);
 }
 #endif
 

@@ -1,7 +1,6 @@
 # Cortex-A57 native 24B119 DSC offload splices for Accelerate BLAS, vDSP, vImage blur, and BNNS.
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_test")
-load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -91,12 +90,11 @@ a64x_dsc_splice_bundle(
     ],
 )
 
-host_test(
+a64x_splice_host_test(
     name = "amx_splice_test",
     srcs = ["amx_splice_test.cpp"],
     copts = [
         "-DACCELERATE_NEW_LAPACK",
-        "-fno-sanitize=function",
         "-Idrivers/TegraGM20BMetal/compute_offload",
     ],
     cxx_std = "c++17",
@@ -110,9 +108,5 @@ host_test(
         "Metal",
         "-lobjc",
     ],
-    deps = [
-        "//drivers/TegraGM20BMetal/compute_offload:switch_amx_host",
-        "//translate/arm64e/test:a64x",
-        "//translate/arm64e/test:macho",
-    ],
+    deps = ["//drivers/TegraGM20BMetal/compute_offload:switch_amx_host"],
 )

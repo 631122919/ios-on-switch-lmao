@@ -10,9 +10,7 @@ void initializeScanout()
         applyUiMemoryPlan();
     }
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-    int qualification = 0;
-    PE_parse_boot_argn("switch-display-qualification", &qualification, sizeof(qualification));
-    scanoutQualification = qualification != 0;
+    scanoutQualification = switch_boot_flag("switch-display-qualification");
     if (scanoutQualification)
         return;
 #endif

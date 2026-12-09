@@ -52,16 +52,20 @@ private struct AmxLibrary {
     }
 }
 
-private struct AlignedBuffer {
+struct AlignedBuffer {
     let pointer: UnsafeMutableRawPointer
     let byteCount: Int
 
-    init?(byteCount: Int, alignment: Int) {
+    init?(byteCount: Int, alignment: Int = 4096) {
         var raw: UnsafeMutableRawPointer?
         guard posix_memalign(&raw, alignment, byteCount) == 0, let ptr = raw else { return nil }
         memset(ptr, 0, byteCount)
         self.pointer = ptr
         self.byteCount = byteCount
+    }
+
+    func vImageBuffer(side: Int) -> vImage_Buffer {
+        vImage_Buffer(data: pointer, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side * 4)
     }
 
     func deallocate() {
@@ -225,12 +229,8 @@ struct AMXOffloadTest: HWTest {
             }
         }
 
-        var srcBuf = vImage_Buffer(
-            data: srcMem.pointer, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4
-        )
-        var dstBuf = vImage_Buffer(
-            data: dstMem.pointer, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4
-        )
+        var srcBuf = srcMem.vImageBuffer(side: w)
+        var dstBuf = dstMem.vImageBuffer(side: w)
         var bg: [UInt8] = [0xFF, 0, 0, 0]
         let flags = vImage_Flags(kvImageEdgeExtend)
 

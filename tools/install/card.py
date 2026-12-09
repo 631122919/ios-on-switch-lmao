@@ -547,3 +547,12 @@ def sync_overlay(data_root: Path, package: str | Path, log: host.Log, dry_run: b
     action = 'unchanged' if unchanged else 'updated'
     log(f'overlay: {action} ({sum(p.is_file() for p in source.rglob("*"))} files)')
     return True
+
+
+def eject(card: Card, target: object, log: host.Log) -> None:
+    """Unmount the iPad APFS container (if any) on `target` and eject `card`."""
+    container = host.container_on(target.identifier)
+    if container:
+        host.run('diskutil', 'unmountDisk', container['ContainerReference'], log=log, check=False)
+    host.run('diskutil', 'eject', card.disk, log=log)
+    log('ejected', card.disk)

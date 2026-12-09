@@ -41,6 +41,7 @@
 #include "XudcIova.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
@@ -299,6 +300,8 @@ class SwitchXUDC : public IOUSBDeviceController {
         return (pool.va != nullptr) && pa >= pool.pa && pa < static_cast<uint64_t>(pool.pa) + pool.size;
     }
 
+    void stagePiecesAndSync(Request &r, Piece *pieces, uint32_t count, uint32_t bounces, bool out);
+    void beginCancel(uint32_t dci, IOReturn status, bool isoch);
     void cancel(uint32_t dci, IOReturn status);
     void cancelUnqueued(uint32_t dci, IOReturn status);
     void completeCancelSlice(uint32_t dci);

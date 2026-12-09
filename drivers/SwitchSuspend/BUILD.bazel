@@ -61,5 +61,6 @@ kernel_driver(
         "kits/SwitchMMIO",
         "kits/SwitchSysctl",
         "kits/SwitchTime",
+        "kits/SwitchLock",
     ],
 )

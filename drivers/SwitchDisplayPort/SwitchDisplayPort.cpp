@@ -12,6 +12,8 @@
 
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "SwitchDisplayPortService.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchRetainedService.h"
 
 OSDefineMetaClassAndStructors(SwitchDisplayPort, IOService);
 
@@ -45,63 +47,22 @@ bool gShuttingDown = false, gSuspended = false, gApplyStarting = false;
 
 IOSimpleLock *ensureServiceLock()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gServiceLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOSimpleLock *created = IOSimpleLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gServiceLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOSimpleLockFree(created);
-    return lock;
+    return switch_lazy_simple_lock(gServiceLock);
 }
 
 IOLock *ensureStartLock()
 {
-    IOLock *lock = __atomic_load_n(&gStartLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *created = IOLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gStartLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOLockFree(created);
-    return lock;
+    return switch_lazy_lock(gStartLock);
 }
 
 SwitchDisplayPort *retainService()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gServiceLock, __ATOMIC_ACQUIRE);
-    if (!lock)
-        return nullptr;
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-    SwitchDisplayPort *service = __atomic_load_n(&gService, __ATOMIC_SEQ_CST);
-    if (service)
-        service->retain();
-    IOSimpleLockUnlockEnableInterrupt(lock, state);
-    return service;
+    return switch_retained_service_retain<SwitchDisplayPort, __ATOMIC_SEQ_CST>(gServiceLock, gService);
 }
 
 void clearService(SwitchDisplayPort *self)
 {
-    IOSimpleLock *lock = __atomic_load_n(&gServiceLock, __ATOMIC_ACQUIRE);
-    SwitchDisplayPort *dropped = nullptr;
-    if (lock) {
-        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        if (__atomic_load_n(&gService, __ATOMIC_RELAXED) == self) {
-            __atomic_store_n(&gService, static_cast<SwitchDisplayPort *>(nullptr), __ATOMIC_SEQ_CST);
-            dropped = self;
-        }
-        IOSimpleLockUnlockEnableInterrupt(lock, state);
-    } else {
-        SwitchDisplayPort *expected = self;
-        if (__atomic_compare_exchange_n(&gService, &expected, nullptr, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-            dropped = self;
-    }
-    if (dropped)
-        dropped->release();
+    switch_retained_service_clear<SwitchDisplayPort, __ATOMIC_SEQ_CST>(gServiceLock, gService, self);
 }
 
 // Sequentially consistent with gService: suspend sets gSuspended then looks for the service, a first attach publishes

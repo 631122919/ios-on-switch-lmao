@@ -283,7 +283,8 @@ TEST(GM20BFacadeHotPathSource, StandInHelpersAndSealAvoidArcRetainRelease)
                 HasSubstr("std::vector<std::pair<__unsafe_unretained SwitchMetalTexture *, __unsafe_unretained "
                           "SwitchMetalTexture *>> held_;"));
 
-    const std::string seal = Body(SourceText("../TegraGM20BMetalRangeSeal.mm"), "bool SwitchMetalRangeEncode::seal(");
+    const std::string seal =
+        Body(SourceText("../TegraGM20BMetalRangeSeal.mm"), "void SwitchMetalRangeEncode::finishCommitted(");
     EXPECT_THAT(seal, HasSubstr("__unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);"));
     EXPECT_THAT(seal, HasSubstr("for (__unsafe_unretained SwitchMetalTexture *t : fresh_)"));
     EXPECT_THAT(seal, Not(HasSubstr("std::vector<std::pair<void *, SwitchMetalTexture *>>")));
@@ -349,8 +350,10 @@ TEST(GM20BFacadeHotPathSource, RangeEncodeResetsEveryDataMemberAndCentralizesKer
     EXPECT_TRUE(Block(seal, "bool SwitchMetalRangeEncode::closeEncoders()").has("clearKernelShadows();"));
 
     const CodeText command = Block(step, "bool SwitchMetalRangeEncode::command(");
-    EXPECT_EQ(command.count("beforeKernelDispatch("), 2u);
-    EXPECT_EQ(command.count("afterKernelDispatch()"), 2u);
+    const CodeText dispatch = Block(step, "bool SwitchMetalRangeEncode::encodeDispatch(");
+    EXPECT_EQ(command.count("encodeDispatch("), 2u);
+    EXPECT_EQ(dispatch.count("beforeKernelDispatch("), 1u);
+    EXPECT_EQ(dispatch.count("afterKernelDispatch()"), 1u);
     EXPECT_THAT(step, Not(HasSubstr("!dispatchUses_.empty()")));
 }
 

@@ -42,6 +42,10 @@
 #include "../SwitchSuspend/SwitchWake.h"
 #include "../TegraGM20B/TegraGM20BSleep.h"
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchRetainedService.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 // The original AppleARMBacklight::gMetaClass (original-bindings.S), declared with a concrete type so that its address is
 // a constant initializer. Nothing here constructs or calls it.
@@ -141,24 +145,18 @@ OSDictionary *calibration()
 
 [[maybe_unused]] uint64_t msBetween(uint64_t from, uint64_t to)
 {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(to - from, &ns);
-    return ns / 1000000;
+    return switch_abs_to_ms(to - from);
 }
 
 [[maybe_unused]] uint64_t msSince(uint64_t start)
 {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-    return ns / 1000000;
+    return switch_ms_since(start);
 }
 }  // namespace
 
 extern "C" bool switch_display_power_enabled(void)
 {
-    unsigned off = 0;
-    PE_parse_boot_argn("switch-no-sleep", &off, sizeof(off));
-    return off == 0;
+    return !switch_boot_flag("switch-no-sleep");
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
@@ -283,64 +281,22 @@ OSMetaClassConstructorInit(SwitchBacklight, IOService, ) OSDefineDefaultStructor
 
     IOSimpleLock *ensureBacklightLock()
     {
-        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
-        IOSimpleLock *created = IOSimpleLockAlloc();
-        if (!created)
-            return nullptr;
-        if (__atomic_compare_exchange_n(&gBacklightLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return created;
-        IOSimpleLockFree(created);
-        return lock;
+        return switch_lazy_simple_lock(gBacklightLock);
     }
 
     IOLock *ensureBacklightStartLock()
     {
-        IOLock *lock = __atomic_load_n(&gBacklightStartLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
-        IOLock *created = IOLockAlloc();
-        if (!created)
-            return nullptr;
-        if (__atomic_compare_exchange_n(&gBacklightStartLock, &lock, created, false, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_ACQUIRE))
-            return created;
-        IOLockFree(created);
-        return lock;
+        return switch_lazy_lock(gBacklightStartLock);
     }
 
     SwitchBacklight *retainBacklight()
     {
-        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-        if (!lock)
-            return nullptr;
-        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        SwitchBacklight *backlight = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE);
-        if (backlight)
-            backlight->retain();
-        IOSimpleLockUnlockEnableInterrupt(lock, state);
-        return backlight;
+        return switch_retained_service_retain<SwitchBacklight, __ATOMIC_ACQUIRE>(gBacklightLock, gBacklight);
     }
 
     void clearBacklight(SwitchBacklight * self)
     {
-        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-        SwitchBacklight *dropped = nullptr;
-        if (lock) {
-            const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-            if (__atomic_load_n(&gBacklight, __ATOMIC_RELAXED) == self) {
-                __atomic_store_n(&gBacklight, static_cast<SwitchBacklight *>(nullptr), __ATOMIC_RELEASE);
-                dropped = self;
-            }
-            IOSimpleLockUnlockEnableInterrupt(lock, state);
-        } else {
-            SwitchBacklight *expected = self;
-            if (__atomic_compare_exchange_n(&gBacklight, &expected, nullptr, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-                dropped = self;
-        }
-        if (dropped)
-            dropped->release();
+        switch_retained_service_clear<SwitchBacklight, __ATOMIC_RELEASE>(gBacklightLock, gBacklight, self);
     }
 }  // namespace
 
@@ -422,7 +378,7 @@ void SwitchBacklight::startRamp(uint32_t value, uint64_t fadeNS)
     if (target)
         lit = target;
     rampStart = mach_absolute_time();
-    nanoseconds_to_absolutetime(fadeNS > kLongestFadeNS ? kLongestFadeNS : fadeNS, &rampLength);
+    rampLength = switch_abs_from_ns(fadeNS > kLongestFadeNS ? kLongestFadeNS : fadeNS);
 }
 
 // Runs off SwitchBacklight::loop on powerCall. The DC still scans out here; it is stopped only once the panel is asleep.
@@ -948,10 +904,10 @@ bool SwitchBacklight::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
-    nanoseconds_to_absolutetime(kSendIntervalNS, &sendInterval);
-    nanoseconds_to_absolutetime(kPublishIntervalNS, &publishInterval);
+    sendInterval = switch_abs_from_ns(kSendIntervalNS);
+    publishInterval = switch_abs_from_ns(kPublishIntervalNS);
     sleepEnabled = switch_display_power_enabled();
-    nanoseconds_to_absolutetime(SWITCH_WAKE_GUARD_MS * 1000000ULL, &guardTimeout);
+    guardTimeout = switch_abs_from_ms(SWITCH_WAKE_GUARD_MS);
     callbackLock = IOLockAlloc();
     powerCall =
         thread_call_allocate_with_options(powerWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);

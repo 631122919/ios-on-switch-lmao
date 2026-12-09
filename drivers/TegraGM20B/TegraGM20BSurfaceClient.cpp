@@ -511,9 +511,14 @@ extern "C" void tgm_cpu_view_hold(struct tgm_cpu_view *view, int hold)
 	}
 }
 
-extern "C" int switch_gpu_surface_prepare_gpu(void *object, uint32_t id, void *task,
-					      uint32_t access, switch_gpu_backing **out,
-					      switch_gpu_cpu_lease **owned, void **descriptor)
+namespace
+{
+using NativeSurfacePrepareFn = int (*)(OSObject *, uint32_t, void *, uint32_t,
+				       switch_gpu_backing **, switch_gpu_cpu_lease **);
+
+int prepareSurface(void *object, uint32_t id, void *task, uint32_t options,
+		   NativeSurfacePrepareFn prepareFn, switch_gpu_backing **out,
+		   switch_gpu_cpu_lease **owned, void **descriptor)
 {
 	*out = nullptr;
 	*owned = nullptr;
@@ -522,14 +527,12 @@ extern "C" int switch_gpu_surface_prepare_gpu(void *object, uint32_t id, void *t
 	auto *memory = surface ? tegra_vic_ios_memory(surface) : nullptr;
 	if (!memory)
 		return -22;
-	int result = SwitchMemoryAttachment::enterCpu(memory, true);
+	int result = SwitchMemoryAttachment::enterCpu(memory, (options & 2u) != 0);
 	if (result)
 		return result;
 	*descriptor = memory;
-	if (switch_native_surface_prepare_gpu)
-		result = switch_native_surface_prepare_gpu(
-			surface, id, task, (access & SWITCH_GPU_BACKING_WRITE ? 0u : 1u) | 2u, out,
-			owned);
+	if (prepareFn)
+		result = prepareFn(surface, id, task, options, out, owned);
 	if (!result && bool(*out) != bool(*owned))
 		result = -22;
 	if (result) {
@@ -543,38 +546,25 @@ extern "C" int switch_gpu_surface_prepare_gpu(void *object, uint32_t id, void *t
 	}
 	return result;
 }
+}  // namespace
+
+extern "C" int switch_gpu_surface_prepare_gpu(void *object, uint32_t id, void *task,
+					      uint32_t access, switch_gpu_backing **out,
+					      switch_gpu_cpu_lease **owned, void **descriptor)
+{
+	const uint32_t options = (access & SWITCH_GPU_BACKING_WRITE ? 0u : 1u) | 2u;
+	return prepareSurface(object, id, task, options, switch_native_surface_prepare_gpu, out,
+			      owned, descriptor);
+}
 
 extern "C" int switch_gpu_surface_prepare_cpu(void *object, uint32_t id, void *task,
 					      uint32_t access, switch_gpu_backing **out,
 					      switch_gpu_cpu_lease **owned, void **descriptor)
 {
-	*out = nullptr;
-	*owned = nullptr;
-	*descriptor = nullptr;
-	auto *surface = static_cast<OSObject *>(object);
-	auto *memory = surface ? tegra_vic_ios_memory(surface) : nullptr;
-	if (!memory)
-		return -22;
 	const uint32_t options = (access & SWITCH_GPU_BACKING_WRITE ? 0u : 1u) |
 				 (access & SWITCH_GPU_BACKING_CPU_AVOID_SYNC ? 2u : 0u);
-	int result = SwitchMemoryAttachment::enterCpu(memory, options & 2);
-	if (result)
-		return result;
-	*descriptor = memory;
-	if (switch_native_surface_prepare)
-		result = switch_native_surface_prepare(surface, id, task, options, out, owned);
-	if (!result && bool(*out) != bool(*owned))
-		result = -22;
-	if (result) {
-		if (*owned)
-			switch_gpu_backing_cpu_release_owned(owned, 0);
-		if (*out)
-			switch_gpu_backing_release(*out);
-		switch_gpu_surface_finish(*descriptor);
-		*out = nullptr;
-		*descriptor = nullptr;
-	}
-	return result;
+	return prepareSurface(object, id, task, options, switch_native_surface_prepare, out, owned,
+			      descriptor);
 }
 
 extern "C" int switch_native_surface_gpu_admission(OSObject *, uint32_t, switch_gpu_backing *)

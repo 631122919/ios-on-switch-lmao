@@ -497,6 +497,8 @@ private:
         noteArenaKindSlow(arena);
     }
 
+    RenderEncoder *finishRenderBegin(RenderEncoder &e, bool hasStoredDontCare, bool hasStoredClear, bool hasNarrowable);
+
     class UseStampTracker {
     public:
         UseStampTracker()

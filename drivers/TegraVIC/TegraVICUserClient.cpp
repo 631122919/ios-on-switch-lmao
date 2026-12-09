@@ -48,6 +48,7 @@
 #include <os/log.h>
 #include <string.h>
 #include "TegraVIC.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineErrno.h"
 #include "../../kits/SwitchEntitlement/SwitchEntitlement.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
@@ -163,27 +164,10 @@ int slotOf(const uintptr_t *vtable, const void *function)
 
 IOReturn ioreturn(int err)
 {
-    switch (err) {
-    case 0:
-        return kIOReturnSuccess;
-    case -12:
-        return kIOReturnNoMemory;
-    case -22:
-        return kIOReturnBadArgument;
-    case -60:
-        return kIOReturnTimeout;
-    case -19:
-        return kIOReturnNotReady;
-    case -125:
-    case SWITCH_GPU_BACKING_WRITER_GONE:
-    case SWITCH_GPU_BACKING_WRITER_FAILED:
-    case SWITCH_GPU_BACKING_WRITE_REFUSED:
+    if (err == SWITCH_GPU_BACKING_WRITER_GONE || err == SWITCH_GPU_BACKING_WRITER_FAILED ||
+        err == SWITCH_GPU_BACKING_WRITE_REFUSED)
         return kIOReturnAborted;
-    case -95:
-        return kIOReturnUnsupported;
-    default:
-        return kIOReturnIOError;
-    }
+    return switch_errno_to_ioreturn(err, kIOReturnIOError);
 }
 
 struct Job;

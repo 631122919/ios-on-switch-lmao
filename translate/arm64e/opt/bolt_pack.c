@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "bolt_pack.h"
 
-#include "../a64x/a64x.h"
+#include "a64opt_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static int64_t sext(uint64_t v, unsigned bits)
-{
-    uint64_t sign = 1ull << (bits - 1u);
-    return (int64_t)((v ^ sign) - sign);
-}
 
 static bool path_has(const char *path, const char *needle)
 {
@@ -337,18 +331,12 @@ bool bolt_cluster_order(const struct bolt_node *nodes, uint32_t nnodes, const st
     uint32_t *next_in_cluster = malloc((size_t)nnodes * sizeof(uint32_t));
     struct c3_cluster *clusters = malloc((size_t)nnodes * sizeof(struct c3_cluster));
     uint32_t *in_head = malloc(((size_t)nnodes + 1) * sizeof(uint32_t));
+    uint32_t *in_cur = malloc((size_t)nnodes * sizeof(uint32_t));
     uint64_t *in_total = calloc((size_t)nnodes, sizeof(uint64_t));
     struct bolt_edge *in_edges = nedges ? malloc(nedges * sizeof(struct bolt_edge)) : NULL;
-    if (!work || !cid || !next_in_cluster || !clusters || !in_head || !in_total || (nedges && !in_edges)) {
-        free(work);
-        free(cid);
-        free(next_in_cluster);
-        free(clusters);
-        free(in_head);
-        free(in_total);
-        free(in_edges);
-        return false;
-    }
+    bool ok = false;
+    if (!work || !cid || !next_in_cluster || !clusters || !in_head || !in_cur || !in_total || (nedges && !in_edges))
+        goto done;
 
     for (uint32_t i = 0; i < nnodes; i++) {
         work[i] = i;
@@ -376,17 +364,6 @@ bool bolt_cluster_order(const struct bolt_node *nodes, uint32_t nnodes, const st
     for (uint32_t i = 1; i <= nnodes; i++) {
         in_head[i] += in_head[i - 1];
     }
-    uint32_t *in_cur = malloc((size_t)nnodes * sizeof(uint32_t));
-    if (!in_cur) {
-        free(work);
-        free(cid);
-        free(next_in_cluster);
-        free(clusters);
-        free(in_head);
-        free(in_total);
-        free(in_edges);
-        return false;
-    }
     memcpy(in_cur, in_head, (size_t)nnodes * sizeof(uint32_t));
     for (size_t ei = 0; ei < nedges; ei++) {
         uint32_t u = edges[ei].caller, v = edges[ei].callee;
@@ -394,7 +371,6 @@ bool bolt_cluster_order(const struct bolt_node *nodes, uint32_t nnodes, const st
             in_edges[in_cur[v]++] = edges[ei];
         }
     }
-    free(in_cur);
 
     g_c3_nodes = nodes;
     qsort(work, nnodes, sizeof(uint32_t), cmp_node_desc);
@@ -489,30 +465,17 @@ bool bolt_cluster_order(const struct bolt_node *nodes, uint32_t nnodes, const st
         stats_out->total_edge_weight = tot;
     }
 
+    ok = out_pos == nnodes;
+done:
     free(work);
     free(cid);
     free(next_in_cluster);
     free(clusters);
     free(in_head);
+    free(in_cur);
     free(in_total);
     free(in_edges);
-    return out_pos == nnodes;
-}
-
-static bool is_brk(uint32_t w)
-{
-    return (w & 0xFFE0001Fu) == 0xD4200000u;
-}
-
-static bool is_call_insn(uint32_t w)
-{
-    if ((w & 0xFC000000u) == 0x94000000u) {
-        return true; /* BL */
-    }
-    if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
-        return true; /* BLR */
-    }
-    return a64x_classify(w) == A64X_PAC_BLR;
+    return ok;
 }
 
 enum bolt_pcrel_kind {
@@ -530,36 +493,36 @@ enum bolt_pcrel_kind {
 static enum bolt_pcrel_kind decode_pcrel(uint32_t w, uint64_t pc, uint64_t *target_out)
 {
     if ((w & 0xFC000000u) == 0x14000000u) {
-        *target_out = pc + (uint64_t)(sext(w & 0x3FFFFFFu, 26) * 4);
+        *target_out = pc + (uint64_t)(a64opt_sext(w & 0x3FFFFFFu, 26) * 4);
         return PCREL_B;
     }
     if ((w & 0xFC000000u) == 0x94000000u) {
-        *target_out = pc + (uint64_t)(sext(w & 0x3FFFFFFu, 26) * 4);
+        *target_out = pc + (uint64_t)(a64opt_sext(w & 0x3FFFFFFu, 26) * 4);
         return PCREL_BL;
     }
     if ((w & 0xFF000010u) == 0x54000000u) {
-        *target_out = pc + (uint64_t)(sext((w >> 5) & 0x7FFFFu, 19) * 4);
+        *target_out = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
         return PCREL_BCOND;
     }
     if ((w & 0x7E000000u) == 0x34000000u) {
-        *target_out = pc + (uint64_t)(sext((w >> 5) & 0x7FFFFu, 19) * 4);
+        *target_out = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
         return PCREL_CBZ;
     }
     if ((w & 0x7E000000u) == 0x36000000u) {
-        *target_out = pc + (uint64_t)(sext((w >> 5) & 0x3FFFu, 14) * 4);
+        *target_out = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x3FFFu, 14) * 4);
         return PCREL_TBZ;
     }
     if ((w & 0x1F000000u) == 0x10000000u) {
         uint64_t imm21 = (((uint64_t)(w >> 5) & 0x7FFFFull) << 2) | (((uint64_t)w >> 29) & 3ull);
         if (w & 0x80000000u) {
-            *target_out = (pc & ~0xFFFull) + (uint64_t)(sext(imm21, 21) << 12);
+            *target_out = (pc & ~0xFFFull) + (uint64_t)(a64opt_sext(imm21, 21) << 12);
             return PCREL_ADRP;
         }
-        *target_out = pc + (uint64_t)sext(imm21, 21);
+        *target_out = pc + (uint64_t)a64opt_sext(imm21, 21);
         return PCREL_ADR;
     }
     if ((w & 0x3B000000u) == 0x18000000u) {
-        *target_out = pc + (uint64_t)(sext((w >> 5) & 0x7FFFFu, 19) * 4);
+        *target_out = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
         return PCREL_LDR_LIT;
     }
     return PCREL_NONE;
@@ -681,7 +644,7 @@ uint32_t bolt_find_cold_split(const uint32_t *words, uint32_t nwords, uint32_t c
 
     for (uint32_t b = 1; b < nblks; b++) {
         uint32_t last = bstart[b + 1] - 1;
-        if (is_brk(words[last])) {
+        if (a64opt_is_brk(words[last])) {
             is_cold[b] = 1;
         }
     }
@@ -742,7 +705,7 @@ bool bolt_split_hot_cold(const uint32_t *words, uint32_t nwords, uint32_t hot_nw
 
     /* Reject cold calls so every BL/BLR return PC stays inside the hot clone-map record. */
     for (uint32_t k = hot_nwords; k < nwords; k++) {
-        if (is_call_insn(words[k])) {
+        if (a64opt_is_call(words[k])) {
             return false;
         }
     }
@@ -795,28 +758,5 @@ bool bolt_split_hot_cold(const uint32_t *words, uint32_t nwords, uint32_t hot_nw
 
 bool bolt_arena_table_valid(const struct switch_bolt_arena_table *tbl, uint64_t expected_hdr_va)
 {
-    if (!tbl || tbl->magic != SWITCH_BOLT_ARENA_MAGIC || tbl->version != SWITCH_BOLT_ARENA_VERSION || tbl->count == 0 ||
-        tbl->count > SWITCH_BOLT_ARENA_MAX || tbl->hdr_unslid_va != expected_hdr_va) {
-        return false;
-    }
-    uint64_t prev_end = 0;
-    for (uint32_t i = 0; i < tbl->count; i++) {
-        const struct switch_bolt_arena_entry *e = &tbl->entries[i];
-        if (e->size == 0 || e->unslid_va == 0 || e->unslid_va + e->size < e->unslid_va || e->hot_bytes > e->size) {
-            return false;
-        }
-        if ((e->flags & ~(SWITCH_BOLT_ARENA_FLAG_L2_2M | SWITCH_BOLT_ARENA_FLAG_HINT64)) != 0 || e->flags == 0) {
-            return false;
-        }
-        uint64_t align =
-            (e->flags & SWITCH_BOLT_ARENA_FLAG_L2_2M) ? SWITCH_BOLT_L2_BLOCK_BYTES : SWITCH_BOLT_HINT64_BYTES;
-        if ((e->unslid_va & (align - 1)) != 0 || (e->size & (align - 1)) != 0) {
-            return false;
-        }
-        if (i > 0 && prev_end > e->unslid_va) {
-            return false;
-        }
-        prev_end = e->unslid_va + e->size;
-    }
-    return true;
+    return switch_bolt_arena_table_valid(tbl, expected_hdr_va);
 }

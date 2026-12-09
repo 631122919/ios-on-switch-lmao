@@ -3,14 +3,19 @@
 # editing one routine never recompiles the others or //translate/arm64e:arm64e.
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_test")
-load(":defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle")
+load("//bazel/testing:defs.bzl", "host_library")
+load(":defs.bzl", "ARM_MATH_BASE_HDRS", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test", "a64x_sym_entries")
 load(":jsc_24b119.bzl", "jsc_24b119_inplace")
 load(":objc_24b119.bzl", "objc_24b119_inplace")
 
 package(default_visibility = ["//visibility:public"])
 
 lint_files()
+
+exports_files([
+    "memset_pattern.h",
+    "pthread_mutex_fast.h",
+])
 
 cc_binary(
     name = "splice_pack",
@@ -57,6 +62,7 @@ a64x_dsc_splice(
         "@arm_optimized_routines//:string/aarch64/strnlen.S",
     ],
     hdrs = [
+        "memset_pattern.h",
         "@arm_optimized_routines//:string/aarch64/asmdefs.h",
     ],
     copts = ["-DWANT_GNU_PROPERTY=0"],
@@ -132,18 +138,7 @@ a64x_dsc_splice(
         "@arm_optimized_routines//:math/sincosf_data.c",
         "@arm_optimized_routines//:math/sinf.c",
     ],
-    hdrs = [
-        "@arm_optimized_routines//:math/include/mathlib.h",
-        "@arm_optimized_routines//:math/include/test_defs.h",
-        "@arm_optimized_routines//:math/include/test_sig.h",
-        "@arm_optimized_routines//:math/math_config.h",
-        "@arm_optimized_routines//:math/poly_generic.h",
-        "@arm_optimized_routines//:math/poly_scalar_f32.h",
-        "@arm_optimized_routines//:math/poly_scalar_f64.h",
-        "@arm_optimized_routines//:math/pow_common.h",
-        "@arm_optimized_routines//:math/powf_common.h",
-        "@arm_optimized_routines//:math/sincosf.h",
-    ],
+    hdrs = ARM_MATH_BASE_HDRS,
     copts = [
         "-DWANT_ERRNO=0",
         "-DWANT_ROUNDING=1",
@@ -154,26 +149,30 @@ a64x_dsc_splice(
         "-fno-builtin-sinf",
         "-fno-builtin-cosf",
     ],
-    entries = [
-        _LIBM + " ___exp10 0 0 _switch_exp10",
-        _LIBM + " ___sincosf 0 0 _sincosf",
-        _LIBM + " ___sincosf_stret 0 0 _switch_sincosf_stret",
-        _LIBM + " _cosf 0 0 _cosf",
-        _LIBM + " _erf 0 0 _erf",
-        _LIBM + " _erff 0 0 _erff",
-        _LIBM + " _exp 0 0 _exp",
-        _LIBM + " _exp2 0 0 _exp2",
-        _LIBM + " _exp2f 0 0 _exp2f",
-        _LIBM + " _expf 0 0 _expf",
-        _LIBM + " _log 0 0 _log",
-        _LIBM + " _log10f 0 0 _log10f",
-        _LIBM + " _log2 0 0 _log2",
-        _LIBM + " _log2f 0 0 _log2f",
-        _LIBM + " _logf 0 0 _logf",
-        _LIBM + " _pow 0 0 _pow",
-        _LIBM + " _powf 0 0 _powf",
-        _LIBM + " _sinf 0 0 _sinf",
-    ],
+    entries = a64x_sym_entries(
+        _LIBM,
+        [
+            ("___exp10", "0", "_switch_exp10"),
+            ("___sincosf", "0", "_sincosf"),
+            ("___sincosf_stret", "0", "_switch_sincosf_stret"),
+            "_cosf",
+            "_erf",
+            "_erff",
+            "_exp",
+            "_exp2",
+            "_exp2f",
+            "_expf",
+            "_log",
+            "_log10f",
+            "_log2",
+            "_log2f",
+            "_logf",
+            "_pow",
+            "_powf",
+            "_sinf",
+        ],
+        default_stock = "0",
+    ),
 )
 
 a64x_dsc_splice(
@@ -221,6 +220,7 @@ a64x_dsc_splice(
 a64x_dsc_splice(
     name = "pthread_locks",
     srcs = ["pthread_locks.S"],
+    hdrs = ["pthread_mutex_fast.h"],
     entries = [
         _LIBPTHREAD + " _pthread_mutex_lock 0 d503237f _switch_pthread_mutex_lock",
         _LIBPTHREAD + " _pthread_mutex_trylock 0 f9400008 _switch_pthread_mutex_trylock",
@@ -275,13 +275,17 @@ a64x_dsc_splice_bundle(
     ],
 )
 
-host_test(
-    name = "splice_test",
-    srcs = ["splice_test.cpp"],
-    copts = ["-fno-sanitize=function"],
-    data = [":splices_24B119"],
+host_library(
+    name = "splice_test_harness",
+    hdrs = ["splice_test_harness.h"],
     deps = [
         "//translate/arm64e/test:a64x",
         "//translate/arm64e/test:macho",
     ],
+)
+
+a64x_splice_host_test(
+    name = "splice_test",
+    srcs = ["splice_test.cpp"],
+    data = [":splices_24B119"],
 )

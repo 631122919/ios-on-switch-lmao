@@ -295,6 +295,8 @@ bool switch_gpu_recover_pending(struct nvkm_runl *runl, uint32_t *target);
  * go. runl->mutex held, and the engine found holding hardware channel id under it. */
 void tgm_engine_reset_locked(struct nvkm_runl *runl, struct nvkm_engn *engn, int id,
 			     const char *why);
+int tgm_recover_reset_matching(struct nvkm_device *device, int chid,
+			       bool (*match)(uint32_t status, int chid), const char *why);
 /* Debug kernels: the engines reset since the last call */
 uint32_t tgm_engine_resets_take(void);
 

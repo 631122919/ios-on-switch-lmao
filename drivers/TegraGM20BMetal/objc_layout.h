@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <string_view>
 #include <vector>
+#ifdef __OBJC__
+#include <objc/runtime.h>
+#endif
 
 namespace gm20b::objc {
 
@@ -261,5 +264,40 @@ inline const Field *field(const std::vector<Field> &fields, std::string_view nam
             return &f;
     return nullptr;
 }
+
+inline bool fieldOffset(const std::vector<Field> &fields, ptrdiff_t base, const char *name, char kind,
+                        size_t expectedSize, ptrdiff_t &at)
+{
+    const Field *f = field(fields, name, kind);
+    if (!f || f->size != expectedSize)
+        return false;
+    at = base + ptrdiff_t(f->offset);
+    return true;
+}
+
+#ifdef __OBJC__
+inline bool privateFields(Class cls, size_t instance, std::vector<Field> &fields, ptrdiff_t &base,
+                          bool allowBitfieldUnions = false)
+{
+    Ivar ivar = class_getInstanceVariable(cls, "_private");
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : nullptr;
+    size_t size = 0;
+    const bool parsed = type && (allowBitfieldUnions ? structFieldsAllowBitfieldUnions(type, fields, size)
+                                                     : structFields(type, fields, size));
+    if (!parsed || size_t(ivar_getOffset(ivar)) + size > instance)
+        return false;
+    base = ivar_getOffset(ivar);
+    return true;
+}
+
+inline bool ivarOffset(Class cls, const char *name, ptrdiff_t &at)
+{
+    Ivar ivar = class_getInstanceVariable(cls, name);
+    if (!ivar)
+        return false;
+    at = ivar_getOffset(ivar);
+    return true;
+}
+#endif
 
 }  // namespace gm20b::objc

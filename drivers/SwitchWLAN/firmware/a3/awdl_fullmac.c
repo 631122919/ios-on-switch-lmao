@@ -807,6 +807,16 @@ void switch_a3_awdl_slot_enter(void *wlc, uint16_t chanspec, uint64_t until, uin
     fm_step_window(wlc, ctrl, now, until, session, epoch, 1);
 }
 
+static int fm_reapply_current_schedule(void *wlc, uint64_t now)
+{
+    const struct awdl_fm_state *const fm = awdl_fm;
+    const int expired = fm->data_active && now >= fm->data_active_until;
+    const int next_mode = expired ? 0 : (int)fm->data_active;
+    const struct awdl_fm_peer *active_peer = next_mode ? fm_find_active_peer(wlc, now, next_mode) : NULL;
+    const int apply_mode = next_mode == 2 && !active_peer ? 0 : next_mode;
+    return fm_apply_schedule(wlc, apply_mode, apply_mode ? active_peer : NULL, 0);
+}
+
 static int fm_sample_en0_load(void *wlc, uint64_t now)
 {
     struct awdl_fm_state *const fm = awdl_fm;
@@ -836,11 +846,7 @@ static int fm_sample_en0_load(void *wlc, uint64_t now)
         fm->en0_busy = 0u;
     }
     if (fm->en0_busy != was && wlc) {
-        const int expired = fm->data_active && now >= fm->data_active_until;
-        const int next_mode = expired ? 0 : (int)fm->data_active;
-        const struct awdl_fm_peer *active_peer = next_mode ? fm_find_active_peer(wlc, now, next_mode) : NULL;
-        const int apply_mode = next_mode == 2 && !active_peer ? 0 : next_mode;
-        (void)fm_apply_schedule(wlc, apply_mode, active_peer, 0);
+        (void)fm_reapply_current_schedule(wlc, now);
         return 1;
     }
     return 0;
@@ -1367,14 +1373,8 @@ int32_t switch_a3_awdl_set(const void *input, uint32_t input_length)
         if ((fm->flags & SWITCH_A3_AWDL_CFG_BT_ACTIVE) != next_bt) {
             fm->flags = (fm->flags & ~SWITCH_A3_AWDL_CFG_BT_ACTIVE) | next_bt;
             uint64_t now = 0;
-            if (fm->active && fm->wlc && !switch_a3_clock_read(fm->wlc, &now)) {
-                const int expired = fm->data_active && now >= fm->data_active_until;
-                const int next_mode = expired ? 0 : (int)fm->data_active;
-                const struct awdl_fm_peer *active_peer =
-                    next_mode ? fm_find_active_peer(fm->wlc, now, next_mode) : NULL;
-                const int apply_mode = next_mode == 2 && !active_peer ? 0 : next_mode;
-                (void)fm_apply_schedule(fm->wlc, apply_mode, active_peer, 0);
-            }
+            if (fm->active && fm->wlc && !switch_a3_clock_read(fm->wlc, &now))
+                (void)fm_reapply_current_schedule(fm->wlc, now);
         }
         return 0;
     }
@@ -1441,11 +1441,9 @@ int32_t switch_a3_awdl_set(const void *input, uint32_t input_length)
         if (fm->data_active) {
             uint64_t now = 0;
             const int clock_ok = fm->wlc && !switch_a3_clock_read(fm->wlc, &now);
-            const int expired = !clock_ok || now >= fm->data_active_until;
-            const struct awdl_fm_peer *active_peer =
-                expired ? NULL : fm_find_active_peer(fm->wlc, now, fm->data_active);
-            const int apply_mode = expired || (fm->data_active == 2u && !active_peer) ? 0 : (int)fm->data_active;
-            if (!fm->wlc || !fm_apply_schedule(fm->wlc, apply_mode, apply_mode ? active_peer : NULL, 0))
+            const int ok = fm->wlc && (clock_ok ? fm_reapply_current_schedule(fm->wlc, now)
+                                                : fm_apply_schedule(fm->wlc, 0, NULL, 0));
+            if (!ok)
                 fm->data_active = 0;
         } else if (fm->wlc && (fm->en0_busy || (fm->flags & SWITCH_A3_AWDL_CFG_BT_ACTIVE))) {
             (void)fm_apply_schedule(fm->wlc, 0, NULL, 0);

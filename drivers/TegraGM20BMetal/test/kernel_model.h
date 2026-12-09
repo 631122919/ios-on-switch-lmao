@@ -34,6 +34,8 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -108,8 +110,8 @@ struct Job {
     std::vector<TegraGM20BAbiSurfaceUse> uses;
     uint32_t flags = 0;           // TegraGM20BAbiJob.flags
     std::vector<uint32_t> words;  // its pushes' method stream, in push order, where the model's memory holds them
-    std::vector<TegraGM20BAbiPush> pushes;  // a SubmitJob's GP entries
-    bool hostWritten = false;               // the kernel drops the GPU L2's lines before the job (gpu_exec.c)
+    std::vector<TegraGM20BAbiPush> pushes;       // a SubmitJob's GP entries
+    bool hostWritten = false;                    // the kernel drops the GPU L2's lines before the job (gpu_exec.c)
     std::vector<TegraGM20BAbiEventUse> signals;  // the event signals it carries, released into a word or not
 };
 
@@ -922,6 +924,63 @@ inline Model &connected(io_connect_t connection)
 {
     return connection == kFirstConnection ? model : *model.others.at(connection);
 }
+
+class IoctlGate {
+public:
+    explicit IoctlGate(uint32_t method, bool (*match)(const void *) = nullptr) : method_(method), match_(match)
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        active_ = this;
+        arriving.store(&arrive, std::memory_order_release);
+    }
+
+    ~IoctlGate()
+    {
+        release();
+        arriving.store(nullptr, std::memory_order_release);
+        std::lock_guard<std::mutex> l(mu_);
+        if (active_ == this)
+            active_ = nullptr;
+    }
+
+    bool waitHeld()
+    {
+        std::unique_lock<std::mutex> l(mu_);
+        return cv_.wait_for(l, std::chrono::seconds(5), [&] {
+            return held_;
+        });
+    }
+
+    void release()
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+private:
+    static int arrive(uint32_t method, const void *input)
+    {
+        std::unique_lock<std::mutex> l(mu_);
+        IoctlGate *g = active_;
+        if (!g || method != g->method_ || g->matched_ || (g->match_ && !g->match_(input)))
+            return KERN_SUCCESS;
+        g->matched_ = true;
+        g->held_ = true;
+        g->cv_.notify_all();
+        g->cv_.wait(l, [&] {
+            return g->released_;
+        });
+        return KERN_SUCCESS;
+    }
+
+    uint32_t method_ = 0;
+    bool (*match_)(const void *) = nullptr;
+    bool matched_ = false, held_ = false, released_ = false;
+    std::condition_variable cv_;
+    static inline std::mutex mu_;
+    static inline IoctlGate *active_ = nullptr;
+};
 
 }  // namespace kernel_model
 

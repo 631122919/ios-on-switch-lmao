@@ -245,20 +245,9 @@ TEST_F(SplitRecords, RelaxedEntryPrologueLaunchAvoidsLeadingWfi)
 {
     const auto decodeSubcMethods = [](const std::vector<uint32_t> &words) {
         std::vector<std::pair<uint32_t, uint32_t>> out;
-        for (size_t at = 0; at < words.size();) {
-            const uint32_t h = words[at++], form = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (!h)
-                continue;
-            if (form == 4) {
-                out.emplace_back(subc, method);
-                continue;
-            }
-            for (uint32_t i = 0; i < count && at < words.size(); i++, at++) {
-                const uint32_t m = form == 3 ? method : form == 5 && i ? method + 4 : method + 4 * (form == 1 ? i : 0);
-                out.emplace_back(subc, m);
-            }
-        }
+        kernel_model::forEachPushMethod(words.data(), words.size(), [&](uint32_t subc, uint32_t m, uint32_t) {
+            out.emplace_back(subc, m);
+        });
         return out;
     };
 
@@ -338,25 +327,9 @@ TEST(SplitRecordsTiledCache, TailTiledCacheFlushSkippedAfterFlushedDrawPass)
     e->end();
     uint32_t seqno = 0;
     ASSERT_TRUE(cb->commit(seqno));
-    uint32_t flushes = 0;
-    const std::vector<uint32_t> &words = kernel_model::model.jobs.back().words;
-    for (size_t at = 0; at < words.size();) {
-        const uint32_t h = words[at++], form = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                       method = (h & 0xfff) << 2;
-        if (!h)
-            continue;
-        if (form == 4) {
-            if (subc == 0 && method == SWITCH_NVB197_TILED_CACHE_FLUSH)
-                ++flushes;
-            continue;
-        }
-        for (uint32_t i = 0; i < count && at < words.size(); i++, at++) {
-            const uint32_t m = form == 3 ? method : form == 5 && i ? method + 4 : method + 4 * (form == 1 ? i : 0);
-            if (subc == 0 && m == SWITCH_NVB197_TILED_CACHE_FLUSH)
-                ++flushes;
-        }
-    }
-    EXPECT_EQ(flushes, 1u);
+    const auto flushes =
+        kernel_model::methodValues(kernel_model::model.jobs.back().words, SWITCH_NVB197_TILED_CACHE_FLUSH);
+    EXPECT_EQ(flushes.size(), 1u);
     tiledDev.destroyBuffer(tiledUniforms);
     tiledDev.destroyTexture(tiledTarget);
 }

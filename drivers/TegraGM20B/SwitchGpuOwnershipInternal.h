@@ -63,4 +63,35 @@ inline bool holds(const switch_gpu_backing_transaction *transaction)
 {
 	return transaction->ordered || transaction->locked == transaction->count;
 }
+
+template <typename T, typename Less> inline void heap_sort(T *items, uint32_t count, Less &&less)
+{
+	uint32_t sorted = 1;
+	while (sorted < count && !less(items[sorted], items[sorted - 1]))
+		++sorted;
+	if (sorted >= count)
+		return;
+	const auto swap = [&](uint32_t a, uint32_t b) {
+		const T value = items[a];
+		items[a] = items[b];
+		items[b] = value;
+	};
+	const auto sift = [&](uint32_t root, uint32_t end) {
+		while (root < end / 2) {
+			uint32_t child = root * 2 + 1;
+			if (child + 1 < end && less(items[child], items[child + 1]))
+				++child;
+			if (!less(items[root], items[child]))
+				break;
+			swap(root, child);
+			root = child;
+		}
+	};
+	for (uint32_t root = count / 2; root; --root)
+		sift(root - 1, count);
+	for (uint32_t end = count; end > 1; --end) {
+		swap(0, end - 1);
+		sift(0, end - 1);
+	}
+}
 }  // namespace switch_gpu_ownership

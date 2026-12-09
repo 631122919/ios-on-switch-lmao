@@ -310,7 +310,7 @@ u32 tgm_engine_resets_take(void)
 	return __atomic_exchange_n(&rst.resets, 0, __ATOMIC_RELAXED);
 }
 
-static int loads(u32 status, int chid)
+static bool loads(uint32_t status, int chid)
 {
 	return tgm_engine_load_stuck(status) && !(status & PFIFO_ENG_NEXT_ID_TSG) &&
 	       (int)PFIFO_ENG_NEXT_ID(status) == chid;
@@ -334,7 +334,8 @@ const char *tgm_recover_loading(struct nvkm_device *device, int chid)
 	return NULL;
 }
 
-int tgm_recover_reload(struct nvkm_device *device, int chid)
+int tgm_recover_reset_matching(struct nvkm_device *device, int chid,
+			       bool (*match)(uint32_t status, int chid), const char *why)
 {
 	struct nvkm_runl *runl = NULL;
 	struct nvkm_engn *engn = NULL;
@@ -347,9 +348,8 @@ int tgm_recover_reload(struct nvkm_device *device, int chid)
 		/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound) */
 		nvkm_runl_foreach_engn_cond(engn, runl, engn->func->cxid)
 		{
-			if (loads(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)), chid)) {
-				tgm_engine_reset_locked(runl, engn, chid,
-							"stuck loading the context of live");
+			if (match(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)), chid)) {
+				tgm_engine_reset_locked(runl, engn, chid, why);
 				reset++;
 			}
 		}
@@ -357,6 +357,11 @@ int tgm_recover_reload(struct nvkm_device *device, int chid)
 		tgm_sched_runl_unlocked(device, runl);
 	}
 	return reset;
+}
+
+int tgm_recover_reload(struct nvkm_device *device, int chid)
+{
+	return tgm_recover_reset_matching(device, chid, loads, "stuck loading the context of live");
 }
 
 /* gpu_fault.c, runl->mutex held: hardware channel chid is a live client's with nothing pending */

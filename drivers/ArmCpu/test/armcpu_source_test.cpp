@@ -71,7 +71,7 @@ TEST(ArmCpuSource, TunesA57AndMselectAcrossBootSecondaryC7AndSc7WithoutHotPathLo
     EXPECT_THAT(resume, HasSubstr("armcpu::tune::restoreMselect("));
     EXPECT_THAT(Body(idle, "void resumed("), HasSubstr("armcpu::tune::applyCore("));
 
-    EXPECT_THAT(tune, HasSubstr("PE_parse_boot_argn(\"switch-no-a57-tune\""));
+    EXPECT_THAT(tune, HasSubstr("switch_boot_flag(\"switch-no-a57-tune\")"));
     EXPECT_THAT(tune, Not(HasSubstr("*reinterpret_cast<volatile")));
     EXPECT_THAT(Body(tune, "void applyCore()"), Not(HasSubstr("IOLog")));
     EXPECT_THAT(Body(tune, "void restoreMselect()"), Not(HasSubstr("IOLog")));

@@ -25,6 +25,7 @@
 #include "../../kits/SwitchIdle/switch_idle.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOWords.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "SwitchClocks.h"
 #include "SwitchDisplayMemoryState.h"
 #include "SwitchGpuMcLa.h"
@@ -285,9 +286,7 @@ public:
 #if DEVELOPMENT || DEBUG
     uint32_t holdUs() const
     {
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(__atomic_load_n(&activeHoldTicks, __ATOMIC_ACQUIRE), &ns);
-        return static_cast<uint32_t>(ns / 1000u);
+        return static_cast<uint32_t>(switch_abs_to_us(__atomic_load_n(&activeHoldTicks, __ATOMIC_ACQUIRE)));
     }
 
     uint32_t currentKhz() const
@@ -454,10 +453,10 @@ bool SwitchEMC::setup(char *why, size_t size)
     uint64_t hintHoldNs = 0;
     uint64_t busyFloorNs = 0;
     emcHoldTimingNs(emcLatencyMaxNs, &hintHoldNs, &busyFloorNs);
-    nanoseconds_to_absolutetime(hintHoldNs, &holdTicks);
+    holdTicks = switch_abs_from_ns(hintHoldNs);
     activeHoldTicks = holdTicks;
-    nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_FRAME_HOLD_MS} * NSEC_PER_MSEC, &holdState.frame_ticks);
-    nanoseconds_to_absolutetime(busyFloorNs, &holdState.busy_floor);
+    holdState.frame_ticks = switch_abs_from_ms(SWITCH_EMC_FRAME_HOLD_MS);
+    holdState.busy_floor = switch_abs_from_ns(busyFloorNs);
     return true;
 }
 

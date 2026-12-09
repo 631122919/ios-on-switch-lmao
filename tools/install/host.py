@@ -60,6 +60,16 @@ class Log:
         self.file.flush()
 
 
+class MemoryLog:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def __call__(self, *parts: object) -> None:
+        self.lines.append(' '.join(map(str, parts)))
+
+    quiet = __call__
+
+
 def check_tools(log: Log) -> str:
     missing = [name for name, path in TOOLS.items() if not os.access(path, os.X_OK)]
     if missing:

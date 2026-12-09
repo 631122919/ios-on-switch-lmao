@@ -16,52 +16,30 @@ struct ThreeDPacingTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     static let warmupFrames = 10, measuredFrames = 120, gridSide = 8
-    static let totalFrames = warmupFrames + measuredFrames
 
     func run(_ context: TestContext) async throws -> Outcome {
         let gpu = try GPU.make()
         let resources = try await ThreeDPacingResources(gpu: gpu)
         let probe = try await resources.verifyProbeFrame()
-        let collector = ThreeDPacingCollector()
-        let done = Waiter<Bool>()
-
-        let driver = await context.onStage(fullScreen: true) { stage -> ThreeDPacingDriver in
-            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-            let screen = stage.window?.windowScene?.screen ?? scene?.screen
-            let layer = CAMetalLayer()
-            layer.device = gpu.device
-            layer.pixelFormat = .bgra8Unorm
-            layer.framebufferOnly = true
-            layer.frame = screen?.bounds ?? stage.bounds
-            layer.contentsScale = screen?.scale ?? stage.traitCollection.displayScale
-            stage.layer.addSublayer(layer)
-            return ThreeDPacingDriver(layer: layer, resources: resources, collector: collector, done: done)
+        let (report, paths) = try await MetalBreakdownRun.execute(
+            context, gpu: gpu, warmupFrames: Self.warmupFrames, measuredFrames: Self.measuredFrames,
+            ringSlots: ThreeDPacingResources.ringSlots
+        ) { commands, target, frame, slot in
+            resources.encodeFrame(commands, target: target, frame: frame, slot: slot)
         }
-
-        await MainActor.run { driver.start() }
-        _ = await done.wait(timeout: 20)
-        let lastBuffer = await MainActor.run { driver.stop() }
-        if let lastBuffer {
-            let drained = Waiter<Bool>()
-            lastBuffer.addCompletedHandler { _ in drained.resume(true) }
-            _ = await drained.wait(timeout: 5)
-        }
-        try await Task.sleep(nanoseconds: 200_000_000)
-        await context.clearStage()
-        return Self.judge(collector.snapshot(), probe: probe, resources: resources, paths: collector.commandPaths)
+        return Self.judge(report, probe: probe, resources: resources, paths: paths)
     }
 
     static func judge(
-        _ report: ThreeDPacingSnapshot,
+        _ report: MetalBreakdownSnapshot,
         probe: (luma: Float, spread: Float),
         resources: ThreeDPacingResources,
         paths: CommandPaths
     ) -> Outcome {
         let presentTimes = report.presentedTimes.filter { $0 > 0 }.sorted()
-        let presentIntervals = zip(presentTimes.dropFirst(), presentTimes).map { ($0 - $1) * 1000 }
+        let presentIntervals = Stats.intervalsMs(from: presentTimes)
         let presentP99 = Stats.percentile(presentIntervals, 0.99)
         let presentMax = presentIntervals.max() ?? 0
-        let hitches = presentIntervals.filter { $0 > 33.4 }.count
         let fps1Pct = Stats.onePercentLowFPS(intervalsMs: presentIntervals)
 
         var m = Metrics()
@@ -72,35 +50,22 @@ struct ThreeDPacingTest: HWTest {
         m.set("triangles_per_frame", resources.trianglesPerFrame)
         m.set("probe_luma", Double(probe.luma), digits: 3)
         m.set("probe_color_spread", Double(probe.spread), digits: 3)
-        Self.recordDist(&m, prefix: "encode_", values: report.encodeMs)
-        m.set("drawable_wait_p50_ms", Stats.percentile(report.drawableWaitMs, 0.5), digits: 2)
-        m.set("drawable_wait_max_ms", report.drawableWaitMs.max() ?? 0, digits: 2)
-        Self.recordDist(&m, prefix: "queue_", values: report.queueMs)
-        Self.recordDist(&m, prefix: "gpu_", values: report.gpuMs)
-        m.set("present_frames", presentTimes.count)
-        Self.recordDist(&m, prefix: "present_", values: presentIntervals)
-        m.set("hitches", hitches)
-        m.set("fps_1pct", fps1Pct, digits: 1)
+        MetalBreakdownRun.recordTimings(
+            &m, report: report, presentCount: presentTimes.count, presentIntervals: presentIntervals,
+            fps1Pct: fps1Pct, includeHitches: true
+        )
 
         let probeOk = probe.luma > 0.08 && probe.spread > 0.05
         return .judged(
-            [
-                ("zero command buffer errors (\(report.failed))", report.failed == 0),
-                ("zero nil drawables (\(report.nilDrawables))", report.nilDrawables == 0),
-                ("zero ring timeouts (\(report.ringTimeouts))", report.ringTimeouts == 0),
-                ("probe frame non-blank (luma \(String(format: "%.2f", probe.luma)))", probeOk),
-                ("at least 100 of 120 frames presented (\(presentTimes.count))", presentTimes.count >= 100),
-                ("present p99 < 50 ms (\(String(format: "%.1f", presentP99)) ms)", presentP99 < 50),
-                ("present max < 150 ms (\(String(format: "%.1f", presentMax)) ms)", presentMax < 150),
-                ("1%-low fps >= 20 (\(String(format: "%.1f", fps1Pct)))", fps1Pct >= 20),
-            ], m, proof: resources.gpu.proof
+            MetalBreakdownRun.pacingChecks(
+                report, presentCount: presentTimes.count, presentP99: presentP99,
+                presentMax: presentMax, fps1Pct: fps1Pct,
+                extra: [
+                    ("zero ring timeouts (\(report.ringTimeouts))", report.ringTimeouts == 0),
+                    ("probe frame non-blank (luma \(String(format: "%.2f", probe.luma)))", probeOk),
+                ]
+            ), m, proof: resources.gpu.proof
         ).onRawPath(paths, device: resources.gpu.device)
-    }
-
-    static func recordDist(_ metrics: inout Metrics, prefix: String, values: [Double]) {
-        metrics.set(prefix + "p50_ms", Stats.percentile(values, 0.5), digits: 2)
-        metrics.set(prefix + "p99_ms", Stats.percentile(values, 0.99), digits: 2)
-        metrics.set(prefix + "max_ms", values.max() ?? 0, digits: 2)
     }
 }
 
@@ -250,11 +215,7 @@ final class ThreeDPacingResources {
     }
 
     private func encodeShadow(_ cb: MTLCommandBuffer, state: inout FrameState) {
-        let p = MTLRenderPassDescriptor()
-        p.depthAttachment.texture = shadowMap
-        p.depthAttachment.loadAction = .clear
-        p.depthAttachment.clearDepth = 1.0
-        p.depthAttachment.storeAction = .store
+        let p = GPU.pass(depth: shadowMap, clearDepth: 1.0)
         guard let enc = cb.makeRenderCommandEncoder(descriptor: p) else { return }
         enc.setDepthStencilState(dsWrite)
         enc.setFrontFacing(.counterClockwise)
@@ -280,15 +241,7 @@ final class ThreeDPacingResources {
     }
 
     private func encodeMain(_ cb: MTLCommandBuffer, hdr: MTLTexture, depth: MTLTexture, state: inout FrameState) {
-        let p = MTLRenderPassDescriptor()
-        p.colorAttachments[0].texture = hdr
-        p.colorAttachments[0].loadAction = .clear
-        p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        p.colorAttachments[0].storeAction = .store
-        p.depthAttachment.texture = depth
-        p.depthAttachment.loadAction = .clear
-        p.depthAttachment.clearDepth = 1.0
-        p.depthAttachment.storeAction = .dontCare
+        let p = GPU.pass(hdr, clear: GPU.black, depth: depth, depthStore: .dontCare, clearDepth: 1.0)
         guard let enc = cb.makeRenderCommandEncoder(descriptor: p) else { return }
         enc.setFrontFacing(.counterClockwise)
         enc.setCullMode(.back)
@@ -341,149 +294,11 @@ final class ThreeDPacingResources {
     }
 
     private func encodeTonemap(_ cb: MTLCommandBuffer, hdr: MTLTexture, target: MTLTexture) {
-        let p = MTLRenderPassDescriptor()
-        p.colorAttachments[0].texture = target
-        p.colorAttachments[0].loadAction = .dontCare
-        p.colorAttachments[0].storeAction = .store
+        let p = GPU.pass(target, load: .dontCare)
         guard let enc = cb.makeRenderCommandEncoder(descriptor: p) else { return }
         enc.setRenderPipelineState(tonemapPipe)
         enc.setFragmentTexture(hdr, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
-    }
-}
-
-struct ThreeDPacingSnapshot {
-    let frames, nilDrawables, failed, ringTimeouts: Int
-    let encodeMs, drawableWaitMs, queueMs, gpuMs, presentedTimes: [Double]
-}
-
-private final class ThreeDPacingCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var frames = 0, nilDrawables = 0, failed = 0, ringTimeouts = 0
-    private var encodeMs: [Double] = [], drawableWaitMs: [Double] = []
-    private var queueMs: [Double] = [], gpuMs: [Double] = [], presentedTimes: [Double] = []
-    let commandPaths = CommandPaths()
-
-    func recordNilDrawable() { lock.withLock { nilDrawables += 1 } }
-    func recordRingTimeout() { lock.withLock { ringTimeouts += 1 } }
-    func recordPresented(_ time: Double) { lock.withLock { presentedTimes.append(time) } }
-
-    func recordSubmitted(encodeMs: Double, drawableWaitMs: Double) {
-        lock.withLock {
-            frames += 1
-            self.encodeMs.append(encodeMs)
-            self.drawableWaitMs.append(drawableWaitMs)
-        }
-    }
-
-    func recordCompleted(_ buffer: MTLCommandBuffer, commitAt: Double) {
-        let kStart = buffer.kernelStartTime, kEnd = buffer.kernelEndTime
-        let gStart = buffer.gpuStartTime, gEnd = buffer.gpuEndTime
-        let hasGPU = gStart > 0 && gEnd >= gStart, hasKernel = kStart > 0 && kEnd >= kStart
-        let queueDelay: Double? =
-            hasGPU && hasKernel ? max(0, (gStart - kStart) * 1000)
-            : hasGPU ? max(0, (gStart - commitAt) * 1000)
-            : hasKernel ? max(0, (kEnd - kStart) * 1000) : nil
-        lock.withLock {
-            if buffer.status == .error { failed += 1 }
-            if let queueDelay { queueMs.append(queueDelay) }
-            if hasGPU { gpuMs.append((gEnd - gStart) * 1000) }
-        }
-    }
-
-    func snapshot() -> ThreeDPacingSnapshot {
-        lock.withLock {
-            ThreeDPacingSnapshot(
-                frames: frames, nilDrawables: nilDrawables, failed: failed, ringTimeouts: ringTimeouts,
-                encodeMs: encodeMs, drawableWaitMs: drawableWaitMs, queueMs: queueMs, gpuMs: gpuMs,
-                presentedTimes: presentedTimes
-            )
-        }
-    }
-}
-
-@MainActor
-private final class ThreeDPacingDriver: NSObject {
-    private let layer: CAMetalLayer
-    private let resources: ThreeDPacingResources
-    private let collector: ThreeDPacingCollector
-    private let done: Waiter<Bool>
-    private let inFlight = DispatchSemaphore(value: ThreeDPacingResources.ringSlots)
-    private var link: CADisplayLink?
-    private var frame = 0
-    private var lastBuffer: MTLCommandBuffer?
-
-    init(
-        layer: CAMetalLayer, resources: ThreeDPacingResources,
-        collector: ThreeDPacingCollector, done: Waiter<Bool>
-    ) {
-        self.layer = layer
-        self.resources = resources
-        self.collector = collector
-        self.done = done
-        super.init()
-    }
-
-    func start() {
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-        link.add(to: .main, forMode: .common)
-        self.link = link
-    }
-
-    func stop() -> MTLCommandBuffer? {
-        link?.invalidate()
-        link = nil
-        return lastBuffer
-    }
-
-    @objc private func tick(_: CADisplayLink) {
-        let currentFrame = frame
-        let measuring = currentFrame >= ThreeDPacingTest.warmupFrames
-        frame += 1
-        let tDrawable = CACurrentMediaTime()
-        guard let drawable = layer.nextDrawable() else {
-            if measuring { collector.recordNilDrawable() }
-            return finishIfDone()
-        }
-        guard inFlight.wait(timeout: .now() + .milliseconds(200)) == .success else {
-            if measuring { collector.recordRingTimeout() }
-            return finishIfDone()
-        }
-        let tEncodeStart = CACurrentMediaTime()
-        let slot = currentFrame % ThreeDPacingResources.ringSlots
-        guard let commands = resources.gpu.queue.makeCommandBuffer(),
-              resources.encodeFrame(commands, target: drawable.texture, frame: currentFrame, slot: slot)
-        else {
-            inFlight.signal()
-            return finishIfDone()
-        }
-        let collector = collector, commitAt = CACurrentMediaTime(), sem = inFlight
-        if measuring {
-            drawable.addPresentedHandler { collector.recordPresented($0.presentedTime) }
-            collector.commandPaths.watch(commands)
-        }
-        commands.addCompletedHandler { buffer in
-            sem.signal()
-            if measuring { collector.recordCompleted(buffer, commitAt: commitAt) }
-        }
-        commands.present(drawable)
-        commands.commit()
-        let tCommitDone = CACurrentMediaTime()
-        lastBuffer = commands
-        if measuring {
-            collector.recordSubmitted(
-                encodeMs: (tCommitDone - tEncodeStart) * 1000, drawableWaitMs: (tEncodeStart - tDrawable) * 1000
-            )
-        }
-        finishIfDone()
-    }
-
-    private func finishIfDone() {
-        guard frame >= ThreeDPacingTest.totalFrames else { return }
-        link?.invalidate()
-        link = nil
-        done.resume(true)
     }
 }

@@ -5,13 +5,12 @@ load("@rules_apple//apple:resources.bzl", "apple_resource_group")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
-load("@rules_swift//swift:swift_interop_hint.bzl", "swift_interop_hint")
 load("@rules_swift//swift:swift_library.bzl", "swift_library")
 load("@rules_swift//swift:swift_test.bzl", "swift_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_test")
 load("//kernel/rules:package.bzl", "ios_binary")
-load(":apps.bzl", "hwtest_app", "ios_arm64e", "metal_airs", "reproducible_apps")
+load(":apps.bzl", "SWIFT_COPTS", "hwtest_app", "hwtest_c_module", "hwtest_swift_library", "ios_arm64e", "metal_airs", "reproducible_apps")
 load(
     ":modules.bzl",
     "APP27_TESTS_SRCS",
@@ -46,94 +45,51 @@ lint_files(exclude = [
     "gpu/DecodeVectorsPvrtc.swift",
 ])
 
-# Benchmarks and the pattern code run optimised in every profile; Swift 5 mode keeps strict concurrency checking out
-# of test code that hands buffers between VideoToolbox's and Metal's callback threads.
-SWIFT_COPTS = [
-    "-O",
-    "-swift-version",
-    "5",
-]
-
-swift_library(
+hwtest_swift_library(
     name = "core",
     srcs = glob(["core/*.swift"]),
-    copts = SWIFT_COPTS,
     module_name = "HWTestCore",
 )
 
-swift_library(
+hwtest_swift_library(
     name = "video",
     srcs = glob(["video/*.swift"]),
-    copts = SWIFT_COPTS,
     module_name = "HWTestVideo",
     deps = [":core"],
 )
 
 # The GPU harness, companions, scenes and X1 probes (Metal, MPS, Core Image, IOSurface; no UIKit),
 # split into bounded modules so host tests and iOS leaves rebuild only what they depend on.
-swift_library(
+hwtest_swift_library(
     name = "gpu",
     srcs = GPU_SRCS,
-    copts = SWIFT_COPTS,
     module_name = "HWTestGPU",
     deps = [":core"],
 )
 
-swift_library(
-    name = "gpu_decode",
-    srcs = GPU_DECODE_SRCS,
-    copts = SWIFT_COPTS,
-    module_name = "HWTestGPUDecode",
-    deps = [
-        ":core",
-        ":gpu",
-    ],
-)
-
-swift_library(
-    name = "gpu_forms",
-    srcs = GPU_FORMS_SRCS,
-    copts = SWIFT_COPTS,
-    module_name = "HWTestGPUForms",
-    deps = [
-        ":core",
-        ":gpu",
-    ],
-)
-
-swift_library(
-    name = "gpu_models",
-    srcs = GPU_MODELS_SRCS,
-    copts = SWIFT_COPTS,
-    module_name = "HWTestGPUModels",
-    deps = [
-        ":core",
-        ":gpu",
-    ],
-)
-
-swift_library(
-    name = "gpu_scenes",
-    srcs = GPU_SCENES_SRCS,
-    copts = SWIFT_COPTS,
-    module_name = "HWTestScenes",
-    deps = [
-        ":core",
-        ":gpu",
-    ],
-)
-
-swift_library(
-    name = "gpu_x1",
-    srcs = GPU_X1_SRCS,
-    copts = SWIFT_COPTS,
-    module_name = "HWTestX1",
-    deps = [
-        ":core",
-        ":gpu",
-        ":gpu_models",
-    ],
-)
+[
+    hwtest_swift_library(
+        name = name,
+        srcs = srcs,
+        module_name = mod,
+        deps = [
+            ":core",
+            ":gpu",
+        ] + extra_deps,
+    )
+    for name, mod, srcs, extra_deps in [
+        ("gpu_decode", "HWTestGPUDecode", GPU_DECODE_SRCS, []),
+        ("gpu_forms", "HWTestGPUForms", GPU_FORMS_SRCS, []),
+        ("gpu_models", "HWTestGPUModels", GPU_MODELS_SRCS, []),
+        ("gpu_scenes", "HWTestScenes", GPU_SCENES_SRCS, []),
+        (
+            "gpu_x1",
+            "HWTestX1",
+            GPU_X1_SRCS,
+            [":gpu_models"],
+        ),
+    ]
+]
 
 # Every GPU scene on this Mac's GPU against its CPU reference, the shaders compiled from source. Manual: it needs a Mac
 # whose GPU runs Metal, which CI's runners may not have.
@@ -224,31 +180,20 @@ swift_test(
 
 # --- The media generator --------------------------------------------------------------------------------------------
 # Run by hand (README.md); manual, so no build needs the Mac's encoders, libvpx or libjpeg-turbo.
-swift_interop_hint(
-    name = "vpx_module",
-    module_name = "SwitchVPX",
-)
-
-cc_library(
-    name = "vpx",
-    hdrs = ["media/switch_vpx.h"],
-    aspect_hints = [":vpx_module"],
-    tags = ["manual"],
-    deps = ["@libvpx//:vpx"],
-)
-
-swift_interop_hint(
-    name = "turbojpeg_module",
-    module_name = "SwitchTurboJPEG",
-)
-
-cc_library(
-    name = "turbojpeg",
-    hdrs = ["media/switch_turbojpeg.h"],
-    aspect_hints = [":turbojpeg_module"],
-    tags = ["manual"],
-    deps = ["@libjpeg_turbo//:turbojpeg"],
-)
+[
+    hwtest_c_module(
+        name = name,
+        hdrs = ["media/switch_" + name + ".h"],
+        ios_only = False,
+        module_name = mod,
+        tags = ["manual"],
+        deps = [dep],
+    )
+    for name, mod, dep in [
+        ("vpx", "SwitchVPX", "@libvpx//:vpx"),
+        ("turbojpeg", "SwitchTurboJPEG", "@libjpeg_turbo//:turbojpeg"),
+    ]
+]
 
 swift_library(
     name = "media_lib",
@@ -403,17 +348,22 @@ py_test(
     ],
 )
 
-# gpu.ca.sweep's reference for the build's IPSW: the corpus states drawn on CA_GOLDENS_GPU with that IPSW's QuartzCore
-# (core/CAGoldens.swift), by :ca_goldens below.
-genrule(
-    name = "ca_goldens_txt",
-    srcs = select({
-        "//ipsw:21H461": ["goldens/ca_21H461.txt"],
-        "//ipsw:24B119": ["goldens/ca_24B119.txt"],
-    }),
-    outs = ["ca_goldens.txt"],
-    cmd = "cp $< $@",
-)
+# gpu.ca.sweep's and GPUSceneTest's references for the build's IPSW, selected from goldens/.
+[
+    genrule(
+        name = name + "_goldens_txt",
+        srcs = select({
+            "//ipsw:" + kind: ["goldens/" + prefix + "_" + kind + ".txt"]
+            for kind in ("21H461", "24B119")
+        }),
+        outs = [name + "_goldens.txt"],
+        cmd = "cp $< $@",
+    )
+    for name, prefix in [
+        ("ca", "ca"),
+        ("scene", "scenes"),
+    ]
+]
 
 apple_resource_group(
     name = "ca_states_resources",
@@ -486,16 +436,6 @@ swift_test(
     ],
 )
 
-genrule(
-    name = "scene_goldens_txt",
-    srcs = select({
-        "//ipsw:21H461": ["goldens/scenes_21H461.txt"],
-        "//ipsw:24B119": ["goldens/scenes_24B119.txt"],
-    }),
-    outs = ["scene_goldens.txt"],
-    cmd = "cp $< $@",
-)
-
 apple_resource_group(
     name = "scene_goldens_resources",
     resources = [":scene_goldens_txt"],
@@ -544,49 +484,28 @@ filegroup(
     ),
 )
 
-swift_interop_hint(
-    name = "cpu_clock_module",
-    module_name = "SwitchCPUClock",
-)
+# Single-file C probes (a64x_probe has no -mcpu, compiled for each app's deployment target) and peer pattern header.
+[
+    hwtest_c_module(
+        name = name,
+        srcs = [stem + ".c"],
+        hdrs = [stem + ".h"],
+        module_name = mod,
+    )
+    for name, stem, mod in [
+        ("cpu_clock", "cpu/switch_cpu_clock", "SwitchCPUClock"),
+        ("sched_probe", "cpu/switch_sched_probe", "SwitchSchedProbe"),
+        ("ipi_probe", "cpu/switch_ipi_probe", "SwitchIPIProbe"),
+        ("workloop_probe", "cpu/switch_workloop_probe", "SwitchWorkloopProbe"),
+        ("shared_cache_probe", "system/switch_shared_cache_probe", "SwitchSharedCacheProbe"),
+        ("a64x_probe", "a64x/switch_a64x_probe", "SwitchA64XProbe"),
+    ]
+]
 
-# cpu.clock's and cpu.sustained's chain of dependent ADDs (one cycle each on the A57).
-cc_library(
-    name = "cpu_clock",
-    srcs = ["cpu/switch_cpu_clock.c"],
-    hdrs = ["cpu/switch_cpu_clock.h"],
-    aspect_hints = [":cpu_clock_module"],
-    copts = ["-O2"],
-    target_compatible_with = ["@platforms//os:ios"],
-)
-
-swift_interop_hint(
-    name = "sched_probe_module",
-    module_name = "SwitchSchedProbe",
-)
-
-# cpu.sched's spinners, timer and semaphore waiters.
-cc_library(
-    name = "sched_probe",
-    srcs = ["cpu/switch_sched_probe.c"],
-    hdrs = ["cpu/switch_sched_probe.h"],
-    aspect_hints = [":sched_probe_module"],
-    copts = ["-O2"],
-    target_compatible_with = ["@platforms//os:ios"],
-)
-
-swift_interop_hint(
-    name = "ipi_probe_module",
-    module_name = "SwitchIPIProbe",
-)
-
-# cpu.ipi_pingpong's two threads waking each other across cores (cpu/test runs it on the Mac).
-cc_library(
-    name = "ipi_probe",
-    srcs = ["cpu/switch_ipi_probe.c"],
-    hdrs = ["cpu/switch_ipi_probe.h"],
-    aspect_hints = [":ipi_probe_module"],
-    copts = ["-O2"],
-    target_compatible_with = ["@platforms//os:ios"],
+hwtest_c_module(
+    name = "texpeer_pattern",
+    hdrs = ["peer/texpeer_pattern.h"],
+    module_name = "SwitchTexturePattern",
 )
 
 exports_files([
@@ -597,34 +516,6 @@ exports_files([
     "cpu/switch_workloop_probe.c",
     "cpu/switch_workloop_probe.h",
 ])
-
-swift_interop_hint(
-    name = "workloop_probe_module",
-    module_name = "SwitchWorkloopProbe",
-)
-
-# system.workloop_sync's waiters and waker: its own syscalls and ARMv8.0 atomics (cpu/test runs it on the Mac).
-cc_library(
-    name = "workloop_probe",
-    srcs = ["cpu/switch_workloop_probe.c"],
-    hdrs = ["cpu/switch_workloop_probe.h"],
-    aspect_hints = [":workloop_probe_module"],
-    copts = ["-O2"],
-    target_compatible_with = ["@platforms//os:ios"],
-)
-
-swift_interop_hint(
-    name = "texpeer_pattern_module",
-    module_name = "SwitchTexturePattern",
-)
-
-# What metal.native.shared_texture_peer's second process writes and the app reads back (peer/texpeer_pattern.h)
-cc_library(
-    name = "texpeer_pattern",
-    hdrs = ["peer/texpeer_pattern.h"],
-    aspect_hints = [":texpeer_pattern_module"],
-    target_compatible_with = ["@platforms//os:ios"],
-)
 
 # metal.native.shared_texture_peer's second process (peer/texpeer.mm): debug boot packages stage it at /usr/bin/switch-texpeer;
 # the 21H461 BlueTool stand-in starts it for the app, 24B119's launchd for its Mach service (com.brunostjohn.switch.texpeer.plist).
@@ -660,11 +551,6 @@ filegroup(
     srcs = ["peer/com.brunostjohn.switch.texpeer.plist"],
 )
 
-swift_interop_hint(
-    name = "compiler_probe_module",
-    module_name = "SwitchCompilerProbe",
-)
-
 # system.compiler_alive's reads of the shader compiler: the GPU kext's broker line and the compiler's memorystatus.
 cc_library(
     name = "compiler_probe",
@@ -677,54 +563,18 @@ cc_library(
     target_compatible_with = ["@platforms//os:ios"],
 )
 
-swift_interop_hint(
-    name = "shared_cache_probe_module",
-    module_name = "SwitchSharedCacheProbe",
-)
-
-# system.shared_cache_nested's walk of the mapped dyld cache and of the app's own map over its read-only data.
-cc_library(
-    name = "shared_cache_probe",
-    srcs = ["system/switch_shared_cache_probe.c"],
-    hdrs = ["system/switch_shared_cache_probe.h"],
-    aspect_hints = [":shared_cache_probe_module"],
-    copts = ["-O2"],
-    target_compatible_with = ["@platforms//os:ios"],
-)
-
 # The probe's header alone, as :bench_api is the bench's
-cc_library(
+hwtest_c_module(
     name = "compiler_probe_api",
     hdrs = ["system/switch_compiler_probe.h"],
-    aspect_hints = [":compiler_probe_module"],
+    hint_name = "compiler_probe_module",
     implementation_deps = [":compiler_probe"],
-    target_compatible_with = ["@platforms//os:ios"],
-)
-
-swift_interop_hint(
-    name = "a64x_probe_module",
-    module_name = "SwitchA64XProbe",
-)
-
-# a64x.self's LSE and FP16 code, compiled for each app's deployment target like the rest of the app (A12 code from
-# iOS 26 on): no -mcpu, since the point is to see what the a64x loader makes of such code.
-cc_library(
-    name = "a64x_probe",
-    srcs = ["a64x/switch_a64x_probe.c"],
-    hdrs = ["a64x/switch_a64x_probe.h"],
-    aspect_hints = [":a64x_probe_module"],
-    copts = ["-O2"],
-    target_compatible_with = ["@platforms//os:ios"],
-)
-
-swift_interop_hint(
-    name = "atomics_module",
-    module_name = "SwitchAtomics",
+    module_name = "SwitchCompilerProbe",
 )
 
 # cpu.atomics' forms and harness, compiled like a64x_probe for each app's deployment target: LSE instructions in the
 # iOS 27 app, the ARMv8.0 sequences of their stubs in the iOS 17 one (atomics/test runs both on the Mac).
-cc_library(
+hwtest_c_module(
     name = "atomics",
     srcs = [
         "atomics/switch_atomics.c",
@@ -737,9 +587,7 @@ cc_library(
         "atomics/switch_atomics_litmus.c",
     ],
     hdrs = ["atomics/switch_atomics.h"],
-    aspect_hints = [":atomics_module"],
-    copts = ["-O2"],
-    target_compatible_with = ["@platforms//os:ios"],
+    module_name = "SwitchAtomics",
 )
 
 exports_files([
@@ -781,21 +629,13 @@ config_setting(
     },
 )
 
-swift_interop_hint(
-    name = "compiler_bench_module",
-    module_name = "SwitchCompilerBench",
-)
-
-cc_library(
+hwtest_c_module(
     name = "compiler_bench_api",
     hdrs = ["bench/compiler_api.h"],
-    aspect_hints = [":compiler_bench_module"],
+    hint_name = "compiler_bench_module",
     implementation_deps = [":bench"],
-)
-
-swift_interop_hint(
-    name = "bench_module",
-    module_name = "SwitchBench",
+    ios_only = False,
+    module_name = "SwitchCompilerBench",
 )
 
 # The bench loop's GPU side (bench/switch_bench.h, tools/benchloop): the runtime compiled in again, as fetchform
@@ -945,12 +785,12 @@ cc_library(
 
 # The bench's header alone, which Swift imports. A Swift compile takes every header in its C modules' compilation
 # contexts as inputs; behind implementation_deps the driver's headers stay out of kit's, and the apps still link :bench.
-cc_library(
+hwtest_c_module(
     name = "bench_api",
     hdrs = ["bench/switch_bench.h"],
-    aspect_hints = [":bench_module"],
+    hint_name = "bench_module",
     implementation_deps = [":bench"],
-    target_compatible_with = ["@platforms//os:ios"],
+    module_name = "SwitchBench",
 )
 
 # The bench's records on the host, over a pack with the template state the Switch's pack gave it
@@ -973,6 +813,7 @@ host_test(
         "//drivers/TegraGM20BMetal:compute_record.h",
         "//drivers/TegraGM20BMetal:gm20b_cache.cpp",
         "//drivers/TegraGM20BMetal:gm20b_cache.h",
+        "//drivers/TegraGM20BMetal:gm20b_util.h",
         "//drivers/TegraGM20BMetal:kernel_cache.cpp",
         "//drivers/TegraGM20BMetal:pack.cpp",
         "//drivers/TegraGM20BMetal:pack.h",
@@ -1003,6 +844,7 @@ host_test(
         "bench/bench_records_test.cpp",
         "//drivers/TegraGM20BMetal:pack/probe_bind.h",
         "//drivers/TegraGM20BMetal:compute_record.h",
+        "//drivers/TegraGM20BMetal:gm20b_util.h",
         "//drivers/TegraGM20BMetal:owned.h",
         "//drivers/TegraGM20BMetal:own_states.h",
         "//drivers/TegraGM20BMetal:pack.cpp",
@@ -1023,18 +865,17 @@ host_test(
 
 # Test harness, UI, runner, log lines and bundled resources. UIKit: built only under an ios_application's transition,
 # never for the host by `bazel build --config=remote //apps/hwtest/...`.
-swift_library(
+hwtest_swift_library(
     name = "kit",
     srcs = KIT_SRCS,
-    copts = SWIFT_COPTS,
     data = [
         ":ca_states_resources",
         ":compressed_assets",
         ":media_resources",
         ":scene_goldens_resources",
     ],
+    ios_only = True,
     module_name = "HWTestKit",
-    target_compatible_with = ["@platforms//os:ios"],
     deps = [
         ":bench_api",
         ":core",
@@ -1042,250 +883,185 @@ swift_library(
     ],
 )
 
-swift_library(
-    name = "kit_shared",
-    srcs = KIT_SHARED_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestShared",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":core",
-        ":gpu",
-        ":kit",
-        ":video",
-    ],
-)
+[
+    hwtest_swift_library(
+        name = name,
+        srcs = srcs,
+        ios_only = True,
+        module_name = mod,
+        testable = True,
+        deps = [
+            ":core",
+            ":gpu",
+            ":kit",
+        ] + extra_deps,
+    )
+    for name, mod, srcs, extra_deps in [
+        (
+            "kit_shared",
+            "HWTestShared",
+            KIT_SHARED_SRCS,
+            [":video"],
+        ),
+        (
+            "kit_common",
+            "HWTestCommon",
+            KIT_COMMON_SRCS,
+            [
+                ":gpu_models",
+                ":kit_shared",
+                ":texpeer_pattern",
+            ],
+        ),
+        (
+            "tests_depth",
+            "HWTestDepth",
+            TESTS_DEPTH_SRCS,
+            [
+                ":bench_api",
+                ":gpu_models",
+                ":gpu_scenes",
+                ":gpu_x1",
+                ":kit_common",
+                ":kit_shared",
+            ],
+        ),
+        (
+            "tests_display",
+            "HWTestDisplay",
+            TESTS_DISPLAY_SRCS,
+            [
+                ":cpu_clock",
+                ":gpu_scenes",
+                ":kit_common",
+                ":kit_shared",
+                ":video",
+            ],
+        ),
+        (
+            "tests_forms",
+            "HWTestForms",
+            TESTS_FORMS_SRCS,
+            [
+                ":bench_api",
+                ":gpu_forms",
+                ":gpu_models",
+                ":kit_common",
+            ],
+        ),
+        (
+            "tests_metal",
+            "HWTestMetal",
+            TESTS_METAL_SRCS,
+            [
+                ":gpu_forms",
+                ":gpu_models",
+                ":kit_common",
+                ":kit_shared",
+                ":texpeer_pattern",
+                ":video",
+            ],
+        ),
+        (
+            "tests_native",
+            "HWTestNative",
+            TESTS_NATIVE_SRCS,
+            [
+                ":kit_common",
+                ":video",
+            ],
+        ),
+        (
+            "tests_paths",
+            "HWTestPaths",
+            TESTS_PATHS_SRCS,
+            [
+                ":gpu_models",
+                ":gpu_scenes",
+                ":kit_common",
+                ":kit_shared",
+                ":video",
+            ],
+        ),
+        (
+            "tests_recovery",
+            "HWTestRecovery",
+            TESTS_RECOVERY_SRCS,
+            [
+                ":bench_api",
+                ":gpu_models",
+                ":kit_shared",
+            ],
+        ),
+        (
+            "tests_shaders",
+            "HWTestShaders",
+            TESTS_SHADERS_SRCS,
+            [
+                ":compiler_probe_api",
+                ":gpu_models",
+                ":kit_shared",
+            ],
+        ),
+        (
+            "tests_system",
+            "HWTestSystem",
+            TESTS_SYSTEM_SRCS,
+            [
+                ":a64x_probe",
+                ":atomics",
+                ":cpu_clock",
+                ":ipi_probe",
+                ":kit_common",
+                ":kit_shared",
+                ":sched_probe",
+                ":shared_cache_probe",
+                ":workloop_probe",
+                "//apps/hwtest/dispatch:sync_handoff",
+            ],
+        ),
+        (
+            "tests_textures",
+            "HWTestTextures",
+            TESTS_TEXTURES_SRCS,
+            [
+                ":gpu_decode",
+                ":gpu_models",
+                ":gpu_x1",
+                ":kit_common",
+                ":kit_shared",
+            ],
+        ),
+        (
+            "tests_video",
+            "HWTestVideoTests",
+            TESTS_VIDEO_SRCS,
+            [
+                ":kit_common",
+                ":kit_shared",
+                ":video",
+            ],
+        ),
+        (
+            "app27_tests",
+            "SwitchHWTest27Tests",
+            APP27_TESTS_SRCS,
+            [
+                ":gpu_models",
+                ":gpu_scenes",
+                ":gpu_x1",
+                ":kit_common",
+                ":kit_shared",
+            ],
+        ),
+    ]
+]
 
-swift_library(
-    name = "kit_common",
-    srcs = KIT_COMMON_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestCommon",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":core",
-        ":gpu",
-        ":gpu_models",
-        ":kit",
-        ":kit_shared",
-        ":texpeer_pattern",
-    ],
-)
-
-swift_library(
-    name = "tests_depth",
-    srcs = TESTS_DEPTH_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestDepth",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":bench_api",
-        ":core",
-        ":gpu",
-        ":gpu_models",
-        ":gpu_scenes",
-        ":gpu_x1",
-        ":kit",
-        ":kit_common",
-        ":kit_shared",
-    ],
-)
-
-swift_library(
-    name = "tests_display",
-    srcs = TESTS_DISPLAY_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestDisplay",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":cpu_clock",
-        ":core",
-        ":gpu",
-        ":gpu_scenes",
-        ":kit",
-        ":kit_common",
-        ":kit_shared",
-        ":video",
-    ],
-)
-
-swift_library(
-    name = "tests_forms",
-    srcs = TESTS_FORMS_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestForms",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":bench_api",
-        ":core",
-        ":gpu",
-        ":gpu_forms",
-        ":gpu_models",
-        ":kit",
-        ":kit_common",
-    ],
-)
-
-swift_library(
-    name = "tests_metal",
-    srcs = TESTS_METAL_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestMetal",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":core",
-        ":gpu",
-        ":gpu_forms",
-        ":gpu_models",
-        ":kit",
-        ":kit_common",
-        ":kit_shared",
-        ":texpeer_pattern",
-        ":video",
-    ],
-)
-
-swift_library(
-    name = "tests_native",
-    srcs = TESTS_NATIVE_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestNative",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":core",
-        ":gpu",
-        ":kit",
-        ":kit_common",
-        ":video",
-    ],
-)
-
-swift_library(
-    name = "tests_paths",
-    srcs = TESTS_PATHS_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestPaths",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":core",
-        ":gpu",
-        ":gpu_models",
-        ":gpu_scenes",
-        ":kit",
-        ":kit_common",
-        ":kit_shared",
-        ":video",
-    ],
-)
-
-swift_library(
-    name = "tests_recovery",
-    srcs = TESTS_RECOVERY_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestRecovery",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":bench_api",
-        ":core",
-        ":gpu",
-        ":gpu_models",
-        ":kit",
-        ":kit_shared",
-    ],
-)
-
-swift_library(
-    name = "tests_shaders",
-    srcs = TESTS_SHADERS_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestShaders",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":compiler_probe_api",
-        ":core",
-        ":gpu",
-        ":gpu_models",
-        ":kit",
-        ":kit_shared",
-    ],
-)
-
-swift_library(
-    name = "tests_system",
-    srcs = TESTS_SYSTEM_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestSystem",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":a64x_probe",
-        ":atomics",
-        ":core",
-        ":cpu_clock",
-        ":gpu",
-        ":ipi_probe",
-        ":kit",
-        ":kit_common",
-        ":kit_shared",
-        ":sched_probe",
-        ":shared_cache_probe",
-        ":workloop_probe",
-        "//apps/hwtest/dispatch:sync_handoff",
-    ],
-)
-
-swift_library(
-    name = "tests_textures",
-    srcs = TESTS_TEXTURES_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestTextures",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":core",
-        ":gpu",
-        ":gpu_decode",
-        ":gpu_models",
-        ":gpu_x1",
-        ":kit",
-        ":kit_common",
-        ":kit_shared",
-    ],
-)
-
-swift_library(
-    name = "tests_video",
-    srcs = TESTS_VIDEO_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "HWTestVideoTests",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":core",
-        ":gpu",
-        ":kit",
-        ":kit_common",
-        ":kit_shared",
-        ":video",
-    ],
-)
-
-swift_library(
+hwtest_swift_library(
     name = "kit_registry",
     srcs = ["tests/Registry.swift"],
-    copts = SWIFT_COPTS,
+    ios_only = True,
     module_name = "HWTestRegistry",
-    target_compatible_with = ["@platforms//os:ios"],
     deps = [
         ":core",
         ":gpu_scenes",
@@ -1306,39 +1082,18 @@ swift_library(
     ],
 )
 
-swift_library(
+hwtest_swift_library(
     name = "app17_lib",
     srcs = glob(["app17/*.swift"]),
-    copts = SWIFT_COPTS,
+    ios_only = True,
     module_name = "SwitchHWTest17",
-    target_compatible_with = ["@platforms//os:ios"],
     deps = [
         ":kit",
         ":kit_registry",
     ],
 )
 
-# iOS 27's own tests: Liquid Glass, QuartzCore 27's glass states, Metal 4, VideoToolbox's frame processors.
-swift_library(
-    name = "app27_tests",
-    srcs = APP27_TESTS_SRCS,
-    copts = SWIFT_COPTS,
-    features = ["swift.enable_testing"],
-    module_name = "SwitchHWTest27Tests",
-    target_compatible_with = ["@platforms//os:ios"],
-    deps = [
-        ":core",
-        ":gpu",
-        ":gpu_models",
-        ":gpu_scenes",
-        ":gpu_x1",
-        ":kit",
-        ":kit_common",
-        ":kit_shared",
-    ],
-)
-
-swift_library(
+hwtest_swift_library(
     name = "app27_lib",
     srcs = [
         "app27/SwitchHWTest27.swift",
@@ -1351,8 +1106,8 @@ swift_library(
         ":compiler_comparison": ["-DSWITCH_COMPILER_COMPARISON"],
         "//conditions:default": [],
     }),
+    ios_only = True,
     module_name = "SwitchHWTest27",
-    target_compatible_with = ["@platforms//os:ios"],
     deps = [
         ":app27_tests",
         ":gpu_scenes",

@@ -177,7 +177,7 @@
 #include <vm/vm_pageout.h>
 #include <vm/pmap.h>
 #include <vm/vm_reclaim_internal.h>
-#include <vm/switch_ui_scale.h>
+#include <switch/ui_scale.h>
 
 #include <kdp/kdp_dyld.h>
 

@@ -46,11 +46,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 struct Opened {
     id<MTLDevice> device;
     id<MTLLibrary> library;
@@ -578,8 +573,7 @@ TEST(GM20BFacadeCreation, FailOnBinaryArchiveMissIgnoresUndeclaredConstantsForNo
         const std::string libPath = dir() + "/default.metallib";
         std::ofstream(libPath, std::ios::binary).write(libBytes.data(), std::streamsize(libBytes.size()));
         NSError *error = nil;
-        id<MTLLibrary> library =
-            [device newLibraryWithURL:[NSURL fileURLWithPath:@(libPath.c_str())] error:&error];
+        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(libPath.c_str())] error:&error];
         ASSERT_TRUE(library != nil) << text(error);
 
         MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];

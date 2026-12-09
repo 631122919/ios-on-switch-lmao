@@ -39,16 +39,8 @@ struct Layout {
     ptrdiff_t samplesAt = 0, sampleBufferAt = 0;
 };
 
-bool privateFields(Class cls, size_t instance, std::vector<gm20b::objc::Field> &fields, ptrdiff_t &base)
-{
-    Ivar ivar = class_getInstanceVariable(cls, "_private");
-    const char *type = ivar ? ivar_getTypeEncoding(ivar) : nullptr;
-    size_t size = 0;
-    if (!type || !gm20b::objc::structFields(type, fields, size) || size_t(ivar_getOffset(ivar)) + size > instance)
-        return false;
-    base = ivar_getOffset(ivar);
-    return true;
-}
+using gm20b::objc::fieldOffset;
+using gm20b::objc::privateFields;
 
 bool privateField(Class cls, const char *field, char kind, ptrdiff_t &at, size_t instance)
 {
@@ -63,23 +55,9 @@ bool privateField(Class cls, const char *field, char kind, ptrdiff_t &at, size_t
     return true;
 }
 
-bool fieldOffset(const std::vector<gm20b::objc::Field> &fields, ptrdiff_t base, const char *name, char kind,
-                 size_t expectedSize, ptrdiff_t &at)
-{
-    const gm20b::objc::Field *f = gm20b::objc::field(fields, name, kind);
-    if (!f || f->size != expectedSize)
-        return false;
-    at = base + ptrdiff_t(f->offset);
-    return true;
-}
-
 bool ivarAt(Class cls, const char *name, ptrdiff_t &at)
 {
-    Ivar ivar = class_getInstanceVariable(cls, name);
-    if (!ivar)
-        return false;
-    at = ivar_getOffset(ivar);
-    return true;
+    return gm20b::objc::ivarOffset(cls, name, at);
 }
 
 Layout makeLayout()
@@ -286,8 +264,8 @@ bool passTextureSimple(__unsafe_unretained SwitchMetalTexture *x)
                         raw.blockH <= 1 && raw.format != 263 && !raw.rotation && !raw.memoryless && raw.samples == 1 &&
                         !raw.sampled && !raw.standIn && !raw.xrPlanes && !raw.texelRows && !raw.planarStandIn &&
                         raw.nativePlane == ~0u && raw.type != gm20b::fx::kTexOneDBuffer &&
-                        gm20b::xrForm(raw.format) == gm20b::XrForm::None && !x->_movableBytes && !gm20bFormatTarget(x) &&
-                        !gm20b::plainRowsPooled(raw) && !gm20b::xrPlanesOverlap(raw);
+                        gm20b::xrForm(raw.format) == gm20b::XrForm::None && !x->_movableBytes &&
+                        !gm20bFormatTarget(x) && !gm20b::plainRowsPooled(raw) && !gm20b::xrPlanesOverlap(raw);
     state = simple ? 1 : 2;
     x->_passSimple.store(state, std::memory_order_relaxed);
     return simple;
@@ -337,8 +315,8 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
                                  1)) {
                 const MTLLoadAction load = MTLLoadAction(readPod<uint64_t>(att0, l.loadActionAt[0]));
                 const MTLStoreAction store = MTLStoreAction(readPod<uint64_t>(att0, l.storeActionAt[0]));
-                facts.color[0] = {(id<MTLTexture>)x, 0, 0, load, store, readPod<MTLClearColor>(att0, l.clearColorAt),
-                                  nil,               0, 0};
+                facts.color[0] = {
+                    (id<MTLTexture>)x, 0, 0, load, store, readPod<MTLClearColor>(att0, l.clearColorAt), nil, 0, 0};
                 for (unsigned c = 1; c < 8; c++) {
                     facts.color[c].texture = nil;
                     facts.color[c].resolve = nil;

@@ -1,46 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "lift_ir.h"
 
-static int64_t sext64(uint64_t v, unsigned bits)
-{
-    uint64_t m = 1ull << (bits - 1);
-    return (int64_t)((v ^ m) - m);
-}
-
-static uint32_t apply_extend(struct lift_ctx *c, bool is64, uint32_t rm, uint32_t opt, uint32_t shift)
-{
-    const char *dty = is64 ? "i64" : "i32";
-    uint32_t v = (opt == 3 || opt == 7) ? ir_rd_x(c, rm) : ir_rd_w(c, rm);
-    if (!is64 && (opt == 3 || opt == 7)) {
-        uint32_t tr = ir_tmp(c);
-        ir_emit(c, "  %%t%u = trunc i64 %%t%u to i32\n", tr, v);
-        v = tr;
-    }
-    bool is_signed = (opt & 4u) != 0;
-    uint32_t kind = opt & 3u;
-    if (kind == 0) {
-        uint32_t b = ir_tmp(c), e = ir_tmp(c);
-        ir_emit(c, "  %%t%u = trunc i32 %%t%u to i8\n", b, v);
-        ir_emit(c, "  %%t%u = %s i8 %%t%u to %s\n", e, is_signed ? "sext" : "zext", b, dty);
-        v = e;
-    } else if (kind == 1) {
-        uint32_t h = ir_tmp(c), e = ir_tmp(c);
-        ir_emit(c, "  %%t%u = trunc i32 %%t%u to i16\n", h, v);
-        ir_emit(c, "  %%t%u = %s i16 %%t%u to %s\n", e, is_signed ? "sext" : "zext", h, dty);
-        v = e;
-    } else if (kind == 2 && is64) {
-        uint32_t e = ir_tmp(c);
-        ir_emit(c, "  %%t%u = %s i32 %%t%u to i64\n", e, is_signed ? "sext" : "zext", v);
-        v = e;
-    }
-    if (shift != 0) {
-        uint32_t s = ir_tmp(c);
-        ir_emit(c, "  %%t%u = shl %s %%t%u, %u\n", s, dty, v, shift);
-        v = s;
-    }
-    return v;
-}
-
 static bool lift_branch(struct lift_ctx *c, uint32_t idx, uint32_t w)
 {
     if (w == 0xD65F03C0u || w == 0xD65F0BFFu || w == 0xD65F0FFFu) {
@@ -54,7 +14,7 @@ static bool lift_branch(struct lift_ctx *c, uint32_t idx, uint32_t w)
         return true;
     }
     if ((w & 0xFC000000u) == 0x14000000u) {
-        int64_t off = sext64(w & 0x3FFFFFFu, 26);
+        int64_t off = ir_sext64(w & 0x3FFFFFFu, 26);
         int64_t tgt = (int64_t)idx + off;
         if (tgt < 0 || (uint64_t)tgt >= c->spec->nwords) {
             ir_fail(c, idx, w, "external branch target");
@@ -65,7 +25,7 @@ static bool lift_branch(struct lift_ctx *c, uint32_t idx, uint32_t w)
         return true;
     }
     if ((w & 0xFF000010u) == 0x54000000u) {
-        int64_t off = sext64((w >> 5) & 0x7FFFFu, 19);
+        int64_t off = ir_sext64((w >> 5) & 0x7FFFFu, 19);
         int64_t tgt = (int64_t)idx + off;
         if (tgt < 0 || (uint64_t)tgt >= c->spec->nwords || idx + 1 >= c->spec->nwords) {
             ir_fail(c, idx, w, "b.cond target out of bounds");
@@ -80,7 +40,7 @@ static bool lift_branch(struct lift_ctx *c, uint32_t idx, uint32_t w)
         bool is64 = (w >> 31) != 0;
         bool is_nz = ((w >> 24) & 1u) != 0;
         uint32_t rt = w & 31u;
-        int64_t off = sext64((w >> 5) & 0x7FFFFu, 19);
+        int64_t off = ir_sext64((w >> 5) & 0x7FFFFu, 19);
         int64_t tgt = (int64_t)idx + off;
         if (tgt < 0 || (uint64_t)tgt >= c->spec->nwords || idx + 1 >= c->spec->nwords) {
             ir_fail(c, idx, w, "cbz target out of bounds");
@@ -97,7 +57,7 @@ static bool lift_branch(struct lift_ctx *c, uint32_t idx, uint32_t w)
         bool is_nz = ((w >> 24) & 1u) != 0;
         uint32_t bit = (((w >> 31) & 1u) << 5) | ((w >> 19) & 0x1Fu);
         uint32_t rt = w & 31u;
-        int64_t off = sext64((w >> 5) & 0x3FFFu, 14);
+        int64_t off = ir_sext64((w >> 5) & 0x3FFFu, 14);
         int64_t tgt = (int64_t)idx + off;
         if (tgt < 0 || (uint64_t)tgt >= c->spec->nwords || idx + 1 >= c->spec->nwords) {
             ir_fail(c, idx, w, "tbz target out of bounds");
@@ -112,6 +72,48 @@ static bool lift_branch(struct lift_ctx *c, uint32_t idx, uint32_t w)
         return true;
     }
     return false;
+}
+
+static void emit_wb(struct lift_ctx *c, uint32_t rn, int64_t off)
+{
+    if (rn == 31) {
+        c->uses_sp = true;
+        uint32_t cur = ir_tmp(c), nxt = ir_tmp(c);
+        ir_emit(c, "  %%t%u = load i64, ptr %%sp_off, align 8\n", cur);
+        ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", nxt, cur, (long long)off);
+        ir_emit(c, "  store i64 %%t%u, ptr %%sp_off, align 8\n", nxt);
+    } else {
+        uint32_t cur = ir_rd_x(c, rn), nxt = ir_tmp(c);
+        ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", nxt, cur, (long long)off);
+        ir_wr_x(c, rn, nxt);
+    }
+}
+
+static void emit_vec_ldst(struct lift_ctx *c, uint32_t scale, bool is_load, uint32_t rt, uint32_t ptr)
+{
+    static const char *const kTy[5] = {"i8", "i16", "float", "<8 x i8>", "<16 x i8>"};
+    if (is_load) {
+        uint32_t v = ir_tmp(c);
+        ir_emit(c, "  %%t%u = load %s, ptr %%t%u, align 1\n", v, kTy[scale], ptr);
+        if (scale == 0) {
+            ir_wr_b(c, rt, v);
+        } else if (scale == 1) {
+            ir_wr_h_i16(c, rt, v);
+        } else if (scale == 2) {
+            ir_wr_s(c, rt, v);
+        } else if (scale == 3) {
+            ir_wr_v8b(c, rt, v);
+        } else {
+            ir_wr_v16b(c, rt, v);
+        }
+    } else {
+        uint32_t v = (scale == 0)   ? ir_rd_b(c, rt)
+                     : (scale == 1) ? ir_rd_h_i16(c, rt)
+                     : (scale == 2) ? ir_rd_s(c, rt)
+                     : (scale == 3) ? ir_rd_v8b(c, rt)
+                                    : ir_rd_v16b(c, rt);
+        ir_emit(c, "  store %s %%t%u, ptr %%t%u, align 1\n", kTy[scale], v, ptr);
+    }
 }
 
 static bool lift_ldst_single(struct lift_ctx *c, uint32_t idx, uint32_t w)
@@ -142,106 +144,52 @@ static bool lift_ldst_single(struct lift_ctx *c, uint32_t idx, uint32_t w)
     if (is_uimm) {
         off = (int64_t)(((w >> 10) & 0xFFFu) << scale);
     } else if (is_unsc || is_pre || is_post) {
-        off = sext64((w >> 12) & 0x1FFu, 9);
+        off = ir_sext64((w >> 12) & 0x1FFu, 9);
     } else {
         uint32_t rm = (w >> 16) & 31u;
         uint32_t opt = (w >> 13) & 7u;
         uint32_t sbit = (w >> 12) & 1u;
-        dyn_tmp = apply_extend(c, true, rm, opt, sbit ? scale : 0u);
+        dyn_tmp = ir_apply_extend(c, true, rm, opt, sbit ? scale : 0u);
         has_dyn = true;
     }
 
-    int64_t access_off = is_post ? 0 : off;
-    uint32_t ptr = ir_addr(c, rn, access_off, dyn_tmp, has_dyn);
+    uint32_t ptr = ir_addr(c, rn, is_post ? 0 : off, dyn_tmp, has_dyn);
 
     if (is_vec) {
-        if (is_load) {
-            uint32_t v = ir_tmp(c);
-            if (scale == 0) {
-                ir_emit(c, "  %%t%u = load i8, ptr %%t%u, align 1\n", v, ptr);
-                ir_wr_b(c, rt, v);
-            } else if (scale == 1) {
-                ir_emit(c, "  %%t%u = load i16, ptr %%t%u, align 1\n", v, ptr);
-                ir_wr_h_i16(c, rt, v);
-            } else if (scale == 2) {
-                ir_emit(c, "  %%t%u = load float, ptr %%t%u, align 1\n", v, ptr);
-                ir_wr_s(c, rt, v);
-            } else if (scale == 3) {
-                ir_emit(c, "  %%t%u = load <8 x i8>, ptr %%t%u, align 1\n", v, ptr);
-                ir_wr_v8b(c, rt, v);
-            } else {
-                ir_emit(c, "  %%t%u = load <16 x i8>, ptr %%t%u, align 1\n", v, ptr);
-                ir_wr_v16b(c, rt, v);
-            }
-        } else {
-            if (scale == 0) {
-                uint32_t v = ir_rd_b(c, rt);
-                ir_emit(c, "  store i8 %%t%u, ptr %%t%u, align 1\n", v, ptr);
-            } else if (scale == 1) {
-                uint32_t v = ir_rd_h_i16(c, rt);
-                ir_emit(c, "  store i16 %%t%u, ptr %%t%u, align 1\n", v, ptr);
-            } else if (scale == 2) {
-                uint32_t v = ir_rd_s(c, rt);
-                ir_emit(c, "  store float %%t%u, ptr %%t%u, align 1\n", v, ptr);
-            } else if (scale == 3) {
-                uint32_t v = ir_rd_v8b(c, rt);
-                ir_emit(c, "  store <8 x i8> %%t%u, ptr %%t%u, align 1\n", v, ptr);
-            } else {
-                uint32_t v = ir_rd_v16b(c, rt);
-                ir_emit(c, "  store <16 x i8> %%t%u, ptr %%t%u, align 1\n", v, ptr);
-            }
-        }
+        emit_vec_ldst(c, scale, is_load, rt, ptr);
     } else {
-        const char *mty = (size == 0) ? "i8" : (size == 1) ? "i16" : (size == 2) ? "i32" : "i64";
+        static const char *const kIntTy[4] = {"i8", "i16", "i32", "i64"};
+        const char *mty = kIntTy[size];
         if (is_load) {
             uint32_t v = ir_tmp(c);
             ir_emit(c, "  %%t%u = load %s, ptr %%t%u, align 1\n", v, mty, ptr);
             if (opc == 1) {
-                if (size == 3) {
-                    ir_wr_x(c, rt, v);
-                } else if (size == 2) {
-                    ir_wr_w(c, rt, v);
+                if (size >= 2) {
+                    ir_wr_gpr(c, size == 3, rt, v);
                 } else {
                     uint32_t z = ir_tmp(c);
                     ir_emit(c, "  %%t%u = zext %s %%t%u to i32\n", z, mty, v);
                     ir_wr_w(c, rt, z);
                 }
-            } else if (opc == 2) {
-                uint32_t s = ir_tmp(c);
-                ir_emit(c, "  %%t%u = sext %s %%t%u to i64\n", s, mty, v);
-                ir_wr_x(c, rt, s);
             } else {
+                bool to64 = (opc == 2);
                 uint32_t s = ir_tmp(c);
-                ir_emit(c, "  %%t%u = sext %s %%t%u to i32\n", s, mty, v);
-                ir_wr_w(c, rt, s);
+                ir_emit(c, "  %%t%u = sext %s %%t%u to %s\n", s, mty, v, to64 ? "i64" : "i32");
+                ir_wr_gpr(c, to64, rt, s);
             }
         } else {
-            if (size == 3) {
-                uint32_t v = ir_rd_x(c, rt);
-                ir_emit(c, "  store i64 %%t%u, ptr %%t%u, align 1\n", v, ptr);
-            } else if (size == 2) {
-                uint32_t v = ir_rd_w(c, rt);
-                ir_emit(c, "  store i32 %%t%u, ptr %%t%u, align 1\n", v, ptr);
-            } else {
-                uint32_t v = ir_rd_w(c, rt), tr = ir_tmp(c);
+            uint32_t v = ir_rd_gpr(c, size == 3, rt);
+            if (size < 2) {
+                uint32_t tr = ir_tmp(c);
                 ir_emit(c, "  %%t%u = trunc i32 %%t%u to %s\n", tr, v, mty);
-                ir_emit(c, "  store %s %%t%u, ptr %%t%u, align 1\n", mty, tr, ptr);
+                v = tr;
             }
+            ir_emit(c, "  store %s %%t%u, ptr %%t%u, align 1\n", mty, v, ptr);
         }
     }
 
     if (is_pre || is_post) {
-        if (rn == 31) {
-            c->uses_sp = true;
-            uint32_t cur = ir_tmp(c), nxt = ir_tmp(c);
-            ir_emit(c, "  %%t%u = load i64, ptr %%sp_off, align 8\n", cur);
-            ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", nxt, cur, (long long)off);
-            ir_emit(c, "  store i64 %%t%u, ptr %%sp_off, align 8\n", nxt);
-        } else {
-            uint32_t cur = ir_rd_x(c, rn), nxt = ir_tmp(c);
-            ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", nxt, cur, (long long)off);
-            ir_wr_x(c, rn, nxt);
-        }
+        emit_wb(c, rn, off);
     }
     (void)idx;
     return true;
@@ -259,7 +207,7 @@ static bool lift_ldp_stp(struct lift_ctx *c, uint32_t idx, uint32_t w)
     uint32_t rt = w & 31u;
     uint32_t rn = (w >> 5) & 31u;
     uint32_t rt2 = (w >> 10) & 31u;
-    int64_t imm7 = sext64((w >> 15) & 0x7Fu, 7);
+    int64_t imm7 = ir_sext64((w >> 15) & 0x7Fu, 7);
 
     uint32_t elem_bytes = is_vec ? (4u << opc) : ((opc & 2u) ? 8u : 4u);
     int64_t byte_off = imm7 * (int64_t)elem_bytes;
@@ -269,53 +217,13 @@ static bool lift_ldp_stp(struct lift_ctx *c, uint32_t idx, uint32_t w)
     uint32_t p2 = ir_addr(c, rn, base_off + (int64_t)elem_bytes, 0, false);
 
     if (mode == 1 || mode == 3) {
-        if (rn == 31) {
-            c->uses_sp = true;
-            uint32_t cur = ir_tmp(c), nxt = ir_tmp(c);
-            ir_emit(c, "  %%t%u = load i64, ptr %%sp_off, align 8\n", cur);
-            ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", nxt, cur, (long long)byte_off);
-            ir_emit(c, "  store i64 %%t%u, ptr %%sp_off, align 8\n", nxt);
-        } else {
-            uint32_t cur = ir_rd_x(c, rn), nxt = ir_tmp(c);
-            ir_emit(c, "  %%t%u = add i64 %%t%u, %lld\n", nxt, cur, (long long)byte_off);
-            ir_wr_x(c, rn, nxt);
-        }
+        emit_wb(c, rn, byte_off);
     }
 
     if (is_vec) {
-        if (is_load) {
-            uint32_t v1 = ir_tmp(c), v2 = ir_tmp(c);
-            if (opc == 0) {
-                ir_emit(c, "  %%t%u = load float, ptr %%t%u, align 1\n", v1, p1);
-                ir_emit(c, "  %%t%u = load float, ptr %%t%u, align 1\n", v2, p2);
-                ir_wr_s(c, rt, v1);
-                ir_wr_s(c, rt2, v2);
-            } else if (opc == 1) {
-                ir_emit(c, "  %%t%u = load <8 x i8>, ptr %%t%u, align 1\n", v1, p1);
-                ir_emit(c, "  %%t%u = load <8 x i8>, ptr %%t%u, align 1\n", v2, p2);
-                ir_wr_v8b(c, rt, v1);
-                ir_wr_v8b(c, rt2, v2);
-            } else {
-                ir_emit(c, "  %%t%u = load <16 x i8>, ptr %%t%u, align 1\n", v1, p1);
-                ir_emit(c, "  %%t%u = load <16 x i8>, ptr %%t%u, align 1\n", v2, p2);
-                ir_wr_v16b(c, rt, v1);
-                ir_wr_v16b(c, rt2, v2);
-            }
-        } else {
-            if (opc == 0) {
-                uint32_t v1 = ir_rd_s(c, rt), v2 = ir_rd_s(c, rt2);
-                ir_emit(c, "  store float %%t%u, ptr %%t%u, align 1\n", v1, p1);
-                ir_emit(c, "  store float %%t%u, ptr %%t%u, align 1\n", v2, p2);
-            } else if (opc == 1) {
-                uint32_t v1 = ir_rd_v8b(c, rt), v2 = ir_rd_v8b(c, rt2);
-                ir_emit(c, "  store <8 x i8> %%t%u, ptr %%t%u, align 1\n", v1, p1);
-                ir_emit(c, "  store <8 x i8> %%t%u, ptr %%t%u, align 1\n", v2, p2);
-            } else {
-                uint32_t v1 = ir_rd_v16b(c, rt), v2 = ir_rd_v16b(c, rt2);
-                ir_emit(c, "  store <16 x i8> %%t%u, ptr %%t%u, align 1\n", v1, p1);
-                ir_emit(c, "  store <16 x i8> %%t%u, ptr %%t%u, align 1\n", v2, p2);
-            }
-        }
+        uint32_t scale = (opc == 0) ? 2u : (opc == 1) ? 3u : 4u;
+        emit_vec_ldst(c, scale, is_load, rt, p1);
+        emit_vec_ldst(c, scale, is_load, rt2, p2);
     } else {
         bool is64 = (opc == 2);
         bool is_sw = (opc == 1);
@@ -324,22 +232,18 @@ static bool lift_ldp_stp(struct lift_ctx *c, uint32_t idx, uint32_t w)
             uint32_t v1 = ir_tmp(c), v2 = ir_tmp(c);
             ir_emit(c, "  %%t%u = load %s, ptr %%t%u, align 1\n", v1, mty, p1);
             ir_emit(c, "  %%t%u = load %s, ptr %%t%u, align 1\n", v2, mty, p2);
-            if (is64) {
-                ir_wr_x(c, rt, v1);
-                ir_wr_x(c, rt2, v2);
-            } else if (is_sw) {
+            if (is_sw) {
                 uint32_t s1 = ir_tmp(c), s2 = ir_tmp(c);
                 ir_emit(c, "  %%t%u = sext i32 %%t%u to i64\n", s1, v1);
                 ir_emit(c, "  %%t%u = sext i32 %%t%u to i64\n", s2, v2);
                 ir_wr_x(c, rt, s1);
                 ir_wr_x(c, rt2, s2);
             } else {
-                ir_wr_w(c, rt, v1);
-                ir_wr_w(c, rt2, v2);
+                ir_wr_gpr(c, is64, rt, v1);
+                ir_wr_gpr(c, is64, rt2, v2);
             }
         } else {
-            uint32_t v1 = is64 ? ir_rd_x(c, rt) : ir_rd_w(c, rt);
-            uint32_t v2 = is64 ? ir_rd_x(c, rt2) : ir_rd_w(c, rt2);
+            uint32_t v1 = ir_rd_gpr(c, is64, rt), v2 = ir_rd_gpr(c, is64, rt2);
             ir_emit(c, "  store %s %%t%u, ptr %%t%u, align 1\n", mty, v1, p1);
             ir_emit(c, "  store %s %%t%u, ptr %%t%u, align 1\n", mty, v2, p2);
         }

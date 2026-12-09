@@ -52,6 +52,7 @@
 #include "SwitchHIDTouchEvent.h"
 #include "../SwitchPower/SwitchPower.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" OSReturn switch_kernel_classes(void (*initialize)());
 
@@ -1380,20 +1381,8 @@ __asm__(".text\n"
 // The lock that serializes prepare() and temperature::prepare() for every creator.
 static IOLock *createLock()
 {
-    static IOLock *lock;
-    IOLock *cur = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
-    if (!cur) {
-        IOLock *fresh = IOLockAlloc();
-        if (!fresh)
-            return nullptr;
-        IOLock *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&lock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            IOLockFree(fresh);
-            return expected;
-        }
-        return fresh;
-    }
-    return cur;
+    static IOLock *lock = nullptr;
+    return switch_lazy_lock(lock);
 }
 
 IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop, SwitchHIDFeatureHandler featureHandler,

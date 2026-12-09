@@ -33,42 +33,8 @@ constexpr uint32_t kMaxChannels = 8;
 using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = -2, kIOReturnNoMemory = -3,
 		   kIOReturnNotOpen = -4;
-constexpr int THREAD_UNINT = 0;
-
-struct IOLock {
-	std::mutex mutex;
-	std::condition_variable changed;
-	std::function<void()> sleeping;
-};
-
-void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	lock->mutex.lock();
-}
-
-void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	lock->mutex.unlock();
-}
-
-bool IOLockTryLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	return lock->mutex.try_lock();
-}
-
-void IOLockSleep(IOLock *lock, void *, int) __attribute__((no_thread_safety_analysis))
-{
-	if (lock->sleeping)
-		lock->sleeping();
-	std::unique_lock<std::mutex> held(lock->mutex, std::adopt_lock);
-	lock->changed.wait(held);
-	held.release();
-}
-
-void IOLockWakeup(IOLock *lock, void *, bool)
-{
-	lock->changed.notify_all();
-}
+#define GM20B_STUB_IOLOCK_HOOK 1
+#include "gm20b_test_stubs.h"
 
 #include "drivers/TegraGM20B/SwitchGpuSubmitGate.h"
 
@@ -730,3 +696,38 @@ public:
 };
 
 #include "drivers/TegraGM20B/SwitchGpuClientRetirement.h"
+
+class ClientFixtureBase : public testing::Test
+{
+protected:
+	AGXDeviceUserClient client;
+	tgm_chan chan;
+
+	void SetUp() override
+	{
+		bindWord = nullptr;
+		bindTarget = 0;
+		onBindPublished = {};
+		gpuMemory = {};
+		unmapped.clear();
+		onUnmap = {};
+		onChanDel = {};
+		onCallEnter = {};
+		installError = 0;
+		unmapFlushes = 0;
+		onLtcFlush = {};
+		logs.clear();
+		client.chans_[0] = &chan;
+	}
+
+	void TearDown() override
+	{
+		onBindPublished = {};
+		onUnmap = {};
+		onLtcFlush = {};
+		onChanDel = {};
+		onCallEnter = {};
+		client.onRelease = {};
+		client.drainResources();
+	}
+};

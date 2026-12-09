@@ -67,9 +67,7 @@ struct LevelViewStoresTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         let state = try gpu.compute("store_level")
         var metrics = Metrics()
@@ -77,7 +75,8 @@ struct LevelViewStoresTest: HWTest {
         for chain in Self.chains {
             do {
                 let texture = try gpu.texture(
-                    chain.format, Self.side, Self.side, usage: chain.usage, storage: chain.storage, mipmaps: Self.levels
+                    chain.format, Self.side, Self.side, usage: chain.usage, storage: chain.storage,
+                    mipmaps: Self.levels
                 )
                 let stores = try gpu.buffer((0 ..< Self.levels).map { LevelStore(
                     colour: Self.colour($0),
@@ -108,7 +107,8 @@ struct LevelViewStoresTest: HWTest {
                         .append(stride(from: 0, to: bytes.count, by: size)
                             .filter { Array(bytes[$0 ..< $0 + size]) != want }.count)
                 }
-                let landedInBase = (1 ..< Self.levels).contains { first == Self.texel(Self.colour($0), chain.format) }
+                let landedInBase = (1 ..< Self.levels)
+                    .contains { first == Self.texel(Self.colour($0), chain.format) }
                 metrics.set("\(chain.key)_wrong", wrong.map(String.init).joined(separator: ","))
                 metrics.set("\(chain.key)_into_level0", landedInBase)
                 metrics.set("\(chain.key)_path", String(path.prefix(60)))
@@ -120,9 +120,9 @@ struct LevelViewStoresTest: HWTest {
         }
         let counted = GM20BFacade.counters(of: gpu.device)
         metrics.set("compressed", (counted["private_compressed"] ?? 0) - (before["private_compressed"] ?? 0))
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics, checks: checks,
+            checkRaw: false, pathsKey: nil, fitLogLimit: 720, fitLogKeeping: ["failed_cbs"]
+        )
     }
 }

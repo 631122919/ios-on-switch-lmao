@@ -52,9 +52,7 @@ struct VariableBlurRoutesTest: HWTest {
     static let option = "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR"
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard GM20BFacade.counters(of: gpu.device)["dispatches"] != nil else {
             return .skip(GM20BFacade.missing("dispatches", on: gpu.device))
         }
@@ -109,15 +107,15 @@ struct VariableBlurRoutesTest: HWTest {
         metrics.set("flat", flat.contains(true))
         metrics.set("interior_flat", interiorFlat)
         metrics.set("interior_range", interiorRange.map(String.init).joined(separator: ","))
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        var checks: [(String, Bool)] = [
-            ("the compute draw launched its kernels", launched[1] > launched[0]),
-            ("each draw holds the blurred picture", !flat.contains(true) && !interiorFlat),
-            ("the two routes draw the same within \(Self.tolerance) codes", (worst.max() ?? 0) <= Self.tolerance),
-        ]
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics,
+            checks: [
+                ("the compute draw launched its kernels", launched[1] > launched[0]),
+                ("each draw holds the blurred picture", !flat.contains(true) && !interiorFlat),
+                ("the two routes draw the same within \(Self.tolerance) codes", (worst.max() ?? 0) <= Self.tolerance),
+            ],
+            checkRaw: false, pathsKey: nil
+        )
     }
 }
 
@@ -179,11 +177,13 @@ private struct VariableBlurScene {
 
     /// The scene drawn into a new texture of `format` of `gpu`'s device: each texel's red, green, blue and alpha
     func draw(_ gpu: GPU, _ format: MTLPixelFormat) throws -> [Float] {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: side, height: side, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            format,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let target = gpu.device.makeTexture(descriptor: descriptor) else {
             throw TestFailure("no target of format \(format.rawValue) for Core Animation's renderer")
         }

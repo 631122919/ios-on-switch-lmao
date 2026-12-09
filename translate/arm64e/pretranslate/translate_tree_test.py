@@ -212,83 +212,56 @@ class CachesTest(unittest.TestCase):
         self.assertEqual(json.loads((out / 'os.manifest.json').read_text())['files'], [])
         self.assertFalse((out / 'a64x-cache-pretranslated.bin').exists())
 
+    def _assert_main_only_memo_bust(
+        self, prefix: str, memo_name: str, extra1: tuple[str, ...], flag: str, flag_prefix: str, bump
+    ):
+        memo = self.dir / memo_name
+        first = self.run_driver('system_cryptex', out_name=f'{prefix}-1', memo=memo, extra=extra1)
+        calls = self.plan_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn(flag, calls[0])
+        self.assertNotIn(flag_prefix, calls[1])
+
+        second = self.run_driver('system_cryptex', out_name=f'{prefix}-2', memo=memo, extra=extra1)
+        self.assertEqual(len(self.plan_calls()), 2)
+        self.assertEqual(tree(first), tree(second))
+
+        extra2 = bump()
+        third = self.run_driver('system_cryptex', out_name=f'{prefix}-3', memo=memo, extra=extra2)
+        self.assertEqual(len(self.plan_calls()), 3)
+        self.assertNotEqual(
+            (first / 'system_cryptex.a64xplan').read_bytes(),
+            (third / 'system_cryptex.a64xplan').read_bytes(),
+        )
+        self.assertEqual(
+            (first / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+            (third / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+        )
+
     def test_splices_apply_only_to_main_cache_and_bust_its_plan_memo(self):
         splices = self.dir / 'bundle.a64xsplice'
         splices.write_bytes(b'splices-v1')
-        memo = self.dir / 'memo'
-
-        first = self.run_driver('system_cryptex', out_name='spliced-1', memo=memo, extra=('--splices', str(splices)))
-        calls = self.plan_calls()
-        self.assertEqual(len(calls), 2)
-        self.assertIn(f'-p {splices}', calls[0])
-        self.assertNotIn('-p', calls[1])
-
-        second = self.run_driver('system_cryptex', out_name='spliced-2', memo=memo, extra=('--splices', str(splices)))
-        self.assertEqual(len(self.plan_calls()), 2)
-        self.assertEqual(tree(first), tree(second))
-
-        splices.write_bytes(b'splices-v2')
-        third = self.run_driver('system_cryptex', out_name='spliced-3', memo=memo, extra=('--splices', str(splices)))
-        self.assertEqual(len(self.plan_calls()), 3)
-        self.assertNotEqual(
-            (first / 'system_cryptex.a64xplan').read_bytes(),
-            (third / 'system_cryptex.a64xplan').read_bytes(),
-        )
-        self.assertEqual(
-            (first / 'system_cryptex.driverkit.a64xplan').read_bytes(),
-            (third / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+        extra = ('--splices', str(splices))
+        self._assert_main_only_memo_bust(
+            'spliced', 'memo', extra, f'-p {splices}', '-p', lambda: (splices.write_bytes(b'splices-v2'), extra)[1]
         )
 
     def test_opt_kb_applies_only_to_main_cache_and_busts_its_plan_memo(self):
-        memo = self.dir / 'memo-opt'
-
-        first = self.run_driver('system_cryptex', out_name='opt-1', memo=memo, extra=('--opt-kb', '8192'))
-        calls = self.plan_calls()
-        self.assertEqual(len(calls), 2)
-        self.assertIn('-O 8192', calls[0])
-        self.assertNotIn('-O', calls[1])
-
-        second = self.run_driver('system_cryptex', out_name='opt-2', memo=memo, extra=('--opt-kb', '8192'))
-        self.assertEqual(len(self.plan_calls()), 2)
-        self.assertEqual(tree(first), tree(second))
-
-        third = self.run_driver('system_cryptex', out_name='opt-3', memo=memo, extra=('--opt-kb', '4096'))
-        self.assertEqual(len(self.plan_calls()), 3)
-        self.assertNotEqual(
-            (first / 'system_cryptex.a64xplan').read_bytes(),
-            (third / 'system_cryptex.a64xplan').read_bytes(),
-        )
-        self.assertEqual(
-            (first / 'system_cryptex.driverkit.a64xplan').read_bytes(),
-            (third / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+        self._assert_main_only_memo_bust(
+            'opt', 'memo-opt', ('--opt-kb', '8192'), '-O 8192', '-O', lambda: ('--opt-kb', '4096')
         )
 
     def test_bolt_profile_applies_only_to_main_cache_and_busts_its_plan_memo(self):
         profile = self.dir / 'bolt.txt'
         profile.write_text('B 0x180405240 100\n')
-        memo = self.dir / 'memo-bolt'
         extra = ('--bolt-profile', str(profile), '--opt-kb', '8192')
-
-        first = self.run_driver('system_cryptex', out_name='bolt-1', memo=memo, extra=extra)
-        calls = self.plan_calls()
-        self.assertEqual(len(calls), 2)
-        self.assertIn(f'-B {profile}', calls[0])
-        self.assertNotIn('-B', calls[1])
-
-        second = self.run_driver('system_cryptex', out_name='bolt-2', memo=memo, extra=extra)
-        self.assertEqual(len(self.plan_calls()), 2)
-        self.assertEqual(tree(first), tree(second))
-
-        profile.write_text('B 0x180405240 200\n')
-        third = self.run_driver('system_cryptex', out_name='bolt-3', memo=memo, extra=extra)
-        self.assertEqual(len(self.plan_calls()), 3)
-        self.assertNotEqual(
-            (first / 'system_cryptex.a64xplan').read_bytes(),
-            (third / 'system_cryptex.a64xplan').read_bytes(),
-        )
-        self.assertEqual(
-            (first / 'system_cryptex.driverkit.a64xplan').read_bytes(),
-            (third / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+        self._assert_main_only_memo_bust(
+            'bolt',
+            'memo-bolt',
+            extra,
+            f'-B {profile}',
+            '-B',
+            lambda: (profile.write_text('B 0x180405240 200\n'), extra)[1],
         )
 
 

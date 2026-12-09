@@ -8,11 +8,8 @@
 #define IONewZero(type, count)         static_cast<type *>(std::calloc(count, sizeof(type)))
 #define IODelete(pointer, type, count) std::free(pointer)
 #include "../SwitchVICScanoutConvert.cpp"
-
-struct SwitchVICMapping {
-    switch_gpu_backing *backing;
-    uint64_t address;
-};
+#define SWITCH_VIC_TEST_CUSTOM_TRAITS 1
+#include "switch_vic_test_common.h"
 
 struct switch_gpu_cpu_lease {};
 
@@ -39,16 +36,6 @@ extern "C" bool tegra_vic_ready()
 extern "C" const TegraVICTraits *tegra_vic_traits()
 {
     return missingTraits ? nullptr : &kTegraVICTraits;
-}
-
-extern "C" uint64_t tegra_vic_config_address()
-{
-    return 0x80001000;
-}
-
-extern "C" uint64_t tegra_vic_filter_address()
-{
-    return 0x80002000;
 }
 
 extern "C" void switch_gpu_backing_retain(switch_gpu_backing *backing)
@@ -86,7 +73,7 @@ SwitchVICMapping *switch_vic_mapping_acquire(switch_gpu_backing *backing, bool w
         return nullptr;
     ++mappings;
     ++backing->refs;
-    return new SwitchVICMapping{backing, writable ? 0x40000000u : 0x30000000u};
+    return new SwitchVICMapping{writable ? 0x40000000u : 0x30000000u, backing};
 }
 
 void switch_vic_mapping_release(SwitchVICMapping *mapping)
@@ -96,11 +83,6 @@ void switch_vic_mapping_release(SwitchVICMapping *mapping)
     --mappings;
     --mapping->backing->refs;
     delete mapping;
-}
-
-uint64_t switch_vic_mapping_address(const SwitchVICMapping *mapping)
-{
-    return mapping->address;
 }
 
 int switch_vic_submit_checked(const TegraVICJob *job, uint32_t count, const TegraVICAcquire *acquire,

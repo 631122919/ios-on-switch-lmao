@@ -4,21 +4,34 @@
 // method and by who made them.
 #pragma once
 #include <dispatch/dispatch.h>
+#import <IOSurface/IOSurface.h>
+#include "bazel/testing/fresh_process.h"
 #include "facade_harness.h"
 
 #include <libproc.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 extern "C" int thread_selfcounts(int type, void *buf, size_t nbytes);
+
+@protocol FrameBudgetCoreAnimationSPI
+- (void)setFragmentTexture:(id<MTLTexture>)texture
+            atTextureIndex:(NSUInteger)textureIndex
+              samplerState:(id<MTLSamplerState>)sampler
+            atSamplerIndex:(NSUInteger)samplerIndex;
+@end
 
 namespace frame_budget {
 
@@ -210,6 +223,253 @@ inline void watchKernel()
     kernelCalls().recorder.store(pthread_self(), std::memory_order_relaxed);
     kernel_model::arriving.store(arrived, std::memory_order_release);
     kernel_model::returning.store(returned, std::memory_order_release);
+}
+
+inline std::string samplesPath(const char *tag, pid_t parent)
+{
+    const char *dir = getenv("TEST_TMPDIR");
+    return std::string(dir ? dir : "/tmp") + "/" + tag + "_" + std::to_string(parent);
+}
+
+template <class Sample, class Measure, class KeepCheaper>
+inline Sample cheapestOfProcesses(const char *tag, int count, Measure &&measure, KeepCheaper &&keepCheaper)
+{
+    static_assert(std::is_trivially_copyable_v<Sample>, "a sample goes through a file as its bytes");
+    for (int i = 0; i < count; i++)
+        switch_ios::test::ExpectPassesInFreshProcess([&] {
+            Sample sample{};
+            measure(sample);
+            if (::testing::Test::HasFatalFailure())
+                return;
+            FILE *out = fopen(samplesPath(tag, getppid()).c_str(), "ab");
+            ASSERT_TRUE(out != nullptr);
+            fwrite(&sample, sizeof sample, 1, out);
+            fclose(out);
+        });
+    Sample best{};
+    int processes = 0;
+    if (FILE *in = fopen(samplesPath(tag, getpid()).c_str(), "rb")) {
+        Sample sample{};
+        while (fread(&sample, sizeof sample, 1, in) == 1) {
+            if (processes++)
+                keepCheaper(best, sample);
+            else
+                best = sample;
+        }
+        fclose(in);
+    }
+    EXPECT_EQ(processes, count);
+    return best;
+}
+
+constexpr uint32_t kGlassWidth = 640, kGlassHeight = 360;
+constexpr int kGlassElements = 16, kGlassLevels = 4;
+
+enum GlassStep : int {
+    GlassStepBeginPass = 3,
+    GlassStepSetState = 4,
+    GlassStepVertexBuffer = 5,
+    GlassStepVertexBufferOffset = 6,
+    GlassStepVertexBytes = 7,
+    GlassStepFragmentBytes = 8,
+    GlassStepTextureSampler = 9,
+    GlassStepScissor = 10,
+    GlassStepDrawIndexed = 11,
+    GlassStepEndPass = 12,
+    GlassStepHeapTexture = 15,
+    GlassStepHeapTextureFree = 16,
+};
+
+struct GlassOpened {
+    id<MTLDevice> device;
+    id<MTLRenderPipelineState> state;
+    id<MTLSamplerState> sampler;
+    id<MTLCommandQueue> queue;
+    MTLRenderPipelineDescriptor *descriptor;
+};
+
+inline const GlassOpened &glassOpened()
+{
+    static const GlassOpened made = [] {
+        const gm20b::PackEntry sampled = {0, gm20b::EntryTexture, 2, 0, gm20b::SamplerSlot, 0, 0};
+        gm20b::PackEntry transform = {};
+        transform.offset = 16;
+        transform.kind = gm20b::EntryUbo;
+        transform.stage = 1;
+        transform.slot = 2;
+        gm20b::PackEntry colour = {};
+        colour.offset = 32;
+        colour.kind = gm20b::EntryUbo;
+        colour.stage = 2;
+        colour.slot = 0;
+        const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {},
+                                                    {sampled, transform, colour});
+        const std::string metallib = harness::writeMetallib();
+        // as the Switch's kernel answers: a private texture of a heap is compressed memory from the device's pool
+        kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+        metal_prepare(pack.c_str(), 0);
+        id<MTLDevice> device = harness::open(pack);
+        if (!device)
+            return GlassOpened{};
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
+        MTLRenderPipelineDescriptor *d = harness::descriptor(library, MTLPixelFormatBGRA8Unorm);
+        return GlassOpened{device, [device newRenderPipelineStateWithDescriptor:d error:&error],
+                           [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]], [device newCommandQueue],
+                           d};
+    }();
+    return made;
+}
+
+inline MTLTextureDescriptor *glassDescriptor(uint32_t width, uint32_t height)
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:width
+                                                                                height:height
+                                                                             mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return d;
+}
+
+inline uint32_t glassLevelSide(uint32_t side, int level)
+{
+    return std::max<uint32_t>(side >> std::min(level, kGlassLevels - 1), 16);
+}
+
+struct GlassScene {
+    std::vector<id<MTLTexture>> framebuffers, targets, kept;
+    std::vector<MTLTextureDescriptor *> levels;
+    id<MTLHeap> heap;
+    id<MTLBuffer> vertices, indices;
+};
+
+inline GlassScene &glassScene(int targetCount = 4)
+{
+    static GlassScene made = [targetCount] {
+        id<MTLDevice> device = glassOpened().device;
+        GlassScene s;
+        for (int i = 0; i < 3; i++) {
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+                (id)kIOSurfaceWidth : @(kGlassWidth),
+                (id)kIOSurfaceHeight : @(kGlassHeight),
+                (id)kIOSurfaceBytesPerElement : @4,
+                (id)kIOSurfaceBytesPerRow : @(kGlassWidth * 4),
+                (id)kIOSurfaceAllocSize : @(kGlassWidth * 4 * kGlassHeight),
+                (id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
+            });
+            MTLTextureDescriptor *d = glassDescriptor(kGlassWidth, kGlassHeight);
+            d.storageMode = MTLStorageModeShared;
+            s.framebuffers.push_back([device newTextureWithDescriptor:d iosurface:surface plane:0]);
+            CFRelease(surface);
+        }
+        for (int i = 0; i < targetCount; i++)
+            s.targets.push_back([device newTextureWithDescriptor:glassDescriptor(kGlassWidth, kGlassHeight)]);
+        for (int level = 0; level <= kGlassLevels; level++) {
+            s.levels.push_back(
+                glassDescriptor(glassLevelSide(kGlassWidth, level), glassLevelSide(kGlassHeight, level)));
+            s.kept.push_back([device newTextureWithDescriptor:s.levels.back()]);
+        }
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.size = 64u << 20;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.type = MTLHeapTypeAutomatic;
+        s.heap = [device newHeapWithDescriptor:hd];
+        const uint16_t quad[6] = {0, 1, 2, 2, 1, 3};
+        s.indices = [device newBufferWithBytes:quad length:sizeof quad options:MTLResourceStorageModeShared];
+        s.vertices = [device newBufferWithLength:64 * 256 options:MTLResourceStorageModeShared];
+        return s;
+    }();
+    return made;
+}
+
+template <class StepFn>
+inline void recordGlassPass(id<MTLCommandBuffer> cb, id<MTLTexture> target, bool clear, id<MTLTexture> source,
+                            int draws, uint32_t frame, GlassScene &s, StepFn &&runStep)
+{
+    const GlassOpened &o = glassOpened();
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    d.colorAttachments[0].texture = target;
+    d.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+    d.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = nil;
+    runStep(GlassStepBeginPass, [&] {
+        e = [cb renderCommandEncoderWithDescriptor:d];
+    });
+    runStep(GlassStepSetState, [&] {
+        [e setRenderPipelineState:o.state];
+    });
+    for (int i = 0; i < draws; i++) {
+        const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, float((frame + uint32_t(i)) % 7) * 0.01f,
+                                     0, 0, 1};
+        const float colour[4] = {float(i % 5) / 5, 0.25f, 0.5f, 1};
+        const NSUInteger offset = NSUInteger(i % 64) * 64;
+        if (!i)
+            runStep(GlassStepVertexBuffer, [&] {
+                [e setVertexBuffer:s.vertices offset:offset atIndex:0];
+            });
+        else
+            runStep(GlassStepVertexBufferOffset, [&] {
+                [e setVertexBufferOffset:offset atIndex:0];
+            });
+        runStep(GlassStepVertexBytes, [&] {
+            [e setVertexBytes:transform length:sizeof transform atIndex:2];
+        });
+        runStep(GlassStepFragmentBytes, [&] {
+            [e setFragmentBytes:colour length:sizeof colour atIndex:0];
+        });
+        if (source)
+            runStep(GlassStepTextureSampler, [&] {
+                [(id<FrameBudgetCoreAnimationSPI>)e setFragmentTexture:source
+                                                        atTextureIndex:0
+                                                          samplerState:o.sampler
+                                                        atSamplerIndex:0];
+            });
+        runStep(GlassStepScissor, [&] {
+            [e setScissorRect:MTLScissorRect{NSUInteger(i * 17 % 8), NSUInteger(i * 11 % 8), 8, 8}];
+        });
+        runStep(GlassStepDrawIndexed, [&] {
+            [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                          indexCount:6
+                           indexType:MTLIndexTypeUInt16
+                         indexBuffer:s.indices
+                   indexBufferOffset:0];
+        });
+    }
+    runStep(GlassStepEndPass, [&] {
+        [e endEncoding];
+    });
+}
+
+template <class StepFn>
+inline void recordGlassFrame(id<MTLCommandBuffer> cb, uint32_t frame, GlassScene &s, bool heap, bool keptSources,
+                             int draws, StepFn &&runStep)
+{
+    id<MTLTexture> dest = s.targets[0];
+    recordGlassPass(cb, dest, true, nil, 4, frame, s, runStep);
+    recordGlassPass(cb, dest, false, nil, 4, frame, s, runStep);
+    for (int element = 0; element < kGlassElements; element++) {
+        std::vector<id<MTLTexture>> levels = s.kept;
+        for (int level = 0; heap && level <= kGlassLevels; level++)
+            runStep(GlassStepHeapTexture, [&] {
+                levels[size_t(level)] = [s.heap newTextureWithDescriptor:s.levels[size_t(level)]];
+            });
+        const std::vector<id<MTLTexture>> &from = keptSources ? s.kept : levels;
+        recordGlassPass(cb, levels[0], true, dest, draws, frame, s, runStep);
+        for (int level = 1; level < kGlassLevels; level++)
+            recordGlassPass(cb, levels[size_t(level)], true, from[size_t(level - 1)], draws, frame, s, runStep);
+        recordGlassPass(cb, levels[kGlassLevels], true, from[kGlassLevels - 1], draws, frame, s, runStep);
+        recordGlassPass(cb, levels[kGlassLevels - 1], true, from[kGlassLevels], draws, frame, s, runStep);
+        recordGlassPass(cb, dest, false, from[kGlassLevels - 1], draws, frame, s, runStep);
+        for (int level = 0; heap && level <= kGlassLevels; level++)
+            runStep(GlassStepHeapTextureFree, [&] {
+                [levels[size_t(level)] makeAliasable];
+                levels[size_t(level)] = nil;
+            });
+    }
+    recordGlassPass(cb, dest, false, nil, 4, frame, s, runStep);
+    recordGlassPass(cb, dest, false, nil, 4, frame, s, runStep);
+    recordGlassPass(cb, s.framebuffers[frame % s.framebuffers.size()], true, dest, 1, frame, s, runStep);
 }
 
 }  // namespace frame_budget

@@ -1,10 +1,53 @@
 """Build a Cortex-R4 bootstrap in its bounded persistent firmware island, and the ELF images its CPU tests run."""
 
+load("@rules_python//python:py_test.bzl", "py_test")
+
 _TOOLCHAIN_ATTRS = {
     "_gcc": attr.label(default = "@arm_none_eabi//:bin/arm-none-eabi-gcc", executable = True, allow_single_file = True, cfg = "exec"),
     "_objcopy": attr.label(default = "@arm_none_eabi//:bin/arm-none-eabi-objcopy", executable = True, allow_single_file = True, cfg = "exec"),
     "_toolchain": attr.label(default = "@arm_none_eabi//:all"),
 }
+
+A3_FIRMWARE = "//drivers/SwitchWLAN:firmware/brcm/brcmfmac4356A3-pcie.bin"
+
+A3_TEST_COPTS = [
+    "-mcpu=cortex-r4",
+    "-mthumb",
+    "-mno-unaligned-access",
+    "-Os",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-nostdlib",
+]
+
+_LINK_COPTS = [
+    "-mcpu=cortex-r4",
+    "-mthumb",
+    "-mno-unaligned-access",
+    "-Os",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-nostdlib",
+]
+
+_ASM_LINK_COPTS = [
+    "-mcpu=cortex-r4",
+    "-mthumb",
+    "-nostdlib",
+]
+
+_CPU_TEST_DEPS = [
+    "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
+    "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+]
+
+_LTO = (
+    ("", []),
+    ("_lto", ["-flto"]),
+)
 
 def _link(ctx, elf, flags, srcs, inputs):
     args = ctx.actions.args()
@@ -127,3 +170,164 @@ switch_wlan_a3_test_image = rule(
         "incbin": attr.label_list(allow_files = True, doc = "Files the assembler's .incbin reads, found through -Wa,-I."),
     },
 )
+
+def switch_wlan_a3_payload_pair(name, srcs, hdrs, link_script, header_base, **kwargs):
+    switch_wlan_a3_payload(
+        name = name,
+        srcs = srcs,
+        hdrs = hdrs,
+        development = True,
+        header = header_base + ".h",
+        link_script = link_script,
+        **kwargs
+    )
+    switch_wlan_a3_payload(
+        name = name + "_release",
+        srcs = srcs,
+        hdrs = hdrs,
+        header = header_base + "_release.h",
+        link_script = link_script,
+        **kwargs
+    )
+    for group in ("elf", "binary"):
+        native.filegroup(
+            name = "%s_%s" % (name, group),
+            srcs = [
+                ":" + name,
+                ":%s_release" % name,
+            ],
+            output_group = group,
+        )
+
+def switch_wlan_a3_link_image(name, srcs, hdrs, entry, asm = False, extra_copts = []):
+    base = _ASM_LINK_COPTS if asm else _LINK_COPTS
+    switch_wlan_a3_test_image(
+        name = name,
+        srcs = srcs,
+        hdrs = hdrs,
+        copts = base + extra_copts + ["-Wl,-Ttext=0x20e900,--entry=%s,--build-id=none" % entry],
+    )
+
+def switch_wlan_a3_cpu_test(name, srcs, data, deps = [], env = None, main = None):
+    kwargs = {}
+    if env != None:
+        kwargs["env"] = env
+    if main != None:
+        kwargs["main"] = main
+    py_test(
+        name = name,
+        srcs = srcs,
+        data = data,
+        tags = ["no-sandbox"],
+        deps = _CPU_TEST_DEPS + deps,
+        **kwargs
+    )
+
+def switch_wlan_a3_lto_images(name, srcs, hdrs, entry, extra_copts = [], text = "0x10000", gc_sections = False, incbin = []):
+    link_flags = "-Wl,-Ttext=%s,--entry=%s,--build-id=none%s" % (
+        text,
+        entry,
+        ",--gc-sections" if gc_sections else "",
+    )
+    for suffix, lto in _LTO:
+        switch_wlan_a3_test_image(
+            name = name + suffix,
+            srcs = srcs,
+            hdrs = hdrs,
+            copts = A3_TEST_COPTS + lto + extra_copts + [link_flags],
+            incbin = incbin,
+        )
+
+def switch_wlan_a3_lto_cpu_test(
+        name,
+        srcs,
+        hdrs,
+        entry,
+        extra_copts = [],
+        gc_sections = False,
+        incbin = [],
+        extra_data = [],
+        variants = None):
+    data = []
+    if variants:
+        for suffix, variant_copts in variants:
+            image = name + suffix
+            switch_wlan_a3_lto_images(
+                name = image,
+                srcs = srcs,
+                hdrs = hdrs,
+                entry = entry,
+                extra_copts = extra_copts + variant_copts,
+                gc_sections = gc_sections,
+                incbin = incbin,
+            )
+            data.extend([":" + image, ":" + image + "_lto"])
+    else:
+        switch_wlan_a3_lto_images(
+            name = name,
+            srcs = srcs,
+            hdrs = hdrs,
+            entry = entry,
+            extra_copts = extra_copts,
+            gc_sections = gc_sections,
+            incbin = incbin,
+        )
+        data.extend([":" + name, ":" + name + "_lto"])
+    switch_wlan_a3_cpu_test(
+        name = name + "_test",
+        srcs = [name + "_test.py"],
+        data = data + extra_data,
+    )
+
+def switch_wlan_a3_control_cpu_test(
+        name,
+        srcs,
+        hdrs,
+        cases,
+        timeout = None,
+        link_copts = [],
+        lto = False,
+        custom_py = None,
+        extra_data = []):
+    images = [name]
+    if lto:
+        images.append(name.replace("_cpu", "_lto_cpu"))
+    data = []
+    for image in images:
+        extra = (["-flto"] if "_lto" in image else []) + link_copts
+        for development in (0, 1):
+            target = "%s_dev%d" % (image, development)
+            switch_wlan_a3_test_image(
+                name = target,
+                srcs = srcs + ["control_test_start.S"],
+                hdrs = hdrs,
+                copts = A3_TEST_COPTS + [
+                    "-std=c11",
+                    "-DDEVELOPMENT=%d" % development,
+                    "-Wl,-Ttext=0x10000,--entry=switch_control_test_start,--build-id=none",
+                ] + extra,
+            )
+            data.append(":" + target)
+    if custom_py != None:
+        switch_wlan_a3_cpu_test(
+            name = name + "_test",
+            srcs = [
+                "control_cpu_test.py",
+                custom_py,
+            ],
+            data = data + extra_data,
+        )
+    else:
+        env = {
+            "SWITCH_A3_IMAGES": ",".join(images),
+            "SWITCH_A3_CASES": str(cases),
+        }
+        if timeout != None:
+            env["SWITCH_A3_TIMEOUT"] = str(timeout)
+        switch_wlan_a3_cpu_test(
+            name = name + "_test",
+            srcs = ["control_cpu_test.py"],
+            main = "control_cpu_test.py",
+            data = data + extra_data,
+            env = env,
+        )

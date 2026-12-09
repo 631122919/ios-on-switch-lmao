@@ -41,6 +41,8 @@ ios_binary(
         "aot_policy.h",
         ":a64opt_hdrs",
         "//kernel/switch:include/switch/a64x_aot.h",
+        "//kernel/switch:include/switch/bolt_arena.h",
+        "//kits/SwitchEndian:SwitchHex.h",
         "//translate/arm64e:a64x_hdrs",
         "//translate/arm64e:macho_hdrs",
     ],
@@ -50,6 +52,7 @@ ios_binary(
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-I.",
         "-Ikernel/switch/include",
         "-Itranslate/arm64e/a64x",
         "-Itranslate/arm64e/macho",
@@ -68,7 +71,10 @@ filegroup(
 
 host_library(
     name = "aot_index",
-    srcs = ["aot_index.c"],
+    srcs = [
+        "aot_index.c",
+        "//kits/SwitchEndian:SwitchHex.h",
+    ],
     hdrs = ["aot_index.h"],
     copts = [
         "-std=c11",

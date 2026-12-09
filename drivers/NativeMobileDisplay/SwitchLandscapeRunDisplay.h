@@ -189,8 +189,8 @@ void landscapeRunFinish(int error)
         s.reply.vicTurns[i] = vic.turns[i] - s.vicAt.turns[i];
         s.reply.vicEventTurns[i] = vic.eventTurns[i] - s.vicAt.eventTurns[i];
     }
-    absolutetime_to_nanoseconds(s.displayTicks, &s.reply.displayNs);
-    absolutetime_to_nanoseconds(vic.ticks - s.vicAt.ticks, &s.reply.vicNs);
+    s.reply.displayNs = switch_abs_to_ns(s.displayTicks);
+    s.reply.vicNs = switch_abs_to_ns(vic.ticks - s.vicAt.ticks);
     s.reply.error = error;
     s.reply.failures = landscapeState.failures;
     s.reply.state = SWITCH_DISPLAY_LANDSCAPE_DONE;

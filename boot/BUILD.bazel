@@ -177,12 +177,15 @@ boot_package(
         ":loader/seed.h",
         ":loader/stage.h",
         ":loader/stamps.h",
-        ":storage/sd_reference.h",
+        "//kits/SwitchCRC:SwitchCRC.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
+        "//kits/SwitchFont:SwitchFont5x7.h",
+        "//kits/SwitchSDRef:sd_reference.h",
     ],
     loader_include_markers = [
         ":loader/stage.h",
         ":handoff/record.h",
-        ":storage/sd_reference.h",
+        "//kits/SwitchSDRef:sd_reference.h",
     ],
     # The cacheable-copy root-boot loader, in link order.
     loader_srcs = [
@@ -195,7 +198,7 @@ boot_package(
         ":loader/emc.c",
         ":loader/seed.c",
         ":loader/boot_args.c",
-        ":storage/sd_reference.c",
+        "//kits/SwitchSDRef:sd_reference.c",
     ],
     # The sources that include the window's layout.h or runs.h: only these recompile when the kernel changes.
     loader_window_srcs = [

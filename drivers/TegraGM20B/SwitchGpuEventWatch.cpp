@@ -31,10 +31,7 @@ int terminalLocked(switch_gpu_event *event, uint64_t value, switch_gpu_event_sig
 		return ended(__atomic_load_n(&(*authority)->result, __ATOMIC_ACQUIRE));
 	if (switch_gpu_event_native_value(event->native) >= value || event->readyThrough >= value)
 		return 1;
-	switch_gpu_event_signal *chosen = nullptr;
-	for (auto *signal = event->signals; signal; signal = signal->next)
-		if (signal->value >= value && (!chosen || signal->value < chosen->value))
-			chosen = signal;
+	switch_gpu_event_signal *chosen = switchGpuEventFindSignalLocked(event, value);
 	if (!chosen)
 		return event->failure && value <= event->failedThrough ? 1 : 0;
 	if (authority) {

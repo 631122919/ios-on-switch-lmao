@@ -65,7 +65,10 @@ TEST(TegraSPISource, AsyncQueueNeverHoldsIOLockAcrossTransfers)
                               "IOSimpleLockUnlockEnableInterrupt(b.qLock, s);"));
 
     const CodeText complete = Block(spi, "void completeCallEntry(");
-    EXPECT_TRUE(complete.before("IOSimpleLockUnlockEnableInterrupt(b.qLock, s);", "cb(ctx, status);"));
+    EXPECT_TRUE(complete.has("switch_bus_drain_done("));
+    const CodeText drain =
+        Block(SourceText("../../../kits/SwitchLock/SwitchBusQueue.h"), "void switch_bus_drain_done(");
+    EXPECT_TRUE(drain.before("unlockBus(b, s);", "cb(ctx, status);"));
 }
 
 TEST(TegraSPISource, InitPublishesAtomicallyAndDoesNotLeakMappings)
@@ -73,8 +76,7 @@ TEST(TegraSPISource, InitPublishesAtomicallyAndDoesNotLeakMappings)
     const std::string spi = SourceText("../TegraSPI.cpp");
 
     const CodeText setup = Block(spi, "IOLock *setupLock()");
-    EXPECT_TRUE(setup.has("__atomic_load_n(&gSetupLock, __ATOMIC_ACQUIRE)"));
-    EXPECT_TRUE(setup.has("__atomic_compare_exchange_n(&gSetupLock"));
+    EXPECT_TRUE(setup.has("switch_lazy_lock(gSetupLock)"));
 
     const CodeText map = Block(spi, "bool mapRegisters()");
     EXPECT_TRUE(map.has("if (!gCar) gCar = switch_mmio_map(kCarPA, kCarSize);"));

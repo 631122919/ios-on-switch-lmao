@@ -249,12 +249,7 @@ public enum ThreeDLightingRun {
     }
 
     private static func encodeShadowPass(_ cb: MTLCommandBuffer, ctx: ShadowLitContext) {
-        let p = MTLRenderPassDescriptor()
-        p.depthAttachment.texture = ctx.shadowMap
-        p.depthAttachment.loadAction = .clear
-        p.depthAttachment.clearDepth = 1.0
-        p.depthAttachment.storeAction = .store
-        let enc = cb.makeRenderCommandEncoder(descriptor: p)!
+        let enc = cb.makeRenderCommandEncoder(descriptor: GPU.pass(depth: ctx.shadowMap, clearDepth: 1.0))!
         enc.setRenderPipelineState(ctx.shadowPipe)
         enc.setDepthStencilState(ctx.dsShadow)
         enc.setFrontFacing(.counterClockwise)
@@ -271,19 +266,16 @@ public enum ThreeDLightingRun {
     }
 
     private static func encodeLitPass(_ cb: MTLCommandBuffer, ctx: ShadowLitContext) {
-        let p = MTLRenderPassDescriptor()
-        p.colorAttachments[0].texture = ctx.hdrColor
-        p.colorAttachments[0].loadAction = .clear
-        p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        p.colorAttachments[0].storeAction = .store
-        p.depthAttachment.texture = ctx.hdrDepth
-        p.depthAttachment.loadAction = .clear
-        p.depthAttachment.clearDepth = 1.0
-        p.depthAttachment.storeAction = .dontCare
-        p.stencilAttachment.texture = ctx.hdrDepth
-        p.stencilAttachment.loadAction = .clear
-        p.stencilAttachment.clearStencil = 0
-        p.stencilAttachment.storeAction = .dontCare
+        let p = GPU.pass(
+            ctx.hdrColor,
+            clear: GPU.black,
+            depth: ctx.hdrDepth,
+            depthStore: .dontCare,
+            clearDepth: 1.0,
+            stencil: ctx.hdrDepth,
+            stencilStore: .dontCare,
+            clearStencil: 0
+        )
 
         let enc = cb.makeRenderCommandEncoder(descriptor: p)!
         enc.setFrontFacing(.counterClockwise)
@@ -342,11 +334,7 @@ public enum ThreeDLightingRun {
     }
 
     private static func encodeTonemapPass(_ cb: MTLCommandBuffer, ctx: ShadowLitContext) {
-        let p = MTLRenderPassDescriptor()
-        p.colorAttachments[0].texture = ctx.ldrColor
-        p.colorAttachments[0].loadAction = .dontCare
-        p.colorAttachments[0].storeAction = .store
-        let enc = cb.makeRenderCommandEncoder(descriptor: p)!
+        let enc = cb.makeRenderCommandEncoder(descriptor: GPU.pass(ctx.ldrColor, load: .dontCare))!
         enc.setRenderPipelineState(ctx.tonemapPipe)
         enc.setFragmentTexture(ctx.hdrColor, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -427,11 +415,7 @@ public enum ThreeDLightingRun {
         drawLitMesh(gEnc, mesh: ctx.cube, uniforms: &u)
         gEnc.endEncoding()
 
-        let lp = MTLRenderPassDescriptor()
-        lp.colorAttachments[0].texture = ctx.finalColor
-        lp.colorAttachments[0].loadAction = .dontCare
-        lp.colorAttachments[0].storeAction = .store
-        let lEnc = cb.makeRenderCommandEncoder(descriptor: lp)!
+        let lEnc = cb.makeRenderCommandEncoder(descriptor: GPU.pass(ctx.finalColor, load: .dontCare))!
         var sceneCopy = ctx.scene
         lEnc.setRenderPipelineState(ctx.lightPipe)
         lEnc.setFragmentBytes(&sceneCopy, length: MemoryLayout<ThreeDSceneUniforms>.stride, index: 0)

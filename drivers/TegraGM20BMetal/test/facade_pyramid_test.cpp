@@ -45,17 +45,6 @@ id<MTLTexture> texture(uint32_t levels, MTLTextureUsage usage, MTLPixelFormat fo
     return [gDevice newTextureWithDescriptor:d];
 }
 
-id<MTLComputePipelineState> state(id<MTLLibrary> library, uint32_t kernel)
-{
-    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-    d.computeFunction = [library newFunctionWithName:@(kernelName(kernel).c_str())];
-    NSError *error = nil;
-    id<MTLComputePipelineState> made =
-        [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-    EXPECT_TRUE(made != nil) << (error.description.UTF8String ?: "");
-    return made;
-}
-
 // The two kernels' reflection: texture 0 read, texture 1 written, which is how the facade tells the slot a kernel
 // stores (keyed by the texture's codes) from the one it samples (kernel_texture.h kernelReadsCodes)
 std::string readsOneStoresTheOther()
@@ -108,15 +97,11 @@ protected:
             refused.key = "kernel | " + key;
             ASSERT_TRUE(cache.storeKernel(refused, nullptr, kRefusal));
         }
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        gCopy = state(library, kCopy);
-        gDown = state(library, kDown);
+        id<MTLLibrary> library = openKernelLibrary(gDevice);
+        ASSERT_TRUE(library != nil);
+        gCopy = makeKernelState(gDevice, library, kCopy);
+        gDown = makeKernelState(gDevice, library, kDown);
+        ASSERT_TRUE(gCopy != nil && gDown != nil);
     }
 };
 

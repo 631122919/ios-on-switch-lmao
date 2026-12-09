@@ -18652,5 +18652,5 @@ pmap_pending_preemption(void)
 #endif /* SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT) */
 
 #if defined(SWITCH_XNU_BOARD) && SWITCH_XNU_BOARD && !XNU_MONITOR
-#include <arm64/switch_smp_tables.h>
+#include <switch/smp_tables.h>
 #endif

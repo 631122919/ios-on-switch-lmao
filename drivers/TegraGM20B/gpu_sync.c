@@ -185,14 +185,10 @@ uint32_t tgm_chan_uid(struct tgm_chan *chan)
 int tgm_writer_done(uint32_t uid, uint32_t seqno)
 {
 	struct switch_gpu_live_info info;
-	const volatile u32 *fc;
 
 	if (!switch_gpu_live_dir_find(&tgm_live_dir, uid, &info))
 		return 1;
-	if (info.error)
-		return 1;
-	fc = switch_gpu_live_dir_fence_cpu(&info, tgm_fence_pages.va, TGM_FENCE_BYTES);
-	return !fc || (s32)(READ_ONCE(*fc) - seqno) >= 0;
+	return switch_gpu_live_dir_info_done(&info, tgm_fence_pages.va, TGM_FENCE_BYTES, seqno);
 }
 
 /* tgm_live_lock held: what a wait for `uid` reaching `seqno` is late on. A kernel copy that sits on an acquire completes

@@ -4,66 +4,6 @@
 using switch_ios::test::Block;
 using switch_ios::test::SourceText;
 
-namespace {
-std::string stripComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\')
-                ++i;
-            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
-                st = kCode;
-            break;
-        }
-    }
-    return out;
-}
-}  // namespace
-
 TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuseReuse)
 {
     const auto source = SourceText("../SwitchExternalScanout.cpp");
@@ -323,7 +263,7 @@ TEST(ExternalOwnership, OneFenceOverEveryWindow)
 
 TEST(DisplayPortSleep, NoAttachIntoSc7OrHaltAndTheWakeAppliesThePublishedLanes)
 {
-    const auto source = stripComments(SourceText("../SwitchDisplayPort.cpp"));
+    const auto source = switch_ios::test::StripComments(SourceText("../SwitchDisplayPort.cpp"));
     const auto apply = Block(source, "void applyAltMode(thread_call_param_t, thread_call_param_t)");
     EXPECT_TRUE(apply.startsWith("if (stopped()) return;"));
     EXPECT_TRUE(apply.before("__atomic_store_n(&gApplyStarting, true, __ATOMIC_SEQ_CST);",
@@ -405,7 +345,7 @@ TEST(DisplayPortSleep, CecReleaseForcePowerOffAndFenceQuiesce)
 
 TEST(DisplayPortAudit, RetainedCallbacksClearedSingletonAndRaceFreeIrqAndTeardown)
 {
-    const auto service = stripComments(SourceText("../SwitchDisplayPort.cpp"));
+    const auto service = switch_ios::test::StripComments(SourceText("../SwitchDisplayPort.cpp"));
     const auto header = SourceText("../SwitchDisplayPortService.h");
     const auto present = SourceText("../SwitchExternalPresent.cpp");
     const auto screen = SourceText("../SwitchExternalScreen.cpp");

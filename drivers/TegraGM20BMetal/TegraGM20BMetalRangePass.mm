@@ -207,56 +207,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     renderBegin_ = at;
     if (continuing_) {
         continuing_ = false;
-        uint8_t stores = 0, discards = 0;
-        bool hasClear = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear) ||
-                        (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear);
-        const uint8_t mask = pass.colorMask ? pass.colorMask : 0xffu;
-        for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
-            const uint32_t i = uint32_t(__builtin_ctz(m));
-            if (pass.color[i].texture && pass.color[i].store == MTLStoreActionStore)
-                stores |= uint8_t(1u << i);
-            if (pass.color[i].texture && pass.color[i].store == MTLStoreActionDontCare)
-                discards |= uint8_t(1u << i);
-            if (pass.color[i].texture && pass.color[i].load == MTLLoadActionClear)
-                hasClear = true;
-        }
-        bool coalescedClear = false;
-        if (hasClear && isClearOnlyPassHeader(header)) {
-            gm20b::PassDesc clearNext;
-            for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
-                const uint32_t i = uint32_t(__builtin_ctz(m));
-                const SwitchMetalPass::Color &a = pass.color[i];
-                __unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
-                if (!t)
-                    continue;
-                clearNext.color[i].load = a.load == MTLLoadActionClear  ? gm20b::ColorAttachment::Clear
-                                          : a.load == MTLLoadActionLoad ? gm20b::ColorAttachment::Load
-                                                                        : gm20b::ColorAttachment::DontCare;
-                clearNext.color[i].store = a.store == MTLStoreActionStore;
-                clearNext.color[i].discard = a.store == MTLStoreActionDontCare;
-                const MTLClearColor k = a.clear;
-                const double exact[4] = {k.red, k.green, k.blue, k.alpha};
-                if (!gm20b::integerClearSlots(t->_raw.format, exact, clearNext.color[i].clear))
-                    for (int c = 0; c < 4; ++c)
-                        clearNext.color[i].clear[c] = float(exact[c]);
-                clearNext.count = i + 1;
-            }
-            if (__unsafe_unretained SwitchMetalTexture *z = (SwitchMetalTexture *)pass.depth) {
-                clearNext.depthStencil.clearDepth = pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
-                clearNext.depthStencil.clearStencil = pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear;
-                clearNext.depthStencil.loaded = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
-                                                (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
-                clearNext.depthStencil.stored =
-                    (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
-                    (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);
-                clearNext.depthStencil.resolved = pass.depthResolve != nil || pass.stencilResolve != nil;
-                clearNext.depthStencil.depth = gm20b::metalClearDepth(pass.clearDepth, z->_raw.format);
-                clearNext.depthStencil.stencil = pass.clearStencil;
-            }
-            coalescedClear = re_->continueClearPass(clearNext);
-        }
-        if (!coalescedClear)
-            re_->continuePass(stores, discards);
+        continuePlannedRenderPass(*re_, pass, header);
         const size_t scanLimit = whole_ ? to_ : std::min(to_, ended_);
         planSplitPrograms(cb, at, *re_, own, scanLimit);
         planPassUses(cb, at, re_->plannedUses(), own);
@@ -616,9 +567,9 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     }
     p.metalDraws = true;
     std::optional<gm20b::ScopedPassMemorylessHints> memorylessHints;
-    if (__builtin_expect(
-            p.count != 1 || p.depthStencil.texture != nullptr || (p.color[0].texture && p.color[0].texture->memoryless),
-            0)) {
+    if (__builtin_expect(p.count != 1 || p.depthStencil.texture != nullptr ||
+                             (p.color[0].texture && p.color[0].texture->memoryless),
+                         0)) {
         uint8_t candidateColors = 0;
         for (uint32_t j = 0; j < p.count && j < 8; ++j)
             if (const gm20b::Texture *t = p.color[j].texture;

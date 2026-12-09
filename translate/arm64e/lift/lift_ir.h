@@ -132,9 +132,61 @@ uint32_t ir_rd_wsp(struct lift_ctx *c, uint32_t r);
 void ir_wr_x(struct lift_ctx *c, uint32_t r, uint32_t tmp);
 void ir_wr_w(struct lift_ctx *c, uint32_t r, uint32_t tmp);
 
+static inline uint32_t ir_rd_gpr(struct lift_ctx *c, bool is64, uint32_t r)
+{
+    return is64 ? ir_rd_x(c, r) : ir_rd_w(c, r);
+}
+
+static inline uint32_t ir_rd_gprsp(struct lift_ctx *c, bool is64, uint32_t r)
+{
+    return is64 ? ir_rd_xsp(c, r) : ir_rd_wsp(c, r);
+}
+
+static inline void ir_wr_gpr(struct lift_ctx *c, bool is64, uint32_t r, uint32_t tmp)
+{
+    if (is64) {
+        ir_wr_x(c, r, tmp);
+    } else {
+        ir_wr_w(c, r, tmp);
+    }
+}
+
 uint32_t ir_addr(struct lift_ctx *c, uint32_t rn, int64_t imm_off, uint32_t dyn_off_tmp, bool has_dyn);
+uint32_t ir_apply_extend(struct lift_ctx *c, bool is64, uint32_t rm, uint32_t opt, uint32_t shift);
 const struct a64lift_rodata *ir_find_rodata(const struct lift_ctx *c, uint64_t va, uint32_t size, uint32_t *off_out,
                                             uint32_t *idx_out);
+
+static inline int64_t ir_sext64(uint64_t v, unsigned bits)
+{
+    uint64_t m = 1ull << (bits - 1);
+    return (int64_t)((v ^ m) - m);
+}
+
+static inline uint64_t ir_decode_fp8(uint32_t imm8, unsigned exp_bits, unsigned frac_bits)
+{
+    uint64_t sign = (imm8 >> 7) & 1u;
+    uint64_t b = (imm8 >> 6) & 1u;
+    uint64_t cd = (imm8 >> 4) & 3u;
+    uint64_t efgh = imm8 & 0xFu;
+    uint64_t rep = b ? (((1ull << (exp_bits - 3u)) - 1ull) << 2) : 0ull;
+    uint64_t exp = ((b ^ 1ull) << (exp_bits - 1u)) | rep | cd;
+    return (sign << (exp_bits + frac_bits)) | (exp << frac_bits) | (efgh << (frac_bits - 4u));
+}
+
+static inline uint16_t ir_decode_fp8_to_f16(uint32_t imm8)
+{
+    return (uint16_t)ir_decode_fp8(imm8, 5, 10);
+}
+
+static inline uint32_t ir_decode_fp8_to_f32(uint32_t imm8)
+{
+    return (uint32_t)ir_decode_fp8(imm8, 8, 23);
+}
+
+static inline uint64_t ir_decode_fp8_to_f64(uint32_t imm8)
+{
+    return ir_decode_fp8(imm8, 11, 52);
+}
 
 uint32_t ir_rd_v16b(struct lift_ctx *c, uint32_t r);
 uint32_t ir_rd_v8b(struct lift_ctx *c, uint32_t r);
@@ -152,11 +204,15 @@ void ir_wr_v8b(struct lift_ctx *c, uint32_t r, uint32_t tmp);
 void ir_wr_v_from(struct lift_ctx *c, uint32_t r, bool is128, const char *ty, uint32_t tmp);
 void ir_wr_h_i16(struct lift_ctx *c, uint32_t r, uint32_t tmp);
 void ir_wr_h_from_f32(struct lift_ctx *c, uint32_t r, uint32_t f32_tmp);
+void ir_wr_h_from_f64(struct lift_ctx *c, uint32_t r, uint32_t f64_tmp);
 void ir_wr_v4h_from_v4f32(struct lift_ctx *c, uint32_t r, uint32_t v4f32_tmp);
 void ir_wr_v8h_from_v8f32(struct lift_ctx *c, uint32_t r, uint32_t v8f32_tmp);
 void ir_wr_s(struct lift_ctx *c, uint32_t r, uint32_t tmp);
 void ir_wr_d(struct lift_ctx *c, uint32_t r, uint32_t tmp);
 void ir_wr_b(struct lift_ctx *c, uint32_t r, uint32_t tmp);
+uint32_t ir_splat_elem(struct lift_ctx *c, const char *vty, const char *ety, uint32_t lanes, uint32_t elem);
+void ir_split_v8f32(struct lift_ctx *c, uint32_t v, uint32_t *lo, uint32_t *hi);
+void ir_store_nzcv(struct lift_ctx *c, uint32_t nf, uint32_t zf, uint32_t cf, uint32_t vf);
 
 void ir_set_flags_sub(struct lift_ctx *c, bool is64, uint32_t a, uint32_t b, uint32_t res);
 void ir_set_flags_add(struct lift_ctx *c, bool is64, uint32_t a, uint32_t b, uint32_t res);

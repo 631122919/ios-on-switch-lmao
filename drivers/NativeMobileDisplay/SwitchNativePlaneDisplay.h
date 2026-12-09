@@ -42,6 +42,20 @@ int planeNativeSlotFor(OSObject *surface, const native_planes::Layer &layer, uin
     return slot;
 }
 
+static bool planeSlotMatchesRange(const PlaneSlot &slot, const SwitchNativeScanout &scanout,
+                                  const native_planes::Image &image)
+{
+    return slot.native && slot.mappedAllocation == scanout.allocation.allocation_id &&
+           slot.mappedGeneration == scanout.allocation.allocation_generation && slot.low == image.readLow &&
+           slot.high == image.readHigh;
+}
+
+static bool planeSlotMatchesContent(const PlaneSlot &slot, const SwitchNativeScanout &scanout)
+{
+    return slot.native->lease && slot.native->allocation.content_generation == scanout.allocation.content_generation &&
+           (!scanout.promiseCount || switch_native_scanout_same_promises(*slot.native, scanout));
+}
+
 int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &image, int avoid = -1)
 {
     const auto &allocation = scanout.allocation;
@@ -60,13 +74,9 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
     switch_gpu_backing *const backing = scanout.view.native;
     for (unsigned k = 0; k < kPlaneSlots; ++k) {
         auto &slot = planeSlots[k];
-        if (int(k) == avoid || !slot.native || slot.mappedAllocation != allocation.allocation_id ||
-            slot.mappedGeneration != allocation.allocation_generation || slot.low != image.readLow ||
-            slot.high != image.readHigh || slot.tiled != wantTiled)
+        if (int(k) == avoid || slot.tiled != wantTiled || !planeSlotMatchesRange(slot, scanout, image))
             continue;
-        if (slot.native->lease && slot.native->allocation.content_generation == allocation.content_generation &&
-            (!scanout.promiseCount || switch_native_scanout_same_promises(*slot.native, scanout)) &&
-            (!backing || slot.scanoutBacking == backing)) {
+        if (planeSlotMatchesContent(slot, scanout) && (!backing || slot.scanoutBacking == backing)) {
             if (firstPa && !slot.layout) {
                 int held = 0;
                 void *heldLayout = tegra_gm20b_surface_hold(firstPa, &held);
@@ -115,13 +125,9 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
     int mapped = -1;
     for (unsigned k = 0; k < kPlaneSlots; ++k) {
         auto &slot = planeSlots[k];
-        if (int(k) == avoid || !slot.native || slot.mappedAllocation != allocation.allocation_id ||
-            slot.mappedGeneration != allocation.allocation_generation || slot.low != image.readLow ||
-            slot.high != image.readHigh)
+        if (int(k) == avoid || !planeSlotMatchesRange(slot, scanout, image))
             continue;
-        if (slot.tiled == wantTiled && slot.native->lease &&
-            slot.native->allocation.content_generation == allocation.content_generation &&
-            (!scanout.promiseCount || switch_native_scanout_same_promises(*slot.native, scanout))) {
+        if (slot.tiled == wantTiled && planeSlotMatchesContent(slot, scanout)) {
             if (!slot.scanoutBacking && heldBacking) {
                 slot.scanoutBacking = heldBacking;
                 heldBacking = nullptr;

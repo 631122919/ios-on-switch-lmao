@@ -121,22 +121,31 @@ bool a64x_hoist_terminator(uint32_t orig_head, uint32_t orig_term, uint64_t term
     return false;
 }
 
+static uint32_t match_dead_check(const uint32_t *w, uint32_t brk_idx)
+{
+    if (brk_idx >= 3 && (w[brk_idx - 3] == 0xD50323FFu || w[brk_idx - 3] == 0xD50323BFu) &&
+        (w[brk_idx - 2] & ~1u) == 0xCA1E07D0u && (w[brk_idx - 1] & ~1u) == 0xB6F00050u &&
+        (w[brk_idx - 2] & 1u) == (w[brk_idx - 1] & 1u)) {
+        return 4;
+    }
+    if (brk_idx >= 5 && a64x_classify(w[brk_idx - 5]) == A64X_PAC_DP && (w[brk_idx - 5] & 0x1F) == 16 &&
+        w[brk_idx - 4] == 0xAA1003F1u && a64x_classify(w[brk_idx - 3]) == A64X_PAC_XPAC &&
+        (w[brk_idx - 3] & 0x1F) == 17 && w[brk_idx - 2] == 0xEB11021Fu && w[brk_idx - 1] == 0x54000040u) {
+        return 6;
+    }
+    return 0;
+}
+
 bool a64x_is_dead_check_skip(const uint32_t *w, uint32_t n, uint32_t i, uint64_t base_va)
 {
     if (i + 1 >= n || !is_check_brk(w[i + 1])) {
         return false;
     }
-    uint32_t first = 0;
-    if (i >= 2 && (w[i] & ~1u) == 0xB6F00050u && (w[i - 1] & ~1u) == 0xCA1E07D0u && (w[i] & 1u) == (w[i - 1] & 1u) &&
-        (w[i - 2] == 0xD50323FFu || w[i - 2] == 0xD50323BFu)) {
-        first = i - 2;
-    } else if (i >= 4 && w[i] == 0x54000040u && w[i - 1] == 0xEB11021Fu && a64x_classify(w[i - 2]) == A64X_PAC_XPAC &&
-               (w[i - 2] & 0x1F) == 17 && w[i - 3] == 0xAA1003F1u && a64x_classify(w[i - 4]) == A64X_PAC_DP &&
-               (w[i - 4] & 0x1F) == 16) {
-        first = i - 4;
-    } else {
+    uint32_t len = match_dead_check(w, i + 1);
+    if (!len) {
         return false;
     }
+    uint32_t first = (i + 1) - (len - 1);
     return ((base_va + 4ull * first) & ~4095ull) == ((base_va + 4ull * (i + 1)) & ~4095ull);
 }
 
@@ -148,19 +157,11 @@ uint32_t a64x_dead_checks(const uint32_t *in, uint32_t *out, uint32_t n, uint64_
         if (!is_check_brk(in[k])) {
             continue;
         }
-        uint32_t first = 0, len = 0;
-        if ((in[k - 3] == 0xD50323FFu || in[k - 3] == 0xD50323BFu) && (in[k - 2] & ~1u) == 0xCA1E07D0u &&
-            (in[k - 1] & ~1u) == 0xB6F00050u && (in[k - 2] & 1u) == (in[k - 1] & 1u)) {
-            first = k - 3;
-            len = 4;
-        } else if (k >= 5 && a64x_classify(in[k - 5]) == A64X_PAC_DP && (in[k - 5] & 0x1F) == 16 &&
-                   in[k - 4] == 0xAA1003F1u && a64x_classify(in[k - 3]) == A64X_PAC_XPAC && (in[k - 3] & 0x1F) == 17 &&
-                   in[k - 2] == 0xEB11021Fu && in[k - 1] == 0x54000040u) {
-            first = k - 5;
-            len = 6;
-        } else {
+        uint32_t len = match_dead_check(in, k);
+        if (!len) {
             continue;
         }
+        uint32_t first = k - (len - 1);
         bool all_code = true;
         for (uint32_t q = first; q <= k && code; q++) {
             if (!code->is_code(code->ctx, va + 4ull * q)) {

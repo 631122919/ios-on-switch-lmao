@@ -10,8 +10,7 @@ bool lift_decode_int_cond(struct lift_ctx *c, uint32_t w)
         uint32_t rn = (w >> 5) & 31u;
         uint32_t rd = w & 31u;
         const char *ty = is64 ? "i64" : "i32";
-        uint32_t a = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-        uint32_t b = is64 ? ir_rd_x(c, rm) : ir_rd_w(c, rm);
+        uint32_t a = ir_rd_gpr(c, is64, rn), b = ir_rd_gpr(c, is64, rm);
         uint32_t is_z = ir_tmp(c), safe_b = ir_tmp(c), q = ir_tmp(c), res = ir_tmp(c);
         ir_emit(c, "  %%t%u = icmp eq %s %%t%u, 0\n", is_z, ty, b);
         if (is_s) {
@@ -31,11 +30,7 @@ bool lift_decode_int_cond(struct lift_ctx *c, uint32_t w)
             ir_emit(c, "  %%t%u = udiv %s %%t%u, %%t%u\n", q, ty, a, safe_b);
             ir_emit(c, "  %%t%u = select i1 %%t%u, %s 0, %s %%t%u\n", res, is_z, ty, ty, q);
         }
-        if (is64) {
-            ir_wr_x(c, rd, res);
-        } else {
-            ir_wr_w(c, rd, res);
-        }
+        ir_wr_gpr(c, is64, rd, res);
         return true;
     }
 
@@ -60,54 +55,36 @@ bool lift_decode_int_cond(struct lift_ctx *c, uint32_t w)
     if ((w & 0x7FE00000u) == 0x1B000000u) {
         bool is64 = (w >> 31) != 0;
         bool is_sub = ((w >> 15) & 1u) != 0;
-        uint32_t rm = (w >> 16) & 31u;
-        uint32_t ra = (w >> 10) & 31u;
-        uint32_t rn = (w >> 5) & 31u;
-        uint32_t rd = w & 31u;
         const char *ty = is64 ? "i64" : "i32";
-        uint32_t a = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-        uint32_t b = is64 ? ir_rd_x(c, rm) : ir_rd_w(c, rm);
-        uint32_t acc = is64 ? ir_rd_x(c, ra) : ir_rd_w(c, ra);
+        uint32_t a = ir_rd_gpr(c, is64, (w >> 5) & 31u);
+        uint32_t b = ir_rd_gpr(c, is64, (w >> 16) & 31u);
+        uint32_t acc = ir_rd_gpr(c, is64, (w >> 10) & 31u);
         uint32_t p = ir_tmp(c), res = ir_tmp(c);
         ir_emit(c, "  %%t%u = mul %s %%t%u, %%t%u\n", p, ty, a, b);
         ir_emit(c, "  %%t%u = %s %s %%t%u, %%t%u\n", res, is_sub ? "sub" : "add", ty, acc, p);
-        if (is64) {
-            ir_wr_x(c, rd, res);
-        } else {
-            ir_wr_w(c, rd, res);
-        }
+        ir_wr_gpr(c, is64, w & 31u, res);
         return true;
     }
 
     if ((w & 0x1FE00800u) == 0x1A800000u) {
         bool is64 = (w >> 31) != 0;
-        bool is_inv = ((w >> 30) & 1u) != 0;
-        bool is_inc = ((w >> 10) & 1u) != 0;
-        uint32_t rm = (w >> 16) & 31u;
-        uint32_t cond = (w >> 12) & 0xFu;
-        uint32_t rn = (w >> 5) & 31u;
-        uint32_t rd = w & 31u;
         const char *ty = is64 ? "i64" : "i32";
-        uint32_t cc = ir_eval_cond(c, cond);
-        uint32_t a = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-        uint32_t b = is64 ? ir_rd_x(c, rm) : ir_rd_w(c, rm);
-        if (is_inv) {
+        uint32_t cc = ir_eval_cond(c, (w >> 12) & 0xFu);
+        uint32_t a = ir_rd_gpr(c, is64, (w >> 5) & 31u);
+        uint32_t b = ir_rd_gpr(c, is64, (w >> 16) & 31u);
+        if ((w >> 30) & 1u) {
             uint32_t nb = ir_tmp(c);
             ir_emit(c, "  %%t%u = xor %s %%t%u, -1\n", nb, ty, b);
             b = nb;
         }
-        if (is_inc) {
+        if ((w >> 10) & 1u) {
             uint32_t ib = ir_tmp(c);
             ir_emit(c, "  %%t%u = add %s %%t%u, 1\n", ib, ty, b);
             b = ib;
         }
         uint32_t res = ir_tmp(c);
         ir_emit(c, "  %%t%u = select i1 %%t%u, %s %%t%u, %s %%t%u\n", res, cc, ty, a, ty, b);
-        if (is64) {
-            ir_wr_x(c, rd, res);
-        } else {
-            ir_wr_w(c, rd, res);
-        }
+        ir_wr_gpr(c, is64, w & 31u, res);
         return true;
     }
 
@@ -115,18 +92,16 @@ bool lift_decode_int_cond(struct lift_ctx *c, uint32_t w)
         bool is64 = (w >> 31) != 0;
         bool is_sub = ((w >> 30) & 1u) != 0;
         bool is_imm = ((w >> 11) & 1u) != 0;
-        uint32_t cond = (w >> 12) & 0xFu;
-        uint32_t rn = (w >> 5) & 31u;
         uint32_t nzcv = w & 0xFu;
         const char *ty = is64 ? "i64" : "i32";
-        uint32_t cc = ir_eval_cond(c, cond);
-        uint32_t a = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
+        uint32_t cc = ir_eval_cond(c, (w >> 12) & 0xFu);
+        uint32_t a = ir_rd_gpr(c, is64, (w >> 5) & 31u);
         uint32_t b;
         if (is_imm) {
             b = ir_tmp(c);
             ir_emit(c, "  %%t%u = add %s 0, %u\n", b, ty, (w >> 16) & 0x1Fu);
         } else {
-            b = is64 ? ir_rd_x(c, (w >> 16) & 31u) : ir_rd_w(c, (w >> 16) & 31u);
+            b = ir_rd_gpr(c, is64, (w >> 16) & 31u);
         }
         uint32_t res = ir_tmp(c);
         ir_emit(c, "  %%t%u = %s %s %%t%u, %%t%u\n", res, is_sub ? "sub" : "add", ty, a, b);
@@ -156,8 +131,7 @@ bool lift_decode_int_cond(struct lift_ctx *c, uint32_t w)
         ir_emit(c, "  %%t%u = select i1 %%t%u, i1 %%t%u, i1 %s\n", zf, cc, zf0, (nzcv & 4u) ? "true" : "false");
         ir_emit(c, "  %%t%u = select i1 %%t%u, i1 %%t%u, i1 %s\n", cf, cc, cf0, (nzcv & 2u) ? "true" : "false");
         ir_emit(c, "  %%t%u = select i1 %%t%u, i1 %%t%u, i1 %s\n", vf, cc, vf0, (nzcv & 1u) ? "true" : "false");
-        ir_emit(c, "  store i1 %%t%u, ptr %%nf\n  store i1 %%t%u, ptr %%zf\n", nf, zf);
-        ir_emit(c, "  store i1 %%t%u, ptr %%cf\n  store i1 %%t%u, ptr %%vf\n", cf, vf);
+        ir_store_nzcv(c, nf, zf, cf, vf);
         c->flag_src = FLAG_SRC_NONE;
         c->flag_fp_zero_h = false;
         return true;

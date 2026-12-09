@@ -104,7 +104,8 @@ int tgm_vm_map_ordered(struct tgm_vm *vm, uint64_t va, uint64_t range, struct tg
 	return tgm_vm_map_raw(vm, va, range, mem, offset, kind, read_only, !l2_on(), 1, page_shift);
 }
 
-int tgm_vm_unmap_pages(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t page_shift)
+static int vm_unmap_raw(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t page_shift,
+			bool flush_l2)
 {
 	u32 ordered_scope = 0;
 	int ret = 0;
@@ -112,7 +113,7 @@ int tgm_vm_unmap_pages(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t p
 		return -EINVAL;
 	tgm_gate_enter();
 	mutex_lock(&vm->map_lock);
-	if (l2_on() && vm->raw_l2_writable)
+	if (flush_l2 && l2_on() && vm->raw_l2_writable)
 		nvkm_ltc_flush(tgm_gpu.device->ltc);
 	if (vm->owner)
 		ordered_scope = nvxnu_gpu_ordered_begin();
@@ -127,30 +128,19 @@ int tgm_vm_unmap_pages(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t p
 	return ret;
 }
 
+int tgm_vm_unmap_pages(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t page_shift)
+{
+	return vm_unmap_raw(vm, va, range, page_shift, true);
+}
+
 int tgm_vm_unmap(struct tgm_vm *vm, uint64_t va, uint64_t range)
 {
-	return tgm_vm_unmap_pages(vm, va, range, PAGE_SHIFT);
+	return vm_unmap_raw(vm, va, range, PAGE_SHIFT, true);
 }
 
 int tgm_vm_unmap_volatile(struct tgm_vm *vm, uint64_t va, uint64_t range)
 {
-	u32 ordered_scope = 0;
-	int ret = 0;
-	if (va < TGM_USER_VA_START || range > TGM_KERNEL_VA || va > TGM_KERNEL_VA - range)
-		return -EINVAL;
-	tgm_gate_enter();
-	mutex_lock(&vm->map_lock);
-	if (vm->owner)
-		ordered_scope = nvxnu_gpu_ordered_begin();
-	ret = nvif_vmm_raw_unmap(&vm->vmm, va, range, PAGE_SHIFT, false);
-	nvif_vmm_raw_put(&vm->vmm, va, range, PAGE_SHIFT);
-	if (vm->owner) {
-		nvxnu_gpu_ordered_end(ordered_scope);
-		tgm_tlb_unmapped(&vm->tlb);
-	}
-	mutex_unlock(&vm->map_lock);
-	gate_leave();
-	return ret;
+	return vm_unmap_raw(vm, va, range, PAGE_SHIFT, false);
 }
 
 /* Debug kernels: the first big view a constructor refused this boot (its error), for the demotion line below */

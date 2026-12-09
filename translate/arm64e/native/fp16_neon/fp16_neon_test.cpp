@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "translate/arm64e/native/fp16_neon/cg_rgbaf16_ops.h"
-#include "translate/arm64e/native/malloc_objc/splice_jit_test.h"
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
 
@@ -17,16 +17,10 @@ using namespace switch_test;
 
 constexpr const char *kBundlePath = "translate/arm64e/native/fp16_neon/fp16_neon_24B119.a64xsplice";
 
-struct Fp16BundleFixture : ::testing::Test {
-    std::vector<uint8_t> raw;
-    a64x_splice_bundle b{};
-
+struct Fp16BundleFixture : SpliceBundleFixture {
     void SetUp() override
     {
-        raw = slurp(kBundlePath);
-        ASSERT_GT(raw.size(), sizeof(a64x_splice_hdr)) << kBundlePath;
-        char err[256] = {};
-        ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+        openBundleFile(kBundlePath);
     }
 };
 
@@ -66,22 +60,7 @@ TEST_F(Fp16BundleFixture, AllCodeAndInplaceWordsAreStrictArmv80)
     EXPECT_EQ(b.nunits, 2u);
     EXPECT_EQ(b.nentries, 15u);
     EXPECT_EQ(b.ninplace, 10u);
-
-    for (uint32_t ui = 0; ui < b.nunits; ui++) {
-        const a64x_splice_unit &u = b.units[ui];
-        for (uint32_t off = 0; off < u.text_size; off += 4) {
-            uint32_t w = readU32(b.code + u.code_off + off);
-            EXPECT_EQ(a64x_classify(w), A64X_OK)
-                << a64x_splice_str(&b, u.name_off) << " @ +0x" << std::hex << off << " word=0x" << w;
-        }
-    }
-    for (uint32_t i = 0; i < b.ninplace; i++) {
-        const a64x_splice_inplace &ip = b.inplace[i];
-        for (uint32_t k = 0; k < ip.nwords; k++) {
-            uint32_t w = readU32(b.code + ip.patch_off + k * 4);
-            EXPECT_EQ(a64x_classify(w), A64X_OK);
-        }
-    }
+    EXPECT_EQ(verifyStrictArmv80(b), "");
 }
 
 struct VImageBuf {

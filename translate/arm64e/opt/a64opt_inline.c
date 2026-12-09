@@ -42,52 +42,23 @@ static bool callee_touches_sp(uint32_t w)
 
 static bool decode_cond_br(uint32_t w, uint64_t pc, uint8_t *bt, uint64_t *tgt)
 {
-    if ((w & 0xFF000010u) == 0x54000000u) {
-        if ((w & 0xFu) == 0xEu || (w & 0xFu) == 0xFu) {
-            return false; /* B.AL / B.NV */
-        }
-        *bt = BR_BCOND;
-        *tgt = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
-        return true;
-    }
-    if ((w & 0x7E000000u) == 0x34000000u) {
-        *bt = BR_CBZ;
-        *tgt = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
-        return true;
-    }
-    if ((w & 0x7E000000u) == 0x36000000u) {
-        *bt = BR_TBZ;
-        *tgt = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x3FFFu, 14) * 4);
-        return true;
-    }
-    return false;
+    bool uncond = false;
+    if (!a64opt_decode_branch(w, pc, bt, tgt, &uncond) || uncond || *bt == BR_BL)
+        return false;
+    if (*bt == BR_BCOND && (w & 0xFu) == 0xFu)
+        return false;
+    return true;
 }
 
 static bool is_any_branch(uint32_t w)
 {
-    return (w & 0x7C000000u) == 0x14000000u || (w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u ||
-           (w & 0x7E000000u) == 0x36000000u;
+    uint8_t bt;
+    uint64_t tgt;
+    return a64opt_decode_branch(w, 0, &bt, &tgt, NULL);
 }
 
-static bool is_adr_or_adrp_w(uint32_t w, uint64_t pc, bool *is_adrp, uint64_t *tgt)
-{
-    if ((w & 0x1F000000u) != 0x10000000u) {
-        return false;
-    }
-    int64_t imm21 = a64opt_sext((((uint64_t)(w >> 5) & 0x7FFFFu) << 2) | ((w >> 29) & 3u), 21);
-    *is_adrp = (w >> 31) != 0;
-    *tgt = *is_adrp ? ((pc & ~0xFFFull) + (uint64_t)(imm21 * 4096)) : (pc + (uint64_t)imm21);
-    return true;
-}
-
-static bool is_ldr_lit_w(uint32_t w, uint64_t pc, uint64_t *tgt)
-{
-    if ((w & 0x3B000000u) != 0x18000000u) {
-        return false;
-    }
-    *tgt = pc + (uint64_t)(a64opt_sext((w >> 5) & 0x7FFFFu, 19) * 4);
-    return true;
-}
+#define is_adr_or_adrp_w a64opt_is_adr_or_adrp
+#define is_ldr_lit_w     a64opt_is_ldr_literal
 
 static uint64_t abs_diff64(uint64_t a, uint64_t b)
 {

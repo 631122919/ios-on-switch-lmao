@@ -27,28 +27,18 @@ enum HitchTheory {
     }
 
     static func materialEffect() -> UIVisualEffect {
-        if #available(iOS 26.0, *) { return UIGlassEffect(style: .regular) }
-        return UIBlurEffect(style: .systemThinMaterial)
+        UIVisualEffect.glassOrBlur(blurStyle: .systemThinMaterial)
     }
 
     @MainActor
-    static func screenBounds(for view: UIView) -> CGRect {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        return view.window?.windowScene?.screen.bounds ?? scene?.screen.bounds ?? view.bounds
-    }
+    static func screenBounds(for view: UIView) -> CGRect { view.screenBounds }
 
     @MainActor
     static func makeDisplayLink(target: Any, selector: Selector) -> CADisplayLink {
-        let link = CADisplayLink(target: target, selector: selector)
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-        link.add(to: .main, forMode: .common)
-        return link
+        CADisplayLink.make60Hz(target: target, selector: selector)
     }
 
-    static func intervalsMs(from times: [Double]) -> [Double] {
-        let sorted = times.filter { $0 > 0 }.sorted()
-        return zip(sorted.dropFirst(), sorted).map { ($0 - $1) * 1000 }
-    }
+    static func intervalsMs(from times: [Double]) -> [Double] { Stats.intervalsMs(from: times) }
 
     static func launchWorker(_ group: DispatchGroup, qos: QualityOfService, _ body: @escaping () -> Void) {
         group.enter()
@@ -61,9 +51,74 @@ enum HitchTheory {
     }
 
     static func recordDistribution(_ metrics: inout Metrics, prefix: String, values: [Double]) {
-        metrics.set(prefix + "p50_ms", Stats.percentile(values, 0.5), digits: 2)
-        metrics.set(prefix + "p99_ms", Stats.percentile(values, 0.99), digits: 2)
-        metrics.set(prefix + "max_ms", values.max() ?? 0, digits: 2)
+        metrics.setDistribution(prefix, values: values)
+    }
+
+    static func runScrollSession<Setup, Result>(
+        _ context: TestContext,
+        layout: HitchTheoryScrollStage.Layout,
+        baselineSeconds: Double = 1.5,
+        setup: @escaping @MainActor @Sendable (UIView, HitchTheoryScrollStage) -> Setup,
+        workload: (HitchTheoryScrollStage, Setup) async throws -> Result
+    ) async throws -> (base: HitchTheoryWindow, active: HitchTheoryWindow, result: Result, state: Setup) {
+        let (stage, state) = await context.onStage(fullScreen: true) { view -> (HitchTheoryScrollStage, Setup) in
+            let scroll = HitchTheoryScrollStage(view, layout: layout)
+            return (scroll, setup(view, scroll))
+        }
+        await MainActor.run { stage.start() }
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        let baseStart = CACurrentMediaTime()
+        try await Task.sleep(nanoseconds: UInt64(baselineSeconds * 1e9))
+        let baseEnd = CACurrentMediaTime()
+
+        let activeStart = CACurrentMediaTime()
+        let result = try await workload(stage, state)
+        let activeEnd = CACurrentMediaTime()
+
+        try await Task.sleep(nanoseconds: 150_000_000)
+        await stage.stop()
+        let (base, active) = await MainActor.run {
+            (stage.window(from: baseStart, to: baseEnd), stage.window(from: activeStart, to: activeEnd))
+        }
+        await context.clearStage()
+        return (base, active, result, state)
+    }
+
+    static func runScrollSession<Result>(
+        _ context: TestContext,
+        layout: HitchTheoryScrollStage.Layout,
+        baselineSeconds: Double = 1.5,
+        workload: (HitchTheoryScrollStage) async throws -> Result
+    ) async throws -> (base: HitchTheoryWindow, active: HitchTheoryWindow, result: Result) {
+        let run = try await runScrollSession(
+            context, layout: layout, baselineSeconds: baselineSeconds, setup: { _, _ in () }
+        ) { stage, _ in try await workload(stage) }
+        return (run.base, run.active, run.result)
+    }
+
+    static func scrollPacingChecks(
+        base: HitchTheoryWindow,
+        active: HitchTheoryWindow,
+        activeLabel: String,
+        workloadCheck: (String, Bool),
+        extra: [(String, Bool)] = []
+    ) -> [(String, Bool)] {
+        let presentP99 = Stats.percentile(active.presentMs, 0.99)
+        let presentMax = active.presentMs.max() ?? 0
+        return [
+            ("baseline captured >= 60 frames (\(base.presentMs.count))", base.presentMs.count >= 60),
+            ("\(activeLabel) captured >= 140 frames (\(active.presentMs.count))", active.presentMs.count >= 140),
+            workloadCheck,
+            ("present p99 < 50 ms (\(String(format: "%.1f", presentP99)) ms)", presentP99 < 50),
+            ("present max < 150 ms (\(String(format: "%.1f", presentMax)) ms)", presentMax < 150),
+            ("1%-low fps >= 20 (\(String(format: "%.1f", active.fps1Pct)))", active.fps1Pct >= 20),
+        ] + extra + [
+            (
+                "hitches (\(active.presentHitches)) within baseline + 12 (\(base.presentHitches + 12))",
+                active.presentHitches <= base.presentHitches + 12
+            ),
+        ]
     }
 
     static func recordPrimaryWindow(_ metrics: inout Metrics, window: HitchTheoryWindow) {
@@ -232,5 +287,153 @@ final class HitchTheoryScrollStage: NSObject {
             table.contentOffset = CGPoint(x: 0, y: wave * maxY)
         }
         onTick?(frame)
+    }
+}
+
+enum BurstArmKind: String, CaseIterable {
+    case plain
+    case symbols
+    case material
+    case full
+}
+
+struct BurstCommitStamp {
+    let trigger: Double
+    let built: Double
+    let commit: Double
+}
+
+@MainActor
+final class ControlTileBurstStage: NSObject {
+    private static let tiles: [(String, String, UIColor)] = [
+        ("Wi-Fi", "wifi", .systemBlue), ("Bluetooth", "dot.radiowaves.left.and.right", .systemBlue),
+        ("AirDrop", "airplayaudio", .systemCyan), ("Focus", "moon.fill", .systemIndigo),
+        ("Brightness", "sun.max.fill", .systemYellow), ("Volume", "speaker.wave.3.fill", .systemPink),
+        ("Timer", "timer", .systemOrange), ("Camera", "camera.fill", .systemTeal),
+    ]
+
+    private let stage: UIView
+    private let stripes: UIView
+    private var driver: ProbedLinkDriver!
+    private var overlay: UIView?
+    private var ticks: [Double] = []
+
+    init(_ stage: UIView) {
+        self.stage = stage
+        let screen = stage.screenBounds
+        stripes = BackdropStripes(frame: screen.insetBy(dx: -64, dy: 0))
+        stage.addSubview(stripes)
+        super.init()
+        driver = ProbedLinkDriver(stage: stage) { [weak self] _, frame in
+            guard let self else { return }
+            self.ticks.append(CACurrentMediaTime())
+            self.stripes.transform = CGAffineTransform(translationX: CGFloat(frame % 32) * 2 - 32, y: 0)
+        }
+    }
+
+    func start() { driver.start() }
+
+    func stop() async {
+        forceClearOverlay()
+        await driver.stop()
+    }
+
+    func showBurst(
+        _ kind: BurstArmKind = .full, offsetY: CGFloat = -28, duration: TimeInterval = 0.24
+    ) -> BurstCommitStamp {
+        overlay?.removeFromSuperview()
+        let trigger = CACurrentMediaTime()
+        let screen = stage.screenBounds
+        let container = UIView(frame: screen)
+        let cols = 4, rows = 2, margin: CGFloat = 32, gap: CGFloat = 16
+        let tileW = (screen.width - margin * 2 - gap * CGFloat(cols - 1)) / CGFloat(cols)
+        let tileH = min(140, (screen.height - margin * 2 - gap) / CGFloat(rows))
+        let startY = (screen.height - (tileH * CGFloat(rows) + gap)) / 2
+        for (index, item) in Self.tiles.enumerated() {
+            let rect = CGRect(
+                x: margin + CGFloat(index % cols) * (tileW + gap),
+                y: startY + CGFloat(index / cols) * (tileH + gap), width: tileW, height: tileH
+            )
+            container.addSubview(Self.makeTile(item, frame: rect, kind: kind))
+        }
+        container.alpha = 0
+        container.transform = CGAffineTransform(translationX: 0, y: offsetY).scaledBy(x: 0.94, y: 0.94)
+        stage.addSubview(container)
+        stage.layer.addSublayer(driver.probe.layer)
+        overlay = container
+        UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseOut]) {
+            container.alpha = 1
+            container.transform = .identity
+        }
+        let built = CACurrentMediaTime()
+        CATransaction.flush()
+        return BurstCommitStamp(trigger: trigger, built: built, commit: CACurrentMediaTime())
+    }
+
+    func hideBurst(offsetY: CGFloat = -20, duration: TimeInterval = 0.16) {
+        guard let current = overlay else { return }
+        overlay = nil
+        UIView.animate(
+            withDuration: duration, delay: 0, options: [.curveEaseIn],
+            animations: {
+                current.alpha = 0
+                current.transform = CGAffineTransform(translationX: 0, y: offsetY).scaledBy(x: 0.96, y: 0.96)
+            },
+            completion: { _ in current.removeFromSuperview() }
+        )
+        CATransaction.flush()
+    }
+
+    func forceClearOverlay() {
+        overlay?.removeFromSuperview()
+        overlay = nil
+    }
+
+    func firstPresented(after time: Double) -> Double { driver.probe.firstPresented(after: time) }
+    func presented(from start: Double, to end: Double) -> [Double] { driver.probe.presented(from: start, to: end) }
+
+    func intervals(from start: Double, to end: Double) -> (present: [Double], link: [Double]) {
+        (
+            driver.presentIntervals(from: start, to: end),
+            Stats.intervalsMs(from: ticks.filter { $0 >= start && $0 <= end })
+        )
+    }
+
+    private static func makeTile(_ item: (String, String, UIColor), frame: CGRect, kind: BurstArmKind) -> UIView {
+        let useMaterial = kind == .material || kind == .full
+        let useSymbols = kind == .symbols || kind == .full
+        let tile: UIView
+        let contentHost: UIView
+        if useMaterial {
+            let effectView = UIVisualEffectView(effect: HitchTheory.materialEffect())
+            effectView.frame = frame
+            tile = effectView
+            contentHost = effectView.contentView
+        } else {
+            let plain = UIView(frame: frame)
+            plain.backgroundColor = UIColor(white: 0.18, alpha: 0.88)
+            tile = plain
+            contentHost = plain
+        }
+        tile.layer.cornerRadius = 22
+        tile.clipsToBounds = true
+        if useSymbols {
+            let icon = UIImageView(image: UIImage(systemName: item.1))
+            icon.tintColor = item.2
+            icon.frame = CGRect(x: 16, y: 16, width: 28, height: 28)
+            icon.contentMode = .scaleAspectFit
+            contentHost.addSubview(icon)
+        } else {
+            let badge = UIView(frame: CGRect(x: 16, y: 16, width: 28, height: 28))
+            badge.backgroundColor = item.2
+            badge.layer.cornerRadius = 14
+            contentHost.addSubview(badge)
+        }
+        let title = UILabel(frame: CGRect(x: 16, y: frame.height - 38, width: frame.width - 32, height: 24))
+        title.text = item.0
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.textColor = .white
+        contentHost.addSubview(title)
+        return tile
     }
 }

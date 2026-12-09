@@ -621,24 +621,8 @@ bool Device::releaseVolatileSpanLocked(std::unique_lock<gm20b::Mutex> &l, ChunkV
     if (ch.park != ChunkPark::Parked)
         return false;
     ch.used = ch.used >= span.bytes ? ch.used - span.bytes : 0;
-    if (!ch.dedicated) {
-        uint64_t offset = span.offset, bytes = span.bytes;
-        auto next = ch.free.lower_bound(offset);
-        if (next != ch.free.end() && offset + bytes == next->first) {
-            bytes += next->second;
-            next = ch.free.erase(next);
-        }
-        bool merged = false;
-        if (next != ch.free.begin()) {
-            auto prev = std::prev(next);
-            if (prev->first + prev->second == offset) {
-                prev->second += bytes;
-                merged = true;
-            }
-        }
-        if (!merged)
-            ch.free[offset] = bytes;
-    }
+    if (!ch.dedicated)
+        coalesceFree(ch.free, span.offset, span.bytes);
     if (ch.used == 0) {
         SWITCH_METAL_DIAGNOSTIC(stats.parkedChunks--);
         SWITCH_METAL_DIAGNOSTIC(stats.parkedChunkBytes -= ch.bytes);

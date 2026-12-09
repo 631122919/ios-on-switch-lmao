@@ -4,20 +4,20 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
 #include <regex>
 #include <set>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "bazel/testing/source_text.h"
+#include "kernel/tests/test_text.h"
 
 namespace {
 
 using switch_ios::test::Body;
+using switch_ios::test::ReadFile;
 using switch_ios::test::SourceText;
+using switch_ios::test::StripComments;
 using testing::HasSubstr;
 using testing::Not;
 
@@ -44,49 +44,6 @@ bool isTestOrExcluded(const std::filesystem::path &path)
     return false;
 }
 
-std::string stripComments(const std::string &src)
-{
-    std::string out;
-    out.reserve(src.size());
-    for (size_t i = 0; i < src.size();) {
-        if (i + 1 < src.size() && src[i] == '/' && src[i + 1] == '/') {
-            i += 2;
-            while (i < src.size() && src[i] != '\n')
-                ++i;
-            continue;
-        }
-        if (i + 1 < src.size() && src[i] == '/' && src[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) {
-                if (src[i] == '\n')
-                    out.push_back('\n');
-                ++i;
-            }
-            if (i + 1 < src.size())
-                i += 2;
-            continue;
-        }
-        if (src[i] == '"' || src[i] == '\'') {
-            const char quote = src[i];
-            out.push_back(src[i++]);
-            while (i < src.size()) {
-                if (src[i] == '\\' && i + 1 < src.size()) {
-                    out.push_back(src[i++]);
-                    out.push_back(src[i++]);
-                    continue;
-                }
-                const char c = src[i];
-                out.push_back(src[i++]);
-                if (c == quote)
-                    break;
-            }
-            continue;
-        }
-        out.push_back(src[i++]);
-    }
-    return out;
-}
-
 std::vector<std::filesystem::path> auditedSources()
 {
     std::vector<std::filesystem::path> found;
@@ -103,14 +60,6 @@ std::vector<std::filesystem::path> auditedSources()
         }
     }
     return found;
-}
-
-std::string readFile(const std::filesystem::path &path)
-{
-    std::ifstream in(path);
-    std::stringstream buffer;
-    buffer << in.rdbuf();
-    return buffer.str();
 }
 
 constexpr char kStatsMacro[] = "SWITCH_STATS_";
@@ -131,12 +80,12 @@ const Audit &audit()
         Audit a;
         for (const auto &path : auditedSources()) {
             ++a.files;
-            const std::string raw = readFile(path);
+            const std::string raw = ReadFile(path);
             const bool stats = raw.find(kStatsMacro) != std::string::npos;
             const bool threadCalls = raw.find(kThreadCall) != std::string::npos;
             if (!stats && !threadCalls)
                 continue;
-            const std::string code = stripComments(raw);
+            const std::string code = StripComments(raw);
             if (stats)
                 a.stats.emplace_back(path, code);
             if (threadCalls)
@@ -195,7 +144,7 @@ TEST(SwitchDriverInvariants, ThreadCallAllocateWithOptionsUsesOnce)
 
 TEST(SwitchDriverInvariants, SdhciNeverClearsAllStatusWith16BitWrite)
 {
-    const std::string sd = stripComments(SourceText("../../drivers/NativeSwitchBlock/NativeSwitchBlock.cpp"));
+    const std::string sd = StripComments(SourceText("../../drivers/NativeSwitchBlock/NativeSwitchBlock.cpp"));
     EXPECT_THAT(sd, Not(HasSubstr("w16(STATUS, 0xffff)")));
     EXPECT_THAT(sd, Not(HasSubstr("w16(STATUS, 0xFFFF)")));
 }
@@ -223,7 +172,7 @@ TEST(SwitchDriverInvariants, AsyncBusAndSc7CrossDriverContractsHold)
     EXPECT_THAT(SourceText("../../drivers/SwitchButtons/SwitchButtons.h"), HasSubstr("switch_buttons_suspend("));
     EXPECT_THAT(SourceText("../../drivers/SwitchButtons/SwitchButtons.h"), HasSubstr("switch_buttons_resume("));
 
-    const std::string sleepDevices = stripComments(SourceText("../../drivers/SwitchSuspend/SwitchSleepDevices.cpp"));
+    const std::string sleepDevices = StripComments(SourceText("../../drivers/SwitchSuspend/SwitchSleepDevices.cpp"));
     const std::string sleepFn = Body(sleepDevices, "SwitchSleepWakeFlags switch_sleep_devices()");
     const std::string wakeFn = Body(sleepDevices, "void switch_wake_devices(bool darkWake)");
     EXPECT_THAT(sleepFn, HasSubstr("switch_sensors_suspend"));
@@ -238,11 +187,11 @@ TEST(SwitchDriverInvariants, AsyncBusAndSc7CrossDriverContractsHold)
 
 TEST(SwitchDriverInvariants, SwitchBluetoothWave5ContractsHold)
 {
-    const std::string bt = stripComments(SourceText("../../drivers/SwitchBluetooth/SwitchBluetooth.cpp"));
-    EXPECT_THAT(bt, HasSubstr("SwitchBluetoothWorkSignal"));
+    const std::string bt = StripComments(SourceText("../../drivers/SwitchBluetooth/SwitchBluetooth.cpp"));
+    EXPECT_THAT(bt, HasSubstr("SwitchWorkSignal"));
     EXPECT_THAT(bt, HasSubstr("TEGRA_GPIO_EDGE_BOTH"));
     EXPECT_THAT(bt, HasSubstr("tegra_apbdma_generation("));
-    EXPECT_THAT(bt, HasSubstr("switch_dcache_invalidate_lines("));
+    EXPECT_THAT(bt, HasSubstr("switch_dcache_invalidate_aligned_lines("));
     EXPECT_THAT(bt, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
     EXPECT_THAT(bt, Not(HasSubstr("IODelay(")));
     EXPECT_THAT(bt, Not(HasSubstr("signalInterrupt(")));
@@ -252,14 +201,14 @@ TEST(SwitchDriverInvariants, SwitchBluetoothWave5ContractsHold)
 
 TEST(SwitchDriverInvariants, SwitchWlanWave5ContractsHold)
 {
-    const std::string wlan = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLAN.cpp"));
+    const std::string wlan = StripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLAN.cpp"));
     EXPECT_THAT(wlan, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
     EXPECT_THAT(Body(wlan, "void SwitchWLAN::stop(IOService *provider)"), HasSubstr("IOService::stop(provider);"));
     EXPECT_THAT(Body(wlan, "void SwitchWLAN::free()"), HasSubstr("IOService::free();"));
     EXPECT_THAT(Body(wlan, "void SwitchWLAN::finishBootSuccess()"), Not(HasSubstr("switch_wlan_net_start(")));
     EXPECT_THAT(Body(wlan, "void SwitchWLAN::serviceInterrupt(bool fromMsi)"), HasSubstr("SleepPhase::kParked"));
 
-    const std::string offloads = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANOffloads.cpp"));
+    const std::string offloads = StripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANOffloads.cpp"));
     const std::string resume = Body(offloads, "void SwitchWLAN::stepResumeFromWowPcie()");
     const size_t inv = resume.find("chip_.invalidateWindow();");
     const size_t en = resume.find("mb_.enableInterrupts();");
@@ -268,25 +217,25 @@ TEST(SwitchDriverInvariants, SwitchWlanWave5ContractsHold)
     EXPECT_LT(inv, en);
     EXPECT_THAT(Body(offloads, "bool SwitchWLAN::systemSleep()"), HasSubstr("collect_keepalives("));
 
-    const std::string uc = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANUserClient.cpp"));
+    const std::string uc = StripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANUserClient.cpp"));
     EXPECT_THAT(Body(uc, "void SwitchIO80211UserClient::stop(IOService *provider)"),
                 HasSubstr("IOUserClient::stop(provider);"));
     EXPECT_THAT(Body(uc, "IOReturn SwitchIO80211UserClient::externalMethod("), HasSubstr("isInactive()"));
     EXPECT_THAT(Body(uc, "int en0PassthroughGet("), Not(HasSubstr("runAction(")));
     EXPECT_THAT(Body(uc, "int en0PassthroughSet("), Not(HasSubstr("runAction(")));
 
-    const std::string net = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANNet.cpp"));
+    const std::string net = StripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANNet.cpp"));
     EXPECT_THAT(Body(net, "void on_tx_ready()"), HasSubstr("ifnet_start(ifp);"));
 
-    const std::string a80211 = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANApple80211.cpp"));
+    const std::string a80211 = StripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANApple80211.cpp"));
     EXPECT_THAT(a80211, Not(HasSubstr("gScratch")));
 
-    const std::string awdl = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANAwdl.cpp"));
+    const std::string awdl = StripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANAwdl.cpp"));
     EXPECT_THAT(awdl, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
     EXPECT_THAT(Body(awdl, "bool hostDeliverLoan("), Not(HasSubstr("ifnet_input(")));
     EXPECT_THAT(Body(awdl, "void onAwdlTxReady("), HasSubstr("ifnet_start(gIf);"));
     EXPECT_THAT(Body(awdl, "void awdlNetWork("), Not(HasSubstr("radioLocked(")));
 
-    const std::string addrMon = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANAddrMonitor.c"));
+    const std::string addrMon = StripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANAddrMonitor.c"));
     EXPECT_THAT(addrMon, Not(HasSubstr("printf(")));
 }

@@ -2,188 +2,24 @@
 #include <Accelerate/Accelerate.h>
 #include <gtest/gtest.h>
 
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
-#include <sys/mman.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <map>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "switch_amx_abi.h"
-
-extern "C" {
-#include "translate/arm64e/a64x/a64x.h"
-#include "translate/arm64e/macho/splice.h"
-}
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
 
+using namespace switch_test;
+
 constexpr const char *kBundlePath = "translate/arm64e/native/amx_offload/amx_offload_24b119.a64xsplice";
-
-std::vector<uint8_t> slurp(const char *path)
-{
-    std::ifstream f(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-}
-
-uint32_t readU32(const uint8_t *p)
-{
-    uint32_t v = 0;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-void writeU32(uint8_t *p, uint32_t v)
-{
-    std::memcpy(p, &v, sizeof(v));
-}
-
-struct LoadedUnit {
-    uint8_t *mem = nullptr;
-    size_t map_size = 0;
-    const a64x_splice_bundle *bundle = nullptr;
-    uint32_t unit_idx = UINT32_MAX;
-
-    LoadedUnit() = default;
-    LoadedUnit(const LoadedUnit &) = delete;
-    LoadedUnit &operator=(const LoadedUnit &) = delete;
-
-    ~LoadedUnit()
-    {
-        if (mem)
-            munmap(mem, map_size);
-    }
-
-    bool load(const a64x_splice_bundle &b, const char *unit_name,
-              const std::map<std::string, const void *> &import_mocks)
-    {
-        bundle = &b;
-        unit_idx = UINT32_MAX;
-        for (uint32_t i = 0; i < b.nunits; ++i) {
-            if (std::strcmp(a64x_splice_str(&b, b.units[i].name_off), unit_name) == 0) {
-                unit_idx = i;
-                break;
-            }
-        }
-        if (unit_idx == UINT32_MAX)
-            return false;
-
-        const a64x_splice_unit &u = b.units[unit_idx];
-        const size_t tramp_bytes = static_cast<size_t>(u.nimports) * 20u;
-        const size_t need = ((u.total_size + 15u) & ~15u) + tramp_bytes;
-        map_size = (need + 16383u) & ~16383u;
-        void *p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-        if (p == MAP_FAILED)
-            return false;
-        mem = static_cast<uint8_t *>(p);
-
-        pthread_jit_write_protect_np(0);
-        std::memcpy(mem, b.code + u.code_off, u.total_size);
-        const uint64_t base = reinterpret_cast<uint64_t>(mem);
-
-        for (uint32_t i = 0; i < u.nrelocs; ++i) {
-            const a64x_splice_reloc &r = b.relocs[u.first_reloc + i];
-            const uint32_t orig = readU32(mem + r.insn_off);
-            uint32_t out = 0;
-            bool ok = false;
-            if (r.kind == A64X_SPLICE_RELOC_PAGE21)
-                ok = a64x_splice_patch_adrp(orig, base + r.insn_off, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_PAGEOFF12)
-                ok = a64x_splice_patch_pageoff12(orig, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_ADR21)
-                ok = a64x_splice_patch_adr(orig, base + r.insn_off, base + r.target_off, &out);
-            if (!ok) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + r.insn_off, out);
-        }
-
-        // Reuse one in-page trampoline per mocked target so ADRP+ADD pairs targeting the same import resolve identically.
-        std::map<std::string, uint64_t> tramp_for_key;
-        size_t tramp_off = (u.total_size + 15u) & ~15u;
-        auto getTramp = [&](const std::string &key, uint64_t target) -> uint64_t {
-            auto it = tramp_for_key.find(key);
-            if (it != tramp_for_key.end())
-                return it->second;
-            const uint64_t va = base + tramp_off;
-            writeU32(mem + tramp_off + 0, 0xD2800010u | (static_cast<uint32_t>((target >> 0) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 4, 0xF2A00010u | (static_cast<uint32_t>((target >> 16) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 8, 0xF2C00010u | (static_cast<uint32_t>((target >> 32) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 12, 0xF2E00010u | (static_cast<uint32_t>((target >> 48) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 16, 0xD61F0200u);
-            tramp_off += 20;
-            tramp_for_key[key] = va;
-            return va;
-        };
-
-        for (uint32_t i = 0; i < u.nimports; ++i) {
-            const a64x_splice_import &im = b.imports[u.first_import + i];
-            const char *sym = a64x_splice_str(&b, im.sym_off);
-            char key[128];
-            if (sym[0])
-                std::snprintf(key, sizeof(key), "%s+%lld", sym, static_cast<long long>(im.addend));
-            else
-                std::snprintf(key, sizeof(key), "0x%llx+%lld", static_cast<unsigned long long>(im.target_va),
-                              static_cast<long long>(im.addend));
-            auto it = import_mocks.find(key);
-            if (it == import_mocks.end()) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            const uint64_t tramp_va = getTramp(key, reinterpret_cast<uint64_t>(it->second));
-            uint32_t patched = 0;
-            bool ok = false;
-            if (im.is_call == A64X_SPLICE_IMP_B || im.is_call == A64X_SPLICE_IMP_BL)
-                ok = a64x_splice_patch_branch26(base + im.insn_off, tramp_va, im.is_call == A64X_SPLICE_IMP_BL,
-                                                &patched);
-            else if (im.is_call == A64X_SPLICE_IMP_PAGE21)
-                ok = a64x_splice_patch_adrp(readU32(mem + im.insn_off), base + im.insn_off, tramp_va, &patched);
-            else if (im.is_call == A64X_SPLICE_IMP_PAGEOFF12)
-                ok = a64x_splice_patch_pageoff12(readU32(mem + im.insn_off), tramp_va, &patched);
-            if (!ok) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + im.insn_off, patched);
-        }
-
-        sys_icache_invalidate(mem, map_size);
-        pthread_jit_write_protect_np(1);
-        return true;
-    }
-
-    template <typename Fn> Fn entry(const char *sym) const
-    {
-        const a64x_splice_unit &u = bundle->units[unit_idx];
-        for (uint32_t i = 0; i < u.nentries; ++i) {
-            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
-            if (std::strcmp(a64x_splice_str(bundle, e.sym_off), sym) == 0)
-                return reinterpret_cast<Fn>(mem + e.code_off);
-        }
-        return nullptr;
-    }
-
-    template <typename Fn> Fn entryByVa(uint64_t va) const
-    {
-        const a64x_splice_unit &u = bundle->units[unit_idx];
-        for (uint32_t i = 0; i < u.nentries; ++i) {
-            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
-            if (e.target_va == va)
-                return reinterpret_cast<Fn>(mem + e.code_off);
-        }
-        return nullptr;
-    }
-};
 
 // Mock dynamic loader hooks capturing dlopen/dlsym calls and routing to the real host libSwitchAMX symbols.
 struct MockDlState {
@@ -340,36 +176,28 @@ void mockOrigVdspMmul(const float *A, ptrdiff_t IA, const float *B, ptrdiff_t IB
     g_fb.last_ldc = IC;
 }
 
-ptrdiff_t mockOrigBox(const SwitchVImageBuffer *src, const SwitchVImageBuffer *dst, void *tmp, size_t ox, size_t oy,
-                      uint32_t kh, uint32_t kw, const uint8_t *bg, uint32_t flags)
+ptrdiff_t recordBlurFallback(int &counter, const SwitchVImageBuffer *src, const SwitchVImageBuffer *dst, uint32_t kh,
+                             uint32_t kw, uint32_t flags, ptrdiff_t ret)
 {
-    ++g_fb.box_calls;
+    ++counter;
     g_fb.last_A = src;
     g_fb.last_C = const_cast<SwitchVImageBuffer *>(dst);
     g_fb.last_M = kh;
     g_fb.last_N = kw;
     g_fb.last_flags = flags;
-    (void)tmp;
-    (void)ox;
-    (void)oy;
-    (void)bg;
-    return 4242;
+    return ret;
 }
 
-ptrdiff_t mockOrigTent(const SwitchVImageBuffer *src, const SwitchVImageBuffer *dst, void *tmp, size_t ox, size_t oy,
-                       uint32_t kh, uint32_t kw, const uint8_t *bg, uint32_t flags)
+ptrdiff_t mockOrigBox(const SwitchVImageBuffer *src, const SwitchVImageBuffer *dst, void *, size_t, size_t, uint32_t kh,
+                      uint32_t kw, const uint8_t *, uint32_t flags)
 {
-    ++g_fb.tent_calls;
-    g_fb.last_A = src;
-    g_fb.last_C = const_cast<SwitchVImageBuffer *>(dst);
-    g_fb.last_M = kh;
-    g_fb.last_N = kw;
-    g_fb.last_flags = flags;
-    (void)tmp;
-    (void)ox;
-    (void)oy;
-    (void)bg;
-    return 4343;
+    return recordBlurFallback(g_fb.box_calls, src, dst, kh, kw, flags, 4242);
+}
+
+ptrdiff_t mockOrigTent(const SwitchVImageBuffer *src, const SwitchVImageBuffer *dst, void *, size_t, size_t,
+                       uint32_t kh, uint32_t kw, const uint8_t *, uint32_t flags)
+{
+    return recordBlurFallback(g_fb.tent_calls, src, dst, kh, kw, flags, 4343);
 }
 
 int mockOrigBnnsMatMul(bool ta, bool tb, float alpha, const SwitchBnnsNDArray *A, const SwitchBnnsNDArray *B,
@@ -413,15 +241,11 @@ using BnnsTier0GemmFn = int (*)(uint32_t target, uint32_t transA, uint32_t trans
                                 uint64_t bias_dtype, const void *bias_ptr, size_t bias_bytes, uint32_t compute_flags,
                                 uint32_t pad, size_t *workspace_size_out, void *workspace_ptr, size_t workspace_bytes);
 
-int mockOrigBnnsGraphGemm(uint32_t target, uint32_t transA, uint32_t transB, size_t M, size_t N, size_t K,
-                          const SwitchBnnsInternalMatrixLayout *A_layout, uint64_t unused_x7, const void *A_ptr,
-                          size_t A_bytes, uint64_t A_is_packed, const SwitchBnnsInternalMatrixLayout *B_layout,
-                          const void *B_ptr, size_t B_bytes, uint32_t B_is_packed, uint32_t C_dtype, void *C_ptr,
-                          size_t C_bytes, size_t ldc, uint64_t bias_dtype, const void *bias_ptr, size_t bias_bytes,
-                          uint32_t min_compute_dtype, uint32_t single_threaded, size_t *workspace_size_out,
-                          void *workspace_ptr, size_t workspace_bytes)
+int recordBnnsGemmFallback(int &counter, uint32_t target, uint32_t transA, uint32_t transB, size_t M, size_t N,
+                           size_t K, const void *A_ptr, const void *B_ptr, void *C_ptr, size_t ldc, uint32_t C_dtype,
+                           size_t *workspace_size_out, size_t ws_val, int ret)
 {
-    ++g_fb.bnns_graph_gemm_calls;
+    ++counter;
     g_fb.last_order = static_cast<int>(target);
     g_fb.last_ta = static_cast<int>(transA);
     g_fb.last_tb = static_cast<int>(transB);
@@ -435,66 +259,30 @@ int mockOrigBnnsGraphGemm(uint32_t target, uint32_t transA, uint32_t transB, siz
     g_fb.last_ws_out = workspace_size_out;
     g_fb.last_flags = C_dtype;
     if (workspace_size_out)
-        *workspace_size_out = 4096u;
-    (void)A_layout;
-    (void)unused_x7;
-    (void)A_bytes;
-    (void)A_is_packed;
-    (void)B_layout;
-    (void)B_bytes;
-    (void)B_is_packed;
-    (void)C_bytes;
-    (void)bias_dtype;
-    (void)bias_ptr;
-    (void)bias_bytes;
-    (void)min_compute_dtype;
-    (void)single_threaded;
-    (void)workspace_ptr;
-    (void)workspace_bytes;
-    return 91;
+        *workspace_size_out = ws_val;
+    return ret;
+}
+
+int mockOrigBnnsGraphGemm(uint32_t target, uint32_t transA, uint32_t transB, size_t M, size_t N, size_t K,
+                          const SwitchBnnsInternalMatrixLayout *, uint64_t, const void *A_ptr, size_t, uint64_t,
+                          const SwitchBnnsInternalMatrixLayout *, const void *B_ptr, size_t, uint32_t, uint32_t C_dtype,
+                          void *C_ptr, size_t, size_t ldc, uint64_t, const void *, size_t, uint32_t, uint32_t,
+                          size_t *workspace_size_out, void *, size_t)
+{
+    return recordBnnsGemmFallback(g_fb.bnns_graph_gemm_calls, target, transA, transB, M, N, K, A_ptr, B_ptr, C_ptr, ldc,
+                                  C_dtype, workspace_size_out, 4096u, 91);
 }
 
 int mockOrigBnnsTier0Gemm(uint32_t target, uint32_t transA, uint32_t transB, size_t M, size_t N, size_t K, float alpha,
-                          float beta, const SwitchBnnsInternalMatrixLayout *A_layout, uint64_t unused_x7,
-                          const void *A_ptr, size_t A_bytes, uint64_t A_is_packed,
-                          const SwitchBnnsInternalMatrixLayout *B_layout, const void *B_ptr, size_t B_bytes,
-                          uint32_t B_is_packed, uint32_t C_dtype, void *C_ptr, size_t C_bytes, size_t ldc,
-                          uint64_t bias_dtype, const void *bias_ptr, size_t bias_bytes, uint32_t compute_flags,
-                          uint32_t pad, size_t *workspace_size_out, void *workspace_ptr, size_t workspace_bytes)
+                          float beta, const SwitchBnnsInternalMatrixLayout *, uint64_t, const void *A_ptr, size_t,
+                          uint64_t, const SwitchBnnsInternalMatrixLayout *, const void *B_ptr, size_t, uint32_t,
+                          uint32_t C_dtype, void *C_ptr, size_t, size_t ldc, uint64_t, const void *, size_t, uint32_t,
+                          uint32_t, size_t *workspace_size_out, void *, size_t)
 {
-    ++g_fb.bnns_tier0_gemm_calls;
-    g_fb.last_order = static_cast<int>(target);
-    g_fb.last_ta = static_cast<int>(transA);
-    g_fb.last_tb = static_cast<int>(transB);
-    g_fb.last_M = static_cast<int64_t>(M);
-    g_fb.last_N = static_cast<int64_t>(N);
-    g_fb.last_K = static_cast<int64_t>(K);
     g_fb.last_alpha = alpha;
     g_fb.last_beta = beta;
-    g_fb.last_A = A_ptr;
-    g_fb.last_B = B_ptr;
-    g_fb.last_C = C_ptr;
-    g_fb.last_ldc = static_cast<int64_t>(ldc);
-    g_fb.last_ws_out = workspace_size_out;
-    g_fb.last_flags = C_dtype;
-    if (workspace_size_out)
-        *workspace_size_out = 8192u;
-    (void)A_layout;
-    (void)unused_x7;
-    (void)A_bytes;
-    (void)A_is_packed;
-    (void)B_layout;
-    (void)B_bytes;
-    (void)B_is_packed;
-    (void)C_bytes;
-    (void)bias_dtype;
-    (void)bias_ptr;
-    (void)bias_bytes;
-    (void)compute_flags;
-    (void)pad;
-    (void)workspace_ptr;
-    (void)workspace_bytes;
-    return 92;
+    return recordBnnsGemmFallback(g_fb.bnns_tier0_gemm_calls, target, transA, transB, M, N, K, A_ptr, B_ptr, C_ptr, ldc,
+                                  C_dtype, workspace_size_out, 8192u, 92);
 }
 
 std::vector<float> makeRandomFloats(size_t n, uint32_t seed)
@@ -507,27 +295,20 @@ std::vector<float> makeRandomFloats(size_t n, uint32_t seed)
     return out;
 }
 
-TEST(AmxSpliceBundle, OpensCleanlyIsPureArmv80AndFitsReal24B119DscAdrpRange)
-{
-    const std::vector<uint8_t> raw = slurp(kBundlePath);
-    ASSERT_FALSE(raw.empty()) << kBundlePath;
+struct AmxSpliceBundle : SpliceBundleFixture {
+    void SetUp() override
+    {
+        openBundleFile(kBundlePath);
+    }
+};
 
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
+TEST_F(AmxSpliceBundle, OpensCleanlyIsPureArmv80AndFitsReal24B119DscAdrpRange)
+{
     EXPECT_EQ(b.nunits, 4u);
     EXPECT_EQ(b.nentries, 10u);
-
-    // Every single instruction word in every splice unit must be ARMv8.0-clean.
-    for (uint32_t ui = 0; ui < b.nunits; ++ui) {
-        const a64x_splice_unit &u = b.units[ui];
-        EXPECT_GT(u.text_size, 0u);
-        for (uint32_t o = 0; o < u.text_size; o += 4) {
-            const uint32_t w = readU32(b.code + u.code_off + o);
-            EXPECT_EQ(a64x_classify(w), A64X_OK)
-                << a64x_splice_str(&b, u.name_off) << "+0x" << std::hex << o << " word=0x" << w;
-        }
-    }
+    for (uint32_t ui = 0; ui < b.nunits; ++ui)
+        EXPECT_GT(b.units[ui].text_size, 0u);
+    EXPECT_EQ(verifyStrictArmv80(b, false), "");
 
     // Verify exact 24B119 DSC ADRP+ADD reach from every Accelerate library to libdyld (_dlopen, _dlsym).
     constexpr uint64_t kRealUnitVas[] = {0x2484078d4ull, 0x247b31210ull, 0x24759ee8cull,
@@ -544,13 +325,8 @@ TEST(AmxSpliceBundle, OpensCleanlyIsPureArmv80AndFitsReal24B119DscAdrpRange)
     }
 }
 
-TEST(AmxSpliceBundle, BlasSpliceGatesThresholdsOffloadsToMetalAndPreservesFallbackArgs)
+TEST_F(AmxSpliceBundle, BlasSpliceGatesThresholdsOffloadsToMetalAndPreservesFallbackArgs)
 {
-    const std::vector<uint8_t> raw = slurp(kBundlePath);
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
     LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "blas_24b119",
                           {
@@ -652,13 +428,8 @@ TEST(AmxSpliceBundle, BlasSpliceGatesThresholdsOffloadsToMetalAndPreservesFallba
     g_dl.return_null_handle = false;
 }
 
-TEST(AmxSpliceBundle, VdspAndVImageBlurSplicesEndToEnd)
+TEST_F(AmxSpliceBundle, VdspAndVImageBlurSplicesEndToEnd)
 {
-    const std::vector<uint8_t> raw = slurp(kBundlePath);
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
     LoadedUnit vdspUnit;
     ASSERT_TRUE(vdspUnit.load(b, "vdsp_24b119",
                               {
@@ -751,13 +522,8 @@ TEST(AmxSpliceBundle, VdspAndVImageBlurSplicesEndToEnd)
     EXPECT_LE(maxDiff, 1);
 }
 
-TEST(AmxSpliceBundle, BnnsMatMulAndFullyConnectedSplicesEndToEnd)
+TEST_F(AmxSpliceBundle, BnnsMatMulAndFullyConnectedSplicesEndToEnd)
 {
-    const std::vector<uint8_t> raw = slurp(kBundlePath);
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
     LoadedUnit bnnsUnit;
     ASSERT_TRUE(bnnsUnit.load(b, "bnns_24b119",
                               {

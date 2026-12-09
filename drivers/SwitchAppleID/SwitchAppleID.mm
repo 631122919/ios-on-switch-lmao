@@ -8,9 +8,9 @@
 #import "SwitchITunesCloud.h"
 #import "SwitchImageRebind.h"
 #import "SwitchMescal.h"
-#import "SwitchObjCABI.h"
 #import "SwitchPushToken.h"
 #import "AbsintheBag.h"
+#import "kits/SwitchObjC/SwitchObjCHook.h"
 
 #import <Security/Security.h>
 #include <dlfcn.h>
@@ -41,12 +41,7 @@ static BOOL switch_fairplay_agent_hooked;
 
 static constexpr NSUInteger kSwitchAMSBagValueTypeArray = 0;
 
-static NSError *switch_appleid_error(NSString *reason)
-{
-    return [NSError errorWithDomain:@"com.brunostjohn.switch.appleid"
-                               code:1
-                           userInfo:@{NSLocalizedDescriptionKey : reason}];
-}
+static constexpr const char *kSwitchAppleIDDomain = "com.brunostjohn.switch.appleid";
 
 CFDictionaryRef switch_appleid_downgrade_keychain_attributes(CFDictionaryRef attributes)
 {
@@ -253,32 +248,15 @@ static id switch_fairplay_device_type(id self, SEL selector)
     return nil;
 }
 
-static BOOL switch_is_own_method(Class cls, Method method, SEL selector)
-{
-    Class superclass = class_getSuperclass(cls);
-    return !superclass || method != class_getInstanceMethod(superclass, selector);
-}
-
 static BOOL switch_replace_method(Class target, const char *selectorName, const char *expectedRet,
                                   const char *const *expectedArgs, unsigned argCount, IMP replacement, IMP *originalOut,
-                                  BOOL *hookedFlag, NSString *label, NSError **error)
+                                  BOOL *hookedFlag, const char *label, NSError **error)
 {
-    if (*hookedFlag)
-        return YES;
-    SEL selector = sel_registerName(selectorName);
-    Method method = class_getInstanceMethod(target, selector);
-    if (!method || !switch_is_own_method(target, method, selector))
-        return YES;
-    if (!switch_objc_method_matches(method, expectedRet, expectedArgs, argCount, NULL, NULL)) {
-        if (error)
-            *error = switch_appleid_error([NSString stringWithFormat:@"Unexpected %@ ABI", label]);
-        return NO;
-    }
-    if (originalOut)
-        *originalOut = method_getImplementation(method);
-    class_replaceMethod(target, selector, replacement, method_getTypeEncoding(method));
-    __atomic_store_n(hookedFlag, YES, __ATOMIC_RELEASE);
-    return YES;
+    const SwitchObjCMethodSpec spec = {
+        selectorName, expectedRet, expectedArgs,         argCount, replacement,
+        originalOut,  hookedFlag,  kSwitchAppleIDDomain, label,
+    };
+    return switch_objc_replace_method(target, spec, error);
 }
 
 BOOL switch_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeychainManager, NSError **error)
@@ -301,13 +279,13 @@ BOOL switch_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeycha
             meta, "addItemWithServiceName:username:accessGroup:passwordData:options:error:", "v", kAcdItemArgs,
             sizeof(kAcdItemArgs) / sizeof(kAcdItemArgs[0]), reinterpret_cast<IMP>(switch_acd_add_item),
             &switch_original_acd_add, &switch_acd_add_hooked,
-            @"+[ACDKeychain addItemWithServiceName:username:accessGroup:passwordData:options:error:]", error);
+            "+[ACDKeychain addItemWithServiceName:username:accessGroup:passwordData:options:error:]", error);
         if (ok) {
             ok = switch_replace_method(
                 meta, "updateItemForServiceName:username:accessGroup:newValues:options:error:", "v", kAcdItemArgs,
                 sizeof(kAcdItemArgs) / sizeof(kAcdItemArgs[0]), reinterpret_cast<IMP>(switch_acd_update_item),
                 &switch_original_acd_update, &switch_acd_update_hooked,
-                @"+[ACDKeychain updateItemForServiceName:username:accessGroup:newValues:options:error:]", error);
+                "+[ACDKeychain updateItemForServiceName:username:accessGroup:newValues:options:error:]", error);
         }
     }
     if (ok && acdKeychainManager) {
@@ -317,14 +295,14 @@ BOOL switch_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeycha
             "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:",
             "v", kAcdMgrAddArgs, sizeof(kAcdMgrAddArgs) / sizeof(kAcdMgrAddArgs[0]),
             reinterpret_cast<IMP>(switch_acd_mgr_add_item), &switch_original_acd_mgr_add, &switch_acd_mgr_add_hooked,
-            @"+[ACDKeychainManager _keychainLock_addItem:...]", error);
+            "+[ACDKeychainManager _keychainLock_addItem:...]", error);
         if (ok) {
             ok = switch_replace_method(
                 meta,
                 "_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:",
                 "v", kAcdMgrSetArgs, sizeof(kAcdMgrSetArgs) / sizeof(kAcdMgrSetArgs[0]),
                 reinterpret_cast<IMP>(switch_acd_mgr_set_item), &switch_original_acd_mgr_set,
-                &switch_acd_mgr_set_hooked, @"+[ACDKeychainManager _setItem:...]", error);
+                &switch_acd_mgr_set_hooked, "+[ACDKeychainManager _setItem:...]", error);
         }
     }
     os_unfair_lock_unlock(&switch_appleid_lock);
@@ -351,8 +329,8 @@ BOOL switch_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class 
             if (!switch_objc_method_matches(frozenMethod, "@", kFrozenBagValueArgs,
                                             sizeof(kFrozenBagValueArgs) / sizeof(kFrozenBagValueArgs[0]), NULL, NULL)) {
                 if (error)
-                    *error =
-                        switch_appleid_error(@"Unexpected +[AMSBagValue frozenBagValueWithKey:value:valueType:] ABI");
+                    *error = switch_objc_hook_error(
+                        kSwitchAppleIDDomain, @"Unexpected +[AMSBagValue frozenBagValueWithKey:value:valueType:] ABI");
                 ok = NO;
             } else {
                 switch_bag_value_class = bagValueClass;
@@ -366,13 +344,13 @@ BOOL switch_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class 
         ok = switch_replace_method(bagShim, "arrayForKey:", "@", kArrayForKeyArgs,
                                    sizeof(kArrayForKeyArgs) / sizeof(kArrayForKeyArgs[0]),
                                    reinterpret_cast<IMP>(switch_array_for_key), &switch_original_array_for_key,
-                                   &switch_bag_array_hooked, @"-[ISAMSBagShim arrayForKey:]", error);
+                                   &switch_bag_array_hooked, "-[ISAMSBagShim arrayForKey:]", error);
     }
     if (ok) {
         ok = switch_replace_method(bagShim, "_bagValueForKey:valueType:", "@", kBagValueForKeyArgs,
                                    sizeof(kBagValueForKeyArgs) / sizeof(kBagValueForKeyArgs[0]),
                                    reinterpret_cast<IMP>(switch_bag_value_for_key), &switch_original_bag_value,
-                                   &switch_bag_value_hooked, @"-[ISAMSBagShim _bagValueForKey:valueType:]", error);
+                                   &switch_bag_value_hooked, "-[ISAMSBagShim _bagValueForKey:valueType:]", error);
     }
     os_unfair_lock_unlock(&switch_appleid_lock);
     return ok;
@@ -387,7 +365,7 @@ BOOL switch_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
     BOOL ok = switch_replace_method(
         userAgent, "_sharedComponentFairPlayDeviceType", "@", kFairPlayArgs,
         sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), reinterpret_cast<IMP>(switch_fairplay_device_type), NULL,
-        &switch_fairplay_agent_hooked, @"-[AMSUserAgent _sharedComponentFairPlayDeviceType]", error);
+        &switch_fairplay_agent_hooked, "-[AMSUserAgent _sharedComponentFairPlayDeviceType]", error);
     os_unfair_lock_unlock(&switch_appleid_lock);
     return ok;
 }

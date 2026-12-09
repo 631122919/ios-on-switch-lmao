@@ -34,6 +34,7 @@ exports_files(glob(["a64x/*"]) + [
     # Direct unit test inclusion of a64plan2 and a64kext helpers.
     "tools/a64kext.c",
     "tools/a64plan2.c",
+    "tools/tool_util.h",
     # kernel/tests' guard that the port record sets none of SpringBoard's never-dim keys
     "xnu/port-12377/switch-on-12377.diff",
 ])
@@ -90,6 +91,7 @@ MACHO_HDRS = [
     "macho/dsc.h",
     "macho/fips.h",
     "macho/macho.h",
+    "macho/macho_util.h",
     "macho/pretranslate.h",
     "macho/pt_edits.h",
     "macho/sha256.h",
@@ -174,8 +176,7 @@ filegroup(
     srcs = glob(["xnu/**"]),
 )
 
-# The kext prelinker for fileset kernelcaches (iPadOS 26/27): prelink.py runs its steps over a work directory
-# (paths.py). bindings*.py and check_got_order_17.py are the 26.5.2 bindings run as it was, with that run's paths.
+# The kext prelinker for fileset kernelcaches (iPadOS 26/27): prelink.py runs its steps over a work directory (paths.py).
 py_library(
     name = "prelink26",
     srcs = glob(

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "../SwitchMescal.h"
-#import "../SwitchObjCABI.h"
+#import "kits/SwitchObjC/SwitchObjCABI.h"
 
 #include <cassert>
 #include <objc/runtime.h>

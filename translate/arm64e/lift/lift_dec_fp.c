@@ -4,36 +4,6 @@
 #include <inttypes.h>
 #include <string.h>
 
-static uint16_t decode_fp8_to_f16(uint32_t imm8)
-{
-    uint32_t sign = (imm8 >> 7) & 1u;
-    uint32_t b = (imm8 >> 6) & 1u;
-    uint32_t cd = (imm8 >> 4) & 3u;
-    uint32_t efgh = imm8 & 0xFu;
-    uint32_t exp = ((b ^ 1u) << 4) | (b ? 0x0Cu : 0u) | cd;
-    return (uint16_t)((sign << 15) | (exp << 10) | (efgh << 6));
-}
-
-static uint32_t decode_fp8_to_f32(uint32_t imm8)
-{
-    uint32_t sign = (imm8 >> 7) & 1u;
-    uint32_t b = (imm8 >> 6) & 1u;
-    uint32_t cd = (imm8 >> 4) & 3u;
-    uint32_t efgh = imm8 & 0xFu;
-    uint32_t exp = ((b ^ 1u) << 7) | (b ? 0x7Cu : 0u) | cd;
-    return (sign << 31) | (exp << 23) | (efgh << 19);
-}
-
-static uint64_t decode_fp8_to_f64(uint32_t imm8)
-{
-    uint64_t sign = (imm8 >> 7) & 1u;
-    uint64_t b = (imm8 >> 6) & 1u;
-    uint64_t cd = (imm8 >> 4) & 3u;
-    uint64_t efgh = imm8 & 0xFu;
-    uint64_t exp = ((b ^ 1ull) << 10) | (b ? 0x3FCull : 0ull) | cd;
-    return (sign << 63) | (exp << 52) | (efgh << 48);
-}
-
 static uint32_t rd_fp_compute(struct lift_ctx *c, uint32_t ftype, uint32_t r)
 {
     if (ftype == 3) {
@@ -65,14 +35,14 @@ static bool lift_fp_imm(struct lift_ctx *c, uint32_t w)
     uint32_t imm8 = (w >> 13) & 0xFFu;
     uint32_t rd = w & 31u;
     if (ftype == 3) {
-        uint16_t bits = decode_fp8_to_f16(imm8);
+        uint16_t bits = ir_decode_fp8_to_f16(imm8);
         uint32_t t = ir_tmp(c);
         ir_emit(c, "  %%t%u = add i16 0, %u\n", t, (unsigned)bits);
         ir_wr_h_i16(c, rd, t);
         return true;
     }
     if (ftype == 0) {
-        uint32_t bits = decode_fp8_to_f32(imm8);
+        uint32_t bits = ir_decode_fp8_to_f32(imm8);
         uint32_t bi = ir_tmp(c), bf = ir_tmp(c);
         ir_emit(c, "  %%t%u = add i32 0, %u\n", bi, bits);
         ir_emit(c, "  %%t%u = bitcast i32 %%t%u to float\n", bf, bi);
@@ -80,7 +50,7 @@ static bool lift_fp_imm(struct lift_ctx *c, uint32_t w)
         return true;
     }
     if (ftype == 1) {
-        uint64_t bits = decode_fp8_to_f64(imm8);
+        uint64_t bits = ir_decode_fp8_to_f64(imm8);
         uint32_t bi = ir_tmp(c), bd = ir_tmp(c);
         ir_emit(c, "  %%t%u = add i64 0, %" PRIu64 "\n", bi, bits);
         ir_emit(c, "  %%t%u = bitcast i64 %%t%u to double\n", bd, bi);
@@ -104,48 +74,31 @@ static bool lift_fp_int_conv(struct lift_ctx *c, uint32_t w)
 
     if (rmode == 0 && opc == 6) {
         if (ftype == 3) {
-            uint32_t h16 = ir_rd_h_i16(c, rn);
-            uint32_t z = ir_tmp(c);
+            uint32_t h16 = ir_rd_h_i16(c, rn), z = ir_tmp(c);
             ir_emit(c, "  %%t%u = zext i16 %%t%u to %s\n", z, h16, is64 ? "i64" : "i32");
-            if (is64) {
-                ir_wr_x(c, rd, z);
-            } else {
-                ir_wr_w(c, rd, z);
-            }
+            ir_wr_gpr(c, is64, rd, z);
             return true;
         }
-        if (ftype == 0 && !is64) {
-            uint32_t v = ir_rd_v_as(c, rn, true, "<4 x i32>"), bi = ir_tmp(c);
-            ir_emit(c, "  %%t%u = extractelement <4 x i32> %%t%u, i32 0\n", bi, v);
-            ir_wr_w(c, rd, bi);
-            return true;
-        }
-        if (ftype == 1 && is64) {
-            uint32_t v = ir_rd_v_as(c, rn, true, "<2 x i64>"), bi = ir_tmp(c);
-            ir_emit(c, "  %%t%u = extractelement <2 x i64> %%t%u, i32 0\n", bi, v);
-            ir_wr_x(c, rd, bi);
+        if ((ftype == 0 && !is64) || (ftype == 1 && is64)) {
+            const char *vty = is64 ? "<2 x i64>" : "<4 x i32>";
+            uint32_t v = ir_rd_v_as(c, rn, true, vty), bi = ir_tmp(c);
+            ir_emit(c, "  %%t%u = extractelement %s %%t%u, i32 0\n", bi, vty, v);
+            ir_wr_gpr(c, is64, rd, bi);
             return true;
         }
         return false;
     }
     if (rmode == 0 && opc == 7) {
         if (ftype == 3) {
-            uint32_t g = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-            uint32_t tr = ir_tmp(c);
+            uint32_t g = ir_rd_gpr(c, is64, rn), tr = ir_tmp(c);
             ir_emit(c, "  %%t%u = trunc %s %%t%u to i16\n", tr, is64 ? "i64" : "i32", g);
             ir_wr_h_i16(c, rd, tr);
             return true;
         }
-        if (ftype == 0 && !is64) {
-            uint32_t g = ir_rd_w(c, rn), bf = ir_tmp(c);
-            ir_emit(c, "  %%t%u = bitcast i32 %%t%u to float\n", bf, g);
-            ir_wr_s(c, rd, bf);
-            return true;
-        }
-        if (ftype == 1 && is64) {
-            uint32_t g = ir_rd_x(c, rn), bd = ir_tmp(c);
-            ir_emit(c, "  %%t%u = bitcast i64 %%t%u to double\n", bd, g);
-            ir_wr_d(c, rd, bd);
+        if ((ftype == 0 && !is64) || (ftype == 1 && is64)) {
+            uint32_t g = ir_rd_gpr(c, is64, rn), bf = ir_tmp(c);
+            ir_emit(c, "  %%t%u = bitcast %s %%t%u to %s\n", bf, is64 ? "i64" : "i32", g, is64 ? "double" : "float");
+            wr_fp_compute(c, ftype, rd, bf);
             return true;
         }
         return false;
@@ -154,11 +107,9 @@ static bool lift_fp_int_conv(struct lift_ctx *c, uint32_t w)
         if (ftype == 2) {
             return false;
         }
-        uint32_t g = is64 ? ir_rd_x(c, rn) : ir_rd_w(c, rn);
-        const char *ity = is64 ? "i64" : "i32";
-        const char *fty = (ftype == 1) ? "double" : "float";
-        uint32_t cv = ir_tmp(c);
-        ir_emit(c, "  %%t%u = %s %s %%t%u to %s\n", cv, (opc == 2) ? "sitofp" : "uitofp", ity, g, fty);
+        uint32_t g = ir_rd_gpr(c, is64, rn), cv = ir_tmp(c);
+        ir_emit(c, "  %%t%u = %s %s %%t%u to %s\n", cv, (opc == 2) ? "sitofp" : "uitofp", is64 ? "i64" : "i32", g,
+                (ftype == 1) ? "double" : "float");
         wr_fp_compute(c, ftype, rd, cv);
         return true;
     }
@@ -166,29 +117,19 @@ static bool lift_fp_int_conv(struct lift_ctx *c, uint32_t w)
         if (ftype == 2) {
             return false;
         }
-        uint32_t fv = rd_fp_compute(c, ftype, rn);
         bool is_d = (ftype == 1);
-        enum lift_intr id;
-        const char *iname;
-        if (opc == 0) {
-            id = is64 ? (is_d ? INTR_FPTOSI_SAT_I64_F64 : INTR_FPTOSI_SAT_I64_F32)
-                      : (is_d ? INTR_FPTOSI_SAT_I32_F64 : INTR_FPTOSI_SAT_I32_F32);
-            iname = is64 ? (is_d ? "@llvm.fptosi.sat.i64.f64" : "@llvm.fptosi.sat.i64.f32")
-                         : (is_d ? "@llvm.fptosi.sat.i32.f64" : "@llvm.fptosi.sat.i32.f32");
-        } else {
-            id = is64 ? (is_d ? INTR_FPTOUI_SAT_I64_F64 : INTR_FPTOUI_SAT_I64_F32)
-                      : (is_d ? INTR_FPTOUI_SAT_I32_F64 : INTR_FPTOUI_SAT_I32_F32);
-            iname = is64 ? (is_d ? "@llvm.fptoui.sat.i64.f64" : "@llvm.fptoui.sat.i64.f32")
-                         : (is_d ? "@llvm.fptoui.sat.i32.f64" : "@llvm.fptoui.sat.i32.f32");
-        }
-        ir_use_intr(c, id);
-        uint32_t r = ir_tmp(c);
-        ir_emit(c, "  %%t%u = call %s %s(%s %%t%u)\n", r, is64 ? "i64" : "i32", iname, is_d ? "double" : "float", fv);
-        if (is64) {
-            ir_wr_x(c, rd, r);
-        } else {
-            ir_wr_w(c, rd, r);
-        }
+
+        static const enum lift_intr kSatId[2][2][2] = {
+            {{INTR_FPTOSI_SAT_I32_F32, INTR_FPTOSI_SAT_I32_F64}, {INTR_FPTOSI_SAT_I64_F32, INTR_FPTOSI_SAT_I64_F64}},
+            {{INTR_FPTOUI_SAT_I32_F32, INTR_FPTOUI_SAT_I32_F64}, {INTR_FPTOUI_SAT_I64_F32, INTR_FPTOUI_SAT_I64_F64}},
+        };
+
+        ir_use_intr(c, kSatId[opc][is64][is_d]);
+        uint32_t fv = rd_fp_compute(c, ftype, rn), r = ir_tmp(c);
+        const char *ity = is64 ? "i64" : "i32";
+        ir_emit(c, "  %%t%u = call %s @llvm.%s.sat.%s.%s(%s %%t%u)\n", r, ity, opc ? "fptoui" : "fptosi", ity,
+                is_d ? "f64" : "f32", is_d ? "double" : "float", fv);
+        ir_wr_gpr(c, is64, rd, r);
         return true;
     }
     return false;
@@ -284,10 +225,7 @@ static bool lift_fp_1src(struct lift_ctx *c, uint32_t w)
             ir_emit(c, "  %%t%u = fptrunc double %%t%u to float\n", s, d);
             ir_wr_s(c, rd, s);
         } else if (ftype == 1 && dst_ft == 3) {
-            uint32_t d = ir_rd_d(c, rn), h = ir_tmp(c), h16 = ir_tmp(c);
-            ir_emit(c, "  %%t%u = fptrunc double %%t%u to half\n", h, d);
-            ir_emit(c, "  %%t%u = bitcast half %%t%u to i16\n", h16, h);
-            ir_wr_h_i16(c, rd, h16);
+            ir_wr_h_from_f64(c, rd, ir_rd_d(c, rn));
         }
         return true;
     }
@@ -394,41 +332,26 @@ static bool lift_fp_2src_3src(struct lift_ctx *c, uint32_t w)
         uint32_t a = rd_fp_compute(c, ftype, rn);
         uint32_t b = rd_fp_compute(c, ftype, rm);
         uint32_t r = ir_tmp(c);
-        switch (opc) {
-        case 0:
-            ir_emit(c, "  %%t%u = fmul %s %%t%u, %%t%u\n", r, fty, a, b);
-            break;
-        case 1:
-            ir_emit(c, "  %%t%u = fdiv %s %%t%u, %%t%u\n", r, fty, a, b);
-            break;
-        case 2:
-            ir_emit(c, "  %%t%u = fadd %s %%t%u, %%t%u\n", r, fty, a, b);
-            break;
-        case 3:
-            ir_emit(c, "  %%t%u = fsub %s %%t%u, %%t%u\n", r, fty, a, b);
-            break;
-        case 4:
-            ir_use_intr(c, is_d ? INTR_MAXIMUM_F64 : INTR_MAXIMUM_F32);
-            ir_emit(c, "  %%t%u = call %s @llvm.maximum.%s(%s %%t%u, %s %%t%u)\n", r, fty, sfx, fty, a, fty, b);
-            break;
-        case 5:
-            ir_use_intr(c, is_d ? INTR_MINIMUM_F64 : INTR_MINIMUM_F32);
-            ir_emit(c, "  %%t%u = call %s @llvm.minimum.%s(%s %%t%u, %s %%t%u)\n", r, fty, sfx, fty, a, fty, b);
-            break;
-        case 6:
-            ir_use_intr(c, is_d ? INTR_MAXNUM_F64 : INTR_MAXNUM_F32);
-            ir_emit(c, "  %%t%u = call %s @llvm.maxnum.%s(%s %%t%u, %s %%t%u)\n", r, fty, sfx, fty, a, fty, b);
-            break;
-        case 7:
-            ir_use_intr(c, is_d ? INTR_MINNUM_F64 : INTR_MINNUM_F32);
-            ir_emit(c, "  %%t%u = call %s @llvm.minnum.%s(%s %%t%u, %s %%t%u)\n", r, fty, sfx, fty, a, fty, b);
-            break;
-        case 8: {
+        if (opc <= 3) {
+            static const char *const kBin[4] = {"fmul", "fdiv", "fadd", "fsub"};
+            ir_emit(c, "  %%t%u = %s %s %%t%u, %%t%u\n", r, kBin[opc], fty, a, b);
+        } else if (opc <= 7) {
+            static const char *const kIntr[4] = {"maximum", "minimum", "maxnum", "minnum"};
+
+            static const enum lift_intr kId[4][2] = {
+                {INTR_MAXIMUM_F32, INTR_MAXIMUM_F64},
+                {INTR_MINIMUM_F32, INTR_MINIMUM_F64},
+                {INTR_MAXNUM_F32, INTR_MAXNUM_F64},
+                {INTR_MINNUM_F32, INTR_MINNUM_F64},
+            };
+
+            ir_use_intr(c, kId[opc - 4][is_d]);
+            ir_emit(c, "  %%t%u = call %s @llvm.%s.%s(%s %%t%u, %s %%t%u)\n", r, fty, kIntr[opc - 4], sfx, fty, a, fty,
+                    b);
+        } else {
             uint32_t m = ir_tmp(c);
             ir_emit(c, "  %%t%u = fmul %s %%t%u, %%t%u\n", m, fty, a, b);
             ir_emit(c, "  %%t%u = fneg %s %%t%u\n", r, fty, m);
-            break;
-        }
         }
         wr_fp_compute(c, ftype, rd, r);
         return true;
@@ -445,41 +368,27 @@ static bool lift_fp_2src_3src(struct lift_ctx *c, uint32_t w)
         if (ftype == 2) {
             return false;
         }
-        if (ftype == 3 && !c->spec->fp16_widen) {
-            ir_use_intr(c, INTR_FMA_F64);
-            uint32_t an16 = ir_rd_h_i16(c, rn), am16 = ir_rd_h_i16(c, rm), aa16 = ir_rd_h_i16(c, ra);
-            uint32_t anh = ir_tmp(c), amh = ir_tmp(c), aah = ir_tmp(c);
-            uint32_t an = ir_tmp(c), am = ir_tmp(c), aa = ir_tmp(c);
-            ir_emit(c, "  %%t%u = bitcast i16 %%t%u to half\n", anh, an16);
-            ir_emit(c, "  %%t%u = bitcast i16 %%t%u to half\n", amh, am16);
-            ir_emit(c, "  %%t%u = bitcast i16 %%t%u to half\n", aah, aa16);
-            ir_emit(c, "  %%t%u = fpext half %%t%u to double\n", an, anh);
-            ir_emit(c, "  %%t%u = fpext half %%t%u to double\n", am, amh);
-            ir_emit(c, "  %%t%u = fpext half %%t%u to double\n", aa, aah);
-            if (o1 ^ o0) {
-                uint32_t neg = ir_tmp(c);
-                ir_emit(c, "  %%t%u = fneg double %%t%u\n", neg, an);
-                an = neg;
-            }
-            if (o1) {
-                uint32_t neg = ir_tmp(c);
-                ir_emit(c, "  %%t%u = fneg double %%t%u\n", neg, aa);
-                aa = neg;
-            }
-            uint32_t r = ir_tmp(c), rh = ir_tmp(c), r16 = ir_tmp(c);
-            ir_emit(c, "  %%t%u = call double @llvm.fma.f64(double %%t%u, double %%t%u, double %%t%u)\n", r, an, am,
-                    aa);
-            ir_emit(c, "  %%t%u = fptrunc double %%t%u to half\n", rh, r);
-            ir_emit(c, "  %%t%u = bitcast half %%t%u to i16\n", r16, rh);
-            ir_wr_h_i16(c, rd, r16);
-            return true;
-        }
-        bool is_d = (ftype == 1);
+        bool exact_h = (ftype == 3 && !c->spec->fp16_widen);
+        bool is_d = (ftype == 1 || exact_h);
         const char *fty = is_d ? "double" : "float";
         ir_use_intr(c, is_d ? INTR_FMA_F64 : INTR_FMA_F32);
-        uint32_t an = rd_fp_compute(c, ftype, rn);
-        uint32_t am = rd_fp_compute(c, ftype, rm);
-        uint32_t aa = rd_fp_compute(c, ftype, ra);
+        uint32_t an, am, aa;
+        if (exact_h) {
+            uint32_t regs[3] = {rn, rm, ra}, out[3];
+            for (int k = 0; k < 3; k++) {
+                uint32_t h16 = ir_rd_h_i16(c, regs[k]), h = ir_tmp(c);
+                out[k] = ir_tmp(c);
+                ir_emit(c, "  %%t%u = bitcast i16 %%t%u to half\n", h, h16);
+                ir_emit(c, "  %%t%u = fpext half %%t%u to double\n", out[k], h);
+            }
+            an = out[0];
+            am = out[1];
+            aa = out[2];
+        } else {
+            an = rd_fp_compute(c, ftype, rn);
+            am = rd_fp_compute(c, ftype, rm);
+            aa = rd_fp_compute(c, ftype, ra);
+        }
         if (o1 ^ o0) {
             uint32_t neg = ir_tmp(c);
             ir_emit(c, "  %%t%u = fneg %s %%t%u\n", neg, fty, an);
@@ -493,7 +402,11 @@ static bool lift_fp_2src_3src(struct lift_ctx *c, uint32_t w)
         uint32_t r = ir_tmp(c);
         ir_emit(c, "  %%t%u = call %s @llvm.fma.%s(%s %%t%u, %s %%t%u, %s %%t%u)\n", r, fty, is_d ? "f64" : "f32", fty,
                 an, fty, am, fty, aa);
-        wr_fp_compute(c, ftype, rd, r);
+        if (exact_h) {
+            ir_wr_h_from_f64(c, rd, r);
+        } else {
+            wr_fp_compute(c, ftype, rd, r);
+        }
         return true;
     }
     return false;

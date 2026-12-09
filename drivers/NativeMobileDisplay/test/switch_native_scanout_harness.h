@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <vector>
+#include "display_dc_test_model.h"
 #define IONewZero(type, count) new (std::nothrow) type[count]()
 #define SWITCH_FRAME_TIMELINE  1
 
@@ -24,20 +25,7 @@ __attribute__((format(printf, 1, 2))) inline void IOLog(const char *, ...)
     ++ioLogLines;
 }
 
-class OSObject {
-public:
-    unsigned refs = 1;
-
-    void retain()
-    {
-        ++refs;
-    }
-
-    void release()
-    {
-        --refs;
-    }
-};
+class OSObject : public display_test::RefCounted {};
 
 class IOMemoryMap : public OSObject {
 public:

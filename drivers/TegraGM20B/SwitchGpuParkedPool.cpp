@@ -434,33 +434,22 @@ bool AGXDeviceUserClient::reclaimParkedBo(uint64_t handle)
 	if (!bo->bindings) {
 		// Keep bo->buffer and bo->parkedBacking intact until concurrent submitters exit.
 		IOLockUnlock(lock_);
-		if (passSubmitters(false)) {
-			ReclaimedBacking *done = nullptr;
+		if (!passSubmitters(false)) {
 			IOLockLock(lock_);
-			if (!submitGate_.closed()) {
-				if (Bo *still = findBo(handle);
-				    still && still->parkState == SwitchGpuParkState::Reclaiming &&
-				    !still->bindings && still->reclaimPayload)
-					done = detachReclaimedLocked(still);
+			if (submitGate_.closed()) {
+				IOLockUnlock(lock_);
+				return false;
+			}
+			if (!__atomic_load_n(&retirementStopped_, __ATOMIC_ACQUIRE) &&
+			    releaseCall_) {
+				if (Bo *still = findBo(handle))
+					parkFinishReclaimLocked(still);
+				IOLockUnlock(lock_);
+				return true;
 			}
 			IOLockUnlock(lock_);
-			if (done)
-				releaseReclaimedOne(done);
-			return true;
+			passSubmitters(true);
 		}
-		IOLockLock(lock_);
-		if (submitGate_.closed()) {
-			IOLockUnlock(lock_);
-			return false;
-		}
-		if (!__atomic_load_n(&retirementStopped_, __ATOMIC_ACQUIRE) && releaseCall_) {
-			if (Bo *still = findBo(handle))
-				parkFinishReclaimLocked(still);
-			IOLockUnlock(lock_);
-			return true;
-		}
-		IOLockUnlock(lock_);
-		passSubmitters(true);
 		ReclaimedBacking *done = nullptr;
 		IOLockLock(lock_);
 		if (!submitGate_.closed()) {

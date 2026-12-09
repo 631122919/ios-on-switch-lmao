@@ -53,6 +53,7 @@ host_library(
         "//translate/arm64e:macho/dsc.h",
         "//translate/arm64e:macho/fips.h",
         "//translate/arm64e:macho/macho.h",
+        "//translate/arm64e:macho/macho_util.h",
         "//translate/arm64e:macho/pretranslate.h",
         "//translate/arm64e:macho/pt_edits.h",
         "//translate/arm64e:macho/sha256.h",
@@ -75,6 +76,7 @@ host_test(
 host_test(
     name = "semantics_test",
     srcs = [
+        "arm64_state_jit.h",
         "fp_semantics.c",
         "lse_semantics.c",
         "semantics_test.cpp",
@@ -120,7 +122,10 @@ host_test(
 
 host_test(
     name = "vlive_test",
-    srcs = ["vlive.c"],
+    srcs = [
+        "arm64_state_jit.h",
+        "vlive.c",
+    ],
     args = ["/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"],
     copts = ["-fno-sanitize=function"],
     gtest_main = False,
@@ -142,7 +147,7 @@ host_test(
     srcs = [
         "kernel_kind_test.c",
         "kernel_kind_test.cpp",
-        "//translate/arm64e:xnu/bsd/sys/a64x_xnu.h",
+        "//kernel/switch:include/switch/a64x.h",
     ],
     deps = [
         ":macho",
@@ -157,7 +162,10 @@ host_test(
         "a64plan2_harness.h",
         "a64plan2_test.cpp",
     ],
-    additional_compiler_inputs = ["//translate/arm64e:tools/a64plan2.c"],
+    additional_compiler_inputs = [
+        "//translate/arm64e:tools/a64plan2.c",
+        "//translate/arm64e:tools/tool_util.h",
+    ],
     deps = [
         ":macho",
         "//translate/arm64e/opt:a64opt",
@@ -172,6 +180,7 @@ host_test(
     ],
     deps = [
         ":a64x",
+        ":macho",
         "//translate/arm64e/opt:a64opt",
     ],
 )

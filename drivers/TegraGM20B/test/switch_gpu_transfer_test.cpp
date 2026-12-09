@@ -5,6 +5,10 @@
 #include "bazel/testing/require.h"
 #include "drivers/TegraGM20B/SwitchGpuBacking.h"
 
+#define SWITCH_BACKING_STUB_NO_SURFACE 1
+#define SWITCH_BACKING_STUB_CUSTOM_CACHE 1
+#include "drivers/TegraGM20B/test/switch_gpu_backing_stubs.h"
+
 namespace
 {
 constexpr uint32_t kRead = SWITCH_GPU_BACKING_READ, kWrite = SWITCH_GPU_BACKING_WRITE;
@@ -68,54 +72,10 @@ void convert(switch_gpu_backing *backing, switch_gpu_cpu_lease *lease)
 }
 
 extern "C" {
-struct tgm_coh;
-
-tgm_coh *tgm_coh_find_pa(uint64_t)
-{
-	return nullptr;
-}
-
-void tgm_views_sweep(tgm_coh *)
-{
-}
-
-void tgm_views_deferred_lock(uint32_t, uint32_t)
-{
-}
-
-void tgm_coherency_put(tgm_coh *)
-{
-}
-
-int tegra_gm20b_surface_tiled(uint64_t)
-{
-	return 0;
-}
-
-int switch_gpu_backing_prepare_retirement()
-{
-	return 0;
-}
-
-void switch_gpu_backing_schedule_retirement()
-{
-}
-
-void switch_gpu_backing_arm_expiry(uint64_t)
-{
-}
-
-uint64_t switch_gpu_backing_time_ns()
-{
-	return 100;
-}
-
 void switch_gpu_backing_cache(const uint64_t *, uint32_t, uint64_t, uint64_t, int op)
 {
 	cacheOps.push_back(op);
 }
-
-void switch_gpu_backing_retire();
 
 int switch_gpu_surface_adopt(void *, switch_gpu_backing *);
 
@@ -146,10 +106,6 @@ int switch_gpu_surface_adopt(void *, switch_gpu_backing *);
 uint32_t switch_gpu_surface_users(void *)
 {
 	return descriptorUsers;
-}
-
-void switch_gpu_surface_descriptor_hold(void *, int)
-{
 }
 
 void switch_gpu_surface_finish(void *descriptor)

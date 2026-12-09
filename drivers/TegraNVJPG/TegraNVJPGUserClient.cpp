@@ -48,6 +48,7 @@
 #include "TegraNVJPGMapping.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../../kits/SwitchDMA/SwitchHwPage.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineUserClient.h"
 #include "../../kits/SwitchMath/SwitchMath.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
 #include "TegraNVJPGRepack.h"
@@ -816,28 +817,11 @@ OSDefineMetaClassAndStructors(AppleJPEGDriver, IOService)
 {
     if (!tegra_nvjpg_ready())
         return kIOReturnNotReady;
-    if (__atomic_add_fetch(&gConnections, 1, __ATOMIC_SEQ_CST) > kMaxConnections) {
-        __atomic_sub_fetch(&gConnections, 1, __ATOMIC_SEQ_CST);
-        return kIOReturnNoResources;
-    }
-    AppleJPEGDriverUserClient *client = OSTypeAlloc(AppleJPEGDriverUserClient);
-    if (!client || !client->initWithTask(task, securityID, type, properties)) {
-        if (client)
-            client->release();
-        __atomic_sub_fetch(&gConnections, 1, __ATOMIC_SEQ_CST);
-        return kIOReturnNoMemory;
-    }
-    if (!client->setUp(task) || !client->attach(this)) {  // from setUp on, free() gives the slot back
-        client->release();
-        return kIOReturnNoMemory;
-    }
-    if (!client->start(this)) {
-        client->detach(this);
-        client->release();
-        return kIOReturnError;
-    }
-    *handler = client;
-    return kIOReturnSuccess;
+    return switch_engine_new_user_client<AppleJPEGDriverUserClient>(
+        this, &gConnections, kMaxConnections, task, securityID, type, properties, handler,
+        [task](AppleJPEGDriverUserClient *client) {
+            return client->setUp(task);  // from setUp on, free() gives the slot back
+        });
 }
 
 namespace {
@@ -894,18 +878,8 @@ extern "C" int tegra_nvjpg_publish(void)
     service->setProperty("TegraNVJPGWritesClipped", t->clipped);
     service->setProperty("IOUserClientClass", "AppleJPEGDriverUserClient");
     service->setName("TegraNVJPG");  // not "AppleJPEGDriver": JPEGH1.videoencoder name-matches it (see the top)
-    if (!service->attach(resources)) {
-        service->release();
-        IOLog("TegraNVJPG: J3 FAIL could not attach the service\n");
+    if (!switch_engine_publish_service(service, resources, "TegraNVJPG", "J3"))
         return -12;
-    }
-    if (!service->start(resources)) {
-        service->detach(resources);
-        service->release();
-        IOLog("TegraNVJPG: J3 FAIL could not start the service\n");
-        return -12;
-    }
-    service->registerService();
     tegra_nvjpg_set_idle_reclaim(idleReclaim);
     IOLog("TegraNVJPG: J3 ok AppleJPEGDriver published (user client AppleJPEGDriverUserClient; formats %#x, sampling "
           "%#x, scales %#x, interchange formats %u, writes %s)\n",

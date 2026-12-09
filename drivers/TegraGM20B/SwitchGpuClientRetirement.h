@@ -308,7 +308,6 @@ void AGXDeviceUserClient::retireBatch()
 	releasePromises(false);
 	IOLockUnlock(lock_);
 	uint32_t idx = readyCount;
-#ifdef KERNEL
 	bool needsL2Flush = false;
 	for (auto *record = ready; record; record = record->next) {
 		const bool external = idx ? clean[--idx] : false;
@@ -327,6 +326,7 @@ void AGXDeviceUserClient::retireBatch()
 		IOLockUnlock(unmapLock_);
 	}
 	bool deferredFlush = false;
+#ifdef KERNEL
 	if (needsL2Flush && ready) {
 		auto *flushBatch = IONew(L2FlushBatch, 1);
 		if (flushBatch) {
@@ -347,34 +347,14 @@ void AGXDeviceUserClient::retireBatch()
 		if (!deferredFlush)
 			tgm_ltc_flush();
 	}
+#else
+	if (needsL2Flush)
+		tgm_ltc_flush();
+#endif
 	IOLockLock(lock_);
 	unmapping_ = nullptr;
 	if (!deferredFlush)
 		finishRetiredLocked(ready);
-#else
-	bool needsL2Flush = false;
-	for (auto *record = ready; record; record = record->next) {
-		const bool external = idx ? clean[--idx] : false;
-		IOLockLock(unmapLock_);
-		if (record->mapping) {
-			if (external)
-				switch_gpu_mapping_mark_l2_clean(record->mapping);
-			if (record->needsL2Flush ||
-			    switch_gpu_mapping_needs_ltc_flush(record->mapping))
-				needsL2Flush = true;
-			switch_gpu_mapping_mark_l2_flushed(record->mapping);
-			switch_gpu_vm_unmap(vm_, &record->mapping);
-		} else if (record->needsL2Flush) {
-			needsL2Flush = true;
-		}
-		IOLockUnlock(unmapLock_);
-	}
-	if (needsL2Flush)
-		tgm_ltc_flush();
-	IOLockLock(lock_);
-	unmapping_ = nullptr;
-	finishRetiredLocked(ready);
-#endif
 	installPendingBinds();
 	Bo *release = nullptr;
 	for (uint32_t count = 0; readyBos_ && count < batch; ++count) {
@@ -404,15 +384,11 @@ void AGXDeviceUserClient::retireBatch()
 		thread_call_enter(retireCall_);
 	IOLockWakeup(lock_, &retired_, false);
 	IOLockUnlock(lock_);
-	if (!left.bos && !left.indexes && !left.bindings) {
-#ifdef KERNEL
-		BoIndex::releaseRetired(retiredTokens);
-#endif
-		return;
-	}
 #ifdef KERNEL
 	BoIndex::releaseRetired(retiredTokens);
 #endif
+	if (!left.bos && !left.indexes && !left.bindings)
+		return;
 	if (!mutation && passSubmitters(false)) {
 		dropLeft(left);
 		return;
@@ -562,18 +538,8 @@ void AGXDeviceUserClient::takeRetiredOverlaps(uint64_t va, uint64_t bytes)
 
 void AGXDeviceUserClient::retire(RetiredBinding *record)
 {
-	for (uint32_t slot = 0; slot < kMaxChannels; ++slot) {
-		record->snapshots[slot] = {};
-		if (chans_[slot]) {
-			switch_gpu_chan_next_token(chans_[slot], &record->snapshots[slot]);
-			record->snapshots[slot].value = uint32_t(record->snapshots[slot].value - 1);
-			tgm_chan_need(chans_[slot], uint32_t(record->snapshots[slot].value));
-		} else if (retiringChans_[slot].active) {
-			record->snapshots[slot] = {0, retiringChans_[slot].resetGeneration,
-						   SWITCH_GPU_ENGINE_GM20B,
-						   retiringChans_[slot].queue};
-		}
-	}
+	for (uint32_t slot = 0; slot < kMaxChannels; ++slot)
+		snapshotBindingSlotLocked(record, slot);
 	record->submitWaitMask = 0;
 	record->submitWaitGen = 0;
 	record->unsealed = true;

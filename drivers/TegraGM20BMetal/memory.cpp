@@ -49,6 +49,37 @@ uint64_t Device::chunkSize(const std::vector<Chunk> &chunks, uint64_t cap, uint6
     return (size + align - 1) & ~(align - 1);
 }
 
+// lock_ held through `l`: finishes an off-lock chunk allocation, freeing `bo` if closing_ raced in
+bool Device::finishOffLockAlloc(std::unique_lock<gm20b::Mutex> &l, bool made, Bo &bo)
+{
+    if (!made) {
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+        return false;
+    }
+    if (closing_) {
+        l.unlock();
+        k_.free(bo);
+        l.lock();
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+        return false;
+    }
+    if (--offLockChunkOps_ == 0)
+        chunkReady_.notify_all();
+    return true;
+}
+
+uint32_t Device::takeChunkSlot(std::vector<Chunk> &chunks)
+{
+    uint32_t c = 0;
+    while (c < chunks.size() && chunkSlotOccupied(chunks[c]))
+        ++c;
+    if (c == chunks.size())
+        chunks.emplace_back();
+    return c;
+}
+
 // lock_ held through `l` (released across the kernel's call); the chunk's index in chunks_
 bool Device::newChunk(uint64_t size, bool dedicated, std::unique_lock<gm20b::Mutex> &l, uint32_t &index)
 {
@@ -62,28 +93,11 @@ bool Device::newChunk(uint64_t size, bool dedicated, std::unique_lock<gm20b::Mut
     if (made)
         set_.add(k_, ch.bo, TegraGM20BSurfaceRead);
     l.lock();
-    if (!made) {
-        if (--offLockChunkOps_ == 0)
-            chunkReady_.notify_all();
+    if (!finishOffLockAlloc(l, made, ch.bo))
         return false;
-    }
-    if (closing_) {
-        l.unlock();
-        k_.free(ch.bo);
-        l.lock();
-        if (--offLockChunkOps_ == 0)
-            chunkReady_.notify_all();
-        return false;
-    }
-    if (--offLockChunkOps_ == 0)
-        chunkReady_.notify_all();
     ch.memory = ch.bo.cpu;
     ch.bytes = size;
-    uint32_t c = 0;
-    while (c < chunks_.size() && chunkSlotOccupied(chunks_[c]))
-        c++;
-    if (c == chunks_.size())
-        chunks_.emplace_back();
+    const uint32_t c = takeChunkSlot(chunks_);
     if (!dedicated) {
         ch.free[0] = size;
         poolFree_ += size;
@@ -358,23 +372,8 @@ void Device::poolFree(Span &s, DeferredFrees &deferred)
         s = {};
         return;
     }
-    uint64_t offset = s.offset, bytes = s.bytes;
-    poolFree_ += bytes;
-    auto next = ch.free.lower_bound(offset);
-    if (next != ch.free.end() && offset + bytes == next->first) {
-        bytes += next->second;
-        next = ch.free.erase(next);
-    }
-    bool merged = false;
-    if (next != ch.free.begin()) {
-        auto prev = std::prev(next);
-        if (prev->first + prev->second == offset) {
-            prev->second += bytes;
-            merged = true;
-        }
-    }
-    if (!merged)
-        ch.free[offset] = bytes;
+    poolFree_ += s.bytes;
+    coalesceFree(ch.free, s.offset, s.bytes);
     s = {};
     // an empty chunk goes back while the others keep a chunk's worth free (the grower's own mark), so the pool
     // shrinks after a burst instead of holding its peak for good (r8a: 320 MB in 20 chunks from 15:18 on, the screen idle)
@@ -695,28 +694,11 @@ bool Device::newTiledChunk(std::vector<Chunk> &chunks, uint32_t kind, uint64_t s
             set_.add(k_, ch.bo, TegraGM20BSurfaceWrite);
     }
     l.lock();
-    if (!made) {
-        if (--offLockChunkOps_ == 0)
-            chunkReady_.notify_all();
+    if (!finishOffLockAlloc(l, made, ch.bo))
         return false;
-    }
-    if (closing_) {
-        l.unlock();
-        k_.free(ch.bo);
-        l.lock();
-        if (--offLockChunkOps_ == 0)
-            chunkReady_.notify_all();
-        return false;
-    }
-    if (--offLockChunkOps_ == 0)
-        chunkReady_.notify_all();
     ch.memory = ch.bo.cpu;
     ch.bytes = size;
-    uint32_t c = 0;
-    while (c < chunks.size() && chunkSlotOccupied(chunks[c]))
-        c++;
-    if (c == chunks.size())
-        chunks.emplace_back();
+    const uint32_t c = takeChunkSlot(chunks);
     if (!dedicated)
         ch.free[0] = size;
     chunks[c] = std::move(ch);
@@ -832,22 +814,7 @@ void Device::tiledFree(std::vector<Chunk> &chunks, Span &s, DeferredFrees &defer
         s = {};
         return;
     }
-    uint64_t offset = s.offset, bytes = s.bytes;
-    auto next = ch.free.lower_bound(offset);
-    if (next != ch.free.end() && offset + bytes == next->first) {
-        bytes += next->second;
-        next = ch.free.erase(next);
-    }
-    bool merged = false;
-    if (next != ch.free.begin()) {
-        auto prev = std::prev(next);
-        if (prev->first + prev->second == offset) {
-            prev->second += bytes;
-            merged = true;
-        }
-    }
-    if (!merged)
-        ch.free[offset] = bytes;
+    coalesceFree(ch.free, s.offset, s.bytes);
     s = {};
     // an empty chunk goes back while the others keep a chunk's worth free, as the pool's do: a burst's peak is not held for
     // good (boot 15: backboardd's chunks stayed at 912 MB after its keyboard's burst)
@@ -985,30 +952,13 @@ bool Device::createControlBuffer(uint64_t length, Buffer &buffer)
     if (made)
         set_.add(k_, chunk.bo, TegraGM20BSurfaceRead);
     lock.lock();
-    if (!made) {
-        if (--offLockChunkOps_ == 0)
-            chunkReady_.notify_all();
+    if (!finishOffLockAlloc(lock, made, chunk.bo))
         return false;
-    }
-    if (closing_) {
-        lock.unlock();
-        k_.free(chunk.bo);
-        lock.lock();
-        if (--offLockChunkOps_ == 0)
-            chunkReady_.notify_all();
-        return false;
-    }
-    if (--offLockChunkOps_ == 0)
-        chunkReady_.notify_all();
     chunk.memory = chunk.bo.cpu;
     chunk.bytes = chunk.used = chunk.bo.bytes;
     chunk.dedicated = true;
     std::vector<Chunk> &pool = chunk.bo.gpuVolatile ? volatileWcChunks_ : wcChunks_;
-    uint32_t index = 0;
-    while (index < pool.size() && chunkSlotOccupied(pool[index]))
-        ++index;
-    if (index == pool.size())
-        pool.emplace_back();
+    const uint32_t index = takeChunkSlot(pool);
     buffer.span = {index, 0, chunk.bytes, chunk.bo.va, chunk.bo.cpu};
     buffer.va = chunk.bo.va;
     buffer.cpu = chunk.bo.cpu;
@@ -1080,29 +1030,12 @@ bool Device::wcPoolAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &
                 set_.add(k_, ch.bo, memberAccess);
         }
         l.lock();
-        if (!made) {
-            if (--offLockChunkOps_ == 0)
-                chunkReady_.notify_all();
+        if (!finishOffLockAlloc(l, made, ch.bo))
             return false;  // the GPU pool is full: pool memory instead (createBuffer)
-        }
-        if (closing_) {
-            l.unlock();
-            k_.free(ch.bo);
-            l.lock();
-            if (--offLockChunkOps_ == 0)
-                chunkReady_.notify_all();
-            return false;
-        }
-        if (--offLockChunkOps_ == 0)
-            chunkReady_.notify_all();
         ch.memory = ch.bo.cpu;
         ch.bytes = size;
         ch.dedicated = dedicated;
-        uint32_t c = 0;
-        while (c < pool.size() && chunkSlotOccupied(pool[c]))
-            c++;
-        if (c == pool.size())
-            pool.emplace_back();
+        const uint32_t c = takeChunkSlot(pool);
         if (dedicated) {
             ch.used = bytes;
             ch.highWater = bytes;
@@ -1141,22 +1074,7 @@ void Device::wcPoolFree(std::vector<Chunk> &pool, Span &s, DeferredFrees &deferr
         s = {};
         return;
     }
-    uint64_t offset = s.offset, bytes = s.bytes;
-    auto next = ch.free.lower_bound(offset);
-    if (next != ch.free.end() && offset + bytes == next->first) {
-        bytes += next->second;
-        next = ch.free.erase(next);
-    }
-    bool merged = false;
-    if (next != ch.free.begin()) {
-        auto prev = std::prev(next);
-        if (prev->first + prev->second == offset) {
-            prev->second += bytes;
-            merged = true;
-        }
-    }
-    if (!merged)
-        ch.free[offset] = bytes;
+    coalesceFree(ch.free, s.offset, s.bytes);
     s = {};
     // an empty chunk goes back to the GPU pool while another empty one stays for the next burst: the compositor's pool
     // share follows what Core Animation holds, not its peak (r8a: the compositor 107 MiB of the pool at 15:16, 63 after,

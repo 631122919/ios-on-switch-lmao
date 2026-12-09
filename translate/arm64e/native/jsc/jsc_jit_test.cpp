@@ -2,146 +2,22 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
-#include <sys/mman.h>
-
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "bazel/testing/source_text.h"
-
-extern "C" {
-#include "translate/arm64e/a64x/a64x.h"
-#include "translate/arm64e/macho/splice.h"
-}
+#include "translate/arm64e/native/splice_test_harness.h"
 
 namespace {
 
+using namespace switch_test;
 using ::testing::HasSubstr;
 
 constexpr const char *kSplicePath = "translate/arm64e/native/jsc/jsc_jit_24b119.a64xsplice";
-
-std::vector<uint8_t> slurp(const char *path)
-{
-    std::ifstream f(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-}
-
-uint32_t readU32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-void writeU32(uint8_t *p, uint32_t v)
-{
-    memcpy(p, &v, sizeof(v));
-}
-
-struct LoadedJscUnit {
-    uint8_t *mem = nullptr;
-    size_t map_size = 0;
-    const a64x_splice_bundle *bundle = nullptr;
-    uint32_t unit_idx = 0;
-
-    LoadedJscUnit() = default;
-    LoadedJscUnit(const LoadedJscUnit &) = delete;
-    LoadedJscUnit &operator=(const LoadedJscUnit &) = delete;
-
-    ~LoadedJscUnit()
-    {
-        if (mem)
-            munmap(mem, map_size);
-    }
-
-    bool load(const a64x_splice_bundle &b, const char *unit_name,
-              const std::map<uint64_t, const void *> &va_import_mocks = {})
-    {
-        bundle = &b;
-        unit_idx = UINT32_MAX;
-        for (uint32_t i = 0; i < b.nunits; i++) {
-            if (strcmp(a64x_splice_str(&b, b.units[i].name_off), unit_name) == 0) {
-                unit_idx = i;
-                break;
-            }
-        }
-        if (unit_idx == UINT32_MAX)
-            return false;
-        const a64x_splice_unit &u = b.units[unit_idx];
-        const size_t tramp_bytes = static_cast<size_t>(u.nimports) * 20u;
-        const size_t need = ((u.total_size + 15u) & ~15u) + tramp_bytes;
-        map_size = (need + 16383u) & ~16383u;
-        void *p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-        if (p == MAP_FAILED)
-            return false;
-        mem = static_cast<uint8_t *>(p);
-        pthread_jit_write_protect_np(0);
-        memcpy(mem, b.code + u.code_off, u.total_size);
-        const uint64_t base = reinterpret_cast<uint64_t>(mem);
-        for (uint32_t i = 0; i < u.nrelocs; i++) {
-            const a64x_splice_reloc &r = b.relocs[u.first_reloc + i];
-            uint32_t orig = readU32(mem + r.insn_off), out = 0;
-            bool ok = false;
-            if (r.kind == A64X_SPLICE_RELOC_PAGE21)
-                ok = a64x_splice_patch_adrp(orig, base + r.insn_off, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_PAGEOFF12)
-                ok = a64x_splice_patch_pageoff12(orig, base + r.target_off, &out);
-            else if (r.kind == A64X_SPLICE_RELOC_ADR21)
-                ok = a64x_splice_patch_adr(orig, base + r.insn_off, base + r.target_off, &out);
-            if (!ok) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + r.insn_off, out);
-        }
-        size_t tramp_off = (u.total_size + 15u) & ~15u;
-        for (uint32_t i = 0; i < u.nimports; i++) {
-            const a64x_splice_import &im = b.imports[u.first_import + i];
-            auto it = va_import_mocks.find(im.target_va);
-            if (it == va_import_mocks.end()) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            const uint64_t target = reinterpret_cast<uint64_t>(it->second);
-            const uint64_t tramp_va = base + tramp_off;
-            // Trampoline: movz/movk x16, #target; br x16 (x16 is scratch in both Loop 1 and Loop 2).
-            writeU32(mem + tramp_off + 0, 0xD2800010u | (static_cast<uint32_t>((target >> 0) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 4, 0xF2A00010u | (static_cast<uint32_t>((target >> 16) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 8, 0xF2C00010u | (static_cast<uint32_t>((target >> 32) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 12, 0xF2E00010u | (static_cast<uint32_t>((target >> 48) & 0xFFFFu) << 5));
-            writeU32(mem + tramp_off + 16, 0xD61F0200u);
-            uint32_t br = 0;
-            if (!a64x_splice_patch_branch26(base + im.insn_off, tramp_va, im.is_call == A64X_SPLICE_IMP_BL, &br)) {
-                pthread_jit_write_protect_np(1);
-                return false;
-            }
-            writeU32(mem + im.insn_off, br);
-            tramp_off += 20;
-        }
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(mem, map_size);
-        return true;
-    }
-
-    void *entryByVa(uint64_t target_va) const
-    {
-        const a64x_splice_unit &u = bundle->units[unit_idx];
-        for (uint32_t i = 0; i < u.nentries; i++) {
-            const a64x_splice_entry &e = bundle->entries[u.first_entry + i];
-            if (e.target_va == target_va)
-                return mem + e.code_off;
-        }
-        return nullptr;
-    }
-};
 
 struct FakeAssemblerBuffer {
     uint8_t *m_buffer;
@@ -249,13 +125,15 @@ std::vector<uint32_t> buildInstructionCorpus()
     return v;
 }
 
-TEST(JscJit24B119, PackedUnitIsArmv80AndMatchesExpectedTargets)
+struct JscJit24B119 : SpliceBundleFixture {
+    void SetUp() override
+    {
+        openBundleFile(kSplicePath);
+    }
+};
+
+TEST_F(JscJit24B119, PackedUnitIsArmv80AndMatchesExpectedTargets)
 {
-    auto raw = slurp(kSplicePath);
-    ASSERT_FALSE(raw.empty());
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
     ASSERT_EQ(b.nunits, 1u);
     ASSERT_EQ(b.ninplace, 1u);
 
@@ -263,11 +141,7 @@ TEST(JscJit24B119, PackedUnitIsArmv80AndMatchesExpectedTargets)
     EXPECT_STREQ(a64x_splice_str(&b, u.name_off), "jsc_jit_24b119");
     EXPECT_EQ(u.nentries, 3u);
     EXPECT_EQ(u.nimports, 4u);
-
-    for (uint32_t off = 0; off < u.text_size; off += 4) {
-        const uint32_t w = readU32(b.code + u.code_off + off);
-        EXPECT_EQ(a64x_classify(w), A64X_OK) << "non-ARMv8.0 word at +0x" << std::hex << off << ": 0x" << w;
-    }
+    EXPECT_EQ(verifyStrictArmv80(b, false), "");
 
     const a64x_splice_inplace &ip = b.inplace[0];
     EXPECT_STREQ(a64x_splice_str(&b, ip.sym_off), "_jitCagePtr");
@@ -276,15 +150,9 @@ TEST(JscJit24B119, PackedUnitIsArmv80AndMatchesExpectedTargets)
     EXPECT_EQ(readU32(b.code + ip.patch_off), 0xD65F03C0u);
 }
 
-TEST(JscJit24B119, PutIntegralUncheckedRewritesAll1To1Arm64eEncodingsAndMaintainsHash)
+TEST_F(JscJit24B119, PutIntegralUncheckedRewritesAll1To1Arm64eEncodingsAndMaintainsHash)
 {
-    auto raw = slurp(kSplicePath);
-    ASSERT_FALSE(raw.empty());
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
-    LoadedJscUnit unit;
+    LoadedUnit unit;
     const auto dummy = reinterpret_cast<const void *>(&slurp);
     ASSERT_TRUE(unit.load(
         b, "jsc_jit_24b119",
@@ -340,9 +208,10 @@ extern "C" void switch_jsc_run_loop2(LoopTestState *st);
 
 // Assembly harness invoking the raw mid-function Loop 1 / Loop 2 splices with exact JSC live registers,
 // verifying every register that copyCompactAndLinkCode keeps live across the loop is untouched.
-__asm__(".text\n"
+__asm__(".macro JSC_LOOP_RUNNER idx, r_dst, r_src, r_cnt_in, r_cnt_out, check_x10\n"
+        ".text\n"
         ".p2align 2\n"
-        "_switch_jsc_run_loop1:\n"
+        "_switch_jsc_run_loop\\idx:\n"
         "  stp x29, x30, [sp, #-112]!\n"
         "  mov x29, sp\n"
         "  stp x19, x20, [sp, #16]\n"
@@ -351,12 +220,17 @@ __asm__(".text\n"
         "  stp x25, x26, [sp, #64]\n"
         "  stp x27, x28, [sp, #80]\n"
         "  str x0, [sp, #96]\n"
-        "  ldr x9,  [x0, #0]\n"   // entry
-        "  ldr x12, [x0, #8]\n"   // dst
-        "  ldr x13, [x0, #16]\n"  // src
-        "  ldr x11, [x0, #24]\n"  // src_end
-        "  ldr x26, [x0, #32]\n"  // m_hashBuffer
-        "  ldr x28, [x0, #40]\n"  // m_buffer
+        "  ldr x9,  [x0, #0]\n"
+        "  ldr \\r_dst, [x0, #8]\n"
+        "  ldr \\r_src, [x0, #16]\n"
+        "  ldr \\r_cnt_in, [x0, #24]\n"
+        "  ldr x26, [x0, #32]\n"
+        "  ldr x28, [x0, #40]\n"
+        "  .if \\check_x10\n"
+        "  mov x10, #0x101\n"
+        "  .else\n"
+        "  mov x13, #0\n"
+        "  .endif\n"
         "  mov x20, #0x111\n"
         "  mov x21, #0x222\n"
         "  mov x22, #0x333\n"
@@ -365,21 +239,20 @@ __asm__(".text\n"
         "  mov x25, #0x666\n"
         "  mov x27, #0x777\n"
         "  mov x3,  #0x303\n"
-        "  mov x10, #0x101\n"
         "  mov x19, #0x999\n"
         "  br  x9\n"
-        "_switch_jsc_loop1_done_stub:\n"
+        "_switch_jsc_loop\\idx\\()_done_stub:\n"
         "  mov x8, #1\n"
-        "  b   Lloop1_epilogue\n"
-        "_switch_jsc_loop1_fail_stub:\n"
+        "  b   Lloop\\idx\\()_epilogue\n"
+        "_switch_jsc_loop\\idx\\()_fail_stub:\n"
         "  mov x8, #2\n"
-        "Lloop1_epilogue:\n"
+        "Lloop\\idx\\()_epilogue:\n"
         "  ldr x0, [sp, #96]\n"
-        "  str x12, [x0, #48]\n"  // out_dst
-        "  str x13, [x0, #56]\n"  // out_src
-        "  str x11, [x0, #64]\n"  // out_cnt (src_end preserved)
-        "  str x19, [x0, #72]\n"  // out_w19
-        "  str x8,  [x0, #80]\n"  // outcome
+        "  str \\r_dst, [x0, #48]\n"
+        "  str \\r_src, [x0, #56]\n"
+        "  str \\r_cnt_out, [x0, #64]\n"
+        "  str x19, [x0, #72]\n"
+        "  str x8,  [x0, #80]\n"
         "  mov x9, #1\n"
         "  cmp x20, #0x111\n  csel x9, x9, xzr, eq\n"
         "  cmp x21, #0x222\n  csel x9, x9, xzr, eq\n"
@@ -389,7 +262,9 @@ __asm__(".text\n"
         "  cmp x25, #0x666\n  csel x9, x9, xzr, eq\n"
         "  cmp x27, #0x777\n  csel x9, x9, xzr, eq\n"
         "  cmp x3,  #0x303\n  csel x9, x9, xzr, eq\n"
+        "  .if \\check_x10\n"
         "  cmp x10, #0x101\n  csel x9, x9, xzr, eq\n"
+        "  .endif\n"
         "  str x9,  [x0, #88]\n"
         "  ldp x19, x20, [sp, #16]\n"
         "  ldp x21, x22, [sp, #32]\n"
@@ -398,72 +273,13 @@ __asm__(".text\n"
         "  ldp x27, x28, [sp, #80]\n"
         "  ldp x29, x30, [sp], #112\n"
         "  ret\n"
-        "\n"
-        "_switch_jsc_run_loop2:\n"
-        "  stp x29, x30, [sp, #-112]!\n"
-        "  mov x29, sp\n"
-        "  stp x19, x20, [sp, #16]\n"
-        "  stp x21, x22, [sp, #32]\n"
-        "  stp x23, x24, [sp, #48]\n"
-        "  stp x25, x26, [sp, #64]\n"
-        "  stp x27, x28, [sp, #80]\n"
-        "  str x0, [sp, #96]\n"
-        "  ldr x9,  [x0, #0]\n"   // entry
-        "  ldr x10, [x0, #8]\n"   // dst
-        "  ldr x11, [x0, #16]\n"  // src
-        "  ldr x12, [x0, #24]\n"  // byte_len
-        "  ldr x26, [x0, #32]\n"  // m_hashBuffer
-        "  ldr x28, [x0, #40]\n"  // m_buffer
-        "  mov x13, #0\n"
-        "  mov x20, #0x111\n"
-        "  mov x21, #0x222\n"
-        "  mov x22, #0x333\n"
-        "  mov x23, #0x444\n"
-        "  mov x24, #0x555\n"
-        "  mov x25, #0x666\n"
-        "  mov x27, #0x777\n"
-        "  mov x3,  #0x303\n"
-        "  mov x19, #0x999\n"
-        "  br  x9\n"
-        "_switch_jsc_loop2_done_stub:\n"
-        "  mov x8, #1\n"
-        "  b   Lloop2_epilogue\n"
-        "_switch_jsc_loop2_fail_stub:\n"
-        "  mov x8, #2\n"
-        "Lloop2_epilogue:\n"
-        "  ldr x0, [sp, #96]\n"
-        "  str x10, [x0, #48]\n"  // out_dst
-        "  str x11, [x0, #56]\n"  // out_src
-        "  str x13, [x0, #64]\n"  // out_cnt
-        "  str x19, [x0, #72]\n"  // out_w19
-        "  str x8,  [x0, #80]\n"  // outcome
-        "  mov x9, #1\n"
-        "  cmp x20, #0x111\n  csel x9, x9, xzr, eq\n"
-        "  cmp x21, #0x222\n  csel x9, x9, xzr, eq\n"
-        "  cmp x22, #0x333\n  csel x9, x9, xzr, eq\n"
-        "  cmp x23, #0x444\n  csel x9, x9, xzr, eq\n"
-        "  cmp x24, #0x555\n  csel x9, x9, xzr, eq\n"
-        "  cmp x25, #0x666\n  csel x9, x9, xzr, eq\n"
-        "  cmp x27, #0x777\n  csel x9, x9, xzr, eq\n"
-        "  cmp x3,  #0x303\n  csel x9, x9, xzr, eq\n"
-        "  str x9,  [x0, #88]\n"
-        "  ldp x19, x20, [sp, #16]\n"
-        "  ldp x21, x22, [sp, #32]\n"
-        "  ldp x23, x24, [sp, #48]\n"
-        "  ldp x25, x26, [sp, #64]\n"
-        "  ldp x27, x28, [sp, #80]\n"
-        "  ldp x29, x30, [sp], #112\n"
-        "  ret\n");
+        ".endm\n"
+        "JSC_LOOP_RUNNER 1, x12, x13, x11, x11, 1\n"
+        "JSC_LOOP_RUNNER 2, x10, x11, x12, x13, 0\n");
 
-TEST(JscJit24B119, LinkBufferLoopsRewriteInlinedArm64eWordsVerifyHashesAndPreserveRegs)
+TEST_F(JscJit24B119, LinkBufferLoopsRewriteInlinedArm64eWordsVerifyHashesAndPreserveRegs)
 {
-    auto raw = slurp(kSplicePath);
-    ASSERT_FALSE(raw.empty());
-    a64x_splice_bundle b{};
-    char err[256] = {};
-    ASSERT_EQ(a64x_splice_open(raw.data(), raw.size(), &b, err, sizeof(err)), 0) << err;
-
-    LoadedJscUnit unit;
+    LoadedUnit unit;
     ASSERT_TRUE(unit.load(b, "jsc_jit_24b119",
                           {{0x19addf4d0ULL, reinterpret_cast<const void *>(&switch_jsc_loop1_done_stub)},
                            {0x19addf7f0ULL, reinterpret_cast<const void *>(&switch_jsc_loop1_fail_stub)},
@@ -561,7 +377,7 @@ TEST(JscJit24B119, LinkBufferLoopsRewriteInlinedArm64eWordsVerifyHashesAndPreser
 }
 #endif
 
-TEST(JscJit24B119, XnuCopyioSupportsSeparatedWxJitPages)
+TEST_F(JscJit24B119, XnuCopyioSupportsSeparatedWxJitPages)
 {
     const std::string copyio = switch_ios::test::SourceText("../../../../kernel/xnu-12377.121.6/osfmk/arm64/copyio.c");
     const std::string is_jit = switch_ios::test::Body(copyio, "a64x_pc_is_jit(");

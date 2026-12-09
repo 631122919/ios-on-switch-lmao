@@ -276,13 +276,20 @@ TEST(AVDHotPathWiring, DecoderUsesSingleOwnerGateAndZeroCopySubmitPacket)
     const std::string client = SourceText("../../AVD/NVDECClient.c");
     const std::string submit = Body(client, "int nvdec_submit(");
     EXPECT_THAT(submit, HasSubstr("&c->submitPacket.submit"));
-    EXPECT_THAT(submit, HasSubstr("IOConnectCallStructMethod("));
-    EXPECT_THAT(submit, HasSubstr("size != sizeof(*reply)"));
-    EXPECT_THAT(Body(client, "kern_return_t nvdec_tunnel("), HasSubstr("size != outSize"));
+    EXPECT_THAT(submit, HasSubstr("switch_media_call_packet("));
+    EXPECT_THAT(Body(client, "kern_return_t nvdec_tunnel("), HasSubstr("switch_media_tunnel("));
     EXPECT_THAT(Body(client, "NVDECClient *nvdec_open("), HasSubstr("static _Atomic uint32_t admitted"));
 
+    const std::string mediaClient = SourceText("../../../../kits/SwitchMediaClient/SwitchMediaClient.c");
+    const std::string callPacket = Body(mediaClient, "kern_return_t switch_media_call_packet(");
+    EXPECT_THAT(callPacket, HasSubstr("IOConnectCallStructMethod("));
+    EXPECT_THAT(callPacket, HasSubstr("size != outSize"));
+
     const std::string listener = SourceText("../../AVD/NVDECListener.c");
-    const std::string start = Body(listener, "NVDECListener *nvdec_listener_start(");
+    EXPECT_THAT(Body(listener, "NVDECListener *nvdec_listener_start("), HasSubstr("switch_media_listener_start("));
+
+    const std::string mediaListener = SourceText("../../../../kits/SwitchMediaClient/SwitchMediaListener.c");
+    const std::string start = Body(mediaListener, "SwitchMediaListener *switch_media_listener_start(");
     const auto elseBranch = start.find("} else {");
     ASSERT_NE(elseBranch, std::string::npos);
     EXPECT_THAT(start.substr(elseBranch),

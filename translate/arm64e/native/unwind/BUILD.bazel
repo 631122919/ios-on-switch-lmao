@@ -1,6 +1,5 @@
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_test")
-load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_splice_host_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -21,14 +20,9 @@ a64x_dsc_splice(
     ],
 )
 
-host_test(
+a64x_splice_host_test(
     name = "unwind_test",
     srcs = ["unwind_test.cpp"],
-    copts = ["-fno-sanitize=function"],
     data = [":unwind"],
-    deps = [
-        "//translate/arm64e/opt:a64opt",
-        "//translate/arm64e/test:a64x",
-        "//translate/arm64e/test:macho",
-    ],
+    deps = ["//translate/arm64e/opt:a64opt"],
 )

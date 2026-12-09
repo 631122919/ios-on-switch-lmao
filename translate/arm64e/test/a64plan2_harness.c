@@ -80,30 +80,7 @@ void plan2_test_finalize_layout(void)
         qsort(islands, nislands, sizeof(*islands), cmp_island);
     if (nholes > 0)
         qsort(holes, nholes, sizeof(*holes), cmp_hole);
-    for (int c = 0; c < 4; c++)
-        dsu_build(&dh[c], c + 3);
-    if (nholes > 0) {
-        bin_base = holes[0].va & ~((1ull << BIN_SHIFT) - 1);
-        nbins = (int64_t)((holes[nholes - 1].va - bin_base) >> BIN_SHIFT) + 1;
-    } else {
-        bin_base = 0;
-        nbins = 1;
-    }
-    bin_room = calloc((size_t)nbins, sizeof(int64_t));
-    bin_first = calloc((size_t)nbins, sizeof(int64_t));
-    bin_end = calloc((size_t)nbins, sizeof(int64_t));
-    for (int64_t b = 0; b < nbins; b++)
-        bin_first[b] = -1;
-    for (size_t i = 0; i < nholes; i++) {
-        int64_t b = (int64_t)((holes[i].va - bin_base) >> BIN_SHIFT);
-        if (bin_first[b] < 0)
-            bin_first[b] = (int64_t)i;
-        bin_end[b] = (int64_t)i + 1;
-        bin_room[b] += holes[i].size - 1;
-    }
-    for (int64_t b = 0; b < nbins; b++)
-        if (bin_first[b] < 0)
-            bin_first[b] = 0;
+    build_hole_bins();
 }
 
 bool plan2_test_is_hot_image(const char *path)

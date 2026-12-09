@@ -60,6 +60,7 @@ host_shims(
         "sys/vnode.h",
     ],
     stubs = "switch_nvram_driver_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_test(

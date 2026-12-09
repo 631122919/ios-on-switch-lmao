@@ -56,6 +56,7 @@ constexpr IOReturn kIOReturnNotReady = static_cast<IOReturn>(0xe00002d8U);
 constexpr IOReturn kIOReturnNotAttached = static_cast<IOReturn>(0xe00002d9U);
 constexpr IOReturn kIOReturnNotPermitted = static_cast<IOReturn>(0xe00002e2U);
 constexpr IOReturn kIOReturnOverrun = static_cast<IOReturn>(0xe00002e8U);
+constexpr IOReturn kIOReturnAborted = static_cast<IOReturn>(0xe00002ebU);
 
 inline task_t current_task()
 {

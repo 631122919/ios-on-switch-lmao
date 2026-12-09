@@ -25,6 +25,9 @@
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "SwitchALSMath.h"
 #include "SwitchBrightness.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchRetainedService.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 #include "TegraPanel.h"
 #endif
@@ -70,11 +73,7 @@ template <typename R, typename... A> R vcall(OSObject *object, unsigned slot, A.
 uint64_t msSince(uint64_t then)
 {
     const uint64_t now = mach_absolute_time();
-    if (now <= then)
-        return 0;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(now - then, &ns);
-    return ns / 1000000;
+    return now > then ? switch_abs_to_ms(now - then) : 0;
 }
 
 struct DiagWait {
@@ -375,63 +374,22 @@ OSDefineMetaClassAndStructors(SwitchALS, IOService)
 
     IOSimpleLock *ensureAlsLock()
     {
-        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
-        IOSimpleLock *created = IOSimpleLockAlloc();
-        if (!created)
-            return nullptr;
-        if (__atomic_compare_exchange_n(&gAlsLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return created;
-        IOSimpleLockFree(created);
-        return lock;
+        return switch_lazy_simple_lock(gAlsLock);
     }
 
     IOLock *ensureAlsStartLock()
     {
-        IOLock *lock = __atomic_load_n(&gAlsStartLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
-        IOLock *created = IOLockAlloc();
-        if (!created)
-            return nullptr;
-        if (__atomic_compare_exchange_n(&gAlsStartLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return created;
-        IOLockFree(created);
-        return lock;
+        return switch_lazy_lock(gAlsStartLock);
     }
 
     SwitchALS *retainALS()
     {
-        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-        if (!lock)
-            return nullptr;
-        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_SEQ_CST);
-        if (als)
-            als->retain();
-        IOSimpleLockUnlockEnableInterrupt(lock, state);
-        return als;
+        return switch_retained_service_retain<SwitchALS, __ATOMIC_SEQ_CST>(gAlsLock, gALS);
     }
 
     void clearALS(SwitchALS * self)
     {
-        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-        SwitchALS *dropped = nullptr;
-        if (lock) {
-            const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-            if (__atomic_load_n(&gALS, __ATOMIC_RELAXED) == self) {
-                __atomic_store_n(&gALS, static_cast<SwitchALS *>(nullptr), __ATOMIC_SEQ_CST);
-                dropped = self;
-            }
-            IOSimpleLockUnlockEnableInterrupt(lock, state);
-        } else {
-            SwitchALS *expected = self;
-            if (__atomic_compare_exchange_n(&gALS, &expected, nullptr, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-                dropped = self;
-        }
-        if (dropped)
-            dropped->release();
+        switch_retained_service_clear<SwitchALS, __ATOMIC_SEQ_CST>(gAlsLock, gALS, self);
     }
 }  // namespace
 

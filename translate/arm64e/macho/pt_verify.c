@@ -1,10 +1,9 @@
+#include "macho_util.h"
 #include "pretranslate.h"
 #include "pt_edits.h"
 #include "stub_split.h"
 #include "../opt/a64opt.h"
 
-#include <stdarg.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,26 +11,8 @@
 #define RET           0xD65F03C0u
 #define NOP           0xD503201Fu
 #define PT_OPT_MAX_FN 4096u
-
-static uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static int fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-
-static int fail(char *err, size_t errlen, const char *fmt, ...)
-{
-    if (err && errlen) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(err, errlen, fmt, ap);
-        va_end(ap);
-    }
-    return -1;
-}
+#define rd32          a64x_rd32
+#define fail          a64x_fail
 
 struct vclone {
     uint64_t orig_off;
@@ -67,47 +48,31 @@ static bool code_at(void *ctx, uint64_t off)
     return a64x_image_is_code(c->m, c->data, off);
 }
 
-static bool freed_at(const struct vctx *c, uint64_t off)
-{
-    if (off < c->lo || off >= c->hi)
-        return false;
-    uint64_t k = (off - c->lo) / 4;
-    return c->freed[k >> 3] & (1u << (k & 7));
-}
-
-static void set_freed(struct vctx *c, uint64_t off)
-{
-    uint64_t k = (off - c->lo) / 4;
-    c->freed[k >> 3] |= (uint8_t)(1u << (k & 7));
-}
-
-static void clr_freed(struct vctx *c, uint64_t off)
-{
-    uint64_t k = (off - c->lo) / 4;
-    c->freed[k >> 3] &= (uint8_t)~(1u << (k & 7));
-}
-
 static bool bit_at(const struct vctx *c, const uint8_t *bits, uint64_t off)
 {
     if (off < c->lo || off >= c->hi)
         return false;
-    uint64_t k = (off - c->lo) / 4;
-    return (bits[k >> 3] & (1u << (k & 7))) != 0;
+    return a64x_bit_get(bits, (off - c->lo) / 4);
 }
 
 static void bit_mark(const struct vctx *c, uint8_t *bits, uint64_t off)
 {
-    uint64_t k = (off - c->lo) / 4;
-    bits[k >> 3] |= (uint8_t)(1u << (k & 7));
+    a64x_bit_set(bits, (off - c->lo) / 4);
 }
 
-static bool out_word(const void *ctx, uint64_t off, uint32_t *w)
+static bool freed_at(const struct vctx *c, uint64_t off)
 {
-    const struct vctx *c = ctx;
-    if (off < c->lo || off + 4 > c->hi)
-        return false;
-    *w = rd32(c->out + off);
-    return true;
+    return bit_at(c, c->freed, off);
+}
+
+static void set_freed(struct vctx *c, uint64_t off)
+{
+    bit_mark(c, c->freed, off);
+}
+
+static void clr_freed(struct vctx *c, uint64_t off)
+{
+    a64x_bit_clr(c->freed, (off - c->lo) / 4);
 }
 
 struct hole_ctx {
@@ -122,75 +87,6 @@ static void mark_hole(void *ctx, uint32_t index, uint32_t nwords)
         set_freed(h->c, h->page + 4ull * (index + i));
 }
 
-static int branch(uint32_t w, uint64_t pc, uint64_t *t)
-{
-    if ((w & 0x7C000000u) == 0x14000000u) {
-        *t = pc + (uint64_t)((int64_t)((int32_t)(w << 6) >> 6) * 4);
-        return (w & 0x80000000u) ? 3 : 1;
-    }
-    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) {
-        *t = pc + (uint64_t)((int64_t)((int32_t)(w << 8) >> 13) * 4);
-        return (w & 0xFF00000Fu) == 0x5400000Eu ? 1 : 2;
-    }
-    if ((w & 0x7E000000u) == 0x36000000u) {
-        *t = pc + (uint64_t)((int64_t)((int32_t)(w << 13) >> 18) * 4);
-        return 2;
-    }
-    return 0;
-}
-
-/* every path from the site's branch stays in freed words until site + 4 (B form) or RET (BL form) */
-static bool follow(const struct vctx *c, uint64_t site, uint32_t w)
-{
-    uint64_t start, work[64], seen[512];
-    int kind = branch(w, site, &start), nw = 0, ns = 0;
-    if (kind != 1 && kind != 3)
-        return false;
-    bool bl = kind == 3;
-    work[nw++] = start;
-    while (nw) {
-        uint64_t pc = work[--nw];
-        for (;;) {
-            bool dup = false;
-            for (int i = 0; i < ns && !dup; i++)
-                dup = seen[i] == pc;
-            if (dup)
-                break;
-            if (ns == 512 || !freed_at(c, pc))
-                return false;
-            seen[ns++] = pc;
-            uint32_t x = rd32(c->out + pc);
-            if (a64x_class_is_baseline(a64x_classify(x)))
-                return false;
-            if (bl && x == RET)
-                break;
-            if ((x & 0xFE000000u) == 0xD6000000u)
-                return false;
-            uint64_t t;
-            int k = branch(x, pc, &t);
-            if (k == 3)
-                return false;
-            if (k == 0) {
-                pc += 4;
-                continue;
-            }
-            if (!bl && t == site + 4) {
-                if (k == 1)
-                    break;
-                pc += 4;
-                continue;
-            }
-            if (k == 2) {
-                if (nw == 64)
-                    return false;
-                work[nw++] = pc + 4;
-            }
-            pc = t;
-        }
-    }
-    return true;
-}
-
 static bool stub_word(const void *ctx, uint64_t off, uint32_t *w)
 {
     const struct vctx *c = ctx;
@@ -200,200 +96,64 @@ static bool stub_word(const void *ctx, uint64_t off, uint32_t *w)
     return true;
 }
 
+static bool follow(const struct vctx *c, uint64_t site, uint32_t w)
+{
+    return a64x_follow_freed_stub(site, w, stub_word, c);
+}
+
 static bool stub_site(enum a64x_class c, uint32_t w)
 {
     return a64x_needs_stub(c, w);
 }
 
+struct pt_iv_ctx {
+    struct vctx *c;
+    struct a64x_pt_check *v;
+};
+
+static bool pt_iv_eligible(const void *ctx, uint64_t idx)
+{
+    const struct pt_iv_ctx *ic = ctx;
+    const struct vctx *c = ic->c;
+    uint64_t off = c->lo + 4 * idx;
+    uint32_t edited;
+    return code_at((void *)c, off) && off != 28 && !(off >= c->mac_lo && off < c->mac_hi) &&
+           !a64x_pt_edited_word(c->edits, c->nedits, off, &edited);
+}
+
+static bool pt_iv_freed_word(const void *ctx, uint64_t off, uint32_t *w)
+{
+    const struct pt_iv_ctx *ic = ctx;
+    return stub_word(ic->c, off, w);
+}
+
+static void pt_iv_on_site(void *ctx, int cls)
+{
+    (void)cls;
+    struct pt_iv_ctx *ic = ctx;
+    ic->v->sites++;
+    ic->v->inline_sites++;
+}
+
 static int check_inline_windows(struct vctx *c, struct a64x_pt_check *v, char *err, size_t errlen)
 {
-    for (uint64_t off = c->lo; off + 4 <= c->hi;) {
-        uint32_t was = rd32(c->m->base + off), now = rd32(c->out + off), one, edited;
-        if (!code_at(c, off) || freed_at(c, off) || was == now || off == 28 || (off >= c->mac_lo && off < c->mac_hi) ||
-            a64x_pt_edited_word(c->edits, c->nedits, off, &edited) || !a64x_inline_is_start(now)) {
-            off += 4;
-            continue;
-        }
-        enum a64x_class cw = a64x_classify(was);
-        bool head = bit_at(c, c->dead_head, off);
-        if (!a64x_class_is_lse(cw) && !head && !a64x_is_pac_nop(was)) {
-            off += 4;
-            continue;
-        }
-        if (bit_at(c, c->hoisted_head, off)) {
-            off += 4;
-            continue;
-        }
-        if (head && now == (0x14000000u | ((was == 0xD50323FFu || was == 0xD50323BFu) ? 4u : 6u))) {
-            off += 4;
-            continue;
-        }
-        if (a64x_rewrite1(was, &one) && one == now) {
-            off += 4;
-            continue;
-        }
-
-        uint64_t p = off, lse_off = 0;
-        uint32_t lse_word = 0;
-        bool seen_lse = false, seen_ldxr = false;
-        while (p + 4 <= c->hi && (p - off) < 4ull * A64X_STUB_MAX) {
-            if (p > off && a64x_pt_entered(c->m, c->entries, p))
-                break;
-            if (!code_at(c, p) || p == 28 || (p >= c->mac_lo && p < c->mac_hi) ||
-                a64x_pt_edited_word(c->edits, c->nedits, p, &edited))
-                break;
-            uint32_t ow = rd32(c->m->base + p), nw = rd32(c->out + p);
-            if (p > off && seen_ldxr && a64x_inline_is_start(nw))
-                break;
-            if (bit_at(c, c->dead_head, p)) {
-                uint32_t clen = (ow == 0xD50323FFu || ow == 0xD50323BFu) ? 4u : 6u;
-                if (p + 4ull * clen > c->hi || nw == (0x14000000u | clen) || bit_at(c, c->hoisted_head, p))
-                    break;
-                bool ok = true, saw = seen_ldxr;
-                for (uint32_t j = 0; j < clen && ok; j++) {
-                    uint64_t a = p + 4ull * j;
-                    uint32_t cwj = rd32(c->out + a);
-                    if (!code_at(c, a) || a64x_pt_edited_word(c->edits, c->nedits, a, &edited))
-                        ok = false;
-                    if (j > 0 && a64x_pt_entered(c->m, c->entries, a))
-                        ok = false;
-                    if (a > off && saw && a64x_inline_is_start(cwj))
-                        ok = false;
-                    saw |= a64x_inline_is_ldxr(cwj);
-                }
-                if (!ok)
-                    break;
-                seen_ldxr = saw;
-                p += 4ull * clen;
-                continue;
-            }
-            if (freed_at(c, p))
-                break;
-            enum a64x_class oc = a64x_classify(ow);
-            if (a64x_class_is_lse(oc)) {
-                if (seen_lse)
-                    break;
-                seen_lse = true;
-                lse_off = p;
-                lse_word = ow;
-                seen_ldxr |= a64x_inline_is_ldxr(nw);
-                p += 4;
-                continue;
-            }
-            if (a64x_is_pac_nop(ow)) {
-                if (p > off && (ow == nw || (a64x_rewrite1(ow, &one) && one == nw)))
-                    break;
-                seen_ldxr |= a64x_inline_is_ldxr(nw);
-                p += 4;
-                continue;
-            }
-            break;
-        }
-        if (!seen_lse || !a64x_inline_follow_ext(off, p, out_word, stub_word, c)) {
-            off += 4;
-            continue;
-        }
-        if (!a64x_inline_ordered(lse_word, off, p, out_word, c))
-            return fail(err, errlen,
-                        "site at 0x%llx: the inline sequence of %08x has no DMB ISH after its store-exclusive",
-                        (unsigned long long)lse_off, lse_word);
-        for (uint64_t a = off; a < p; a += 4) {
-            bit_mark(c, c->inlined, a);
-            clr_freed(c, a);
-        }
-        v->sites++;
-        v->inline_sites++;
-        off = p;
-    }
-    /* Tiny 2-3 word non-LSE inline windows (SB, far LDRA, tiny FP16). */
-    for (uint64_t off = c->lo; off + 4 <= c->hi;) {
-        uint32_t was = rd32(c->m->base + off), now = rd32(c->out + off), one, edited;
-        if (!code_at(c, off) || freed_at(c, off) || bit_at(c, c->inlined, off) || bit_at(c, c->hoisted_head, off) ||
-            was == now || off == 28 || (off >= c->mac_lo && off < c->mac_hi) ||
-            a64x_pt_edited_word(c->edits, c->nedits, off, &edited)) {
-            off += 4;
-            continue;
-        }
-        bool head = bit_at(c, c->dead_head, off);
-        int tlen0 = a64x_inline_tiny_len(was);
-        if (!tlen0 && !head && !a64x_is_pac_nop(was)) {
-            off += 4;
-            continue;
-        }
-        if ((head && now == (0x14000000u | ((was == 0xD50323FFu || was == 0xD50323BFu) ? 4u : 6u))) ||
-            (a64x_rewrite1(was, &one) && one == now)) {
-            off += 4;
-            continue;
-        }
-        bool isb;
-        (void)a64x_branch_offset(now, &isb);
-        if (isb) {
-            off += 4;
-            continue;
-        }
-        uint64_t p = off;
-        int tiny_len = 0;
-        bool seen_tiny = false;
-        while (p + 4 <= c->hi && (p - off) < 4ull * 7) {
-            if (p > off && a64x_pt_entered(c->m, c->entries, p))
-                break;
-            if (!code_at(c, p) || p == 28 || (p >= c->mac_lo && p < c->mac_hi) || bit_at(c, c->inlined, p) ||
-                a64x_pt_edited_word(c->edits, c->nedits, p, &edited))
-                break;
-            uint32_t ow = rd32(c->m->base + p), nw = rd32(c->out + p);
-            if (seen_tiny && (p - off) >= 4ull * (uint64_t)tiny_len)
-                break;
-            if (bit_at(c, c->dead_head, p)) {
-                uint32_t clen = (ow == 0xD50323FFu || ow == 0xD50323BFu) ? 4u : 6u;
-                if (p + 4ull * clen > c->hi || (p - off) + 4ull * clen > 4ull * 7 || nw == (0x14000000u | clen) ||
-                    bit_at(c, c->hoisted_head, p))
-                    break;
-                bool ok = true;
-                for (uint32_t j = 0; j < clen && ok; j++) {
-                    uint64_t a = p + 4ull * j;
-                    if (!code_at(c, a) || bit_at(c, c->inlined, a) ||
-                        a64x_pt_edited_word(c->edits, c->nedits, a, &edited))
-                        ok = false;
-                    if (j > 0 && a64x_pt_entered(c->m, c->entries, a))
-                        ok = false;
-                }
-                if (!ok)
-                    break;
-                p += 4ull * clen;
-                continue;
-            }
-            if (freed_at(c, p))
-                break;
-            int tl = a64x_inline_tiny_len(ow);
-            if (tl > 0) {
-                if (seen_tiny)
-                    break;
-                seen_tiny = true;
-                tiny_len = tl;
-                p += 4;
-                continue;
-            }
-            if (a64x_is_pac_nop(ow)) {
-                if (p > off && (ow == nw || (a64x_rewrite1(ow, &one) && one == nw)))
-                    break;
-                p += 4;
-                continue;
-            }
-            break;
-        }
-        if (!seen_tiny || !a64x_inline_tiny_follow(off, p, tiny_len, out_word, c)) {
-            off += 4;
-            continue;
-        }
-        for (uint64_t a = off; a < p; a += 4) {
-            bit_mark(c, c->inlined, a);
-            clr_freed(c, a);
-        }
-        v->sites++;
-        v->inline_sites++;
-        off = p;
-    }
-    return 0;
+    struct pt_iv_ctx ic = {c, v};
+    const struct a64x_inline_verify_ops ops = {
+        .ctx = &ic,
+        .base_addr = c->lo,
+        .nwords = (c->hi - c->lo) / 4,
+        .in_bytes = c->m->base + c->lo,
+        .out_bytes = c->out + c->lo,
+        .freed = c->freed,
+        .entered = c->entries,
+        .dead_head = c->dead_head,
+        .hoisted_head = c->hoisted_head,
+        .inlined = c->inlined,
+        .is_eligible = pt_iv_eligible,
+        .freed_word_at = pt_iv_freed_word,
+        .on_site = pt_iv_on_site,
+    };
+    return a64x_verify_inline_windows(&ops, err, errlen);
 }
 
 static int cmp_vclone(const void *a, const void *b)
@@ -766,7 +526,7 @@ static long verify_impl(const struct a64x_macho *m, const uint8_t *out, const st
         if (!bit_at(&c, c.dead_head, off))
             continue;
         uint32_t orig_head = rd32(m->base + off);
-        uint32_t clen = (orig_head == 0xD50323FFu || orig_head == 0xD50323BFu) ? 4u : 6u;
+        uint32_t clen = a64x_dead_check_len(orig_head);
         uint64_t term = off + 4ull * clen;
         uint32_t edited, hoisted = 0;
         if (term + 4 > c.hi || !code_at(&c, term) || (term >= c.mac_lo && term < c.mac_hi) ||

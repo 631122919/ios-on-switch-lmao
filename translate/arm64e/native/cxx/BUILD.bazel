@@ -1,6 +1,5 @@
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_test")
-load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_splice_host_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -13,6 +12,7 @@ _LIBCXXABI = "/usr/lib/libc++abi.dylib"
 a64x_dsc_splice(
     name = "libcxx",
     srcs = ["libcxx_fast.S"],
+    hdrs = ["//translate/arm64e/native:pthread_mutex_fast.h"],
     entries = [
         _LIBCXX + " __ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc 0 d503237f _switch_cxx_string_push_back",
         _LIBCXX + " __ZNSt3__113__hash_memoryEPKvm 0 d503237f _switch_cxx_hash_memory",
@@ -62,16 +62,11 @@ a64x_dsc_splice(
     ],
 )
 
-host_test(
+a64x_splice_host_test(
     name = "cxx_test",
     srcs = ["cxx_test.cpp"],
-    copts = ["-fno-sanitize=function"],
     data = [
         ":libcxx",
         ":libcxxabi",
-    ],
-    deps = [
-        "//translate/arm64e/test:a64x",
-        "//translate/arm64e/test:macho",
     ],
 )
