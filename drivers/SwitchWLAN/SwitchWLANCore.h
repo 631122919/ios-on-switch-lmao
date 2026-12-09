@@ -596,6 +596,7 @@ public:
     bool wowPatternsArmed_ = false;
     bool wowArmed_ = false;
     bool awdlWakeArmed_ = false;
+    char wowSkipReason_[96] = {};
     WowFsm *wowFsm_ = nullptr;
 
     bool up_ = false, gone_ = false, halted_ = false, netStarted_ = false;

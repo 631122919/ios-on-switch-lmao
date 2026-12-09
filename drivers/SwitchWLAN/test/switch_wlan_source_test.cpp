@@ -181,6 +181,15 @@ TEST(SwitchWlanSource, PadctlLockReleasedAcrossDelaysAndAddrMonitorBounded)
     EXPECT_THAT(addrMon, HasSubstr("ADDR_MAX_MSGS_PER_SYNC"));
     EXPECT_THAT(addrMon, Not(HasSubstr("printf(")));
     EXPECT_THAT(addrMon, HasSubstr("IOLog("));
+    EXPECT_THAT(addrMon, HasSubstr("IFNET_KEEPALIVE_OFFLOAD_FRAME_ETHERTYPE_IPV6"));
+
+    const std::string pads = functionBody(pcie, "void TegraPcie::pads()");
+    EXPECT_THAT(pads, HasSubstr("PIN_WIFI_WAKE"));
+    EXPECT_THAT(pads, HasSubstr("kPinPullDown | kPinTristate | kPinInput"));
+    EXPECT_THAT(functionBody(pcie, "void TegraPcie::moduleResetLow()"),
+                HasSubstr("pinmux_.modify(PIN_WIFI_RST, kPinPupd, kPinPullDown);"));
+    EXPECT_THAT(functionBody(pcie, "void TegraPcie::moduleResetHigh()"),
+                HasSubstr("pinmux_.modify(PIN_WIFI_RST, kPinPupd, kPinPullUp);"));
 
     const std::string chip = SourceText("../SwitchWLANChip.cpp");
     const std::string macFn = functionBody(chip, "extern \"C\" int switch_wlan_mac(");

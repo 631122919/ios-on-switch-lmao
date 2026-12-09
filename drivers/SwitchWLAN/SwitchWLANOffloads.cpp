@@ -1503,11 +1503,13 @@ bool SwitchWLAN::systemSleep()
     bool parked = false;
     bool wow = false;
     bool timedOut = false;
+    char skipReason[sizeof(wowSkipReason_)] = {};
     locked([&] {
         running = loop_ != nullptr && bootReadyOnce_ && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE);
         if (!running)
             return;
         sleepDone_ = false;
+        wowSkipReason_[0] = '\0';
         startSleepFsm(kaFrames, kaFrameCount, tcpKa, tcpKaCount, srcMac);
         const uint64_t deadline = deadlineIn(3000);
         while (!sleepDone_ && gate_->commandSleep(&sleepDone_, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
@@ -1518,13 +1520,21 @@ bool SwitchWLAN::systemSleep()
         }
         parked = sleepPhase_ == SleepPhase::kParked;
         wow = parked && wowArmed_;
+        memcpy(skipReason, wowSkipReason_, sizeof(skipReason));
     });
-    const char *outcome = running ? "the radio did not park in 3 s" : "not running";
-    if (timedOut)
-        outcome = "the radio did not park in 3 s; forced park";
-    else if (parked)
-        outcome = wow ? "WoWLAN armed (PH2, PMC 8), radio parked" : "chip let go, radio parked";
-    switch_power_journal("SwitchWLAN: sleep: %s", outcome);
+    if (timedOut) {
+        switch_power_journal("SwitchWLAN: sleep: the radio did not park in 3 s; forced park");
+    } else if (!running) {
+        switch_power_journal("SwitchWLAN: sleep: not running");
+    } else if (parked && wow) {
+        switch_power_journal("SwitchWLAN: sleep: WoWLAN armed (PH2, PMC 8), radio parked");
+    } else if (parked && skipReason[0]) {
+        switch_power_journal("SwitchWLAN: sleep: chip let go (%s), radio parked", skipReason);
+    } else if (parked) {
+        switch_power_journal("SwitchWLAN: sleep: chip let go, radio parked");
+    } else {
+        switch_power_journal("SwitchWLAN: sleep: the radio did not park in 3 s");
+    }
     return wow;
 }
 
@@ -1657,6 +1667,9 @@ void SwitchWLAN::startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned k
     const bool canWow =
         up_ && !gone_ && !halted_ && powerOn_ && wowEnabled_ && (status_.state == SWLAN_STA_UP || awdlActive_);
     if (!canWow) {
+        snprintf(wowSkipReason_, sizeof(wowSkipReason_), "ineligible up=%u gone=%u halt=%u pwr=%u wow=%u st=%u awdl=%u",
+                 up_ ? 1u : 0u, gone_ ? 1u : 0u, halted_ ? 1u : 0u, powerOn_ ? 1u : 0u, wowEnabled_ ? 1u : 0u,
+                 static_cast<unsigned>(status_.state), awdlActive_ ? 1u : 0u);
         parkFinish(false);
         return;
     }
@@ -1852,6 +1865,8 @@ void SwitchWLAN::armWowFinalize()
                     if (s->sleepPhase_ != SleepPhase::kArmWow)
                         return;
                     if (!ok) {
+                        snprintf(s->wowSkipReason_, sizeof(s->wowSkipReason_), "wowl %#x refused: %s",
+                                 s->wowFsm_->wowlMask, s->why_);
                         s->parkFinish(false);
                         return;
                     }
@@ -1872,6 +1887,8 @@ void SwitchWLAN::armWowFinalize()
                             if (w->sleepPhase_ != SleepPhase::kArmWow)
                                 return;
                             if (!okAct) {
+                                snprintf(w->wowSkipReason_, sizeof(w->wowSkipReason_), "wowl_activate refused: %s",
+                                         w->why_);
                                 if (w->awdlWakeArmed_) {
                                     const SleepIoctlScope scope(w);
                                     switch_wlan_awdl_set_wake(false, 0, 0);
@@ -1897,6 +1914,7 @@ void SwitchWLAN::onWowD3Acked()
     stepTimer_->cancelTimeout();
     const bool d3Ok = mb_.dsState() == swlan::Msgbuf::DS_D3_ACKED;
     if (!d3Ok) {
+        snprintf(wowSkipReason_, sizeof(wowSkipReason_), "D3 ack failed (ds=%u)", static_cast<unsigned>(mb_.dsState()));
         if (awdlWakeArmed_) {
             const SleepIoctlScope scope(this);
             switch_wlan_awdl_set_wake(false, 0, 0);

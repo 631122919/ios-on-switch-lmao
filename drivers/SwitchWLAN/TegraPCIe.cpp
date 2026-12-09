@@ -108,13 +108,15 @@ enum : uint32_t {
     PIN_WIFI_WAKE = 0x1BC
 };
 
-constexpr uint32_t kPinPm = 3u, kPinPupd = 3u << 2, kPinTristate = 1u << 4, kPinPark = 1u << 5;
+constexpr uint32_t kPinPm = 3u, kPinPupd = 3u << 2, kPinPullDown = 1u << 2, kPinPullUp = 2u << 2;
+constexpr uint32_t kPinTristate = 1u << 4, kPinPark = 1u << 5;
 constexpr uint32_t kPinInput = 1u << 6, kPinIoHv = 1u << 10, kPinOd = 1u << 11;
 
 // GPIO port H (bank 1, port 3): CNF/OE/OUT/IN, and the masked-write views at +0x80 (bit n+8 enables bit n), so
-// PH1 is changed without a read-modify-write racing TegraGPIO on the other pins of the port.
+// PH1/PH2 are changed without a read-modify-write racing TegraGPIO on the other pins of the port.
 constexpr uint32_t kGpioH = 0x10C, kGpioIn = 0x30, kGpioMskCnf = 0x80, kGpioMskOe = 0x90, kGpioMskOut = 0xA0;
 constexpr unsigned kWlRegOn = 1;  // PH1
+constexpr unsigned kWlWake = 2;   // PH2 (WL_HOST_WAKE -> PMC wake 8, active high)
 
 // XUSB pad control (CTCaer xusb-tegra210.c).
 enum : uint32_t {
@@ -498,7 +500,13 @@ void TegraPcie::pads()
     pinmux_.modify(PIN_PEX_L1_CLKREQ, outClear, kPinInput);  // bi-directional
     pinmux_.modify(PIN_PEX_WAKE, kPinPm | kPinPupd | kPinPark | kPinOd | kPinIoHv, kPinTristate | kPinInput);
     pinmux_.modify(PIN_WIFI_RST, kPinPm | kPinTristate | kPinPark | kPinInput | kPinOd, 0);
-    (void)pinmux_.r32(PIN_WIFI_RST);
+    pinmux_.modify(PIN_WIFI_WAKE, kPinPm | kPinPupd | kPinPark | kPinOd | kPinIoHv,
+                   kPinPullDown | kPinTristate | kPinInput);
+    (void)pinmux_.r32(PIN_WIFI_WAKE);
+    const uint32_t wakeBit = 1u << kWlWake;
+    const uint32_t wakeEnable = wakeBit << 8;
+    gpio_.w32(kGpioH + kGpioMskOe, wakeEnable);
+    gpio_.w32(kGpioH + kGpioMskCnf, wakeEnable | wakeBit);
 }
 
 // The chip from cold, with PERST# asserted (AFI_PEX1_CTRL.RST is 0 out of reset): WL_REG_ON low 10 ms, high, then
@@ -508,6 +516,7 @@ void TegraPcie::moduleResetLow()
 {
     if (!mapped_ && !map())
         return;
+    pinmux_.modify(PIN_WIFI_RST, kPinPupd, kPinPullDown);
     const uint32_t bit = 1u << kWlRegOn;
     const uint32_t enable = bit << 8;
     gpio_.w32(kGpioH + kGpioMskOut, enable);
@@ -518,6 +527,9 @@ void TegraPcie::moduleResetLow()
 
 void TegraPcie::moduleResetHigh()
 {
+    // Pull PH1 up while WL_REG_ON is high so SC7/warmboot pad isolation holds the chip up across WoWLAN.
+    pinmux_.modify(PIN_WIFI_RST, kPinPupd, kPinPullUp);
+    (void)pinmux_.r32(PIN_WIFI_RST);
     const uint32_t bit = 1u << kWlRegOn;
     const uint32_t enable = bit << 8;
     gpio_.w32(kGpioH + kGpioMskOut, enable | bit);

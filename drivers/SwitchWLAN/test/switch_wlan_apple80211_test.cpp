@@ -687,6 +687,19 @@ TEST_F(Apple80211PrivateMacTest, SetPropertyParsesWowParamsPlistAndRejectsMalfor
     ASSERT_EQ(gWowSetCalls.size(), 4u);
     EXPECT_EQ(gWowSetCalls[3].enabled, 0);
 
+    const std::string lpasOnly = "<dict><key>IO80211InterfaceWoWParams</key><dict>"
+                                 "<key>IO80211InterfaceEnableWoW</key><false/>"
+                                 "<key>IO80211InterfaceEnableLowPwrAssocMode</key><true/>"
+                                 "<key>IO80211InterfaceNetworkWoWDenyListed</key><false/>"
+                                 "</dict></dict>";
+    ASSERT_EQ(sendPlist(lpasOnly), 0);
+    ASSERT_EQ(gWowSetCalls.size(), 5u);
+    EXPECT_EQ(gWowSetCalls[4].enabled, 1);
+
+    auto getEn = makeReq(swlan::a80211::kWowEnabled, nullptr, 0);
+    EXPECT_EQ(swlan::net::apple80211(false, &getEn), 0);
+    EXPECT_EQ(getEn.req_val, 0);
+
     EXPECT_EQ(sendPlist("<dict><key>OtherProp</key><dict><key>A</key><true/></dict></dict>"), EOPNOTSUPP);
     EXPECT_EQ(sendPlist("<dict><key>IO80211InterfaceWoWParams</key><dict><key>IO80211InterfaceEnableWoW</key><true/>"),
               EOPNOTSUPP);
@@ -740,6 +753,24 @@ TEST_F(Apple80211PrivateMacTest, WowLpasConfigUpdatesStateAndRejectsBadLenOr383)
     auto getEn = makeReq(swlan::a80211::kWowEnabled, nullptr, 0);
     EXPECT_EQ(swlan::net::apple80211(false, &getEn), 0);
     EXPECT_EQ(getEn.req_val, 0);
+
+    // LPAS enabled with 0 WoW clients (real iPadOS locked Wi-Fi state) must still keep the chip associated in sleep.
+    cfg = {0u, 1u, 0u, 0u};
+    rq = makeReq(swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg);
+    ASSERT_EQ(swlan::net::apple80211(true, &rq), 0);
+    ASSERT_EQ(gWowSetCalls.size(), 3u);
+    EXPECT_EQ(gWowSetCalls[2].enabled, 1);
+
+    getEn = makeReq(swlan::a80211::kWowEnabled, nullptr, 0);
+    EXPECT_EQ(swlan::net::apple80211(false, &getEn), 0);
+    EXPECT_EQ(getEn.req_val, 0);
+
+    // Turning both WoW and LPAS off parks/releases the chip.
+    cfg = {0u, 0u, 0u, 0u};
+    rq = makeReq(swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg);
+    ASSERT_EQ(swlan::net::apple80211(true, &rq), 0);
+    ASSERT_EQ(gWowSetCalls.size(), 4u);
+    EXPECT_EQ(gWowSetCalls[3].enabled, 0);
 
     auto shortRq = makeReq(swlan::a80211::kWowLpasConfig, &cfg, 12u);
     EXPECT_EQ(swlan::net::apple80211(true, &shortRq), EINVAL);

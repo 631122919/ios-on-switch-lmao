@@ -46,6 +46,11 @@ bool gWowDenyListed;
 wow_pattern *gWowPatterns;
 uint32_t gWowPatternCount;
 
+bool wowKeepAssociatedLocked()
+{
+    return (gWowEnabled || gWowEnableLpas) && !gWowDenyListed;
+}
+
 static_assert(SWLAN_WOW_PATTERN_MAX == SWLAN_WOWL_PATTERN_MAX_COUNT &&
                   SWLAN_WOW_PATTERN_MAX_LEN == SWLAN_WOWL_PATTERN_MAX_LEN,
               "WoW pattern limits match offload constants");
@@ -435,7 +440,7 @@ int set_wow_parameters(const apple80211req &rq, bool kernelBuf)
                     memcpy(gWowPatterns[i].pattern, buf.p->patterns[i].pattern, len);
             }
         }
-        wowEnabled = gWowEnabled;
+        wowEnabled = wowKeepAssociatedLocked();
         wowFlags = gWowFlags;
     }
     if (newPatterns)
@@ -810,13 +815,15 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
         }
         case kWowEnabled: {
             const bool en = set_value(rq, kernelBuf) != 0;
+            bool wowKeep = false;
             uint32_t wowFlags = 0;
             {
                 const StateGuard guard;
                 gWowEnabled = en;
+                wowKeep = wowKeepAssociatedLocked();
                 wowFlags = gWowFlags;
             }
-            switch_wlan_wow_set(en ? 1 : 0, wowFlags);
+            switch_wlan_wow_set(wowKeep ? 1 : 0, wowFlags);
             return 0;
         }
         case kWowParameters:
@@ -853,7 +860,7 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
                 } else if (params.has_deny_listed && params.deny_listed) {
                     gWowEnabled = false;
                 }
-                wowEnabled = gWowEnabled;
+                wowEnabled = wowKeepAssociatedLocked();
                 wowFlags = gWowFlags;
             }
             switch_wlan_wow_set(wowEnabled ? 1 : 0, wowFlags);
@@ -873,7 +880,7 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
                 gWowEnableCaptive = cfg.enable_captive != 0;
                 gWowDenyListed = cfg.deny_listed != 0;
                 gWowEnabled = cfg.enable_wow != 0 && cfg.deny_listed == 0;
-                wowEnabled = gWowEnabled;
+                wowEnabled = wowKeepAssociatedLocked();
                 wowFlags = gWowFlags;
             }
             switch_wlan_wow_set(wowEnabled ? 1 : 0, wowFlags);
