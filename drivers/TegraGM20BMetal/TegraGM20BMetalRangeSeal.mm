@@ -249,10 +249,10 @@ bool SwitchMetalRangeEncode::sealPrefix(size_t to)
     encoder_ = SIZE_MAX;
     rc->quietEnd = true;
     uint32_t seq = 0;
-    const bool committed = rc->commit(seq);
+    const bool prefixCommitted = rc->commit(seq);
     cb->_rangeQuiet = rc->quietEnd;
     cb->_rangeHeld = false;
-    if (!committed) {
+    if (!prefixCommitted) {
         sealed_ = false;
         if (rc->nativeError == kIOReturnNotReady)
             rc->invalidateNativeReads();

@@ -449,8 +449,10 @@ void gm20bPipelineCommit(SwitchMetalCommandBuffer *cb)
         cb->_segs.erase(cb->_segs.begin(), cb->_segs.begin() + ptrdiff_t(drop));
     if (!cb->_segs.empty()) {
         SwitchMetalSegment &first = cb->_segs[0];
-        if (!first.event && !first.held && first.from < flushed)
+        if (!first.event && !first.held && first.from <= flushed) {
             first.from = uint32_t(flushed);
+            first.afterAhead = true;
+        }
     }
 }
 
