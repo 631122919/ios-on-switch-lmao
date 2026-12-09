@@ -83,6 +83,7 @@ TEST(SwitchPowerAuditSource, DfllLandingVirtualTempsCltmAndPmicHardening)
     EXPECT_THAT(Body(pmic, "int haltRestart("), HasSubstr("switch_pmic_mark_suspend()"));
     EXPECT_THAT(Body(pmic, "int haltRestart("), HasSubstr("kCarSclkBurstPolicy"));
     EXPECT_THAT(Body(pmic, "int haltRestart("), HasSubstr("native_legacy_display_set_scanout(true)"));
+    EXPECT_THAT(Body(pmic, "extern \"C\" int switch_pmic_start("), HasSubstr("withHardPowerOff12s("));
     EXPECT_THAT(Body(pmic, "extern \"C\" void switch_rtc_interrupt("), HasSubstr("max77620::rtcLock()"));
 
     const std::string mark = SourceText("../SwitchPowerMark.cpp");

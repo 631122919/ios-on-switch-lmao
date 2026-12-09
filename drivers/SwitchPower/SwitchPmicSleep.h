@@ -30,6 +30,19 @@ constexpr uint8_t kMax77620GpioCfgRegs[8] = {0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b,
 constexpr uint8_t kMax77620AmeGpioReg = 0x40;
 constexpr uint8_t kMax77620Cnfg1_32kReg = 0x03;
 
+// MAX77620 ONOFFCNFG1 (0x41): MRT[2:0] (bits 5:3) sets EN0 manual hard-reset hold time (3 = 5 s, 7 = 12 s max).
+constexpr uint8_t kMax77620OnOffCnfg1SftRst = 1u << 7;
+constexpr uint8_t kMax77620OnOffCnfg1PwrOff = 1u << 1;
+constexpr uint8_t kMax77620OnOffCnfg1MrtMask = 7u << 3;
+constexpr uint8_t kMax77620OnOffCnfg1Mrt12s = 7u << 3;
+
+constexpr uint8_t withHardPowerOff12s(uint8_t onOffCnfg1)
+{
+    return static_cast<uint8_t>((onOffCnfg1 & ~(static_cast<unsigned>(kMax77620OnOffCnfg1SftRst) |
+                                                kMax77620OnOffCnfg1PwrOff | kMax77620OnOffCnfg1MrtMask)) |
+                                kMax77620OnOffCnfg1Mrt12s);
+}
+
 // MAX77812 (0x33, phase 2+1+1): M3 is vddio-ddr (0.60 V, held on by MAX77620 GPIO2 during SC7).
 // Mx_CFG (0x2F..0x32): bit 3 is Mx_FPWM (bit 2 is Mx_FSREN; bits 6:4 are Mx_ILIM).
 constexpr uint8_t kMax77812Phase211 = 0x33;

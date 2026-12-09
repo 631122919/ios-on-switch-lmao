@@ -1240,6 +1240,12 @@ extern "C" int switch_pmic_start(void)
     if (err) {
         IOLog("SwitchPMIC: MAX77620 not answering on I2C5 (%d): no RTC, no power-off\n", err);
     } else {
+        // Hekate programs MRT=3 (5 s); match OLED DT maxim,hard-power-off-time = <12> (Horizon OS's 12 s hold).
+        const uint8_t nextControl = switch_pmic_sleep::withHardPowerOff12s(control);
+        if (nextControl != control) {
+            if (const int mrtErr = writeByte(kPmic, ONOFFCNFG1, nextControl))
+                IOLog("SwitchPMIC: hard power-off timer not raised to 12 s (I2C5 %d)\n", mrtErr);
+        }
         if (const int clockErr = moduleClockOn()) {
             IOLog("SwitchPMIC: Wi-Fi/Bluetooth 32 kHz clock not set (%d): Bluetooth will not come up\n", clockErr);
         }

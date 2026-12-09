@@ -93,4 +93,14 @@ TEST(SwitchPmicSleep, Sd2PowerOffRequiresAllDownstreamLdosOffAndNoFps)
     EXPECT_FALSE(sd2NeedsEarlyRestore(true, 0x71u, false));
     EXPECT_FALSE(sd2NeedsEarlyRestore(true, 0x41u, true));
 }
+
+TEST(SwitchPmicSleep, HardPowerOffTimerRaisesMrtTo12sWithoutTriggeringReset)
+{
+    EXPECT_EQ(kMax77620OnOffCnfg1MrtMask, 0x38u);
+    EXPECT_EQ(kMax77620OnOffCnfg1Mrt12s, 0x38u);
+    EXPECT_EQ(withHardPowerOff12s(0x58u), 0x78u);  // hekate's RSVD | (3 << 3) -> RSVD | (7 << 3)
+    EXPECT_EQ(withHardPowerOff12s(0x78u), 0x78u);
+    EXPECT_EQ(withHardPowerOff12s(0x5cu), 0x7cu);  // preserves SLPEN
+    EXPECT_EQ(withHardPowerOff12s(0xc2u), 0x78u);  // never leaves SFT_RST or PWR_OFF set
+}
 }  // namespace
