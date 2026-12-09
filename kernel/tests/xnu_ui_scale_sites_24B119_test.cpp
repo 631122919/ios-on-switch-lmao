@@ -1309,6 +1309,7 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "SpringBoardHome Today View bounded prefetch row range" ||
                                  name == "SpringBoardHome Today View visible and prefetch grid ranges" ||
                                  name == "SpringBoardHome Today View atomic visible and prefetch update" ||
+                                 name == "SpringBoardHome keep adjacent page visible across horizontal swipes" ||
                                  name == "MobileGestalt main-screen-scale and screen class" ||
                                  name == "WidgetKit placeholder and timeline batch deadlines" ||
                                  name == "WidgetKit widget descriptor and relevance deadlines" ||
@@ -1325,6 +1326,8 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "QuartzCore variable blur mips as compute" ||
                                  name == "NewsCore US storefront fallback for unsupported regions" ||
                                  name == "UIKitCore defer focus system until focus movement action" ||
+                                 name == "UIKitCore require opt-in Info.plist key for game controller UI focus" ||
+                                 name == "UIKitCore initialize focus system disabled until state update" ||
                                  name == "ControlCenterUIKit 6-row largeExtraTall Control Center pages" ||
                                  name == "MediaControls flush Now Playing session card height" ||
                                  name == "MediaControls centered Now Playing artwork for 6-row card" ||
@@ -1573,6 +1576,88 @@ TEST(XnuUiScaleSites24B119, FocusSystemWaitsForFocusMovementAction)
     for (unsigned at = 0; at < edit.length; at += 4)
         EXPECT_EQ(a64x_classify(Word(edit.stock + at)), A64X_OK) << at;
     EXPECT_EQ(a64x_classify(Word(edit.patched)), A64X_OK);
+}
+
+TEST(XnuUiScaleSites24B119, FocusSystemRequiresGameControllerOptInAndStartsDisabled)
+{
+    const switch_us_site *gc = Named("UIKitCore require opt-in Info.plist key for game controller UI focus");
+    const switch_us_site *setup = Named("UIKitCore initialize focus system disabled until state update");
+    ASSERT_NE(gc, nullptr);
+    ASSERT_NE(setup, nullptr);
+    EXPECT_TRUE(gc->every_scale);
+    EXPECT_TRUE(setup->every_scale);
+    EXPECT_EQ(gc->slot, 9u);
+    EXPECT_EQ(setup->slot, 10u);
+    ASSERT_EQ(gc->edits, 1u);
+    ASSERT_EQ(setup->edits, 1u);
+
+    const switch_us_edit &gc_edit = gc->edit[0];
+    EXPECT_EQ(gc_edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*gc, gc_edit, 8), 0x184da7de8u);
+    ASSERT_EQ(gc_edit.length, 28u);
+    ASSERT_EQ(gc_edit.at, 8u);
+    ASSERT_EQ(gc_edit.size, 4u);
+    EXPECT_EQ(Word(gc_edit.stock + 8), 0xd0348368u);  // adrp x8, gSupportsGameControllers
+    EXPECT_EQ(Word(gc_edit.patched) >> 26, 0x05u);    // b
+    EXPECT_EQ(BranchTarget(AddressOf(*gc, gc_edit, 8), Word(gc_edit.patched)), 0x184da7e0cu);
+    for (unsigned at = 0; at < gc_edit.length; at += 4)
+        EXPECT_EQ(a64x_classify(Word(gc_edit.stock + at)), A64X_OK) << at;
+    EXPECT_EQ(a64x_classify(Word(gc_edit.patched)), A64X_OK);
+
+    const switch_us_edit &setup_edit = setup->edit[0];
+    EXPECT_EQ(setup_edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*setup, setup_edit, 12), 0x184e974e8u);
+    ASSERT_EQ(setup_edit.length, 28u);
+    ASSERT_EQ(setup_edit.at, 12u);
+    ASSERT_EQ(setup_edit.size, 4u);
+    EXPECT_EQ(BranchTarget(AddressOf(*setup, setup_edit, 8), Word(setup_edit.stock + 8)), 0x188041e40u);
+    EXPECT_EQ(Word(setup_edit.stock + 12), 0xaa0003e3u);  // mov x3, x0
+    EXPECT_EQ(BranchTarget(AddressOf(*setup, setup_edit, 24), Word(setup_edit.stock + 24)), 0x1880a6cd0u);
+    EXPECT_EQ(Word(setup_edit.patched), 0xd2800003u);     // mov x3, #0
+    for (unsigned at = 0; at < setup_edit.length; at += 4)
+        EXPECT_EQ(a64x_classify(Word(setup_edit.stock + at)), A64X_OK) << at;
+    EXPECT_EQ(a64x_classify(Word(setup_edit.patched)), A64X_OK);
+}
+
+TEST(XnuUiScaleSites24B119, FolderViewKeepsOneAdjacentPageVisibleInBothDirections)
+{
+    const switch_us_site *site = Named("SpringBoardHome keep adjacent page visible across horizontal swipes");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    EXPECT_EQ(site->slot, 6u);
+    ASSERT_EQ(site->edits, 1u);
+
+    const switch_us_edit &edit = site->edit[0];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 0), 0x1c5e11f1cu);
+    ASSERT_EQ(edit.length, 32u);
+    ASSERT_EQ(edit.at, 0u);
+    ASSERT_EQ(edit.size, 32u);
+
+    EXPECT_EQ(Word(edit.stock), 0xd503237fu);  // hint #27 (pacibsp)
+    for (unsigned off = 0; off < 20; off += 4) {
+        EXPECT_EQ(Word(edit.patched + off), Word(edit.stock + off + 4)) << off;
+    }
+    const uint64_t stock_bl = BranchTarget(AddressOf(*site, edit, 24), Word(edit.stock + 24));
+    const uint64_t patched_bl = BranchTarget(AddressOf(*site, edit, 20), Word(edit.patched + 20));
+    EXPECT_EQ(stock_bl, 0x1c80d0b10u);
+    EXPECT_EQ(patched_bl, stock_bl);
+    EXPECT_EQ(Word(edit.patched + 24), 0x1e6e1008u);  // fmov d8, #1.0
+    EXPECT_EQ(Word(edit.patched + 28), 0x1e686808u);  // fmaxnm d8, d0, d8
+
+    for (unsigned at = 0; at < edit.length; at += 4) {
+        EXPECT_EQ(a64x_classify(Word(edit.stock + at)), A64X_OK) << "stock+" << at;
+        EXPECT_EQ(a64x_classify(Word(edit.patched + at)), A64X_OK) << "patched+" << at;
+    }
+
+    auto extra_width = [](double partial_pages, double page_width) {
+        return std::fmax(partial_pages, 1.0) * page_width;
+    };
+    EXPECT_DOUBLE_EQ(extra_width(0.0, 1024.0), 1024.0);
+    EXPECT_DOUBLE_EQ(extra_width(0.5, 1024.0), 1024.0);
+    EXPECT_DOUBLE_EQ(extra_width(2.0, 1024.0), 2048.0);
+    EXPECT_DOUBLE_EQ(extra_width(std::nan(""), 1024.0), 1024.0);
+    EXPECT_DOUBLE_EQ(extra_width(0.0, 0.0), 0.0);
 }
 
 TEST(XnuUiScaleSites24B119, ControlCenterNowPlayingFitsSixRowsFlushWithPageOne)
