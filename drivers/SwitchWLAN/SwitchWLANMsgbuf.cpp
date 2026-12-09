@@ -1022,6 +1022,8 @@ void Msgbuf::drain()
 
 void Msgbuf::drainPending()
 {
+    if (dsState_ == DS_D3_ACKED)
+        return;
     drain();
 }
 
@@ -1053,6 +1055,12 @@ uint32_t Msgbuf::service(bool *halted, bool rearm, MsiAckHandler ackMsi, void *a
             dsState_ = DS_AWAKE;
         if (data & kD2HFwHalt)
             *halted = true;
+    }
+    // After D3_ACK the dongle stops serving rings; draining would repost RX buffers and ring an H2D doorbell that wakes it.
+    if (dsState_ == DS_D3_ACKED) {
+        landingPending_ = false;
+        lastDrainFrames_ = 0;
+        return status;
     }
     /* Runtime deep-sleep requests are not granted: ring indices live in TCM, and waking without waiting for
      * DS_EXIT_NOTE stalls or races PCIe accesses. D3/D0 handshakes remain active for system suspend. */

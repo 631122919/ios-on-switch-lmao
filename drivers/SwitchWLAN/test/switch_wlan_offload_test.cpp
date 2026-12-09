@@ -1094,5 +1094,12 @@ TEST(SwitchWLANOffload, SleepKeepaliveStackSnapshotBoundsStayCompact)
                           SWLAN_TCPKA_MAX_SESSIONS * sizeof(swlan_tcp_keepalive) <=
                       1024u,
                   "sleep keepalive stack buffers must stay small for lock-free snapshot collection");
+    static_assert(SWLAN_MKEEP_ALIVE_WOW_PERIOD_MS > SWLAN_MKEEP_ALIVE_PERIOD_MS,
+                  "WoWLAN null keepalive period must be longer than awake period");
     EXPECT_LE(SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT, SWLAN_KEEPALIVE_MAX_FRAMES);
+
+    uint8_t pkt[SWLAN_MKEEP_ALIVE_SIZE] = {};
+    swlan_mkeep_alive_null_encode(pkt, SWLAN_MKEEP_ALIVE_SLOT, SWLAN_MKEEP_ALIVE_WOW_PERIOD_MS);
+    EXPECT_EQ(switch_le32(pkt + 4u), SWLAN_MKEEP_ALIVE_WOW_PERIOD_MS);
+    EXPECT_EQ(pkt[10], SWLAN_MKEEP_ALIVE_SLOT);
 }

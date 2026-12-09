@@ -340,6 +340,38 @@ TEST(SwitchWlanSource, ShutdownEarlySleepNonWowAndWowResumeInvariants)
     EXPECT_THAT(pcieUp, HasSubstr("switch_car_write(RST_DEV_W_CLR, kWPadctl | kWXusb);"));
     EXPECT_LT(pcieUp.find("switch_car_write(CLK_ENB_W_SET, kWXusb);"),
               pcieUp.find("switch_car_write(RST_DEV_W_CLR, kWPadctl | kWXusb);"));
+    EXPECT_THAT(pcieUp, HasSubstr("tegra_mc_hot_reset(kMcHotResetCtrl, kMcHotResetAfi, false);"));
+
+    const std::string pcieSuspend = Body(pcie, "void TegraPcie::suspendForWow()");
+    ASSERT_FALSE(pcieSuspend.empty());
+    EXPECT_THAT(pcieSuspend, HasSubstr("kPmcsrD3Hot"));
+    EXPECT_THAT(pcieSuspend, HasSubstr("AFI_PCIE_PME"));
+    EXPECT_THAT(pcieSuspend, HasSubstr("kAfiPmeTurnoffP1"));
+    EXPECT_THAT(pcieSuspend, HasSubstr("kAfiPmeAckP1"));
+    EXPECT_THAT(pcieSuspend, HasSubstr("pinmux_.modify(PIN_PEX_L1_RST, kPinPupd, kPinPullDown);"));
+    EXPECT_THAT(pcieSuspend, HasSubstr("tegra_mc_hot_reset(kMcHotResetCtrl, kMcHotResetAfi, true);"));
+    EXPECT_THAT(pcieSuspend, HasSubstr("switch_pmc_partition_off(kPartPcie)"));
+
+    EXPECT_THAT(sleepFsm, HasSubstr("SWLAN_PM_MAX"));
+    const std::string offResume = Body(offloads, "void SwitchWLAN::offloadsResumeFromWowAsync()");
+    ASSERT_FALSE(offResume.empty());
+    EXPECT_THAT(offResume, HasSubstr("wowPmSlept_"));
+    EXPECT_THAT(offResume, HasSubstr("coexApplyAsync();"));
+    EXPECT_THAT(offResume, HasSubstr("wowKeepAliveSlept_"));
+
+    const std::string core = SourceText("../SwitchWLAN.cpp");
+    const std::string radioInit = Body(core, "void SwitchWLAN::startRadioInit()");
+    ASSERT_FALSE(radioInit.empty());
+    EXPECT_THAT(radioInit, HasSubstr("\"sr_enable\""));
+    EXPECT_THAT(radioInit, HasSubstr("\"rxchain_pwrsave_enable\""));
+    EXPECT_LT(radioInit.find("\"sr_enable\""), radioInit.find("cmdIntAsync(WLC_UP, 1"));
+
+    const std::string msgbuf = SourceText("../SwitchWLANMsgbuf.cpp");
+    const std::string mbSvc = Body(msgbuf, "uint32_t Msgbuf::service(");
+    ASSERT_FALSE(mbSvc.empty());
+    ASSERT_NE(mbSvc.find("dsState_ == DS_D3_ACKED"), std::string::npos);
+    ASSERT_NE(mbSvc.find("drain();"), std::string::npos);
+    EXPECT_LT(mbSvc.find("dsState_ == DS_D3_ACKED"), mbSvc.find("drain();"));
 }
 
 }  // namespace

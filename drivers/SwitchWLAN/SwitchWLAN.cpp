@@ -704,7 +704,7 @@ void SwitchWLAN::serviceInterrupt(bool fromMsi)
     }
     if (status != 0xFFFFFFFF && !halted && mb_.awdlTxResume())
         switch_wlan_a3_radio_tx_wake();
-    if (status == 0xFFFFFFFF || halted)
+    if (status == 0xFFFFFFFF || halted || mb_.dsState() == swlan::Msgbuf::DS_D3_ACKED)
         return;
 
     const uint64_t now = swlan::nowNs();
@@ -1215,6 +1215,16 @@ void SwitchWLAN::startRadioInit()
     setVarAsync("join_pref", joinPref, sizeof(joinPref));
     setVarU32Async("wme_apsd", 0u, trackTune, reinterpret_cast<void *>(uintptr_t{1u << 0}));
     setVarU32Async("ampdu_rx_factor", 3u, trackTune, reinterpret_cast<void *>(uintptr_t{1u << 1}));
+    srBootOk_ = false;
+#if DEVELOPMENT || DEBUG
+    wowSrState_ = -1;
+#endif
+    setVarU32Async("sr_enable", 1u,
+                   [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                       self->srBootOk_ = ok;
+                       if (!ok)
+                           IOLog("SwitchWLAN: sr_enable=1 before WLC_UP refused: %s\n", self->why_);
+                   });
     cmdIntAsync(WLC_UP, 1, [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
         if (self->bootPhase_ != BootPhase::kRadioInit)
             return;
@@ -1223,11 +1233,24 @@ void SwitchWLAN::startRadioInit()
             return;
         }
         const uint8_t m = self->radioTuneMask_;
-        IOLog("SwitchWLAN: radio tuning: wme_apsd=0(%s) ampdu_rx_factor=3(%s)\n", (m & (1u << 0)) ? "ok" : "no",
-              (m & (1u << 1)) ? "ok" : "no");
+        IOLog("SwitchWLAN: radio tuning: wme_apsd=0(%s) ampdu_rx_factor=3(%s) sr_enable=1(%s)\n",
+              (m & (1u << 0)) ? "ok" : "no", (m & (1u << 1)) ? "ok" : "no", self->srBootOk_ ? "ok" : "no");
         self->bcnLiInitAsync();
+        self->setVarU32Async(
+            "rxchain_pwrsave_enable", 1u,
+            [](SwitchWLAN *s, bool okRx, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                if (!okRx)
+                    IOLog("SwitchWLAN: rxchain_pwrsave_enable=1 refused: %s\n", s->why_);
+            });
 #if DEVELOPMENT || DEBUG
         self->coexBringUpAsync();
+        self->getVarAsync(
+            "sr_enable", 4,
+            [](SwitchWLAN *s, bool okSr, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
+                const int sr = okSr && r && n >= 4 ? static_cast<int>(swlan::le32(r)) : -1;
+                s->wowSrState_ = sr;
+                os_log(OS_LOG_DEFAULT, "SwitchWLAN: sr_enable=%d (pre-up=%u)", sr, s->srBootOk_ ? 1u : 0u);
+            });
 #endif
         self->coexConfigureAsync();
         self->bootPhase_ = BootPhase::kCountry;
@@ -1420,10 +1443,17 @@ void SwitchWLAN::lost(const char *why)
     wowArpOlSlept_ = false;
     wowPktFilterSlept_ = false;
     wowBcnLiSlept_ = false;
+    wowPmSlept_ = false;
+    wowKeepAliveSlept_ = false;
+    srBootOk_ = false;
     wowKeepAliveMask_ = 0;
     memset(wowTcpka_, 0, sizeof(wowTcpka_));
     wowTcpkaCount_ = 0;
     wowPatternsArmed_ = false;
+#if DEVELOPMENT || DEBUG
+    wowPmDurValid_ = false;
+    wowSrState_ = -1;
+#endif
     supInfo_ = {};
 
     if (scanning_) {

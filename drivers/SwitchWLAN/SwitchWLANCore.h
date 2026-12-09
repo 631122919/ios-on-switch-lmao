@@ -697,9 +697,17 @@ public:
     bool wowArpOlSlept_ = false;
     bool wowPktFilterSlept_ = false;
     bool wowBcnLiSlept_ = false;
+    bool wowPmSlept_ = false;
+    bool wowKeepAliveSlept_ = false;
+    bool srBootOk_ = false;
     uint8_t wowKeepAliveMask_ = 0;
     WowTcpkaSession wowTcpka_[SWLAN_TCPKA_MAX_SESSIONS] = {};
     unsigned wowTcpkaCount_ = 0;
+#if DEVELOPMENT || DEBUG
+    uint32_t wowPmDurBefore_ = 0;
+    bool wowPmDurValid_ = false;
+    int wowSrState_ = -1;
+#endif
 
     // Stats & Telemetry cache.
     TelemetryCache telemetry_ = {};

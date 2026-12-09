@@ -240,6 +240,10 @@ static int fm_apply_schedule(void *wlc, int mode, const struct awdl_fm_peer *pee
     const uint8_t home_ch = fm_home_channel(wlc);
     const int unassoc = (fm->flags & SWITCH_A3_AWDL_CFG_UNASSOC) != 0;
     const int bt_active = (fm->flags & SWITCH_A3_AWDL_CFG_BT_ACTIVE) != 0;
+    if (fm->wake_armed) {
+        mode = 0;
+        kick = 0;
+    }
     uint8_t parent_5g = 0u;
     if (fm->role == 2u) {
         const struct awdl_fm_peer *par = fm_peer_find(fm->parent);
@@ -256,7 +260,12 @@ static int fm_apply_schedule(void *wlc, int mode, const struct awdl_fm_peer *pee
         }
         next[i] = c;
     }
-    if (mode == 0 && !unassoc) {
+    if (fm->wake_armed) {
+        const unsigned keep = fm_chan_primary(next[10]) > 14u ? 10u : (fm_chan_primary(next[2]) > 14u ? 2u : 0u);
+        const struct switch_a3_awdl_chan chosen = next[keep];
+        fm_zero(next, sizeof next);
+        next[keep] = chosen;
+    } else if (mode == 0 && !unassoc) {
         if (fm->en0_busy) {
             const unsigned keep_5g = fm_chan_primary(next[10]) > 14u ? 10u : (fm_chan_primary(next[2]) > 14u ? 2u : 8u);
             const uint8_t ch0 = fm_chan_primary(next[0]);
@@ -344,7 +353,7 @@ static int fm_apply_schedule(void *wlc, int mode, const struct awdl_fm_peer *pee
         fm->data_active_until = 0;
         fm->active_peer_valid = 0;
     }
-    if (changed) {
+    if (changed && !fm->wake_armed) {
         fm->mif_urgent = 1;
         if (kick)
             fm_kick_active(1);
@@ -681,6 +690,8 @@ static void fm_step_window(void *wlc, uint16_t ctrl, uint64_t now, uint64_t unti
     } else if (role_changed) {
         (void)fm_apply_schedule(wlc, 0, NULL, 0);
     }
+    if (fm->wake_armed)
+        return;
 
     const uint8_t ch_num = (uint8_t)(ctrl & 0xffu);
     const unsigned slot = fm_slot_of(fm_aw_seq(now));
@@ -753,7 +764,7 @@ static void fm_step_window(void *wlc, uint16_t ctrl, uint64_t now, uint64_t unti
 static void fm_kick_active(int urgent_only)
 {
     struct awdl_fm_state *const fm = awdl_fm;
-    if (!fm || !fm->active || !fm->wlc || !fm->slot_chanspec || !fm->session || !fm->epoch)
+    if (!fm || !fm->active || fm->wake_armed || !fm->wlc || !fm->slot_chanspec || !fm->session || !fm->epoch)
         return;
     uint64_t now = 0, until = 0;
     if (switch_a3_clock_read(fm->wlc, &now) || switch_a3_scheduler_admit(fm->wlc, fm->slot_chanspec, &until))
@@ -777,7 +788,7 @@ static void fm_mif_due(void *context, uint64_t requested, uint64_t actual, uint3
     (void)actual;
     void *wlc = context;
     struct awdl_fm_state *const fm = awdl_fm;
-    if (!fm || !fm->active || wlc != fm->wlc || session != fm->session || epoch != fm->epoch)
+    if (!fm || !fm->active || fm->wake_armed || wlc != fm->wlc || session != fm->session || epoch != fm->epoch)
         return;
     if (fm->mif_timer.snapshot.status)
         return;
@@ -820,7 +831,7 @@ static int fm_reapply_current_schedule(void *wlc, uint64_t now)
 static int fm_sample_en0_load(void *wlc, uint64_t now)
 {
     struct awdl_fm_state *const fm = awdl_fm;
-    if (!fm || !fm->active)
+    if (!fm || !fm->active || fm->wake_armed)
         return 0;
     const uint32_t cur = switch_a3_en0_activity;
     if (!fm->en0_activity_tsf || now < fm->en0_activity_tsf) {
@@ -855,7 +866,7 @@ static int fm_sample_en0_load(void *wlc, uint64_t now)
 void switch_a3_awdl_poll_load(void *wlc, uint64_t now)
 {
     struct awdl_fm_state *const fm = awdl_fm;
-    if (!fm || !fm->active)
+    if (!fm || !fm->active || fm->wake_armed)
         return;
     const int updated = fm_sample_en0_load(wlc, now);
     if (!updated && fm->data_active && now >= fm->data_active_until && wlc)
@@ -865,7 +876,7 @@ void switch_a3_awdl_poll_load(void *wlc, uint64_t now)
 uint32_t switch_a3_awdl_home_poll_us(void)
 {
     const struct awdl_fm_state *const fm = awdl_fm;
-    if (!fm || !fm->active || (!fm->en0_busy && !fm->data_active))
+    if (!fm || !fm->active || fm->wake_armed || (!fm->en0_busy && !fm->data_active))
         return 0u;
     return AWDL_HOME_POLL_US;
 }
@@ -873,7 +884,8 @@ uint32_t switch_a3_awdl_home_poll_us(void)
 uint32_t switch_a3_awdl_excursion_cap_us(void)
 {
     const struct awdl_fm_state *const fm = awdl_fm;
-    if (!fm || !fm->active || fm->data_active || !fm->en0_busy || (fm->flags & SWITCH_A3_AWDL_CFG_UNASSOC))
+    if (!fm || !fm->active || fm->wake_armed || fm->data_active || !fm->en0_busy ||
+        (fm->flags & SWITCH_A3_AWDL_CFG_UNASSOC))
         return 0u;
     return AWDL_IDLE_DWELL_US;
 }
@@ -1049,7 +1061,7 @@ filtered:
 void switch_a3_awdl_note_discovery(void *wlc, uint64_t now)
 {
     struct awdl_fm_state *const fm = awdl_fm;
-    if (!fm || !fm->active || !wlc || wlc != fm->wlc || fm->data_active >= 2u)
+    if (!fm || !fm->active || fm->wake_armed || !wlc || wlc != fm->wlc || fm->data_active >= 2u)
         return;
     if (!now && switch_a3_clock_read(wlc, &now))
         return;
@@ -1065,7 +1077,7 @@ void switch_a3_awdl_note_discovery(void *wlc, uint64_t now)
 void switch_a3_awdl_note_data(void *wlc, const uint8_t peer_addr[6], uint64_t now)
 {
     struct awdl_fm_state *const fm = awdl_fm;
-    if (!fm || !fm->active || !wlc || wlc != fm->wlc || !peer_addr || (peer_addr[0] & 1u))
+    if (!fm || !fm->active || fm->wake_armed || !wlc || wlc != fm->wlc || !peer_addr || (peer_addr[0] & 1u))
         return;
     if (!now && switch_a3_clock_read(wlc, &now))
         return;
@@ -1353,6 +1365,11 @@ int32_t switch_a3_awdl_set(const void *input, uint32_t input_length)
         fm->wake_armed = (cfg.flags & SWITCH_A3_AWDL_CFG_WAKE_ON_AWDL) != 0;
         fm->wake_gpio = cfg.wake_gpio;
         fm->wake_gpiopol = cfg.wake_gpiopol;
+        if (fm->wake_armed) {
+            fm->mif_urgent = 0;
+            if (fm->wlc)
+                switch_a3_timer_cancel_owned(&fm->mif_timer, fm->wlc);
+        }
         if (was_armed && !fm->wake_armed && fm->active) {
             if (fm->role_dirty)
                 fm_emit_role(fm->wlc);
@@ -1366,6 +1383,8 @@ int32_t switch_a3_awdl_set(const void *input, uint32_t input_length)
                     fm_zero(p, sizeof *p);
             }
         }
+        if (fm->active && fm->wlc && was_armed != fm->wake_armed)
+            (void)fm_apply_schedule(fm->wlc, 0, NULL, !fm->wake_armed);
         return 0;
     }
     if (cfg.op == SWITCH_A3_AWDL_OP_SET_COEX) {
@@ -1383,7 +1402,8 @@ int32_t switch_a3_awdl_set(const void *input, uint32_t input_length)
                     (cfg.flags & (SWITCH_A3_AWDL_CFG_HAS_BLOOM | SWITCH_A3_AWDL_CFG_HAS_ARPA));
         fm_copy_tlvs(fm, &cfg, service_src);
         fm_clear_svc_cache(fm);
-        fm->mif_urgent = 1;
+        if (!fm->wake_armed)
+            fm->mif_urgent = 1;
         switch_a3_awdl_note_discovery(fm->wlc, 0);
         fm_kick_active(1);
         return 0;

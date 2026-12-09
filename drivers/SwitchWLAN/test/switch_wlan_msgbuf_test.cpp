@@ -1611,6 +1611,50 @@ TEST(SwitchWlanMsgbuf, D3InformAndAckHandshake)
     });
 }
 
+TEST(SwitchWlanMsgbuf, D3AckSkipsDrainRearmAndDoorbellsUntilD0)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        setTcm32(kShared + 40, kHtodMb);
+        char why[200] = "";
+        REQUIRE(gMb.attach(&gChip, onEvent, onFrame, nullptr, why, sizeof why));
+        gFw.attach();
+        gMb.enableInterrupts();
+        firmware();
+        resetCounts();
+
+        REQUIRE(gMb.informD3());
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_D3_INFORMED);
+        setTcm32(kHtodMb, 0);
+
+        const Frame f = makeFrame(42, 128);
+        REQUIRE(gFw.receive(f));
+        setTcm32(kDtohMb, 0x00000001u);
+        gFw.mbInt |= 0x0100u;
+
+        resetCounts();
+        bool halted = false;
+        gMb.service(&halted, true);
+        EXPECT_FALSE(halted);
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_D3_ACKED);
+        EXPECT_EQ(gFw.mbMask, 0u);
+        EXPECT_EQ(gCount.doorbells, 0u);
+        EXPECT_EQ(gMb.lastDrainFrames(), 0u);
+        EXPECT_TRUE(gReceived.empty());
+
+        gMb.drainPending();
+        EXPECT_EQ(gCount.doorbells, 0u);
+        EXPECT_TRUE(gReceived.empty());
+
+        gMb.informD0();
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_AWAKE);
+        gMb.enableInterrupts();
+        gMb.drainPending();
+        ASSERT_EQ(gReceived.size(), 1u);
+        EXPECT_EQ(gReceived[0].bytes, f.bytes);
+    });
+}
+
 TEST(SwitchWlanMsgbuf, ZeroCopyRxLoanDeliversWithoutCopyRecyclesAndFallsBackWhenExhausted)
 {
     ExpectPassesInFreshProcess([] {

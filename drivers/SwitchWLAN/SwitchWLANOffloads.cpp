@@ -777,6 +777,8 @@ void SwitchWLAN::arpOffloadInitAsync()
     wowArpOlSlept_ = false;
     wowPktFilterSlept_ = false;
     wowBcnLiSlept_ = false;
+    wowPmSlept_ = false;
+    wowKeepAliveSlept_ = false;
     wowKeepAliveMask_ = 0;
     memset(wowTcpka_, 0, sizeof(wowTcpka_));
     wowTcpkaCount_ = 0;
@@ -1470,6 +1472,12 @@ bool SwitchWLAN::systemSleep()
     bool wow = false;
     bool timedOut = false;
     char skipReason[sizeof(wowSkipReason_)] = {};
+#if DEVELOPMENT || DEBUG
+    uint32_t wowPm = 0;
+    int wowSr = -1;
+    uint32_t wowPmcsr = 0xFFFFu;
+    bool wowPmeAck = false;
+#endif
     locked([&] {
         running = loop_ != nullptr && bootReadyOnce_ && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE);
         if (!running)
@@ -1487,13 +1495,25 @@ bool SwitchWLAN::systemSleep()
         parked = sleepPhase_ == SleepPhase::kParked;
         wow = parked && wowArmed_;
         memcpy(skipReason, wowSkipReason_, sizeof(skipReason));
+#if DEVELOPMENT || DEBUG
+        wowPm = pm_;
+        wowSr = wowSrState_;
+        wowPmcsr = pcie_.wowPmcsr();
+        wowPmeAck = pcie_.wowPmeAck();
+#endif
     });
     if (timedOut) {
         switch_power_journal("SwitchWLAN: sleep: the radio did not park in 3 s; forced park");
     } else if (!running) {
         switch_power_journal("SwitchWLAN: sleep: not running");
     } else if (parked && wow) {
+#if DEVELOPMENT || DEBUG
+        switch_power_journal(
+            "SwitchWLAN: sleep: WoWLAN armed (PH2, PMC 8, pm=%u sr=%d pme_ack=%u pmcsr=%#x), radio parked", wowPm,
+            wowSr, wowPmeAck ? 1u : 0u, wowPmcsr);
+#else
         switch_power_journal("SwitchWLAN: sleep: WoWLAN armed (PH2, PMC 8), radio parked");
+#endif
     } else if (parked && skipReason[0]) {
         switch_power_journal("SwitchWLAN: sleep: chip let go (%s), radio parked", skipReason);
     } else if (parked) {
@@ -1679,9 +1699,14 @@ void SwitchWLAN::startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned k
     wowArpOlSlept_ = false;
     wowPktFilterSlept_ = false;
     wowBcnLiSlept_ = false;
+    wowPmSlept_ = false;
+    wowKeepAliveSlept_ = false;
     wowKeepAliveMask_ = 0;
     memset(wowTcpka_, 0, sizeof(wowTcpka_));
     wowTcpkaCount_ = 0;
+#if DEVELOPMENT || DEBUG
+    wowPmDurValid_ = false;
+#endif
 
     if (arpoeEnabled_) {
         setVarU32Async("arp_ol", SWLAN_ARP_OL_WOW,
@@ -1699,6 +1724,18 @@ void SwitchWLAN::startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned k
         wowPktFilterSlept_ = true;
     }
     if (wowFsm_->staUp) {
+        // Drop from PM_FAST (2-5 s tail) to PM_MAX so the radio sleeps immediately between DTIM beacons during SC7.
+        cmdIntAsync(WLC_SET_PM, SWLAN_PM_MAX,
+                    [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                        if (s->sleepPhase_ != SleepPhase::kArmWow)
+                            return;
+                        if (ok) {
+                            s->wowPmSlept_ = true;
+                            s->pm_ = SWLAN_PM_MAX;
+                        } else {
+                            IOLog("SwitchWLAN: WLC_SET_PM %u refused: %s\n", SWLAN_PM_MAX, s->why_);
+                        }
+                    });
         setVarU32Async("bcn_li_dtim", SWLAN_BCN_LI_DTIM_WOW,
                        [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
                            if (ok && s->sleepPhase_ == SleepPhase::kArmWow)
@@ -1817,45 +1854,77 @@ void SwitchWLAN::armWowFinalize()
     const SleepIoctlScope sleepScope(this);
     if (wowTcpkaCount_ > 0)
         wowFsm_->wowlMask |= SWLAN_WOWL_TCPKEEP_DATA | SWLAN_WOWL_TCPKEEP_TIME;
-    setVarU32Async("wowl", wowFsm_->wowlMask,
-                   [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
-                       if (s->sleepPhase_ != SleepPhase::kArmWow)
-                           return;
-                       if (!ok) {
-                           snprintf(s->wowSkipReason_, sizeof(s->wowSkipReason_), "wowl %#x refused: %s",
-                                    s->wowFsm_->wowlMask, s->why_);
-                           s->parkFinish(false);
-                           return;
-                       }
-                       const SleepIoctlScope scope(s);
-                       s->setVarU32Async("wowl_gpio", 0u);
-                       // wowl_gpiopol=0 sets idle LOW and wake HIGH, matching Tegra PMC wake event 8 (PH2 active-high).
-                       s->setVarU32Async("wowl_gpiopol", 0u);
-                       s->setVarU32Async("sr_enable", 1u);
-                       if (s->wowFsm_->awdl) {
-                           switch_wlan_awdl_set_wake(true, 0, 0);
-                           s->awdlWakeArmed_ = true;
-                       }
-                       s->setVarU32Async(
-                           "wowl_activate", 1u,
-                           [](SwitchWLAN *w, bool okAct, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
-                               if (w->sleepPhase_ != SleepPhase::kArmWow)
-                                   return;
-                               if (!okAct) {
-                                   snprintf(w->wowSkipReason_, sizeof(w->wowSkipReason_), "wowl_activate refused: %s",
-                                            w->why_);
-                                   w->clearAwdlWake();
-                                   w->parkFinish(false);
-                                   return;
-                               }
-                               w->sleepPhase_ = SleepPhase::kArmWowD3;
-                               if (!w->mb_.informD3()) {
-                                   w->onWowD3Acked();
-                                   return;
-                               }
-                               w->stepTimer_->setTimeoutMS(200);
-                           });
-                   });
+    setVarU32Async(
+        "wowl", wowFsm_->wowlMask,
+        [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+            if (s->sleepPhase_ != SleepPhase::kArmWow)
+                return;
+            if (!ok) {
+                snprintf(s->wowSkipReason_, sizeof(s->wowSkipReason_), "wowl %#x refused: %s", s->wowFsm_->wowlMask,
+                         s->why_);
+                s->parkFinish(false);
+                return;
+            }
+            const SleepIoctlScope scope(s);
+            const auto logWowRefused = [](SwitchWLAN *w, bool okVar, int16_t, const uint8_t *, size_t, uint64_t,
+                                          uint64_t, void *arg) {
+                if (!okVar)
+                    IOLog("SwitchWLAN: %s refused: %s\n", static_cast<const char *>(arg), w->why_);
+            };
+            if (s->wowFsm_->staUp && s->keepAliveActive_ && !s->keepAliveRefused_) {
+                // Pause the 30 s null keepalive while TCP/mkeep_alive offloads keep the association alive;
+                // otherwise relax it to 110 s so the radio wakes far less often during SC7.
+                const uint32_t period =
+                    (s->wowTcpkaCount_ > 0u || s->wowKeepAliveMask_ != 0u) ? 0u : SWLAN_MKEEP_ALIVE_WOW_PERIOD_MS;
+                uint8_t pkt[SWLAN_MKEEP_ALIVE_SIZE];
+                swlan_mkeep_alive_null_encode(pkt, SWLAN_MKEEP_ALIVE_SLOT, period);
+                s->setVarAsync(
+                    "mkeep_alive", pkt, sizeof(pkt),
+                    [](SwitchWLAN *w, bool okKa, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                        if (okKa && w->sleepPhase_ == SleepPhase::kArmWow)
+                            w->wowKeepAliveSlept_ = true;
+                    });
+            }
+            s->setVarU32Async("wowl_gpio", 0u, logWowRefused, const_cast<char *>("wowl_gpio"));
+            // wowl_gpiopol=0 sets idle LOW and wake HIGH, matching Tegra PMC wake event 8 (PH2 active-high).
+            s->setVarU32Async("wowl_gpiopol", 0u, logWowRefused, const_cast<char *>("wowl_gpiopol"));
+            if (!s->srBootOk_)
+                s->setVarU32Async("sr_enable", 1u, logWowRefused, const_cast<char *>("sr_enable"));
+            if (s->wowFsm_->awdl) {
+                switch_wlan_awdl_set_wake(true, 0, 0);
+                s->awdlWakeArmed_ = true;
+            }
+#if DEVELOPMENT || DEBUG
+            if (s->wowFsm_->staUp && !s->pmDurRefused_) {
+                s->getVarAsync(
+                    "pm_dur", 4,
+                    [](SwitchWLAN *w, bool okPm, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
+                        if (okPm && r && n >= 4 && w->sleepPhase_ == SleepPhase::kArmWow) {
+                            w->wowPmDurBefore_ = swlan::le32(r);
+                            w->wowPmDurValid_ = true;
+                        }
+                    });
+            }
+#endif
+            s->setVarU32Async(
+                "wowl_activate", 1u,
+                [](SwitchWLAN *w, bool okAct, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                    if (w->sleepPhase_ != SleepPhase::kArmWow)
+                        return;
+                    if (!okAct) {
+                        snprintf(w->wowSkipReason_, sizeof(w->wowSkipReason_), "wowl_activate refused: %s", w->why_);
+                        w->clearAwdlWake();
+                        w->parkFinish(false);
+                        return;
+                    }
+                    w->sleepPhase_ = SleepPhase::kArmWowD3;
+                    if (!w->mb_.informD3()) {
+                        w->onWowD3Acked();
+                        return;
+                    }
+                    w->stepTimer_->setTimeoutMS(200);
+                });
+        });
 }
 
 void SwitchWLAN::onWowD3Acked()
@@ -1886,6 +1955,11 @@ void SwitchWLAN::parkFinish(bool wow)
     wowArmed_ = wow;
     if (!wow) {
         clearAwdlWake();
+        wowPmSlept_ = false;
+        wowKeepAliveSlept_ = false;
+#if DEVELOPMENT || DEBUG
+        wowPmDurValid_ = false;
+#endif
         const bool chipLive = up_ && !gone_ && !halted_;
         if (chipLive)
             mb_.disableInterrupts();
@@ -2008,6 +2082,24 @@ void SwitchWLAN::resumeWowFinishIovars()
             }
             {
                 const SleepIoctlScope scope(s);
+#if DEVELOPMENT || DEBUG
+                if (s->wowPmDurValid_ && !s->pmDurRefused_) {
+                    const uint32_t before = s->wowPmDurBefore_;
+                    s->wowPmDurValid_ = false;
+                    s->getVarAsync(
+                        "pm_dur", 4,
+                        [](SwitchWLAN *, bool okPm, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t,
+                           void *arg) {
+                            if (okPm && r && n >= 4) {
+                                const uint32_t beforeMs = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+                                const uint32_t afterMs = swlan::le32(r);
+                                switch_power_journal("SwitchWLAN: WoW pm_dur delta=%u ms (before=%u after=%u)",
+                                                     afterMs - beforeMs, beforeMs, afterMs);
+                            }
+                        },
+                        reinterpret_cast<void *>(static_cast<uintptr_t>(before)));
+                }
+#endif
                 if (s->wowPatternsArmed_) {
                     s->wowPatternsClearAsync();
                     s->wowPatternsArmed_ = false;
@@ -2081,9 +2173,18 @@ void SwitchWLAN::offloadsResumeFromWowAsync()
         }
         wowKeepAliveMask_ = 0;
     }
+    if (wowKeepAliveSlept_) {
+        wowKeepAliveSlept_ = false;
+        if (status_.state == SWLAN_STA_UP)
+            keepAliveSetAsync(SWLAN_MKEEP_ALIVE_PERIOD_MS);
+    }
     if (wowBcnLiSlept_) {
         setVarU32Async("bcn_li_dtim", SWLAN_BCN_LI_DTIM_AWAKE);
         wowBcnLiSlept_ = false;
+    }
+    if (wowPmSlept_) {
+        wowPmSlept_ = false;
+        coexApplyAsync();
     }
     if (wowPktFilterSlept_) {
         pktFilterResumeAsync();

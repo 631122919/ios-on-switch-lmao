@@ -29,6 +29,7 @@
 #include "SwitchWLANPrivate.h"
 #include "SwitchWLANDma.h"
 #include "../TegraI2C/TegraI2C.h"
+#include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchCAR/SwitchPadctl.h"
@@ -95,9 +96,12 @@ enum : uint32_t {
     PMC_IO_DPD_STATUS = 0x5BC,
 };
 
-constexpr uint32_t kPartPcie = 3;             // TEGRA_POWERGATE_PCIE
-constexpr uint32_t kDpdPexPads = 7u << 4;     // PEX_BIAS, PEX_CLK1, PEX_CLK2 (Linux pmc.c)
-constexpr unsigned kDpdPexPad[] = {4, 5, 6};  // the same, as the kit's pad numbers
+constexpr uint32_t kPartPcie = 3;              // TEGRA_POWERGATE_PCIE
+constexpr uint32_t kMcHotResetCtrl = 0x200;    // MC_CLIENT_HOTRESET_CTRL
+constexpr uint32_t kMcHotResetStatus = 0x204;  // MC_CLIENT_HOTRESET_STATUS
+constexpr uint32_t kMcHotResetAfi = 1u << 0;   // AFI client
+constexpr uint32_t kDpdPexPads = 7u << 4;      // PEX_BIAS, PEX_CLK1, PEX_CLK2 (Linux pmc.c)
+constexpr unsigned kDpdPexPad[] = {4, 5, 6};   // the same, as the kit's pad numbers
 
 // Pinmux pads (hekate bdk/soc/pinmux.h; nxk PADS) and their fields.
 enum : uint32_t {
@@ -171,6 +175,7 @@ enum : uint32_t {
     AFI_INTR_SIGNATURE = 0xBC,
     AFI_SM_INTR_ENABLE = 0xC4,
     AFI_AFI_INTR_ENABLE = 0xC8,
+    AFI_PCIE_PME = 0x0F0,
     AFI_PCIE_CONFIG = 0xF8,
     AFI_FUSE = 0x104,
     AFI_PEX1_CTRL = 0x118,
@@ -181,6 +186,7 @@ enum : uint32_t {
 constexpr uint32_t kAfiEnFpci = 1u << 0, kAfiClkenOverride = 1u << 31;
 constexpr uint32_t kAfiIntrMaskInt = 1u << 0, kAfiIntrMaskMsi = 1u << 8;
 constexpr uint32_t kAfiIntrErrors = 0x7F;  // INI/TGT slave and decode errors, write error, DFPCI/AXI decode
+constexpr uint32_t kAfiPmeTurnoffP1 = 1u << 8, kAfiPmeAckP1 = 1u << 10;
 constexpr uint32_t kAfiCfgDisableAll = 7u << 1, kAfiCfgClkreqAsGpioAll = 7u << 29, kAfiCfgXbarMask = 0xFu << 20;
 constexpr uint32_t kAfiCfgXbarX4X1 = 1u << 20, kAfiCfgPort1 = (1u << 2) | (1u << 30);
 constexpr uint32_t kAfiFuseGen2Disable = 1u << 2;
@@ -238,7 +244,8 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kCmdIo = 1u << 0, kCmdMemory = 1u << 1, kCmdMaster = 1u << 2, kCmdIntxOff = 1u << 10;
-constexpr uint32_t kCapMsi = 0x05;
+constexpr uint32_t kCapPm = 0x01, kCapMsi = 0x05;
+constexpr uint32_t kPmcsrStateMask = 0x3u, kPmcsrD3Hot = 0x3u, kPmcsrPmeEn = 1u << 8;
 
 uint32_t bridgeWindow(uint32_t base, uint32_t length)
 {
@@ -381,6 +388,8 @@ bool TegraPcie::powerUp(char *why, size_t whyLength)
     IODelay(2);
     switch_car_write(RST_DEV_U_CLR, kUAfi | kUPcie);
     (void)switch_car_read(RST_DEV_U);
+    tegra_mc_hot_reset(kMcHotResetCtrl, kMcHotResetAfi, false);
+    IODelay(10);
     controllerUp_ = true;
     return true;
 }
@@ -654,6 +663,16 @@ bool TegraPcie::enumerate(Endpoint &ep, char *why, size_t whyLength)
     ep.device = static_cast<uint16_t>(id >> 16);
     ep.bar0 = ep.bar2 = 0;
 
+    const uint32_t pmCap = findEpCap(kCapPm);
+    if (pmCap) {
+        const uint32_t pmcsr = epConfigRead(pmCap + 4u);
+        if (pmcsr != 0xFFFFFFFF && (pmcsr & kPmcsrStateMask) != 0u) {
+            epConfigWrite(pmCap + 4u, pmcsr & ~kPmcsrStateMask);
+            (void)epConfigRead(pmCap + 4u);
+            IODelay(10000);
+        }
+    }
+
     uint32_t next[2] = {kMemWindow, kPrefetchWindow};
     const uint32_t end[2] = {kMemWindow + kMemWindowLength, kPrefetchWindow + kPrefetchWindowLength};
     for (uint32_t i = 0; i < 6;) {
@@ -775,8 +794,77 @@ void TegraPcie::disableBusMaster()
 
 void TegraPcie::suspendForWow()
 {
+#if DEVELOPMENT || DEBUG
+    wowPmcsr_ = 0xFFFFu;
+    wowPmeAck_ = false;
+#endif
     if (mapped_ && controllerUp_) {
-        pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexOverrideEn, 0);
+        pcie_.modify(kAfi + AFI_INTR_MASK, kAfiIntrMaskMsi, 0);
+        pcie_.w32(kAfi + AFI_MSI_EN_VEC0, 0);
+        pcie_.w32(kAfi + AFI_MSI_VEC0, 0xFFFFFFFF);
+        const bool linkUp = (rpRead(RP_LINK_CONTROL_STATUS) & kLinkDlActive) == kLinkDlActive;
+        if (linkUp) {
+            const uint32_t epCmd = epConfigRead(CFG_COMMAND);
+            if (epCmd != 0xFFFFFFFF) {
+                epConfigWrite(CFG_COMMAND, (epCmd & 0xFFFFu) & ~kCmdMaster);
+                (void)epConfigRead(CFG_COMMAND);
+            }
+        }
+        rpWrite(CFG_COMMAND, (rpRead(CFG_COMMAND) & 0xFFFFu) & ~kCmdMaster);
+        (void)rpRead(CFG_COMMAND);
+        if (linkUp) {
+            const uint32_t pmCap = findEpCap(kCapPm);
+            if (pmCap) {
+                const uint32_t pmcsr = epConfigRead(pmCap + 4u);
+                if (pmcsr != 0xFFFFFFFF) {
+                    const uint32_t next = (pmcsr & ~(kPmcsrStateMask | kPmcsrPmeEn)) | kPmcsrD3Hot;
+                    epConfigWrite(pmCap + 4u, next);
+                    const uint32_t rb = epConfigRead(pmCap + 4u);
+#if DEVELOPMENT || DEBUG
+                    wowPmcsr_ = rb & 0xFFFFu;
+#else
+                    (void)rb;
+#endif
+                }
+            }
+            pcie_.modify(kAfi + AFI_PCIE_PME, 0, kAfiPmeTurnoffP1);
+            const bool ack = pcie_.wait(kAfi + AFI_PCIE_PME, kAfiPmeAckP1, kAfiPmeAckP1, 10000);
+#if DEVELOPMENT || DEBUG
+            wowPmeAck_ = ack;
+#else
+            (void)ack;
+#endif
+            IODelay(1000);
+            pcie_.modify(kAfi + AFI_PCIE_PME, kAfiPmeTurnoffP1, 0);
+            (void)pcie_.r32(kAfi + AFI_PCIE_PME);
+        }
+        pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst | kPexRefclkEn | kPexClkreqEn | kPexOverrideEn, 0);
+        (void)pcie_.r32(kAfi + AFI_PEX1_CTRL);
+        // Pull PERST# low so SC7 pad isolation keeps the endpoint in D3cold rather than floating it high.
+        pinmux_.modify(PIN_PEX_L1_RST, kPinPupd, kPinPullDown);
+        (void)pinmux_.r32(PIN_PEX_L1_RST);
+
+        // Flush MC AFI client before asserting AFI/PCIE resets and powergating PCX (TRM 12.2.7).
+        tegra_mc_hot_reset(kMcHotResetCtrl, kMcHotResetAfi, true);
+        uint32_t settled = 0;
+        for (uint32_t checks = 0; checks < 200u && settled < 5u; ++checks) {
+            if (!(tegra_smmu_read(kMcHotResetCtrl) & kMcHotResetAfi))
+                break;
+            settled = (tegra_smmu_read(kMcHotResetStatus) & kMcHotResetAfi) ? settled + 1u : 0u;
+            if (settled < 5u)
+                IODelay(10);
+        }
+        const bool flushed = settled >= 5u;
+        if (!flushed)
+            tegra_mc_hot_reset(kMcHotResetCtrl, kMcHotResetAfi, false);
+        switch_car_write(RST_DEV_U_SET, kUAfi | kUPcie | kUPcieX);
+        (void)switch_car_read(RST_DEV_U);
+        IODelay(10);
+        switch_car_write(CLK_ENB_U_CLR, kUAfi | kUPcie);
+        (void)switch_car_read(CLK_OUT_ENB_U);
+        IODelay(10);
+        if (flushed)
+            (void)switch_pmc_partition_off(kPartPcie);
         controllerUp_ = false;
     }
     switch_uphy_announce(false);

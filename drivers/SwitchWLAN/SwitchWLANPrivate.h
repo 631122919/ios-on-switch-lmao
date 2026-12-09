@@ -161,6 +161,17 @@ public:
 
     // One line for a report: AFI error latch, link state of port 1, endpoint command/status.
     void describe(char *out, size_t length);
+#if DEVELOPMENT || DEBUG
+    uint32_t wowPmcsr() const
+    {
+        return wowPmcsr_;
+    }
+
+    bool wowPmeAck() const
+    {
+        return wowPmeAck_;
+    }
+#endif
 
 private:
     enum PcieMode : uint8_t {
@@ -192,6 +203,10 @@ private:
     uint8_t linkAttempt_ = 0;
     bool gen2Tried_ = false;
     uint64_t linkDeadlineNs_ = 0;
+#if DEVELOPMENT || DEBUG
+    uint32_t wowPmcsr_ = 0xFFFFu;
+    bool wowPmeAck_ = false;
+#endif
 
     bool map();
     static bool rail(bool &turnedOn, char *why, size_t whyLength);
