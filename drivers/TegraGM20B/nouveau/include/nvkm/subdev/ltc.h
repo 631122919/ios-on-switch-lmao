@@ -17,6 +17,9 @@ struct nvkm_ltc {
 	struct mutex mutex; /* serialises CBC operations */
 	u32 num_tags;
 	u32 tag_base;
+	u64 cbc_pa;
+	u64 cbc_bytes;
+	u32 cbc_param;
 	struct nvkm_memory *tag_ram;
 	bool tags_cleared_once;
 

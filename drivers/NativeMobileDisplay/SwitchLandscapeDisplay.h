@@ -23,7 +23,7 @@ static constexpr uint32_t kUiBufferWords[] = {
     native_planes::kStartAddrHiU, native_planes::kHOffset,          native_planes::kVOffset,
     native_planes::kSurfaceKind,  native_planes::kCdeComptagBaseLo, native_planes::kCdeComptagBaseHi,
     native_planes::kCdeZbcColor,  native_planes::kCdeSurfaceOffset, native_planes::kCdeCtbEntry,
-    native_planes::kCdeControl};
+    native_planes::kCdeCgSwOvr,   native_planes::kCdeControl};
 
 // The overlay requests a latch waits for: during a change of mode, all three windows'.
 uint32_t landscapeRequestBits() const
@@ -299,6 +299,10 @@ void landscapeLeaveNow(const char *why)
         planeLatch.requested() ? planeSetOf(planeLatch.armed).landscape : planeSetOf(planeLatch.active).landscape;
     if (uiWrittenOnB)
         landscapeMoveUi(switch_landscape::kB, switch_landscape::kA);
+    dc[switch_landscape::bufferBase(switch_landscape::kB) + native_planes::kCdeControl] = 0;
+    dc[switch_landscape::bufferBase(switch_landscape::kB) + native_planes::kCdeCgSwOvr] = switch_display_cde::kCgEnable;
+    dc[switch_landscape::bufferBase(switch_landscape::kC) + native_planes::kCdeControl] = 0;
+    dc[switch_landscape::bufferBase(switch_landscape::kC) + native_planes::kCdeCgSwOvr] = switch_display_cde::kCgEnable;
     dc[kWinBBase + native_planes::kOptions] = 0;
     dc[kWinCBase + native_planes::kOptions] = 0;
     for (unsigned i = 0; i < 3; ++i)

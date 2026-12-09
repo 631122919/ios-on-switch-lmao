@@ -5,6 +5,7 @@
  */
 #ifndef TEGRA_GM20B_GPU_H
 #define TEGRA_GM20B_GPU_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
@@ -124,6 +125,18 @@ int tgm_mem_new_smmu_big(struct tgm_vm *vm, const uint64_t *pas, uint32_t npages
 			 struct tgm_mem **pmem);
 int tgm_mem_can_compress(const struct tgm_mem *mem);
 int tgm_mem_is_smmu(const struct tgm_mem *mem);
+struct tgm_cbc_info {
+	uint64_t pa;
+	uint64_t bytes;
+	uint32_t tag_base;
+	uint32_t num_tags;
+	uint32_t ltc_nr;
+	uint32_t lts_nr;
+	uint32_t param;
+};
+int tgm_cbc_info(struct tgm_cbc_info *out);
+int tgm_mem_comptags(struct tgm_mem *mem, uint32_t *offset, uint32_t *lines,
+		     uint64_t *pre_smmu_base, bool *contiguous);
 struct switch_gpu_backing;
 int switch_gpu_backing_tgm_mem_direct(struct switch_gpu_backing *backing, uint32_t count,
 				      struct tgm_mem **out);
@@ -296,6 +309,7 @@ void switch_gpu_chan_job_token(struct tgm_chan *chan, uint32_t fences,
 			       struct switch_gpu_backing_token *token);
 /* Enter before taking backing locks; leave after commit/abort. Room waits require those locks released. */
 void switch_gpu_chan_submit_enter(struct tgm_chan *chan);
+int switch_gpu_chan_submit_try_enter(struct tgm_chan *chan);
 void switch_gpu_chan_submit_leave(void);
 int switch_gpu_chan_wait_submission_room(struct tgm_chan *chan, const struct tgm_push *push,
 					 uint32_t count, uint32_t dependency_count,
@@ -533,6 +547,7 @@ enum tgm_fence_kernel_channel {
 	/* no channel: the word the GPU bridge's jobs acquire (SwitchGpuBridgeGate.cpp) */
 	TGM_FENCE_KERNEL_BRIDGE_GATE,
 	TGM_FENCE_KERNEL_VM_COMPRESS,
+	TGM_FENCE_KERNEL_CDE,
 	TGM_FENCE_KERNEL_CHANNELS,
 };
 

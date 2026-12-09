@@ -148,6 +148,7 @@ CommandBuffer *Device::begin()
     if (__builtin_expect(!cb.scratch_, 0))
         cb.scratch_ = std::make_unique<CommandBufferScratch>();
     cb.dev_ = this;
+    clearCommandBufferZbc(&cb);
     cb.segments_.clear();
     cb.batchWork_ = {};
     cb.scratch_->dirty.clear();
@@ -713,8 +714,12 @@ bool CommandBuffer::commit(uint32_t &seqno)
     const uint64_t admission = multiple ? d.k_.nextAdmission() : 0;
     bool admissionHeld = false;
     uint32_t seq = 0;
+    TegraGM20BAbiJobZbcEntry zbcEntries[TegraGM20BMaxJobZbc];
+    uint32_t zbcCount = 0;
+    const bool zbcTracked =
+        d.k_.supportsJobZbc() && takeCommandBufferZbc(this, zbcEntries, TegraGM20BMaxJobZbc, zbcCount);
     auto submit = [&](const TegraGM20BAbiPush *pushes, uint32_t count, SurfaceList &resources, JobVisibility visibility,
-                      const JobEvents &events, bool last) {
+                      const JobEvents &events, bool last, bool attachZbc = false) {
         int result = KERN_SUCCESS;
         SurfaceList &uses = admission ? scratch_->surfaces : resources;
         const uint32_t admissionFlags =
@@ -724,11 +729,15 @@ bool CommandBuffer::commit(uint32_t &seqno)
         SWITCH_METAL_PROFD(noteExecUses(uses.uses().size()));
         SWITCH_METAL_PROFD(noteExecPushes(count));
         SWITCH_METAL_ENCODE_BEGIN(execSpan, Exec);
-        const bool executed =
-            d.job(d.setView_, d.channel_, pushes, count, uses, visibility, seq, &result, events, &memberUses_,
-                  memberRemovals_,
-                  invalidates || memberHostWritten_ || tablesInvalidate || controlL2Invalidate || arenaKindInvalidate_,
-                  admission, admissionFlags, !last || quietEnd, last && !promises.empty() ? &promises : nullptr);
+        const bool executed = [&] {
+            ScopedJobZbc zbcScope(count > 0 && zbcTracked, attachZbc ? zbcEntries : nullptr,
+                                  attachZbc ? zbcCount : 0u);
+            return d.job(d.setView_, d.channel_, pushes, count, uses, visibility, seq, &result, events, &memberUses_,
+                         memberRemovals_,
+                         invalidates || memberHostWritten_ || tablesInvalidate || controlL2Invalidate ||
+                             arenaKindInvalidate_,
+                         admission, admissionFlags, !last || quietEnd, last && !promises.empty() ? &promises : nullptr);
+        }();
         SWITCH_METAL_ENCODE_END(execSpan);
         if (executed && last && quietEnd && gm20b::jobKeptLoud())
             quietEnd = false;
@@ -789,7 +798,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
                                signalCount ? sharedReleases_.data() : nullptr};
         const bool last =
             closing && waited + waitCount == sharedWaits_.size() && signaled + signalCount == sharedSignals_.size();
-        if (!submit(segments_.data() + at, uint32_t(n), scratch_->surfaces, visibility, events, last))
+        if (!submit(segments_.data() + at, uint32_t(n), scratch_->surfaces, visibility, events, last, closing))
             return false;
         waited += waitCount;
         signaled += signalCount;
@@ -1032,6 +1041,7 @@ void CommandBuffer::abandonForRetry()
 
 void CommandBuffer::abandon()
 {
+    clearCommandBufferZbc(this);
     endResumedCarry(false);
     releaseNativeReads();
     Device &d = *dev_;

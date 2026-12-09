@@ -16,10 +16,12 @@ namespace {
 
 constexpr int kSlot = Display::kSlot0;
 constexpr uint32_t kWinAStart = 0xbc0, kWinAKind = 0xbcb, kWinAHOffset = 0xbc6, kWinAMemfetchControl = 0xbeb,
-                   kWinAStride = 0xb8a;
+                   kWinACdeControl = 0xbef, kWinACdeCgSwOvr = 0xbf7, kWinAStride = 0xb8a;
 const std::vector<uint32_t> kSixStores = {kWinAKind,
                                           kWinAStride,
                                           kWinAHOffset,
+                                          kWinACdeCgSwOvr,
+                                          kWinACdeControl,
                                           kWinAStart,
                                           kWinAMemfetchControl,
                                           Display::kDcStateControl,

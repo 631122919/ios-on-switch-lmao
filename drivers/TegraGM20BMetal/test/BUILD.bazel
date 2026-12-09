@@ -943,6 +943,14 @@ test_table(
             "extra_srcs": ["//drivers/TegraGM20BMetal:kernel_job.cpp"],
             "gtest_main": False,
         },
+        "zbc_cde_test": {
+            "classes": True,
+            "extra_srcs": [
+                "kernel_model.h",
+                "//drivers/TegraGM20BMetal:kernel_job.cpp",
+            ],
+            "runtime_hdrs": True,
+        },
     },
     kernel = True,
 )

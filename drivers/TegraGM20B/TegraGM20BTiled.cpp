@@ -21,6 +21,11 @@
 #include "SwitchGpuSmmu.h"
 #include "SwitchGpuSurfaceComp.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
+
+extern "C" __attribute__((weak)) int switch_gpu_cde_on(void)
+{
+	return 0;
+}
 #if TGM_STATS
 #include <os/log.h>
 extern "C" void proc_selfname(char *buf, int size);
@@ -205,10 +210,13 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 	t.bytes_per_row = bytesPerRow;
 	const int scanned = 0;
 	const int smmuReady = switch_gpu_smmu_ready();
+	const int cdeReady = switch_gpu_cde_on ? switch_gpu_cde_on() : 0;
 	uint32_t compKind =
 		compress && writes
-			? switch_gpu_surface_comp_kind(width, height, bpp, bytes, t.layout.bytes,
-						       scanned, tgm_coh_compressible(c), smmuReady)
+			? switch_gpu_surface_comp_kind_cde(width, height, bpp, bytes,
+							   t.layout.bytes, scanned,
+							   tgm_coh_compressible(c), smmuReady,
+							   cdeReady)
 			: 0u;
 	if (compKind) {
 		// Publish pendingKind before re-checking scanout_holds (paired with display slots'

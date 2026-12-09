@@ -8,7 +8,9 @@
 #include <vector>
 #include "../SwitchAsyncPresent.h"
 #include "../SwitchDirectSlotOwner.h"
+#include "../SwitchDisplayCde.h"
 #include "../../TegraVIC/SwitchNativeScanout.h"
+#include "../../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
 #include "../../TegraGM20B/TegraGM20BLayout.h"
 #include "display_dc_test_model.h"
@@ -68,6 +70,16 @@ int heldInfoCompressed = 0;
 int surfaceQueryTiled = -1;
 int surfaceQueryCompressed = 0;
 uint32_t surfaceQueryYLog2 = 4;
+bool cdeInfoEnabled = false;
+switch_gpu_cde_info nextCdeInfo = {};
+}
+
+extern "C" int tegra_gm20b_surface_cde_info(uint64_t, uint32_t, uint32_t, uint32_t, struct switch_gpu_cde_info *out)
+{
+    if (!cdeInfoEnabled || !out)
+        return -1;
+    *out = nextCdeInfo;
+    return 0;
 }
 
 void *tegra_gm20b_surface_hold(uint64_t, int *tiled)
@@ -152,6 +164,11 @@ struct Display {
     static constexpr int kSlot0 = 3, kNoBuffer = -1;
     static constexpr unsigned kSlots = 5;
     static constexpr uint64_t kProbeSlot = 0x10000000, kSlotSpan = 4u << 20;
+    static constexpr uint64_t kSlotCdeBytes = 64ULL << 10, kSlotCdeOffset = kSlotSpan - kSlotCdeBytes;
+    static constexpr uint32_t kSlotCdeMaxPages = static_cast<uint32_t>(kSlotCdeBytes / 4096ULL);
+    static constexpr uint32_t kNativeBlockWidth = 720u, kNativeBlockHeight = 1280u;
+    static constexpr uint32_t kBlockSurfaceKind = 2u | (4u << 4);
+    static constexpr uint32_t kScanCdeMode = TEGRA_SCANOUT_COPY_CDE_H;
 
     struct DirectSlot {
         IOMemoryDescriptor *memory;
@@ -163,6 +180,12 @@ struct Display {
         SwitchNativeScanout *read = nullptr;
         uint64_t allocationId = 0, allocationGeneration = 0, sourceOffset = 0;
         addr64_t firstPa = 0;
+        bool compressed = false;
+        bool cdePromised = false;
+        uint32_t cdePages = 0;
+        uint64_t cdeIova = 0;
+        uint64_t cdeCompbitsPa = 0;
+        native_planes::CdeState cde = {};
     } slots[kSlots] = {};
 
     TegraScanoutRing ring;
@@ -746,4 +769,35 @@ TEST_F(DirectSlots, UnheldTiledSlotAndTiledQueryAreRejectedAsUnscannable)
     EXPECT_TRUE(Display::surfaceHeldUnscannable(nullptr, pages[0], false));
     surfaceQueryCompressed = 0;
     EXPECT_FALSE(Display::surfaceHeldUnscannable(nullptr, pages[0], false));
+}
+
+TEST_F(DirectSlots, CompressedSlotMapsCompbitsAtSlotCdeOffsetAndUnmapsOnDetach)
+{
+    nextHoldPtr = reinterpret_cast<void *>(0x4200);
+    heldInfoTiled = 1;
+    heldInfoYLog2 = 4;
+    heldInfoCompressed = 1;
+    cdeInfoEnabled = true;
+    nextCdeInfo = {};
+    nextCdeInfo.compressed = 1;
+    nextCdeInfo.contiguous = 1;
+    nextCdeInfo.zbc_color = 0xff334455u;
+    nextCdeInfo.compbits_pa = 0x90000000ULL;
+    nextCdeInfo.compbits_pages = 5u;
+
+    const int entry = display->directSlotFor(&surface, &memory, 3072, 16384, true);
+    ASSERT_EQ(entry, 3);
+    EXPECT_TRUE(display->slots[0].compressed);
+    EXPECT_TRUE(display->slots[0].cde.enabled());
+    EXPECT_EQ(display->slots[0].cdePages, 5u);
+    EXPECT_EQ(display->slots[0].cdeIova, Display::kProbeSlot + Display::kSlotCdeOffset);
+    EXPECT_EQ(display->slots[0].cde.comptagBaseLo, static_cast<uint32_t>(Display::kProbeSlot + Display::kSlotCdeOffset));
+    EXPECT_EQ(display->slots[0].cde.zbcColor, 0xff334455u);
+    EXPECT_EQ(display->probeDomain.maps, 2u);
+
+    display->dropSlot(0);
+    EXPECT_EQ(display->probeDomain.unmaps, 2u);
+    EXPECT_EQ(display->slots[0].cdePages, 0u);
+    cdeInfoEnabled = false;
+    nextCdeInfo = {};
 }

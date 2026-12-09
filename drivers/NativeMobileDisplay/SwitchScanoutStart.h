@@ -56,6 +56,7 @@ void startRotation(int target = kNoBuffer)
     dc[kWinbufHOffset] = hOffset;
     dc[kWinOptions] = pitchOptions | kBlockScan;
     dc[kWinbufStartAddr] = surfaceAddress(target);
+    writeUiCde(target);
     // Hekate leaves MEMFETCH_RESET clear; reset the fetch FIFO when moving window A off pitch scan (TRM 24.11.27).
     dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;
     // From here a panic must put the pitch window back (see restorePitchOnPanic); disarmed it only stops this driver's flips.
@@ -114,17 +115,22 @@ void checkRotation()
         const uint32_t kind = windowActive(kWinbufSurfaceKind);
         const uint32_t hOffset = windowActive(kWinbufHOffset);
         const uint32_t start = windowActive(kWinbufStartAddr);
+        const uint32_t cdeCtrl = windowActive(kWinbufCdeControl);
         uint32_t wantKind = kBlockSurfaceKind;
         uint32_t wantStride = kBlockLineStride;
         uint32_t wantH = kBlockHOffset;
-        if (doubleBuffer)
-            layoutOf(ring.pending != kNoBuffer ? ring.pending : ring.front, wantKind, wantStride, wantH);
+        uint32_t wantCde = 0;
+        if (doubleBuffer) {
+            const int target = ring.pending != kNoBuffer ? ring.pending : ring.front;
+            layoutOf(target, wantKind, wantStride, wantH);
+            wantCde = cdeOf(target).control;
+        }
         if (options != (pitchOptions | kBlockScan) || (stride & 0xffff) != wantStride || kind != wantKind ||
-            hOffset != wantH || start != expectedStart()) {
+            hOffset != wantH || start != expectedStart() || cdeCtrl != wantCde) {
             panic("SwitchDisplay: DC A did not take the initial window A: OPTIONS %#x STRIDE %#x KIND %#x "
-                  "H %#x START %#x, wrote %#x %#x %#x %#x %#x",
-                  options, stride, kind, hOffset, start, pitchOptions | kBlockScan, wantStride, wantKind, wantH,
-                  expectedStart());
+                  "H %#x START %#x CDE %#x, wrote %#x %#x %#x %#x %#x %#x",
+                  options, stride, kind, hOffset, start, cdeCtrl, pitchOptions | kBlockScan, wantStride, wantKind,
+                  wantH, expectedStart(), wantCde);
         }
         rotationLatched = true;
         underflowRun = 0;
@@ -206,6 +212,7 @@ void writeFlip(int i)
         uiWord(kWinbufHOffset) = hOffset;
     }
     uiWord(kWinbufStartAddr) = surfaceAddress(i);
+    writeUiCde(i);
     uiWord(kWinbufMemfetchControl) = kWinbufMemfetchReset;
     // The overlays' change for this frame, if any, into their assembly registers: one UPDATE write arms every window and
     // one ACT_REQ write latches them at the same boundary (the ARM copy makes a replaced pair whole either way).

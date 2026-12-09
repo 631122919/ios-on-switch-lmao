@@ -24,6 +24,10 @@ void reattachDirect()
             savedWindow[i] = kBlockLineStride;
         if (kWindowAState[i] == kWinbufHOffset)
             savedWindow[i] = kBlockHOffset;
+        if (kWindowAState[i] == kWinbufCdeControl)
+            savedWindow[i] = 0;
+        if (kWindowAState[i] == kWinbufCdeCgSwOvr)
+            savedWindow[i] = switch_display_cde::kCgEnable;
     }
     ring.reset(ring.buffers);
     publishDirectSlotPins();

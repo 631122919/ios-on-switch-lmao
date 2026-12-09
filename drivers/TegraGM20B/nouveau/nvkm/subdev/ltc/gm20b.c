@@ -69,12 +69,18 @@ gm20b_ltc_oneinit(struct nvkm_ltc *ltc)
 	ltc->ltc_nr = nvkm_rd32(device, 0x12006c);
 	ltc->lts_nr = tgm_cbc_slices(param);
 	ltc->num_tags = 0;
+	ltc->cbc_pa = 0;
+	ltc->cbc_bytes = 0;
+	ltc->cbc_param = param;
 
 	/* Ordinary memory as nvgpu's (nvgpu_ltc_alloc_cbc), not the GPU pool, which every process's coherent memory
 	 * shares. DRAM keeps it through system sleep and only the L2 touches it, so nothing saves or restores it. */
 	if (tgm_cbc_size(param, ltc->ltc_nr, nvxnu_ram_bytes() >> 20, line_bits, &cbc) &&
-	    !nvxnu_contig_alloc(cbc.bytes, &pa) && tgm_cbc_base(pa, ltc->ltc_nr, &ltc->tag_base))
+	    !nvxnu_contig_alloc(cbc.bytes, &pa) && tgm_cbc_base(pa, ltc->ltc_nr, &ltc->tag_base)) {
 		ltc->num_tags = cbc.lines;
+		ltc->cbc_pa = pa;
+		ltc->cbc_bytes = cbc.bytes;
+	}
 
 	nvxnu_log("tegra-gm20b: CBC: %u comptag lines, %llu KiB at %llx (base %x), %u LTC x %u slices, "
 		  "%u per %u-byte line (param %08x)\n",

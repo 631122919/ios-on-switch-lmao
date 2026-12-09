@@ -378,6 +378,7 @@ display_test(
 
 display_test(
     name = "switch_scanout_start_test",
+    srcs = PLANES_HDRS,
     hdrs = [
         "SwitchDirectSlots.h",
         "SwitchScanoutStart.h",
@@ -443,6 +444,7 @@ display_test(
 
 display_test(
     name = "switch_completion_flip_claim_test",
+    srcs = PLANES_HDRS,
     hdrs = ["SwitchCompletionFlip.h"],
     tsan = True,
 )
@@ -477,13 +479,15 @@ display_test(
 
 display_test(
     name = "switch_direct_slots_test",
-    srcs = VIC_SCANOUT_HDRS,
+    srcs = PLANES_HDRS + VIC_SCANOUT_HDRS,
     hdrs = [
         "SwitchAsyncPresent.h",
         "SwitchDirectSlotOwner.h",
         "SwitchDirectSlots.h",
+        "SwitchDisplayCde.cpp",
     ],
     extra_srcs = [
+        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
         "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
         "//drivers/TegraGM20B:TegraGM20BLayout.h",
         "//drivers/TegraVIC:TegraVICPresent.h",
@@ -664,6 +668,7 @@ display_test(
 
 display_test(
     name = "switch_display_resume_test",
+    srcs = PLANES_HDRS,
     hdrs = [
         "SwitchDisplayMemoryTiming.h",
         "SwitchDisplayResume.h",
@@ -780,7 +785,7 @@ display_test(
 
 display_test(
     name = "switch_display_promise_test",
-    srcs = VIC_SCANOUT_HDRS + [
+    srcs = PLANES_HDRS + VIC_SCANOUT_HDRS + [
         "display_window_a_base.h",
         "switch_display_promise_harness.h",
         "switch_display_promise_kernel.h",
@@ -828,4 +833,10 @@ display_test(
         "SwitchLandscapeWindows.h",
     ],
     extra_srcs = ["//drivers/SwitchPower:SwitchDisplayMemory.h"],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchDisplayResume.h",
+        "SwitchLandscapeDisplay.h",
+        "SwitchOverlayRegisters.h",
+    ],
 )

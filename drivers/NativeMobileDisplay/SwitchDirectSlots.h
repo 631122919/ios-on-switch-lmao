@@ -67,8 +67,9 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         const bool heldTiled = holdLayout(slot, tiled);
         const addr64_t firstPa = slot.firstPa ? slot.firstPa : preparedFirstPa(memory);
         slot.firstPa = firstPa;
-        if ((pinned && heldTiled != slot.tiled) || surfaceHeldUnscannable(slot.layout, firstPa, heldTiled)) {
-            if (!pinned)
+        if ((pinned && heldTiled != slot.tiled) ||
+            !updateSlotCde(k, heldTiled, pinned, allowMap, mapNeeded)) {
+            if (!pinned && !(mapNeeded && *mapNeeded))
                 dropSlot(k);
             else if (tookSnapshot && slot.read)
                 switch_native_scanout_release(slot.read);
@@ -166,7 +167,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         cleanDomainFresh();
     unlockDomain();
     releaseEvictedDirectSlot(evicted);
-    if (surfaceHeldUnscannable(slot.layout, firstPa, slot.tiled)) {
+    if (!updateSlotCde(static_cast<unsigned>(victim), slot.tiled, false, true, nullptr)) {
         dropSlot(static_cast<unsigned>(victim));
         return kNoBuffer;
     }
@@ -237,15 +238,46 @@ static bool surfaceCompressedPa(addr64_t pa)
     return (pa != 0u) && tegra_gm20b_surface_compressed(pa & ~0xfffULL) != 0;
 }
 
+static bool surfaceCdeAdmittedPa(addr64_t pa, uint32_t width, uint32_t height,
+                                 switch_gpu_cde_info *infoOut = nullptr)
+{
+    if (!pa)
+        return false;
+    switch_gpu_cde_info info = {};
+    if (tegra_gm20b_surface_cde_info(pa & ~0xfffULL, width, height, kScanCdeMode, &info) != 0)
+        return false;
+    if (infoOut)
+        *infoOut = info;
+    if (!info.compressed || !info.contiguous || info.multi_zbc || !info.compbits_pa || !info.compbits_pages ||
+        info.compbits_pages > kSlotCdeMaxPages)
+        return false;
+    const switch_display_cde::CdeSurfaceMetadata meta = {true,
+                                                         kProbeSlot + kSlotCdeOffset,
+                                                         info.zbc_color,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         false,
+                                                         switch_display_cde::kKindC32_2Cra};
+    return switch_display_cde::buildWindowCdeForScanout(native_planes::kDepthB8G8R8A8, kBlockSurfaceKind, width, height,
+                                                        &meta)
+        .admitted;
+}
+
 static bool surfaceHeldUnscannable(const void *hold, addr64_t pa, bool heldTiled)
 {
     if (hold) {
         tgm_layout layout = {};
         int compressed = 0;
         const int tiled = tegra_gm20b_surface_held_info(hold, &layout, &compressed);
-        if (tiled >= 0)
-            return compressed != 0 || ((tiled == 1) != heldTiled) || (tiled == 1 && layout.y_log2 != kScanBlockLog2);
-        return surfaceCompressedPa(pa);
+        if (tiled >= 0) {
+            if (((tiled == 1) != heldTiled) || (tiled == 1 && layout.y_log2 != kScanBlockLog2))
+                return true;
+            if (compressed)
+                return !heldTiled || !surfaceCdeAdmittedPa(pa, kNativeBlockWidth, kNativeBlockHeight);
+            return false;
+        }
+        return surfaceCompressedPa(pa) && (!heldTiled || !surfaceCdeAdmittedPa(pa, kNativeBlockWidth, kNativeBlockHeight));
     }
     if (heldTiled)
         return true;
@@ -257,6 +289,138 @@ static bool surfaceHeldUnscannable(const void *hold, addr64_t pa, bool heldTiled
             return tiled == 1 || comp != 0;
     }
     return surfaceCompressedPa(pa);
+}
+
+bool updateSlotCde(unsigned k, bool heldTiled, bool pinned, bool allowMap, bool *mapNeeded)
+{
+    DirectSlot &slot = slots[k];
+    const addr64_t pa = slot.firstPa;
+    if (surfaceHeldUnscannable(slot.layout, pa, heldTiled))
+        return false;
+    bool compressed = false;
+    if (slot.layout) {
+        tgm_layout layout = {};
+        int comp = 0;
+        if (tegra_gm20b_surface_held_info(slot.layout, &layout, &comp) >= 0)
+            compressed = comp != 0;
+        else
+            compressed = surfaceCompressedPa(pa);
+    } else {
+        compressed = surfaceCompressedPa(pa);
+    }
+    if (!compressed) {
+        if (slot.compressed && pinned)
+            return false;
+        slot.compressed = false;
+        slot.cdePromised = false;
+        slot.cde = {};
+        return true;
+    }
+    if (!heldTiled || static_cast<uint64_t>(slot.pages) * 4096ULL > kSlotCdeOffset)
+        return false;
+    switch_gpu_cde_info info = {};
+    if (!surfaceCdeAdmittedPa(pa, kNativeBlockWidth, kNativeBlockHeight, &info))
+        return false;
+    const uint64_t cdeIova = kProbeSlot + static_cast<uint64_t>(k) * kSlotSpan + kSlotCdeOffset;
+    const switch_display_cde::CdeSurfaceMetadata meta = {true,
+                                                         cdeIova,
+                                                         info.zbc_color,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         false,
+                                                         switch_display_cde::kKindC32_2Cra};
+    const switch_display_cde::CdeDecision dec = switch_display_cde::buildWindowCdeForScanout(
+        native_planes::kDepthB8G8R8A8, kBlockSurfaceKind, kNativeBlockWidth, kNativeBlockHeight, &meta);
+    if (!dec.admitted)
+        return false;
+    const bool needRemap = slot.cdeIova != cdeIova || slot.cdeCompbitsPa != info.compbits_pa ||
+                           slot.cdePages != info.compbits_pages;
+    if (needRemap) {
+        if (pinned)
+            return false;
+        if (!allowMap) {
+            if (mapNeeded)
+                *mapNeeded = true;
+            return false;
+        }
+        uint64_t cdePageList[kSlotCdeMaxPages];
+        for (uint32_t i = 0; i < info.compbits_pages; ++i)
+            cdePageList[i] = info.compbits_pa + static_cast<uint64_t>(i) * 4096ULL;
+        const bool hadCde = slot.cdePages != 0;
+        lockDomain();
+        if (hadCde)
+            probeDomain.unmap(cdeIova, slot.cdePages);
+        const bool ok = probeDomain.map(cdeIova, cdePageList, info.compbits_pages, false);
+        if (!ok) {
+            probeDomain.unmap(cdeIova, info.compbits_pages);
+            cleanDomain();
+            unlockDomain();
+            slot.cdePages = 0;
+            slot.cdeIova = 0;
+            slot.cdeCompbitsPa = 0;
+            slot.compressed = false;
+            slot.cdePromised = false;
+            slot.cde = {};
+            return false;
+        }
+        if (hadCde)
+            cleanDomain();
+        else
+            cleanDomainFresh();
+        unlockDomain();
+        slot.cdePages = info.compbits_pages;
+        slot.cdeIova = cdeIova;
+        slot.cdeCompbitsPa = info.compbits_pa;
+    }
+    slot.compressed = true;
+    slot.cdePromised = info.promised != 0;
+    slot.cde = dec.state;
+    return true;
+}
+
+void refreshSlotCde(int entry)
+{
+    if (entry < kSlot0)
+        return;
+    DirectSlot &slot = slots[entry - kSlot0];
+    if (!slot.compressed || !slot.firstPa || !slot.cdeIova)
+        return;
+    switch_gpu_cde_info info = {};
+    if (tegra_gm20b_surface_cde_info(slot.firstPa & ~0xfffULL, kNativeBlockWidth, kNativeBlockHeight, kScanCdeMode,
+                                     &info) != 0 ||
+        !info.compressed || info.multi_zbc)
+        return;
+    const switch_display_cde::CdeSurfaceMetadata meta = {true,
+                                                         slot.cdeIova,
+                                                         info.zbc_color,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         false,
+                                                         switch_display_cde::kKindC32_2Cra};
+    const switch_display_cde::CdeDecision dec = switch_display_cde::buildWindowCdeForScanout(
+        native_planes::kDepthB8G8R8A8, kBlockSurfaceKind, kNativeBlockWidth, kNativeBlockHeight, &meta);
+    if (dec.admitted) {
+        slot.cde = dec.state;
+        slot.cdePromised = info.promised != 0;
+    }
+}
+
+bool directSlotCdeReady(int entry) const
+{
+    const DirectSlot &slot = slots[entry - kSlot0];
+    if (!slot.compressed)
+        return true;
+    if (!slot.cde.enabled() || !slot.firstPa || !slot.read || !slot.read->lease)
+        return false;
+    switch_gpu_cde_info info = {};
+    if (tegra_gm20b_surface_cde_info(slot.firstPa & ~0xfffULL, kNativeBlockWidth, kNativeBlockHeight, kScanCdeMode,
+                                     &info) != 0)
+        return false;
+    return info.compressed != 0 && info.contiguous != 0 && info.multi_zbc == 0 && info.promised == 0 &&
+           info.zbc_color == slot.cde.zbcColor && info.valid_content == slot.read->allocation.content_generation &&
+           (info.valid_mode & kScanCdeMode) != 0u;
 }
 
 static void surfaceInfoPa(addr64_t pa, const void *hold, int &blockLog2, bool &compressed)
@@ -317,9 +481,12 @@ EvictedDirectSlot detachSlot(unsigned k)
 {
     releaseScanoutBacking(k);
     DirectSlot &slot = slots[k];
-    if (slot.pages) {
+    if (slot.pages || slot.cdePages) {
         lockDomain();
-        probeDomain.unmap(kProbeSlot + static_cast<uint64_t>(k) * kSlotSpan, slot.pages);
+        if (slot.pages)
+            probeDomain.unmap(kProbeSlot + static_cast<uint64_t>(k) * kSlotSpan, slot.pages);
+        if (slot.cdePages)
+            probeDomain.unmap(kProbeSlot + static_cast<uint64_t>(k) * kSlotSpan + kSlotCdeOffset, slot.cdePages);
         unlockDomain();
     }
     EvictedDirectSlot evicted = {slot.memory, slot.surface, slot.layout, {}};
@@ -336,7 +503,7 @@ EvictedDirectSlot detachSlot(unsigned k)
 
 void dropSlotInternal(unsigned k, bool publish)
 {
-    const bool hadPages = slots[k].pages != 0;
+    const bool hadPages = slots[k].pages != 0 || slots[k].cdePages != 0;
     EvictedDirectSlot evicted = detachSlot(k);
     if (publish && hadPages) {
         lockDomain();

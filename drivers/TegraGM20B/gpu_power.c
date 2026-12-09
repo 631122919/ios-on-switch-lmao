@@ -166,6 +166,7 @@ static void sleep_timers_cancel(int full_quiesce)
 	switch_gpu_bridge_suspend();
 	switch_gpu_cached_zero_suspend();
 	switch_gpu_vm_compress_suspend();
+	switch_gpu_cde_suspend();
 	switch_gpu_backing_suspend();
 	if (full_quiesce)
 		tgm_promise_quiesce();

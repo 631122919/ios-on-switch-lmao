@@ -17,6 +17,7 @@ def _unique(items):
 PLANES_HDRS = _pkg([
     "NativePlanes.h",
     "NativePlanesTurn.h",
+    "SwitchDisplayCde.h",
     "SwitchWindowCaps.h",
     "SwitchWindowFormatImage.h",
 ]) + [
@@ -79,7 +80,7 @@ WINDOW_PROBE_HDRS = PLANES_HDRS + _pkg([
     "NativeColumnScan.h",
 ])
 
-COMPLETION_FLIP_HDRS = [
+COMPLETION_FLIP_HDRS = PLANES_HDRS + [
     "display_dc_test_model.h",
     "display_filter_context.h",
     "display_window_a_base.h",

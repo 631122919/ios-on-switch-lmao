@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
+#include "../SwitchDisplayCde.h"
 
 namespace {
 
@@ -49,6 +50,13 @@ struct Display {
         kWinOptions,
         kWinbufStartAddr,
         kWinbufMemfetchControl,
+        kWinbufCdeControl,
+        kWinbufCdeComptagBaseLo,
+        kWinbufCdeComptagBaseHi,
+        kWinbufCdeZbcColor,
+        kWinbufCdeSurfaceOffset,
+        kWinbufCdeCtbEntry,
+        kWinbufCdeCgSwOvr,
         kDcIntStatus,
         kDcIntEnable,
         kDcStateControl,
@@ -91,6 +99,7 @@ struct Display {
     };
 
     std::array<Layout, TegraScanoutRing::kMaxEntries> layouts{};
+    std::array<native_planes::CdeState, TegraScanoutRing::kMaxEntries> cdes{};
 
     struct Plane {
         uint64_t seq = 0;
@@ -159,10 +168,32 @@ struct Display {
         offset = layout.hOffset;
     }
 
+    native_planes::CdeState cdeOf(int i) const
+    {
+        return cdes.at(i);
+    }
+
+    void writeUiCde(int i)
+    {
+        const native_planes::CdeState cde = cdeOf(i);
+        uiWord(kWinbufCdeCgSwOvr) = switch_display_cde::kCgEnable;
+        if (!cde.enabled()) {
+            uiWord(kWinbufCdeControl) = 0u;
+            return;
+        }
+        uiWord(kWinbufCdeComptagBaseLo) = cde.comptagBaseLo;
+        uiWord(kWinbufCdeComptagBaseHi) = cde.comptagBaseHi;
+        uiWord(kWinbufCdeZbcColor) = cde.zbcColor;
+        uiWord(kWinbufCdeSurfaceOffset) = cde.surfaceOffset;
+        uiWord(kWinbufCdeCtbEntry) = cde.ctbEntry;
+        uiWord(kWinbufCdeControl) = cde.control;
+    }
+
     bool sameLayout(int a, int b) const
     {
         const auto &x = layouts.at(a), &y = layouts.at(b);
-        return x.kind == y.kind && x.stride == y.stride && x.hOffset == y.hOffset;
+        return x.kind == y.kind && x.stride == y.stride && x.hOffset == y.hOffset &&
+               switch_display_cde::sameCdeGeometry(cdes.at(a), cdes.at(b));
     }
 
     uint64_t seqOf(uint64_t request) const

@@ -902,6 +902,7 @@ extern void switch_gpu_compiler_shutdown(void);
 extern void switch_gpu_bridge_suspend(void);
 extern void switch_gpu_cached_zero_suspend(void);
 extern void switch_gpu_vm_compress_suspend(void);
+extern void switch_gpu_cde_suspend(void);
 extern void switch_gpu_backing_suspend(void);
 extern void switch_gpu_backing_resume(void);
 

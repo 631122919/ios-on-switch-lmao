@@ -582,15 +582,110 @@ void Device::clearZbc(const Texture &t, bool full, const uint32_t v[4])
 {
     if (!t.comptags)
         return;
-    bool held = zbcBootColor(t.format, v);
+    uint32_t l2_0 = 0;
+    bool held = zbcBootColorL2(t.format, v, l2_0);
     TegraGM20BAbiZbc e;
-    if (!held && full) {
-        if (zbcColorEntry(t.format, v, e))
-            held = zbcHeld(e);
-        else
+    if (!held) {
+        if (zbcColorEntry(t.format, v, e)) {
+            held = full ? zbcHeld(e) : zbc_.isHeld(e);
+            if (held)
+                l2_0 = e.l2[0];
+        } else if (full) {
             SWITCH_METAL_DIAGNOSTIC(stats.zbcInexact++);
+        }
+    }
+    if (t.import && t.import->bo.handle) {
+        uint32_t candidateL2 = l2_0;
+        const bool candidate = held || zbcClearColorL2(t.format, v, candidateL2);
+        t.import->noteZbcClear(full, candidate, candidateL2);
     }
     SWITCH_METAL_DIAGNOSTIC((full && held ? stats.zbcHits : stats.zbcMisses)++);
+}
+
+namespace {
+
+struct CommandBufferZbcState {
+    const void *cb = nullptr;
+    uint32_t count = 0;
+    bool overflow = false;
+    ZbcClearRecord records[TegraGM20BMaxJobZbc];
+};
+
+gm20b::UnfairMutex gCbZbcLock;
+std::vector<CommandBufferZbcState> gCbZbcStates;
+
+}  // namespace
+
+void noteCommandBufferZbcClear(const void *cb, const Import *imp, uint32_t format, bool full, const uint32_t ds[4])
+{
+    if (!cb || !imp || !imp->bo.handle)
+        return;
+    uint32_t l2_0 = 0;
+    const bool hasColor = zbcClearColorL2(format, ds, l2_0);
+    if (!full && !hasColor)
+        return;
+    std::lock_guard<gm20b::UnfairMutex> l(gCbZbcLock);
+    CommandBufferZbcState *st = nullptr;
+    for (CommandBufferZbcState &s : gCbZbcStates) {
+        if (s.cb == cb) {
+            st = &s;
+            break;
+        }
+    }
+    if (!st) {
+        gCbZbcStates.push_back(CommandBufferZbcState{cb, 0, false, {}});
+        st = &gCbZbcStates.back();
+    }
+    for (uint32_t i = 0; i < st->count; ++i) {
+        if (st->records[i].handle == imp->bo.handle) {
+            zbcNoteSurfaceClear(st->records[i], full, hasColor, l2_0);
+            return;
+        }
+    }
+    if (st->count >= TegraGM20BMaxJobZbc) {
+        st->overflow = true;
+        return;
+    }
+    ZbcClearRecord &rec = st->records[st->count++];
+    rec = {};
+    rec.handle = imp->bo.handle;
+    zbcNoteSurfaceClear(rec, full, hasColor, l2_0);
+}
+
+bool takeCommandBufferZbc(const void *cb, TegraGM20BAbiJobZbcEntry *out, uint32_t cap, uint32_t &count)
+{
+    count = 0;
+    if (!cb)
+        return true;
+    std::lock_guard<gm20b::UnfairMutex> l(gCbZbcLock);
+    for (size_t i = 0; i < gCbZbcStates.size(); ++i) {
+        if (gCbZbcStates[i].cb != cb)
+            continue;
+        const CommandBufferZbcState st = gCbZbcStates[i];
+        gCbZbcStates[i] = gCbZbcStates.back();
+        gCbZbcStates.pop_back();
+        if (st.overflow || st.count > cap)
+            return false;
+        for (uint32_t j = 0; j < st.count; ++j)
+            out[j] = {st.records[j].handle, st.records[j].color, st.records[j].state, st.records[j].flags, {0, 0}};
+        count = st.count;
+        return true;
+    }
+    return true;
+}
+
+void clearCommandBufferZbc(const void *cb)
+{
+    if (!cb)
+        return;
+    std::lock_guard<gm20b::UnfairMutex> l(gCbZbcLock);
+    for (size_t i = 0; i < gCbZbcStates.size(); ++i) {
+        if (gCbZbcStates[i].cb != cb)
+            continue;
+        gCbZbcStates[i] = gCbZbcStates.back();
+        gCbZbcStates.pop_back();
+        return;
+    }
 }
 
 void Device::clearZbcDepth(const Texture &t, bool full, float depth)

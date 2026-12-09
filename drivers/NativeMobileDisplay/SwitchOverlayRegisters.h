@@ -95,6 +95,8 @@ void planeWriteWindowRegisters(Window w, const switch_display::Overlay &p, bool 
     const SwitchMMIOWords win = dc + switch_landscape::windowBase(w);
     const SwitchMMIOWords buf = dc + switch_landscape::bufferBase(w);
     if (!p.on) {
+        buf[kCdeCgSwOvr] = switch_display_cde::kCgEnable;
+        buf[kCdeControl] = 0;
         win[kOptions] = 0;
         return;
     }
@@ -123,16 +125,7 @@ void planeWriteWindowRegisters(Window w, const switch_display::Overlay &p, bool 
     buf[kHOffset] = m.hOffset;
     buf[kVOffset] = m.vOffset;
     buf[kSurfaceKind] = m.surfaceKind;
-    if (m.cde.enabled()) {
-        buf[kCdeComptagBaseLo] = m.cde.comptagBaseLo;
-        buf[kCdeComptagBaseHi] = m.cde.comptagBaseHi;
-        buf[kCdeZbcColor] = m.cde.zbcColor;
-        buf[kCdeSurfaceOffset] = m.cde.surfaceOffset;
-        buf[kCdeCtbEntry] = m.cde.ctbEntry;
-        buf[kCdeControl] = m.cde.control;
-    } else {
-        buf[kCdeControl] = 0;
-    }
+    switch_display_cde::writeWindowCde(buf, m.cde);
     win[kBlendLayer] = m.yuv ? kBlendBypass | p.depth : kBlendPremultiplied | p.depth;
     win[kBlendMatch] = m.yuv ? 0 : kBlendOver;
     win[kBlendNomatch] = m.yuv ? 0 : kBlendOver;

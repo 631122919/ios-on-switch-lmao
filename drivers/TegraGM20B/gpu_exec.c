@@ -970,11 +970,25 @@ void switch_gpu_chan_bind_cap(struct tgm_chan *chan, uint32_t epoch)
 	chan->bind_capped = 1;
 }
 
-void switch_gpu_chan_submit_enter(struct tgm_chan *chan)
+static int chan_submit_enter(struct tgm_chan *chan, bool wait)
 {
-	tgm_gate_enter();
+	if (wait)
+		tgm_gate_enter();
+	else if (!gate_try())
+		return -EBUSY;
 	idle_wake();
 	tgm_chan_ramfc_kick(chan);
+	return 0;
+}
+
+void switch_gpu_chan_submit_enter(struct tgm_chan *chan)
+{
+	(void)chan_submit_enter(chan, true);
+}
+
+int switch_gpu_chan_submit_try_enter(struct tgm_chan *chan)
+{
+	return chan_submit_enter(chan, false);
 }
 
 void switch_gpu_chan_submit_leave(void)

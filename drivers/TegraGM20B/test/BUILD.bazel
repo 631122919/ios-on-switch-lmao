@@ -2167,3 +2167,10 @@ gm20b_test(
         "//kits/SwitchGM20B:classes",
     ],
 )
+
+gm20b_test(
+    name = "switch_gpu_cde_test",
+    data = ["//drivers/TegraGM20B:firmware/nvidia/gm20b/gpu2cde.bin"],
+    defines = ['GPU2CDE_BIN=\\"$(rootpath //drivers/TegraGM20B:firmware/nvidia/gm20b/gpu2cde.bin)\\"'],
+    driver_hdrs = True,
+)

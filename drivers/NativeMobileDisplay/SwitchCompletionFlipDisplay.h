@@ -91,9 +91,10 @@ bool completionFlipOut() const
 // riding on it, nothing else owning window A. A recovery between here and the completion withdraws it (flipFromGate).
 bool completionFlipMay(int entry)
 {
-    if (!rotated || !rotationLatched || !doubleBuffer || (entry >= kSlot0 && !directAttached) || hwSuspended ||
-        gPanicRestore.panicking || planeNextSet || probeRequest || probe.active() || columnScanBusy() ||
-        windowProbeBusy() || host1xFlipBusy() || landscapeOn() || landscapeHoldsKicks() || !mediaFlipIdle())
+    if (!rotated || !rotationLatched || !doubleBuffer || (entry >= kSlot0 && !directAttached) ||
+        slotCdePromised(entry) || hwSuspended || gPanicRestore.panicking || planeNextSet || probeRequest ||
+        probe.active() || columnScanBusy() || windowProbeBusy() || host1xFlipBusy() || landscapeOn() ||
+        landscapeHoldsKicks() || !mediaFlipIdle())
         return false;
     if (ring.held != kNoBuffer || ring.superseded != kNoBuffer)
         return false;
@@ -115,7 +116,7 @@ bool armCompletionFlip(int entry)
               completionFlip.entry, static_cast<unsigned>(completionFlip.state()));
     uint32_t kind = 0, stride = 0, hOffset = 0;
     layoutOf(entry, kind, stride, hOffset);
-    completionFlip.arm(entry, surfaceAddress(entry), kind, stride, hOffset);
+    completionFlip.arm(entry, surfaceAddress(entry), kind, stride, hOffset, cdeOf(entry));
     tgm_present_filter_callout(&gpuFilterFlip<decltype(this)>,
                                reinterpret_cast<void *>(static_cast<uintptr_t>(completionFlip.generation())));
     return true;
@@ -140,6 +141,8 @@ void writeCompletionFlipStores()
         dc[kWinAStride] = completionFlip.stride;
         dc[kWinAHOffset] = completionFlip.hOffset;
     }
+    switch_display_cde::writeWindowCde(dc + kWinbufABase, completionFlip.cde);
+    noteWindowACdeFlip(dc + kWinbufABase, completionFlip.cde);
     dc[kWinAStart] = completionFlip.start;
     dc[kWinAMemfetchControl] = kWinbufMemfetchReset;
     dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate;

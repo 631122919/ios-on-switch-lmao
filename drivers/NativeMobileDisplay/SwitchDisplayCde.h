@@ -131,6 +131,8 @@ inline bool sameCdeState(const native_planes::CdeState &a, const native_planes::
 
 template <typename Words> inline void writeWindowCde(Words buf, const native_planes::CdeState &cde)
 {
+    // Tegra X1 A02/B01 keeps CG_SW_OVR enabled (L4T dc/window.c); clearing it is A01-only.
+    buf[kRegCgSwOvr] = kCgEnable;
     if (!cde.enabled()) {
         buf[kRegControl] = 0u;
         return;

@@ -39,6 +39,7 @@ struct AsyncPresentResult : AsyncPresentMeta {
     addr64_t firstPa = 0;
     int blockLog2 = -1;
     bool compressed = false;
+    bool cdeAdmitted = false;
     bool asScanned = false;
     int directEntry = kNoBuffer;
     int snapError = 0;
@@ -337,7 +338,8 @@ void presentWorkerRun()
             const bool tiled = res.blockLog2 >= 0;
             res.compressed = tiled && res.compressed;
             res.asScanned = !tiled || res.blockLog2 == static_cast<int>(kScanBlockLog2);
-            if (work.directAllowed && res.asScanned && !res.compressed) {
+            res.cdeAdmitted = !res.compressed || (res.asScanned && surfaceCdeAdmittedPa(res.firstPa, work.width, work.height));
+            if (work.directAllowed && res.asScanned && res.cdeAdmitted) {
                 int snapError = 0;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
                 res.directEntry = directSlotFor(work.surface, work.memory, work.stride, work.allocation, tiled,
@@ -350,8 +352,10 @@ void presentWorkerRun()
                 if (res.directEntry != kNoBuffer) {
                     const unsigned k = static_cast<unsigned>(res.directEntry - kSlot0);
                     res.blockLog2 = slots[k].tiled ? static_cast<int>(kScanBlockLog2) : -1;
+                    res.cdeAdmitted = !slots[k].compressed || slots[k].cde.enabled();
                     res.directVisible = directSlotVisible(res.directEntry);
-                    res.slotWatchReady = scanoutHeld[k] && slots[k].used != scanoutHeldUse[k];
+                    res.slotWatchReady =
+                        directSlotCdeReady(res.directEntry) && scanoutHeld[k] && slots[k].used != scanoutHeldUse[k];
                 }
             }
         }
@@ -438,6 +442,11 @@ void handleAsyncOfferFailed(const AsyncPresentResult &res)
     }
     if (offered == kIOReturnBusy && tegra_gm20b_scanout_outstanding(nullptr)) {
         (void)deferSource(request, planeShownUi, true);
+        return;
+    }
+    if (offered == TEGRA_SCANOUT_CDE_RETRY) {
+        if (!alreadyRetired)
+            rekick = true;
         return;
     }
     if (stats)
@@ -527,7 +536,9 @@ bool tryWarmDirectPresent(const OriginalLegacySwapRequest *request, OSObject *su
     bool compressed = false;
     surfaceInfoPa(firstPa, slots[k].layout, blockLog2, compressed);
     const bool tiled = blockLog2 >= 0;
-    if ((tiled && blockLog2 != static_cast<int>(kScanBlockLog2)) || (tiled && compressed))
+    if (tiled && blockLog2 != static_cast<int>(kScanBlockLog2))
+        return false;
+    if (tiled && compressed && !surfaceCdeAdmittedPa(firstPa, width, height))
         return false;
     bool mapNeeded = false;
     if (offerDirect(request, surface, memory, stride, allocation, width, height, tiled, kickAt, false, &mapNeeded)) {
@@ -722,13 +733,13 @@ bool dispatchPreparedResult()
     }
     const bool pipelined = !slot->hasPlaneChange;
     if (pipelined && asyncPresent->preparedResult.directAllowed && asyncPresent->preparedResult.asScanned &&
-        !asyncPresent->preparedResult.compressed && asyncPresent->preparedResult.directEntry == kNoBuffer &&
+        asyncPresent->preparedResult.cdeAdmitted && asyncPresent->preparedResult.directEntry == kNoBuffer &&
         asyncPresent->preparedResult.snapError == 0) {
         cancelAsyncPreparing();
         return false;
     }
     const bool useDirect = asyncPresent->preparedResult.directAllowed && asyncPresent->preparedResult.asScanned &&
-                           !asyncPresent->preparedResult.compressed &&
+                           asyncPresent->preparedResult.cdeAdmitted &&
                            asyncPresent->preparedResult.directEntry != kNoBuffer;
     const bool noSurface = doubleBuffer && (useDirect ? ring.held != kNoBuffer || ring.superseded != kNoBuffer
                                                       : ring.target() == kNoBuffer);
@@ -767,7 +778,7 @@ bool dispatchPreparedResult()
     directLook = res.look;
 #endif
     const uint64_t kickAt = res.kickAt;
-    if (res.directAllowed && res.asScanned && !res.compressed) {
+    if (res.directAllowed && res.asScanned && res.cdeAdmitted) {
         if (res.directEntry == kNoBuffer) {
             if (sourceUnshown(res.snapError, res.request, "direct")) {
                 asyncPresent->pipeline.releasePreparing();
@@ -803,12 +814,16 @@ bool dispatchPreparedResult()
                 rekick = true;
                 return true;
             }
+            const DirectSlot &directSlot = slots[res.directEntry - kSlot0];
             const bool tiled = res.blockLog2 >= 0;
-            const uint32_t watch = (res.slotWatchReady || (planeNextSet && !planeNextAlsoWritten() && directVisible))
-                                       ? TEGRA_SCANOUT_COPY_PRODUCER_WATCH
-                                       : 0u;
+            const uint32_t cdeFlag = directSlot.compressed ? kScanCdeMode : 0u;
+            const uint32_t watch =
+                (directSlotCdeReady(res.directEntry) &&
+                 (res.slotWatchReady || (planeNextSet && !planeNextAlsoWritten() && directVisible)))
+                    ? TEGRA_SCANOUT_COPY_PRODUCER_WATCH
+                    : 0u;
             return submitPreparedOffer(res, res.directEntry, true,
-                                       TEGRA_SCANOUT_COPY_FENCE_ONLY | watch |
+                                       TEGRA_SCANOUT_COPY_FENCE_ONLY | watch | cdeFlag |
                                            (tiled ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u),
                                        tiled ? kScanBlockLog2 : 0u);
         }

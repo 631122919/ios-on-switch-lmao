@@ -260,6 +260,10 @@ bool reached_locked(switch_gpu_backing *backing)
 	return member;
 }
 
+extern "C" __attribute__((weak)) void switch_gpu_cde_forget_backing(switch_gpu_backing *)
+{
+}
+
 // A retired backing's GPU side, its memory included. Its owner (the pinned pages) goes in release_pages, only after the
 // batch's L2 flush and SMMU unmaps (switch_gpu_backing_release_retired): neither may write back into or map a page that
 // went back to the VM.
@@ -274,6 +278,8 @@ void release_gpu_side(switch_gpu_backing *backing)
 					     backing->accesses[i].handle);
 	IODelete(backing->accesses, switch_gpu_backing_access, backing->access_capacity);
 	IODelete(backing->cpu_current, uint64_t, backing->cpu_current_pages);
+	if (switch_gpu_cde_forget_backing)
+		switch_gpu_cde_forget_backing(backing);
 	if (backing->gpu_memory)
 		backing->release_gpu_memory(backing->gpu_memory);
 }

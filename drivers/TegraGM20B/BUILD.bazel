@@ -182,6 +182,7 @@ kernel_driver(
         "SwitchGpuCachedZero.cpp",
         "SwitchGpuPageScrubber.cpp",
         "SwitchGpuVmCompress.cpp",
+        "SwitchGpuCde.cpp",
         "SwitchGpuCachedBuffer.cpp",
         "SwitchGpuPackImage.cpp",
         "SwitchGpuPackTransfer.cpp",

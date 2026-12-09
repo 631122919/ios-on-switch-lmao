@@ -488,10 +488,19 @@ void RenderEncoder::end()
         clearWords(pass_.color[c.target].texture->format, c.value, v,
                    !called_ && pass_.color[c.target].texture->compressed);
         if (t->comptags) {
+            const bool full = !r.x0 && !r.y0 && r.x1 >= t->width && r.y1 >= t->height;
+            if (t->import && t->import->bo.handle) {
+                const bool fullImport = full && !t->surfaceView &&
+                                        (!t->import->layout.width || (t->width >= t->import->layout.width &&
+                                                                      t->height >= t->import->layout.height));
+                d.clearZbc(*t, fullImport, v);
+                noteCommandBufferZbcClear(cb_, t->import, t->format, fullImport, v);
+            } else {
 #if !SWITCH_METAL_DIAGNOSTICS
-            if (!zbcBootColor(t->format, v))
+                if (!zbcBootColor(t->format, v))
 #endif
-                d.clearZbc(*t, !r.x0 && !r.y0 && r.x1 >= t->width && r.y1 >= t->height, v);
+                    d.clearZbc(*t, full, v);
+            }
         }
         clearRect(p, r.x0, r.y0, r.x1, r.y1, v, 0, 0, layers);
         cb_->tiledCacheDirty_ = true;
@@ -682,10 +691,19 @@ void RenderEncoder::end()
         clearWords(t->format, c.value, v, !called_ && t->compressed);
         const Rect r = planeRect(c.x0, c.y0, c.x1, c.y1);
         if (t->comptags) {
+            const bool full = !r.x0 && !r.y0 && r.x1 >= t->width && r.y1 >= t->height;
+            if (t->import && t->import->bo.handle) {
+                const bool fullImport = full && !t->surfaceView &&
+                                        (!t->import->layout.width || (t->width >= t->import->layout.width &&
+                                                                      t->height >= t->import->layout.height));
+                d.clearZbc(*t, fullImport, v);
+                noteCommandBufferZbcClear(cb_, t->import, t->format, fullImport, v);
+            } else {
 #if !SWITCH_METAL_DIAGNOSTICS
-            if (!zbcBootColor(t->format, v))
+                if (!zbcBootColor(t->format, v))
 #endif
-                d.clearZbc(*t, !r.x0 && !r.y0 && r.x1 >= t->width && r.y1 >= t->height, v);
+                    d.clearZbc(*t, full, v);
+            }
         }
         const bool area = !mixed && !c.x0 && !c.y0 && c.x1 == areaW_ && c.y1 == areaH_;
         clearRect(p, r.x0, r.y0, r.x1, r.y1, v, c.target, area ? zsBits : 0, layers);

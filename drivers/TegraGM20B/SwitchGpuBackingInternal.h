@@ -88,6 +88,15 @@ struct switch_gpu_backing {
 	switch_gpu_cpu_lease *spare_lease;
 	// The generation the last snapshot lease linked on this backing took (under its lock): each takes the next.
 	uint64_t lease_generation;
+	// Display CDE state (SwitchGpuCde.cpp): cde_zbc_packed is lock-free ((state << 32) | color),
+	// compbit allocation and valid generation are guarded by backing->lock.
+	uint64_t cde_zbc_packed;
+	uint8_t cde_valid_mode;
+	void *cde_compbits_va;
+	uint64_t cde_compbits_pa;
+	uint64_t cde_compbits_bytes;
+	uint32_t cde_compbits_pages;
+	uint64_t cde_valid_content;
 };
 
 // The backing's last write was refused after its current content was made: it does not hold the frame asked of it.

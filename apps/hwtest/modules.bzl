@@ -370,6 +370,7 @@ TESTS_DISPLAY_SRCS = [
     "tests/CCWidgetsPacingTest.swift",
     "tests/CompletionFlipTest.swift",
     "tests/DeepSleepTest.swift",
+    "tests/DisplayCdeTest.swift",
     "tests/DisplayRefreshTest.swift",
     "tests/DisplayTests.swift",
     "tests/DisplayWindowProbeTests.swift",

@@ -237,6 +237,12 @@ extern "C" __attribute__((weak)) int tegra_gm20b_surface_compressed(uint64_t)
     return 0;
 }
 
+extern "C" __attribute__((weak)) int tegra_gm20b_surface_cde_info(uint64_t, uint32_t, uint32_t, uint32_t,
+                                                                  struct switch_gpu_cde_info *)
+{
+    return -1;
+}
+
 extern "C" __attribute__((weak)) int tegra_gm20b_surface_query(uint64_t, struct tgm_layout *, int *)
 {
     return -1;
@@ -476,6 +482,13 @@ static constexpr uint32_t kDcDispWinOptions = 0x402, kDcScratchB = 0x326;
 static constexpr uint32_t kWinbufStartAddr = 0x800, kWinbufHOffset = 0x806, kWinbufVOffset = 0x808;
 static constexpr uint32_t kWinbufSurfaceKind = 0x80b, kWinbufStartAddrHi = 0x80d;
 static constexpr uint32_t kWinbufMemfetchControl = 0x82b, kWinbufMemfetchReset = native_planes::kMemfetchReset;
+static constexpr uint32_t kWinbufCdeControl = 0x800 + native_planes::kCdeControl,
+                          kWinbufCdeComptagBaseLo = 0x800 + native_planes::kCdeComptagBaseLo,
+                          kWinbufCdeComptagBaseHi = 0x800 + native_planes::kCdeComptagBaseHi,
+                          kWinbufCdeZbcColor = 0x800 + native_planes::kCdeZbcColor,
+                          kWinbufCdeSurfaceOffset = 0x800 + native_planes::kCdeSurfaceOffset,
+                          kWinbufCdeCtbEntry = 0x800 + native_planes::kCdeCtbEntry,
+                          kWinbufCdeCgSwOvr = 0x800 + native_planes::kCdeCgSwOvr;
 static constexpr uint32_t kReadMuxActive = 1u << 0, kWriteMuxActive = 1u << 2, kWindowASelect = 1u << 4,
                           kWinAActHcntrSel = 1u << 2;
 static constexpr uint32_t kGeneralActReq = 1u << 0, kWinAActReq = 1u << 1, kGeneralUpdate = 1u << 8,
@@ -488,7 +501,7 @@ static constexpr uint32_t kHDirection = 1u << 0, kVDirection = 1u << 2, kScanCol
 // WIN_B_ACT_REQ bit 2 / WIN_B_UPDATE bit 10; REG_ACT_CONTROL WIN_B_ACT_HCNTR_SEL bit 4 and window C's bit 6 (hekate sets both:
 // line-counter latching, which tears); INT_STATUS WIN_B_UF_INT bit 9; MC TRANSLATION_ENABLE_0 display0b bit 3 (swgroup dc).
 static constexpr uint32_t kWinBBase = 0xd80, kWinbufBBase = 0xdc0, kWinABase = 0xb80;
-static constexpr uint32_t kWinCBase = 0xf80;
+static constexpr uint32_t kWinCBase = 0xf80, kWinbufCBase = 0xfc0;
 static constexpr uint32_t kWinCActReq = 1u << 3, kWinCUpdate = 1u << 11, kWinCUnderflowInt = 1u << 10,
                           kDisplay0cTranslation = 1u << 5;
 static constexpr uint32_t kWinBActReq = 1u << 2, kWinBUpdate = 1u << 10, kWinBActHcntrSel = 1u << 4,
@@ -500,7 +513,9 @@ static constexpr uint32_t kWinBActReq = 1u << 2, kWinBUpdate = 1u << 10, kWinBAc
 static constexpr uint32_t kScanBlockLog2 = 4u, kBlockSurfaceKind = 2u | (kScanBlockLog2 << 4),
                           kBlockLineStride = static_cast<uint32_t>(kNativeBlockStride),
                           kBlockHOffset = SWITCH_PORTRAIT_NATIVE ? 0 : static_cast<uint32_t>(kNativeBlockStride) - 1,
-                          kBlockScan = SWITCH_PORTRAIT_NATIVE ? 0 : kScanColumn | kHDirection;
+                          kBlockScan = SWITCH_PORTRAIT_NATIVE ? 0 : kScanColumn | kHDirection,
+                          kScanCdeMode =
+                              SWITCH_PORTRAIT_NATIVE ? TEGRA_SCANOUT_COPY_CDE_H : TEGRA_SCANOUT_COPY_CDE_V;
 static constexpr const char *kBlockScanName =
     SWITCH_PORTRAIT_NATIVE ? "row scan of the portrait" : "column scan of the landscape";
 // The pitch window hekate hands over (_di_winA_pitch): 720x1280 at 1.0x, 2880-byte lines. The rotation changes only
@@ -588,6 +603,8 @@ void restorePitchOnPanic(const char *message)
         dc[kWinbufHOffset] = gPanicRestore.hOffset;
         dc[kWinbufStartAddr] = gPanicRestore.start;
         dc[kWinbufStartAddrHi] = 0;
+        dc[kWinbufCdeControl] = 0;
+        dc[kWinbufCdeCgSwOvr] = switch_display_cde::kCgEnable;
         dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;
 #if SWITCH_DISPLAY_PROBES
         const bool geometry = gPanicRestore.columnScan || gPanicRestore.landscape;
@@ -611,6 +628,10 @@ void restorePitchOnPanic(const char *message)
         uint32_t request = kGeneralActReq | kWinAActReq;
         TegraDisplayColor::bypassForPanic(dc);
         if (gPanicRestore.planes) {  // the panic screen over nothing: window B off, window A opaque again
+            dc[kWinbufBBase + native_planes::kCdeControl] = 0;
+            dc[kWinbufBBase + native_planes::kCdeCgSwOvr] = switch_display_cde::kCgEnable;
+            dc[kWinbufCBase + native_planes::kCdeControl] = 0;
+            dc[kWinbufCBase + native_planes::kCdeCgSwOvr] = switch_display_cde::kCgEnable;
             dc[kWinBBase + native_planes::kOptions] = 0;
             dc[kWinCBase + native_planes::kOptions] = 0;
             for (unsigned i = 0; i < 3; ++i)
@@ -625,6 +646,10 @@ void restorePitchOnPanic(const char *message)
                    .planes) {  // the plane probe covers the screen before the first frame: off, the console shows
         if (stopped)
             dc[kDcDisplayCommand] = (dispCmd & ~kDcModeMask) | kDcModeContinuous;
+        dc[kWinbufBBase + native_planes::kCdeControl] = 0;
+        dc[kWinbufBBase + native_planes::kCdeCgSwOvr] = switch_display_cde::kCgEnable;
+        dc[kWinbufCBase + native_planes::kCdeControl] = 0;
+        dc[kWinbufCBase + native_planes::kCdeCgSwOvr] = switch_display_cde::kCgEnable;
         dc[kWinBBase + native_planes::kOptions] = 0;
         dc[kWinCBase + native_planes::kOptions] = 0;
         TegraDisplayColor::bypassForPanic(dc);
@@ -1240,6 +1265,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static constexpr unsigned kSlots = TegraScanoutRing::kMaxEntries - TegraScanoutRing::kMaxBuffers,
                               kDirectUnderflowFrames = 3;
     static constexpr uint64_t kSlotSpan = 4ULL << 20;
+    static constexpr uint64_t kSlotCdeBytes = 64ULL << 10, kSlotCdeOffset = kSlotSpan - kSlotCdeBytes;
+    static constexpr uint32_t kSlotCdeMaxPages = static_cast<uint32_t>(kSlotCdeBytes / 4096ULL);
 
     // A slot keeps what window A may scan from it: the surface itself, its memory wired and its layout held
     // (tegra_gm20b_surface_hold), until a later frame's slot replaces it and the slot is dropped. Its client may die meanwhile.
@@ -1253,6 +1280,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         SwitchNativeScanout *read = nullptr;
         uint64_t allocationId = 0, allocationGeneration = 0, sourceOffset = 0;
         addr64_t firstPa = 0;
+        bool compressed = false;
+        bool cdePromised = false;
+        uint32_t cdePages = 0;
+        uint64_t cdeIova = 0;
+        uint64_t cdeCompbitsPa = 0;
+        native_planes::CdeState cde = {};
     };
 
     DirectSlot slots[kSlots] = {};
@@ -1351,10 +1384,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // panel was lit) are kept for the cold re-init.
     bool hwSuspended = false, resumeLit = false;
     static constexpr uint32_t
-        kWindowAState[] = {kWinColorDepth,     kWinPosition,     kWinSize,           kWinPrescaled,     kWinHInitialDda,
-                           kWinVInitialDda,    kWinDdaIncrement, kWinLineStride,     kWinBufferControl, kWinBlendLayer,
-                           kWinbufSurfaceKind, kWinbufStartAddr, kWinbufStartAddrHi, kWinbufHOffset,    kWinbufVOffset,
-                           kWinOptions};  // WIN_OPTIONS last: the window is enabled once the rest is in place
+        kWindowAState[] = {kWinColorDepth,         kWinPosition,           kWinSize,
+                           kWinPrescaled,          kWinHInitialDda,        kWinVInitialDda,
+                           kWinDdaIncrement,       kWinLineStride,         kWinBufferControl,
+                           kWinBlendLayer,         kWinbufSurfaceKind,     kWinbufStartAddr,
+                           kWinbufStartAddrHi,     kWinbufHOffset,         kWinbufVOffset,
+                           kWinbufCdeComptagBaseLo, kWinbufCdeComptagBaseHi, kWinbufCdeZbcColor,
+                           kWinbufCdeSurfaceOffset, kWinbufCdeCtbEntry,    kWinbufCdeCgSwOvr,
+                           kWinbufCdeControl,      kWinOptions};  // WIN_OPTIONS last: the window is enabled once the rest is in place
     uint32_t savedWindow[sizeof(kWindowAState) / sizeof(kWindowAState[0])] = {};
     uint32_t savedDispWinOptions = 0, savedActControl = 0, savedScratchB = 0, savedIntEnable = 0, savedIntMask = 0;
     // Off-gate copy (hardware rotation only): the kick hands a surface swap's GPU wait, scans and
@@ -2996,6 +3033,24 @@ private:
         }
     }
 
+    native_planes::CdeState cdeOf(int i) const
+    {
+        return i >= kSlot0 ? slots[i - kSlot0].cde : native_planes::CdeState{};
+    }
+
+    bool slotCdePromised(int i) const
+    {
+        return i >= kSlot0 && slots[i - kSlot0].cdePromised;
+    }
+
+    void writeUiCde(int i)
+    {
+        const native_planes::CdeState cde = cdeOf(i);
+        const SwitchMMIOWords buf = dc + switch_landscape::bufferBase(uiWindow());
+        switch_display_cde::writeWindowCde(buf, cde);
+        noteWindowACdeFlip(buf, cde);
+    }
+
     bool sameLayout(int a, int b) const
     {
         uint32_t ka = 0;
@@ -3006,7 +3061,7 @@ private:
         uint32_t hb = 0;
         layoutOf(a, ka, sa, ha);
         layoutOf(b, kb, sb, hb);
-        return ka == kb && sa == sb && ha == hb;
+        return ka == kb && sa == sb && ha == hb && switch_display_cde::sameCdeGeometry(cdeOf(a), cdeOf(b));
     }
 
     IOMemoryMap *surfaceMapping(int i) const
@@ -3545,6 +3600,8 @@ private:
         dc[kWinbufSurfaceKind] = pitchKind;
         dc[kWinbufHOffset] = pitchHOffset;
         dc[kWinbufStartAddr] = surfaceAddress(0);
+        dc[kWinbufCdeControl] = 0;
+        dc[kWinbufCdeCgSwOvr] = switch_display_cde::kCgEnable;
         dc[kWinOptions] = pitchOptions;
         __asm__ volatile("dsb oshst" ::: "memory");
         dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate;
@@ -3838,6 +3895,7 @@ public:
     void unregisterDisplaySysctls()
     {
         refreshValuesUnregister();
+        cdeSysctlsUnregister();
         planeTotalsUnregister();
         frameInfoTimedUnregister();
         scanTotalsUnregister();
@@ -4448,7 +4506,18 @@ public:
         // its layout: window A cannot scan it, nor a CPU copy take its bytes as they are.
         const bool asScanned = !tiled || blockLog2 == static_cast<int>(kScanBlockLog2);
         const uint32_t scanKind = tiled ? kBlockSurfaceKind : 0u;
-        const switch_display_cde::CdeSurfaceMetadata scanCdeMeta = {compressed, 0, 0, 0, 0, 0, false, 0};
+        switch_gpu_cde_info scanCdeInfo = {};
+        const bool scanCdeReady =
+            compressed && asScanned && surfaceCdeAdmittedPa(firstPa, width, height, &scanCdeInfo);
+        const switch_display_cde::CdeSurfaceMetadata scanCdeMeta = {
+            compressed,
+            scanCdeReady ? (kProbeSlot + kSlotCdeOffset) : 0ULL,
+            scanCdeInfo.zbc_color,
+            0,
+            0,
+            0,
+            scanCdeInfo.multi_zbc != 0,
+            scanCdeReady ? switch_display_cde::kKindC32_2Cra : 0u};
         const switch_display_cde::CdeDecision scanCde =
             compressed ? switch_display_cde::buildWindowCdeForScanout(native_planes::kDepthB8G8R8A8, scanKind, width,
                                                                       height, &scanCdeMeta)
@@ -5263,6 +5332,18 @@ public:
         }
         const int directEntry = gpuDirect;
         gpuDirect = kNoBuffer;
+        if (status == TEGRA_SCANOUT_CDE_RETRY && directEntry != kNoBuffer) {
+            if (request) {
+                untakeOffer(request);
+                cancelAsyncPreparing();
+            }
+            gpuRetired = false;
+            transferred = false;
+            publishDirectSlotPins();
+            releaseIdleDirectReads();
+            kickSwapQueue();
+            return;
+        }
         if (acceptedUnshown(status, request, directEntry != kNoBuffer ? "direct" : "GPU copy")) {
             publishDirectSlotPins();
             retireSwapUnshown(request, directEntry);
@@ -5311,6 +5392,7 @@ public:
         gpuPresented = nullptr;
         gpuPresentedEntry = kNoBuffer;
         if (directEntry != kNoBuffer) {
+            refreshSlotCde(directEntry);
             flipRequest = request;
             presentEntry(directEntry);  // the compositor's rendering of it is done
         } else {
@@ -5713,11 +5795,13 @@ public:
         }
         TegraScanoutCopy copy;
         initScanoutCopy(copy, memory, stride, allocation, width, height);
-        const bool slotTiled = slots[entry - kSlot0].tiled;
+        const DirectSlot &directSlot = slots[entry - kSlot0];
+        const bool slotTiled = directSlot.tiled;
+        const uint32_t cdeFlag = directSlot.compressed ? kScanCdeMode : 0u;
         // A tiled slot is the GPU's block-linear surface window A scans in 16-GOB blocks: the present maps it under the
         // block-linear kind it was written with, and the debug read-back copies it out of those blocks.
-        copy.flags =
-            TEGRA_SCANOUT_COPY_FENCE_ONLY | producerWatch(entry) | (slotTiled ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u);
+        copy.flags = TEGRA_SCANOUT_COPY_FENCE_ONLY | producerWatch(entry) | cdeFlag |
+                     (slotTiled ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u);
         copy.sourceBlockHeightLog2 = slotTiled ? kScanBlockLog2 : 0u;
         copy.alsoWritten = planeNextAlsoWritten();
         switch_gpu_backing_token planeTokens[kPlaneDependencies] = {};
@@ -5727,6 +5811,8 @@ public:
         if (offered) {
             memory->release();
             releaseIdleDirectReads();
+            if (offered == TEGRA_SCANOUT_CDE_RETRY)
+                return false;
             if (sourceUnshown(offered, request, "direct")) {
                 gpuSequence = copy.sequence;
                 noteTaken(request, kickAt);
@@ -6362,9 +6448,11 @@ public:
             return;
         }
         refreshValuesRegister();
+        cdeSysctlsRegister();
     }
 
 #include "SwitchRefreshSysctlDisplay.h"
+#include "SwitchDisplayCdeSysctl.h"
 
     // The compositor's framebuffer rows (QuartzCore CA::WindowServer::AppleDisplay::update_display_limits reads this IOMFB
     // property; iosurface_alignment() then rounds every framebuffer's bytesPerRow up to it, 64 by default), and VideoToolbox's

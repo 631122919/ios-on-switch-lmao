@@ -112,6 +112,38 @@ struct Import {
     mutable uint64_t writeGeneration = 0;
     std::atomic<bool> noKeep{false};
     mutable uint32_t lastSeed = 0;
+    mutable std::atomic<uint64_t> zbcPacked{0};
+
+    void noteZbcClear(bool full, bool hasColor, uint32_t l2_0) const
+    {
+        if (full) {
+            const uint8_t state = hasColor ? uint8_t(TegraGM20BZbcStateSingle) : uint8_t(TegraGM20BZbcStateNone);
+            zbcPacked.store((uint64_t(state) << 32) | (hasColor ? uint64_t(l2_0) : 0ull), std::memory_order_release);
+            return;
+        }
+        if (!hasColor)
+            return;
+        uint64_t cur = zbcPacked.load(std::memory_order_acquire);
+        for (;;) {
+            const uint8_t state = uint8_t(cur >> 32);
+            const uint32_t color = uint32_t(cur);
+            uint64_t next = cur;
+            if (state == TegraGM20BZbcStateNone)
+                next = (uint64_t(TegraGM20BZbcStateSingle) << 32) | l2_0;
+            else if (state == TegraGM20BZbcStateSingle && color != l2_0)
+                next = uint64_t(TegraGM20BZbcStateMulti) << 32;
+            if (next == cur || zbcPacked.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                               std::memory_order_acquire))
+                return;
+        }
+    }
+
+    void readZbc(uint8_t &state, uint32_t &color) const
+    {
+        const uint64_t v = zbcPacked.load(std::memory_order_acquire);
+        state = uint8_t(v >> 32);
+        color = uint32_t(v);
+    }
 
     void noteWrite() const
     {
@@ -129,6 +161,10 @@ struct Import {
         noteWrite();
     }
 };
+
+void noteCommandBufferZbcClear(const void *cb, const Import *imp, uint32_t format, bool full, const uint32_t ds[4]);
+bool takeCommandBufferZbc(const void *cb, TegraGM20BAbiJobZbcEntry *out, uint32_t cap, uint32_t &count);
+void clearCommandBufferZbc(const void *cb);
 
 // The first texture's shape a new import asks the kernel the surface's layout with (kernel.h surfaceLayout)
 struct LayoutAsk {

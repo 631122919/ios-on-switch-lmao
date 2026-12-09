@@ -596,6 +596,7 @@ TESTS: dict[str, bool] = {
     'display.scanout_routes': False,
     'display.plain_surfaces': False,
     'display.snapshot': False,
+    'display.cde': False,
     'display.wake_gpu': True,
     'power.sc7_sleep': True,
     'display.planes_cropped': False,

@@ -578,9 +578,10 @@ TEST(GM20BPresentSource, ReadbackRidesTheFramesPresent)
 
 	const CodeText scanout = Block(client(), "extern \"C\" int tegra_gm20b_scanout_copy(");
 	EXPECT_TRUE(scanout.before("#if TGM_DEBUG_PROBES tgm_present_read reads",
-				   "#else gPresentSnapshot.done = presentDone; ret = watch ? "
-				   "presentWatched() : 1; if (ret "
-				   "== 1) ret = tgm_present_copy_dependencies("));
+				   "#else gPresentSnapshot.done = presentDone; if (cdeNeeded) { "
+				   "ret = switch_gpu_cde_present("));
+	EXPECT_TRUE(scanout.before("ret = watch ? presentWatched() : 1;",
+				   "if (ret == 1) ret = tgm_present_copy_dependencies("));
 	EXPECT_TRUE(scanout.has("nreads ? tgm_readback_done : presentDone"));
 	EXPECT_TRUE(scanout.has("if (ret && nreads) tgm_readback_refused();"));
 
@@ -2447,8 +2448,8 @@ TEST(GM20BShutdownAndPowerSource, Sc7AndRailGateHardeningInvariants)
 	for (const char *call :
 	     {"tgm_iso_suspend();", "tgm_scrub_suspend();", "tgm_present_suspend();",
 	      "switch_gpu_bridge_suspend();", "switch_gpu_cached_zero_suspend();",
-	      "switch_gpu_vm_compress_suspend();", "switch_gpu_backing_suspend();",
-	      "tgm_promise_quiesce();"})
+	      "switch_gpu_vm_compress_suspend();", "switch_gpu_cde_suspend();",
+	      "switch_gpu_backing_suspend();", "tgm_promise_quiesce();"})
 		EXPECT_TRUE(timers.has(call)) << call;
 
 	const CodeText idleCancel = Block(gpu(), "static void sleep_idle_workers_cancel(void)");

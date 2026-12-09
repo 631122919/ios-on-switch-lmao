@@ -11,6 +11,7 @@
 #include "SwitchGpuChannelEpoch.h"
 #include "SwitchGpuConnectionQuota.h"
 #include "SwitchGpuShaderCompiler.h"
+#include "TegraGM20BCdeABI.h"
 #include "TegraGM20BCompilerABI.h"
 #include "TegraGM20BSchedABI.h"
 #include "TegraGM20BVolatileABI.h"
@@ -821,7 +822,8 @@ extern "C" uint32_t switch_gpu_info_flags(void)
 			 TegraGM20BInfoPushFences;
 	flags |= static_cast<uint32_t>(TegraGM20BInfoPackImage) | TegraGM20BInfoPackCpuWire |
 		 TegraGM20BInfoBoPark | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses |
-		 TegraGM20BInfoPriorityReply | TegraGM20BInfoChannelProgress;
+		 TegraGM20BInfoPriorityReply | TegraGM20BInfoChannelProgress |
+		 TegraGM20BInfoJobZbc;
 	if (info.comptag_lines && switch_gpu_compression_on())
 		flags |= TegraGM20BInfoCompression;
 	if (switch_tiled_cache_on())

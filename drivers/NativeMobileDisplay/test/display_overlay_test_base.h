@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "../../SwitchPower/SwitchDisplayMemory.h"
+#include "../SwitchDisplayCde.h"
 #include "../SwitchDisplayComposition.h"
 #include "../SwitchDisplayMemoryEnvelope.h"
 #include "../SwitchLandscapeWindows.h"

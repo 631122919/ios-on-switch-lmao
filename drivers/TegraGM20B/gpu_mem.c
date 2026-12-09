@@ -693,6 +693,75 @@ void tgm_mem_del_finish(struct tgm_mem *later)
 #include "SwitchGpuVmMap.h"
 #include "SwitchGpuVmSparse.h"
 
+int tgm_cbc_info(struct tgm_cbc_info *out)
+{
+	struct nvkm_ltc *ltc = NULL;
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (tgm_gpu.stage < 2 || !tgm_gpu.device || !tgm_gpu.device->ltc)
+		return -ENODEV;
+	ltc = tgm_gpu.device->ltc;
+	if (!ltc->num_tags || !ltc->cbc_pa || !ltc->cbc_bytes)
+		return -ENODEV;
+	out->pa = ltc->cbc_pa;
+	out->bytes = ltc->cbc_bytes;
+	out->tag_base = ltc->tag_base;
+	out->num_tags = ltc->num_tags;
+	out->ltc_nr = ltc->ltc_nr;
+	out->lts_nr = ltc->lts_nr;
+	out->param = ltc->cbc_param;
+	return 0;
+}
+
+int tgm_mem_comptags(struct tgm_mem *mem, uint32_t *offset, uint32_t *lines,
+		     uint64_t *pre_smmu_base, bool *contiguous)
+{
+	struct nvkm_memory *memory = NULL;
+	bool contig = false;
+	uint32_t off = 0;
+	uint32_t len = 0;
+	int ret = -ENOENT;
+
+	if (!mem || !mem->pages || !mem->npages || !tgm_gpu.device || !tgm_gpu.device->fb)
+		return -EINVAL;
+	if (mem->smmu_iova && mem->smmu_npages >= mem->npages) {
+		contig = true;
+	} else {
+		uint32_t i = 0;
+		contig = true;
+		for (i = 1; i < mem->npages; ++i) {
+			if (mem->pages[i] != mem->pages[0] + ((uint64_t)i << PAGE_SHIFT)) {
+				contig = false;
+				break;
+			}
+		}
+	}
+	if (pre_smmu_base)
+		*pre_smmu_base = mem->pages[0];
+	if (contiguous)
+		*contiguous = contig;
+	memory = nvkm_umem_search((struct nvkm_client *)tgm_gpu.client.object.priv,
+				  mem->mem.object.handle);
+	if (IS_ERR_OR_NULL(memory))
+		return -ENOENT;
+	mutex_lock(&tgm_gpu.device->fb->tags.mutex);
+	if (memory->tags && memory->tags->mn && memory->tags->mn->length) {
+		off = memory->tags->mn->offset;
+		len = memory->tags->mn->length;
+		ret = 0;
+	}
+	mutex_unlock(&tgm_gpu.device->fb->tags.mutex);
+	nvkm_memory_unref(&memory);
+	if (!ret) {
+		if (offset)
+			*offset = off;
+		if (lines)
+			*lines = len;
+	}
+	return ret;
+}
+
 /* Every user channel, so a CPU reader outside the GPU client can wait for all GPU work (tegra_gm20b_sync_for_cpu). */
 /* An empty list head points at itself. */
 /* NOLINTNEXTLINE(misc-static-initialization-cycle) */

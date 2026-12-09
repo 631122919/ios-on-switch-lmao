@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
+#include "../SwitchDisplayCde.h"
 #include "display_dc_test_model.h"
 
 namespace display_test {
@@ -63,7 +64,8 @@ struct WindowADisplayStubs : DcRegConstants {
         uint32_t ka = 0, sa = 0, ha = 0, kb = 0, sb = 0, hb = 0;
         self.layoutOf(a, ka, sa, ha);
         self.layoutOf(b, kb, sb, hb);
-        return ka == kb && sa == sb && ha == hb;
+        return ka == kb && sa == sb && ha == hb &&
+               switch_display_cde::sameCdeGeometry(self.cdeOf(a), self.cdeOf(b));
     }
 
     template <class Self> static int surfaceIndexImpl(const Self &self, uint32_t address)
@@ -273,6 +275,24 @@ struct WindowADisplayStubs : DcRegConstants {
     {
         return false;
     }
+
+    native_planes::CdeState cdeOf(int) const
+    {
+        return {};
+    }
+
+    bool slotCdePromised(int) const
+    {
+        return false;
+    }
+
+    bool directSlotCdeReady(int) const
+    {
+        return true;
+    }
+
+    static void noteWindowACdeFlip(const DcWords<DcWindowAModel> &, const native_planes::CdeState &)
+    {}
 };
 
 template <class Derived> struct WindowADisplayBase : WindowADisplayStubs {
@@ -284,6 +304,11 @@ template <class Derived> struct WindowADisplayBase : WindowADisplayStubs {
     const Derived &self() const
     {
         return *static_cast<const Derived *>(this);
+    }
+
+    void writeUiCde(int i)
+    {
+        switch_display_cde::writeWindowCde(dc + switch_display_cde::kWinbufABase, self().cdeOf(i));
     }
 
     bool sameLayout(int a, int b) const

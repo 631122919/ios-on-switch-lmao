@@ -46,6 +46,7 @@ filegroup(
         "pack/srgb_encode.h",  # the sRGB YCbCr store states' table, the device's copy of it (Device::srgbEncode_)
         "pack/xr_srgb_decode.h",  # BGR10_XR_sRGB's tables, which xr_srgb.h's model reads
         "pack/xr_srgb_encode.h",
+        "//drivers/TegraGM20B:TegraGM20BCdeABI.h",
     ],
 )
 

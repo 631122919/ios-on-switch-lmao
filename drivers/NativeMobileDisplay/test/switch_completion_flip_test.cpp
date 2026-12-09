@@ -57,6 +57,10 @@ TEST_F(CompletionFlip, TheCompletionWritesWindowAThroughItsOwnApertureOnly)
     const std::vector<uint32_t> want = {kWinAKind,
                                         kWinAStride,
                                         kWinAHOffset,
+                                        switch_display_cde::wordAddress(switch_display_cde::kWinbufABase,
+                                                                        switch_display_cde::kRegCgSwOvr),
+                                        switch_display_cde::wordAddress(switch_display_cde::kWinbufABase,
+                                                                        switch_display_cde::kRegControl),
                                         kWinAStart,
                                         kWinAMemfetchControl,
                                         Display::kDcStateControl,
@@ -361,6 +365,26 @@ TEST(CompletionFlipSource, WindowAsOtherWritersWithdrawFirst)
          {"columnScanBusy()", "windowProbeBusy()", "host1xFlipBusy()", "landscapeOn()", "landscapeHoldsKicks()"})
         EXPECT_TRUE(may.has(owner));
     EXPECT_FALSE(Block(flips, "LatchState latchState()").has("windowActive("));
+}
+
+TEST_F(CompletionFlip, CompletionFlipStoresWindowACdeThroughApertureWithoutSelectorWrites)
+{
+    native_planes::CdeState cde = {};
+    cde.control = switch_display_cde::kEnableSurface0;
+    cde.comptagBaseLo = 0x103f0000u;
+    cde.comptagBaseHi = 0u;
+    cde.zbcColor = 0xff112233u;
+    cde.surfaceOffset = 0u;
+    cde.ctbEntry = switch_display_cde::kDefaultCtbPairs;
+    d.completionFlip.arm(kSlot, d.surfaceAddress(kSlot), Display::kBlockSurfaceKind, Display::kBlockLineStride, 0, cde);
+    const unsigned selectors = d.model.selectorWrites;
+    d.model.written.clear();
+    d.complete(0);
+    EXPECT_EQ(d.model.selectorWrites, selectors);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeCgSwOvr], switch_display_cde::kCgEnable);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeComptagBaseLo], 0x103f0000u);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeZbcColor], 0xff112233u);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeControl], switch_display_cde::kEnableSurface0);
 }
 
 }  // namespace

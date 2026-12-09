@@ -2,6 +2,7 @@
 // The display's present: scanout copies and fences on the GPU.
 #include <kern/thread_call.h>
 #include "TegraGM20BUserClientInternal.h"
+#include "SwitchGpuCde.h"
 #include "SwitchGpuSmmu.h"
 #include "SwitchGpuSurfaceComp.h"
 #include "TegraGM20BComp.h"
@@ -86,7 +87,7 @@ void retireSurfacesWork(thread_call_param_t, thread_call_param_t)
 	for (;;) {
 		IOLockLock(gPresentLock);
 		if (!__atomic_load_n(&gRetiredCount, __ATOMIC_RELAXED) ||
-		    tgm_present_outstanding(nullptr) ||
+		    tgm_present_outstanding(nullptr) || switch_gpu_cde_outstanding(nullptr) ||
 		    __atomic_load_n(&gPresentSnapshot.active, __ATOMIC_ACQUIRE)) {
 			IOLockUnlock(gPresentLock);
 			return;
@@ -658,6 +659,9 @@ extern "C" int tegra_gm20b_scanout_copy(const struct TegraScanoutCopy *copy)
 		OSDynamicCast(IOMemoryDescriptor, static_cast<OSObject *>(copy->source));
 	const bool fenceOnly = (copy->flags & TEGRA_SCANOUT_COPY_FENCE_ONLY) != 0u;
 	const bool watch = fenceOnly && (copy->flags & TEGRA_SCANOUT_COPY_PRODUCER_WATCH) != 0u;
+	const uint32_t cdeFlags =
+		fenceOnly ? (copy->flags & (TEGRA_SCANOUT_COPY_CDE_H | TEGRA_SCANOUT_COPY_CDE_V))
+			  : 0u;
 	const bool sourceBlock = (copy->flags & TEGRA_SCANOUT_COPY_SOURCE_BLOCK) != 0u;
 	if (sourceBlock && copy->sourceBlockHeightLog2 > 5)
 		return kIOReturnBadArgument;
@@ -684,6 +688,7 @@ extern "C" int tegra_gm20b_scanout_copy(const struct TegraScanoutCopy *copy)
 		return kIOReturnNoMemory;
 	IOLockLock(gPresentLock);
 	if (tgm_present_outstanding(nullptr) ||
+	    switch_gpu_cde_outstanding(nullptr) ||
 	    __atomic_load_n(&gPresentSnapshot.active, __ATOMIC_ACQUIRE)) {
 		IOLockUnlock(gPresentLock);
 		return kIOReturnBusy;
@@ -740,28 +745,64 @@ extern "C" int tegra_gm20b_scanout_copy(const struct TegraScanoutCopy *copy)
 		gPresentSnapshot.display = copy->display;
 		tgm_present_set_owner(copy->display);
 		tgm_present_set_filter_display(copy->display);
+		bool cdeNeeded = false;
+		if (cdeFlags != 0u) {
+			bool cdePromised = false;
+			for (uint32_t i = 0; i < gPresentSnapshot.count; ++i) {
+				if (gPresentSnapshot.tokens[i].engine == SWITCH_GPU_ENGINE_PROMISE &&
+				    switch_gpu_backing_token_status(&gPresentSnapshot.tokens[i]) ==
+					    0) {
+					cdePromised = true;
+					break;
+				}
+			}
+			cdeNeeded = cdePromised ||
+				    switch_gpu_cde_needs_convert(sourceBacking, cdeFlags);
+		}
 #if TGM_DEBUG_PROBES
 		tgm_present_read reads[TGM_PRESENT_READS] = {};
 		const uint32_t nreads = tgm_readback_take(copy, source, blockLog2, target, reads);
 		gPresentSnapshot.done = nreads ? tgm_readback_done : presentDone;
-		ret = watch && !nreads ? presentWatched() : 1;
-		if (ret == 1)
-			ret = tgm_present_copy_read_dependencies(
-				source, copy->sourceStride, blockLog2, copy->width, copy->height,
-				target, copy->targetPitch, copy->blockHeightLog2,
-				SwitchGpuScanoutSnapshot::complete, &gPresentSnapshot, reads,
-				nreads, gPresentSnapshot.tokens, gPresentSnapshot.count);
+		if (cdeNeeded) {
+			if (nreads) {
+				ret = -19;
+			} else {
+				ret = switch_gpu_cde_present(
+					copy->display, sourceBacking, copy->width, copy->height,
+					copy->sourceBlockHeightLog2, cdeFlags,
+					SwitchGpuScanoutSnapshot::complete, &gPresentSnapshot,
+					gPresentSnapshot.tokens, gPresentSnapshot.count);
+			}
+		} else {
+			ret = watch && !nreads ? presentWatched() : 1;
+			if (ret == 1)
+				ret = tgm_present_copy_read_dependencies(
+					source, copy->sourceStride, blockLog2, copy->width,
+					copy->height, target, copy->targetPitch,
+					copy->blockHeightLog2, SwitchGpuScanoutSnapshot::complete,
+					&gPresentSnapshot, reads, nreads, gPresentSnapshot.tokens,
+					gPresentSnapshot.count);
+		}
 		if (ret && nreads)
 			tgm_readback_refused();
 #else
 		gPresentSnapshot.done = presentDone;
-		ret = watch ? presentWatched() : 1;
-		if (ret == 1)
-			ret = tgm_present_copy_dependencies(
-				source, copy->sourceStride, blockLog2, copy->width, copy->height,
-				target, copy->targetPitch, copy->blockHeightLog2,
+		if (cdeNeeded) {
+			ret = switch_gpu_cde_present(
+				copy->display, sourceBacking, copy->width, copy->height,
+				copy->sourceBlockHeightLog2, cdeFlags,
 				SwitchGpuScanoutSnapshot::complete, &gPresentSnapshot,
 				gPresentSnapshot.tokens, gPresentSnapshot.count);
+		} else {
+			ret = watch ? presentWatched() : 1;
+			if (ret == 1)
+				ret = tgm_present_copy_dependencies(
+					source, copy->sourceStride, blockLog2, copy->width,
+					copy->height, target, copy->targetPitch,
+					copy->blockHeightLog2, SwitchGpuScanoutSnapshot::complete,
+					&gPresentSnapshot, gPresentSnapshot.tokens,
+					gPresentSnapshot.count);
+		}
 #endif
 	}
 	if (ret)
@@ -806,7 +847,7 @@ extern "C" int tegra_gm20b_scanout_fence(void *display, uint64_t pa)
 	if (!backing)
 		return kIOReturnNotFound;
 	IOLockLock(gPresentLock);
-	int ret = tgm_present_outstanding(nullptr) ||
+	int ret = tgm_present_outstanding(nullptr) || switch_gpu_cde_outstanding(nullptr) ||
 				  __atomic_load_n(&gPresentSnapshot.active, __ATOMIC_ACQUIRE)
 			  ? -16
 			  : gPresentSnapshot.begin(nullptr, 0);
@@ -848,7 +889,7 @@ extern "C" int tegra_gm20b_scanout_outstanding(const void *display)
 {
 	const bool active = __atomic_load_n(&gPresentSnapshot.active, __ATOMIC_ACQUIRE) != 0;
 	return (active && (!display || gPresentSnapshot.display == display)) ||
-	       tgm_present_outstanding(display);
+	       tgm_present_outstanding(display) || switch_gpu_cde_outstanding(display);
 }
 
 extern "C" bool switch_native_surface_gpu_ready(void)

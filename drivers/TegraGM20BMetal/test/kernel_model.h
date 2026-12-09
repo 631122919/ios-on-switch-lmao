@@ -22,6 +22,7 @@
 // submission) or their cancel releases.
 #pragma once
 #include "TegraGM20BABI.h"
+#include "TegraGM20BCdeABI.h"
 #include "TegraGM20BClockABI.h"
 #include "TegraGM20BCompilerABI.h"
 #include "TegraGM20BFencePageABI.h"
@@ -113,6 +114,7 @@ struct Job {
     std::vector<TegraGM20BAbiPush> pushes;       // a SubmitJob's GP entries
     bool hostWritten = false;                    // the kernel drops the GPU L2's lines before the job (gpu_exec.c)
     std::vector<TegraGM20BAbiEventUse> signals;  // the event signals it carries, released into a word or not
+    std::vector<TegraGM20BAbiJobZbcEntry> zbc;
 };
 
 struct Slot {
@@ -356,6 +358,7 @@ struct Model {
     bool priorityCritical = false;
     bool channelProgress = true;
     bool sameUses = true;
+    bool jobZbc = true;
     uint64_t bindGen = 1, boGen = 1;
     unsigned sameUseHits = 0, sameUseMisses = 0;
     unsigned creates = 0, destroys = 0, staleReads = 0, cpuAcquireCalls = 0;
@@ -549,7 +552,8 @@ struct Model {
     {
         for (auto &use : uses)
             use.handle = resolve(use) ? resolve(use) : use.handle;
-        Job job{channel, ++s.submitted, s.uid, std::move(uses), flags, std::move(words), {}, false, std::move(signals)};
+        Job job{channel, ++s.submitted, s.uid, std::move(uses), flags, std::move(words), {}, false, std::move(signals),
+                {}};
         for (const auto &use : job.uses) {
             if (use.access & TegraGM20BSurfaceWrite)
                 undefined.erase(use.handle);
@@ -683,18 +687,41 @@ struct Model {
         }
         submitJobs++;
         std::vector<TegraGM20BAbiEventUse> signals;
+        const uint8_t *afterEvents = reinterpret_cast<const uint8_t *>(kept) +
+                                     ((head->flags & TegraGM20BJobFulfills) ? sizeof(TegraGM20BAbiJobPromises) : 0);
         if (head->flags & TegraGM20BJobHasEvents) {
-            const auto *events = reinterpret_cast<const TegraGM20BAbiSubmitEvents *>(
-                reinterpret_cast<const uint8_t *>(kept) +
-                ((head->flags & TegraGM20BJobFulfills) ? sizeof(TegraGM20BAbiJobPromises) : 0));
+            const auto *events = reinterpret_cast<const TegraGM20BAbiSubmitEvents *>(afterEvents);
             const auto *first = reinterpret_cast<const TegraGM20BAbiEventUse *>(events + 1) + events->wait_count;
             signals.assign(first, first + events->signal_count);
+            afterEvents = reinterpret_cast<const uint8_t *>(first + events->signal_count) +
+                          ((head->flags & TegraGM20BJobEventReleases)
+                               ? events->signal_count * sizeof(TegraGM20BAbiSignalRelease)
+                               : 0);
+        }
+        std::vector<TegraGM20BAbiJobZbcEntry> zbc;
+        if (head->flags & TegraGM20BJobHasZbc) {
+            const uint8_t *base = reinterpret_cast<const uint8_t *>(head);
+            const size_t offset = size_t(afterEvents - base);
+            if (address.bytes < offset + sizeof(TegraGM20BAbiJobZbcHeader))
+                return kIOReturnBadArgument;
+            const auto *hdr = reinterpret_cast<const TegraGM20BAbiJobZbcHeader *>(afterEvents);
+            if (hdr->reserved || hdr->count > TegraGM20BMaxJobZbc ||
+                address.bytes != offset + sizeof(*hdr) + hdr->count * sizeof(TegraGM20BAbiJobZbcEntry))
+                return kIOReturnBadArgument;
+            const auto *entries = reinterpret_cast<const TegraGM20BAbiJobZbcEntry *>(hdr + 1);
+            for (uint32_t i = 0; i < hdr->count; ++i)
+                if (!entries[i].handle || entries[i].state > TegraGM20BZbcStateMulti ||
+                    (entries[i].flags & ~uint8_t(TegraGM20BZbcEntryReset)) || entries[i].reserved[0] ||
+                    entries[i].reserved[1])
+                    return kIOReturnBadArgument;
+            zbc.assign(entries, entries + hdr->count);
         }
         const auto *pushes = reinterpret_cast<const TegraGM20BAbiPush *>(head + 1);
         const int kr = run(*s, head->channel, std::move(uses), reply, head->flags, pushWords(pushes, head->push_count),
                            std::move(signals));
         jobs.back().hostWritten = hostWritten;
         jobs.back().pushes.assign(pushes, pushes + head->push_count);
+        jobs.back().zbc = std::move(zbc);
         if ((head->flags & TegraGM20BJobFulfills) && !inFlight && !jobAdded)
             for (uint32_t i = 0; i < std::min<uint32_t>(kept->count, TegraGM20BMaxJobPromises); i++)
                 promiseReleased(kept->promise[i]);
@@ -1014,6 +1041,7 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                      TegraGM20BInfoCpuAccess | TegraGM20BInfoChannelEpoch | TegraGM20BInfoPriority |
                      TegraGM20BInfoPriorityReply | (model.channelProgress ? TegraGM20BInfoChannelProgress : 0u) |
                      (model.sameUses ? TegraGM20BInfoSameUses : 0u) |
+                     (model.jobZbc ? TegraGM20BInfoJobZbc : 0u) |
                      (model.volatileWrites ? TegraGM20BInfoVolatileWrites : 0u) |
                      (model.packImage.enabled ? TegraGM20BInfoPackImage : 0u) |
                      (model.packImage.enabled && model.packImage.cpuWireSplit ? TegraGM20BInfoPackCpuWire : 0u) |

@@ -3,6 +3,23 @@
 #include "TegraGM20BUserClientInternal.h"
 #include "SwitchGpuQuiet.h"
 
+extern "C" __attribute__((weak)) uint64_t switch_gpu_cde_apply_zbc(struct switch_gpu_backing *,
+								   uint8_t, uint8_t, uint32_t)
+{
+	return 0;
+}
+
+extern "C" __attribute__((weak)) void switch_gpu_cde_store_zbc(struct switch_gpu_backing *,
+							       uint64_t)
+{
+}
+
+extern "C" __attribute__((weak)) bool
+switch_gpu_cde_mark_untracked_write(struct switch_gpu_backing *, uint64_t *)
+{
+	return false;
+}
+
 IOReturn AGXDeviceUserClient::submitJob(const TegraGM20BAbiSubmitAddress *in,
 					TegraGM20BAbiExecReply *out)
 {
@@ -470,6 +487,41 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 					nullptr};
 		}
 	}
+	struct ZbcUpdate {
+		switch_gpu_backing *backing;
+		uint64_t prev;
+		uint32_t color;
+		uint8_t state;
+		uint8_t flags;
+		bool untracked;
+	};
+	ZbcUpdate zbcUpdates[TegraGM20BMaxJobZbc];
+	uint32_t zbcUpdateCount = 0;
+	if (count && switch_gpu_cde_apply_zbc && switch_gpu_cde_store_zbc) {
+		if (head.flags & TegraGM20BJobHasZbc) {
+			if (record.zbc && record.zbc->count) {
+				const auto *entries =
+					reinterpret_cast<const TegraGM20BAbiJobZbcEntry *>(
+						record.zbc + 1);
+				for (uint32_t i = 0; i < record.zbc->count; ++i) {
+					const Bo *bo = findBo(entries[i].handle);
+					switch_gpu_backing *backing =
+						bo ? __atomic_load_n(&bo->backing, __ATOMIC_ACQUIRE)
+						   : nullptr;
+					if (backing && zbcUpdateCount < TegraGM20BMaxJobZbc)
+						zbcUpdates[zbcUpdateCount++] = {
+							backing,	 0,
+							entries[i].color, entries[i].state,
+							entries[i].flags, false};
+				}
+			}
+		} else if (switch_gpu_cde_mark_untracked_write) {
+			for (uint32_t i = 0;
+			     i < writeCount && zbcUpdateCount < TegraGM20BMaxJobZbc; ++i)
+				zbcUpdates[zbcUpdateCount++] = {job.writes[i].backing, 0, 0, 0, 0,
+								true};
+		}
+	}
 	const uint32_t guardCount = surfaceCount + nativeGuardCount;
 	[[maybe_unused]] uint32_t backings = 0;
 	if (admissionContinue && !admission.covers(job.uses, useTotal))
@@ -695,10 +747,30 @@ refresh:
 			if (events->released())
 				switch_gpu_chan_event_releases(chan, uint32_t(completion.value));
 			switch_gpu_chan_bind_cap(chan, snapBindEpoch);
+			uint32_t zbcAppliedMask = 0;
+			for (uint32_t i = 0; i < zbcUpdateCount; ++i) {
+				if (zbcUpdates[i].untracked) {
+					if (switch_gpu_cde_mark_untracked_write(
+						    zbcUpdates[i].backing, &zbcUpdates[i].prev))
+						zbcAppliedMask |= 1u << i;
+				} else {
+					zbcUpdates[i].prev = switch_gpu_cde_apply_zbc(
+						zbcUpdates[i].backing, zbcUpdates[i].state,
+						zbcUpdates[i].flags, zbcUpdates[i].color);
+					zbcAppliedMask |= 1u << i;
+				}
+			}
 			error = switch_gpu_chan_exec_events_validated(
 				chan, pushes, count, fences, job.dependencies, dependencies,
 				siblings, siblingCount, words, wordCount, &seqno, nullptr,
 				jobVisibility, releases, keptCount, &transaction);
+			if (error && zbcAppliedMask) {
+				for (uint32_t i = zbcUpdateCount; i > 0; --i)
+					if (zbcAppliedMask & (1u << (i - 1u)))
+						switch_gpu_cde_store_zbc(
+							zbcUpdates[i - 1u].backing,
+							zbcUpdates[i - 1u].prev);
+			}
 			job.phases.end(TGM_SUBMIT_EXEC);
 		}
 		if (error != -11)

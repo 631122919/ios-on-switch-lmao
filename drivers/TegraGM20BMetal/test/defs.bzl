@@ -6,6 +6,7 @@ load("//bazel/testing:defs.bzl", "WARNINGS", "host_library", "host_test")
 
 GM20B_ABI_HEADERS = [
     "//drivers/TegraGM20B:TegraGM20BABI.h",
+    "//drivers/TegraGM20B:TegraGM20BCdeABI.h",
     "//drivers/TegraGM20B:TegraGM20BClockABI.h",
     "//drivers/TegraGM20B:TegraGM20BCompilerABI.h",
     "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",

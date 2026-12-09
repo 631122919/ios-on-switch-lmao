@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "bazel/testing/source_text.h"
 #include "../NativePlanes.h"
 #include "../SwitchDisplayCde.h"
 #include "../SwitchDisplayComposition.h"
@@ -101,6 +102,7 @@ TEST(SwitchDisplayCde, UncompressedSurfaceProgramsZeroCdeControl)
     regs[kRegControl] = 0x1u;
     writeWindowCde(regs, d.state);
     EXPECT_EQ(regs[kRegControl], 0u);
+    EXPECT_EQ(regs[kRegCgSwOvr], kCgEnable);
     EXPECT_TRUE(windowCdeMatches(regs, d.state));
 }
 
@@ -137,6 +139,7 @@ TEST(SwitchDisplayCde, CompressedFourBppBlockLinearAdmittedAndProgrammed)
         EXPECT_EQ(regs[kRegZbcColor], 0xff112233u);
         EXPECT_EQ(regs[kRegSurfaceOffset], (128u << 16) | 64u);
         EXPECT_EQ(regs[kRegCtbEntry], kDefaultCtbPairs);
+        EXPECT_EQ(regs[kRegCgSwOvr], kCgEnable);
 
         // Any single register mismatch must fail windowCdeMatches.
         regs[kRegZbcColor] ^= 1u;
@@ -355,6 +358,35 @@ TEST(DirectToDcAlpha, ThreeLayerGen2BlenderMatchesPremultipliedComposite)
             EXPECT_NEAR(got.b, want.b, 1e-6);
         }
     }
+}
+
+TEST(SwitchDisplayCde, PanicTeardownAndResumeKeepCgSwOvrEnabledAndDisableCde)
+{
+    using switch_ios::test::Block;
+    using switch_ios::test::CodeText;
+    using switch_ios::test::SourceText;
+
+    const std::string display = SourceText("../NativeLegacyDisplay.cpp");
+    const CodeText panicRestore = Block(display, "void restorePitchOnPanic(const char *message)");
+    EXPECT_TRUE(panicRestore.has("dc[kWinbufCdeControl] = 0;"));
+    EXPECT_TRUE(panicRestore.has("dc[kWinbufCdeCgSwOvr] = switch_display_cde::kCgEnable;"));
+    EXPECT_TRUE(panicRestore.has("dc[kWinbufBBase + native_planes::kCdeControl] = 0;"));
+    EXPECT_TRUE(panicRestore.has("dc[kWinbufCBase + native_planes::kCdeControl] = 0;"));
+
+    const CodeText pitchRestore = Block(display, "void restorePitchWindow()");
+    EXPECT_TRUE(pitchRestore.has("dc[kWinbufCdeControl] = 0;"));
+    EXPECT_TRUE(pitchRestore.has("dc[kWinbufCdeCgSwOvr] = switch_display_cde::kCgEnable;"));
+
+    const CodeText resume(SourceText("../SwitchDisplayResume.h"));
+    EXPECT_TRUE(resume.has("if (kWindowAState[i] == kWinbufCdeControl) savedWindow[i] = 0;"));
+    EXPECT_TRUE(resume.has("if (kWindowAState[i] == kWinbufCdeCgSwOvr) savedWindow[i] = switch_display_cde::kCgEnable;"));
+
+    const CodeText landscape(SourceText("../SwitchLandscapeDisplay.h"));
+    EXPECT_TRUE(landscape.has("native_planes::kCdeCgSwOvr, native_planes::kCdeControl"));
+
+    const CodeText overlay(SourceText("../SwitchOverlayRegisters.h"));
+    EXPECT_TRUE(overlay.has("buf[kCdeCgSwOvr] = switch_display_cde::kCgEnable;"));
+    EXPECT_TRUE(overlay.has("switch_display_cde::writeWindowCde(buf, m.cde);"));
 }
 
 }  // namespace

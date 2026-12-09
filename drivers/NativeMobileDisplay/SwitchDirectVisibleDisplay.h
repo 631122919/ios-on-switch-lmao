@@ -51,13 +51,17 @@ bool directSlotVisible(int entry) const
         if (read->promises[i].engine && switch_gpu_backing_token_external_status(&read->promises[i]) != 1)
             return false;
     const auto &producer = read->view.producer;
-    return !producer.engine || switch_gpu_backing_token_external_status(&producer) == 1;
+    if (producer.engine && switch_gpu_backing_token_external_status(&producer) != 1)
+        return false;
+    return directSlotCdeReady(entry);
 }
 
 // The slot's first frame was written before its backing was held scanned, by a job that may have ended Internal: only
 // the present job's flush puts it in DRAM, unless window A is already externally visible and only window B waits.
 uint32_t producerWatch(int entry) const
 {
+    if (!directSlotCdeReady(entry))
+        return 0u;
     const auto k = static_cast<unsigned>(entry - kSlot0);
     if (scanoutHeld[k] && slots[k].used != scanoutHeldUse[k])
         return TEGRA_SCANOUT_COPY_PRODUCER_WATCH;

@@ -253,7 +253,8 @@ struct DcRegConstants {
                               kDcRegActControl = 0x043;
     static constexpr uint32_t kWinOptions = 0x700, kWinLineStride = 0x70a;
     static constexpr uint32_t kWinbufStartAddr = 0x800, kWinbufHOffset = 0x806, kWinbufUnderflow = 0x80a,
-                              kWinbufSurfaceKind = 0x80b, kWinbufMemfetchControl = 0x82b, kWinbufMemfetchReset = 1u;
+                              kWinbufSurfaceKind = 0x80b, kWinbufMemfetchControl = 0x82b, kWinbufMemfetchReset = 1u,
+                              kWinbufCdeControl = 0x82f, kWinbufCdeCgSwOvr = 0x837;
     static constexpr uint32_t kWinABase = 0xb80, kWinBBase = 0xd80, kWinCBase = 0xf80;
     static constexpr uint32_t kWinbufBBase = 0xdc0, kWinbufCBase = 0xfc0;
     static constexpr uint32_t kWincBBase = 0xc00, kWincCBase = 0xe00;
