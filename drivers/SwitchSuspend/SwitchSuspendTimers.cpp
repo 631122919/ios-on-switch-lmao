@@ -132,12 +132,12 @@ void SwitchSuspend::disarmBackstop()
 }
 #endif
 
-void SwitchSuspend::armWakeHold()
+void SwitchSuspend::armWakeHold(uint32_t ms)
 {
     if (!wakeHoldLock)
         return;
     uint64_t deadline = 0;
-    clock_interval_to_deadline(SWITCH_BT_RECONNECT_MS, kMillisecondScale, &deadline);
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     IOLockLock(wakeHoldLock);
     const bool kick = wakeHoldState.request(deadline);
     IOLockUnlock(wakeHoldLock);

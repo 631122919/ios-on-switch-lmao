@@ -59,6 +59,7 @@ void arm_gic_suspend(void);
 void arm_gic_resume(void);
 void tegra_i2c_suspend(void);
 void tegra_i2c_resume(void);
+bool switch_pmic_power_key_pending(void);
 #if DEVELOPMENT || DEBUG
 void switch_pmic_sleep_report(char *line, size_t size);
 void switch_pmic_rails_report(char *line, size_t size);
@@ -629,7 +630,8 @@ void SwitchSuspend::wakeDevices()
     }
     const uint32_t status[2] = {wakeStatus, wake2Status};
     const char *reason = switch_wake_pmc_reason(status, wakeArmed);
-    if (rtcWake != SWITCH_RTC_WAKE_NONE && switch_wake_rtc_overrides(reason))
+    const bool powerKeyPending = switch_wake_str_eq(reason, "pwrbtn") && switch_pmic_power_key_pending();
+    if (rtcWake != SWITCH_RTC_WAKE_NONE && switch_wake_rtc_overrides(reason, powerKeyPending))
         reason = "rtc";
     if (switch_wake_str_eq(reason, "usb-c"))
         reason = switch_pd_wake_reason();
@@ -640,7 +642,8 @@ void SwitchSuspend::wakeDevices()
 #else
     const bool lowPowerWake = false;
 #endif
-    const bool darkWake = switch_wake_is_dark(reason, rtcWake) || (lowPowerWake && !switch_wake_full_in_lpw(reason));
+    const bool darkWake =
+        switch_wake_is_dark(reason, rtcWake) || (lowPowerWake && !switch_wake_full_in_lpw(reason, rtcWake));
     switch_wake_devices(darkWake);
     const char *wakeType = switch_wake_type(reason, rtcWake, lowBattery);
 #if DEVELOPMENT || DEBUG
@@ -674,7 +677,11 @@ void SwitchSuspend::wakeDevices()
         switch_buttons_bt_click(SWITCH_BT_HOME);
     if (strcmp(reason, "bt") == 0) {
         switch_wake_bt_slept();
-        armWakeHold();
+        armWakeHold(SWITCH_BT_RECONNECT_MS);
+    } else if (strcmp(reason, "wifi") == 0) {
+        armWakeHold(5000u);
+    } else if (lowBattery) {
+        armWakeHold(10000u);
     }
     const uint64_t us = switch_ns_since(start) / 1000;
     switch_power_event(

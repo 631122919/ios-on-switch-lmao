@@ -53,7 +53,7 @@ class SwitchSuspend : public IOService {
     thread_call_t wakeHoldBegin = nullptr, wakeHoldEnd = nullptr;
     static void beginWakeHold(thread_call_param_t owner, thread_call_param_t);
     static void endWakeHold(thread_call_param_t owner, thread_call_param_t);
-    void armWakeHold();
+    void armWakeHold(uint32_t ms);
     void drainWakeHold();
     uint64_t quiesceNS = 0, activateNS = 0, suspendedAt = 0;
     uint64_t rtcBeforeMS = 0, rtcAfterMS = 0;  // the Tegra RTC at quiesce and at activate

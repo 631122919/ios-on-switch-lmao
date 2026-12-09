@@ -456,6 +456,32 @@ constexpr uint16_t intersectWindows(uint16_t zone, uint16_t other)
     return packWindow(hi, lo);
 }
 
+constexpr unsigned kSleepCriticalPercent = 2;
+constexpr unsigned kSleepCriticalMilliVolts = 3300;
+constexpr unsigned kSleepHardFloorMilliVolts = 3100;
+
+constexpr uint16_t sleepSocAlertThreshold(bool external, unsigned percent)
+{
+    if (external)
+        return 0xff00u;
+    if (percent > kSleepCriticalPercent)
+        return static_cast<uint16_t>(0xff00u | kSleepCriticalPercent);
+    if (percent > 1u)
+        return static_cast<uint16_t>(0xff00u | 1u);
+    return 0xff00u;
+}
+
+constexpr uint16_t sleepVoltageAlertThreshold(bool external, unsigned millivolts)
+{
+    if (external || millivolts <= kSleepHardFloorMilliVolts + 40u)
+        return 0xff00u;
+    if (millivolts > kSleepCriticalMilliVolts + 40u)
+        return static_cast<uint16_t>(0xff00u | (kSleepCriticalMilliVolts / 20u));
+    const unsigned stepped = millivolts - 60u;
+    const unsigned floor = stepped > kSleepHardFloorMilliVolts ? stepped : kSleepHardFloorMilliVolts;
+    return static_cast<uint16_t>(0xff00u | (floor / 20u));
+}
+
 // USB-PD objects (BM92T36 READ_PDOS_SRC / CURRENT_PDO / CURRENT_RDO / SET_RDO; USB PD R3.0 6.4.1.2.2 and 6.4.2).
 // PDO type (0 fixed, 1 battery, 2 variable, 3 augmented), current (10 mA) and voltage (50 mV) of a fixed PDO.
 constexpr unsigned pdoType(uint32_t p)

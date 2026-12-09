@@ -2227,6 +2227,17 @@ static void policy()
     check(temperatureWindow(Zone::Normal, 3000) == (51u << 8 | 17u), "normal window");
     check(temperatureWindow(Zone::Hot, 6000) == (127u << 8 | 50u), "hot window");
     check(chargerSetting(Zone::Cool).reg02 == 0x10 && chargerSetting(Zone::Hot).reg02 == 0x00, "zone ICHG");
+
+    check(sleepSocAlertThreshold(true, 50) == 0xff00u, "external power disables sleep SOC alert");
+    check(sleepSocAlertThreshold(false, 50) == 0xff02u, "normal sleep SOC alert at 2%");
+    check(sleepSocAlertThreshold(false, 2) == 0xff01u, "2% sleep steps SOC alert down to 1%");
+    check(sleepSocAlertThreshold(false, 1) == 0xff00u, "1% sleep defers to voltage alert");
+    check(sleepVoltageAlertThreshold(true, 3800) == 0xff00u, "external power disables sleep voltage alert");
+    check(sleepVoltageAlertThreshold(false, 3800) == (0xff00u | (3300u / 20u)), "normal sleep VAlrt at 3300 mV");
+    check(sleepVoltageAlertThreshold(false, 3330) == (0xff00u | (3270u / 20u)),
+          "near-critical sleep steps VAlrt down instead of disabling");
+    check(sleepVoltageAlertThreshold(false, 3150) == (0xff00u | (3100u / 20u)), "VAlrt clamps at 3100 mV hard floor");
+    check(sleepVoltageAlertThreshold(false, 3140) == 0xff00u, "below hard floor margin disables VAlrt");
 }
 
 // iPadOS 27 reads the battery as an AppleSmartBattery with an AppleSmartBatteryPack under it and an

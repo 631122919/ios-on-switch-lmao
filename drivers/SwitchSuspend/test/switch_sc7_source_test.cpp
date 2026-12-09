@@ -304,8 +304,10 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_TRUE(wake.before("tegra_apbdma_resume();", "tegra_i2c_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume();", "switch_pmic_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume()", "switch_pd_wake_reason()"));
-    EXPECT_TRUE(
-        wake.has("if (rtcWake != SWITCH_RTC_WAKE_NONE && switch_wake_rtc_overrides(reason)) reason = \"rtc\";"));
+    EXPECT_TRUE(wake.has("const bool powerKeyPending = switch_wake_str_eq(reason, \"pwrbtn\") && "
+                         "switch_pmic_power_key_pending();"));
+    EXPECT_TRUE(wake.has("if (rtcWake != SWITCH_RTC_WAKE_NONE && switch_wake_rtc_overrides(reason, powerKeyPending)) "
+                         "reason = \"rtc\";"));
     EXPECT_TRUE(wake.has("if (switch_wake_str_eq(reason, \"usb-c\")) reason = switch_pd_wake_reason();"));
     EXPECT_EQ(wake.count("switch_pd_wake_reason()"), 1u);
     for (const char *read :
@@ -315,10 +317,12 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_TRUE(wake.has("switch_wake_type(reason, rtcWake, lowBattery)"));
     EXPECT_TRUE(wake.before("switch_wake_devices(darkWake)", "switch_buttons_bt_click(SWITCH_BT_HOME)"));
     EXPECT_EQ(wake.count("switch_buttons_bt_click(SWITCH_BT_HOME)"), 1u);
+    EXPECT_TRUE(wake.has("else if (strcmp(reason, \"wifi\") == 0) { armWakeHold(5000u); }"));
+    EXPECT_TRUE(wake.has("else if (lowBattery) { armWakeHold(10000u); }"));
     for (const bool lpw : {false, true}) {
         const CodeText arm(Block(Configured(suspendSrc, "XNU_12377_121_6", lpw), "void SwitchSuspend::wakeDevices()"));
         EXPECT_EQ(arm.count("isLPWMode()"), lpw ? 1u : 0u);
-        EXPECT_TRUE(arm.before("switch_wake_full_in_lpw(reason)", "switch_wake_devices(darkWake)"));
+        EXPECT_TRUE(arm.before("switch_wake_full_in_lpw(reason, rtcWake)", "switch_wake_devices(darkWake)"));
     }
     EXPECT_TRUE(wake.before("switch_pmic_resume();", "tegra_dfll_cpu_sc7_disarm();"));
     EXPECT_TRUE(wake.before("tegra_dfll_cpu_sc7_disarm();", "switch_sleep_mark(SWITCH_STEP_RESUME);"));
@@ -424,8 +428,9 @@ TEST(SwitchSc7Source, LockedAudioAndRefcounted5vContracts)
     const CodeText jcDisplay(
         Block(SourceText("../../SwitchJoyCon/SwitchJoyConRail.cpp"), "void SwitchJoyConRail::displayPower(bool on)"));
     EXPECT_TRUE(jcDisplay.has("!side->cfg->left"));
-    EXPECT_TRUE(Block(SourceText("../../SwitchJoyCon/SwitchJoyConRail.cpp"), "void SwitchJoyConRail::setCharging(")
-                    .has("switch_5v_rail_vote("));
+    const std::string jcSrc = SourceText("../../SwitchJoyCon/SwitchJoyConRail.cpp");
+    EXPECT_TRUE(CodeText(jcSrc).has("pinWrite(cfg->muxCts, PIN_PULL_UP | PIN_INPUT | PIN_TRISTATE);"));
+    EXPECT_TRUE(Block(jcSrc, "void SwitchJoyConRail::setCharging(").has("switch_5v_rail_vote("));
     EXPECT_TRUE(Block(SourceText("../../SwitchPower/SwitchThermal.cpp"), "void SwitchThermal::setDrive(")
                     .has("switch_5v_rail_vote(SWITCH_5V_FAN"));
 }

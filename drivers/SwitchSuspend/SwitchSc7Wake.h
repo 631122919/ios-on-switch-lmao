@@ -170,11 +170,13 @@ static inline bool switch_wake_usb_remote(const char *reason)
     return switch_wake_str_eq(reason, "usb") || switch_wake_str_eq(reason, "usb-ss");
 }
 
-// MAX77620 RTC ALARM1 shares PMC wake 51 (pwr_int_n) with the power button; distinct PMC wakes keep their own reason.
-static inline bool switch_wake_rtc_overrides(const char *pmc_reason)
+// MAX77620 RTC ALARM1 shares PMC wake 51 (pwr_int_n) with the power button; distinct PMC wakes keep their own reason,
+// and an active power button press wins over an RTC alarm on the shared line.
+static inline bool switch_wake_rtc_overrides(const char *pmc_reason, bool power_key_pending)
 {
-    return switch_wake_str_eq(pmc_reason, "pwrbtn") || switch_wake_str_eq(pmc_reason, "soc-rtc") ||
-           switch_wake_str_eq(pmc_reason, "unknown");
+    if (switch_wake_str_eq(pmc_reason, "pwrbtn"))
+        return !power_key_pending;
+    return switch_wake_str_eq(pmc_reason, "soc-rtc") || switch_wake_str_eq(pmc_reason, "unknown");
 }
 
 // rtc_kind matches switch_rtc_wake_kind (0 none, 1 Alarm, 2 Maintenance, 3 SleepService).
@@ -188,10 +190,10 @@ static inline bool switch_wake_is_dark(const char *reason, unsigned rtc_kind)
     return true;
 }
 
-// iOS 27's low-power wake mode (IOPMrootDomain::isLPWMode) leaves every wake dark but these.
-static inline bool switch_wake_full_in_lpw(const char *reason)
+// iOS 27's low-power wake mode (IOPMrootDomain::isLPWMode) keeps user/HID/alarm wakes full and leaves others dark.
+static inline bool switch_wake_full_in_lpw(const char *reason, unsigned rtc_kind)
 {
-    return switch_wake_str_eq(reason, "pwrbtn") || switch_wake_usb_c_full(reason);
+    return !switch_wake_is_dark(reason, rtc_kind);
 }
 
 // low_battery: the gauge's own critical threshold raised this wake (switch_battery_wake_critical).

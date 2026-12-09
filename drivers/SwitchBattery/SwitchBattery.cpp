@@ -556,11 +556,10 @@ void decodeReading(const uint8_t gaugeBuf[10][2], Reading *r)
 static int gBatteryAvgMa = INT32_MIN;
 static bool gBatteryExternal;
 static bool gPowerIn;
+static bool gWakeCriticalPending;
 
-constexpr unsigned kCriticalPercent = 2;
-constexpr unsigned kCriticalMilliVolts = 3300;
-constexpr uint16_t kSleepVAlrtCritical = 0xff00u | (kCriticalMilliVolts / 20u);
-constexpr uint16_t kSleepSAlrtCritical = 0xff00u | kCriticalPercent;
+constexpr unsigned kCriticalPercent = charge::kSleepCriticalPercent;
+constexpr unsigned kCriticalMilliVolts = charge::kSleepCriticalMilliVolts;
 
 extern "C" bool native_aks_device_digest(const char *label, uint8_t out[32]);
 
@@ -2455,7 +2454,8 @@ void SwitchBattery::sleep(bool entering)
                     self->pdSignal->enable();
                 if (self->chargerReadySignal)
                     self->chargerReadySignal->enable();
-                self->timer->setTimeoutMS(kSettleMS);
+                const bool criticalWake = __atomic_exchange_n(&gWakeCriticalPending, false, __ATOMIC_ACQ_REL);
+                self->timer->setTimeoutMS(criticalWake ? 1u : kSettleMS);
                 if (self->needRequestApply)
                     self->kickFsm();
                 return kIOReturnSuccess;
@@ -2495,11 +2495,8 @@ void SwitchBattery::sleep(bool entering)
             self->phase = FsmPhase::Idle;
             const uint16_t window =
                 self->zoneControl ? charge::temperatureWindow(self->zone, self->lastCentiCelsius) : 0x7f80;
-            const uint16_t sAlrt =
-                (!self->wasExternal && self->lastPercent > kCriticalPercent) ? kSleepSAlrtCritical : 0xff00u;
-            const uint16_t vAlrt = (!self->wasExternal && self->lastMilliVolts > kCriticalMilliVolts + 40u)
-                                       ? kSleepVAlrtCritical
-                                       : 0xff00u;
+            const uint16_t sAlrt = charge::sleepSocAlertThreshold(self->wasExternal, self->lastPercent);
+            const uint16_t vAlrt = charge::sleepVoltageAlertThreshold(self->wasExternal, self->lastMilliVolts);
             uint16_t status = 0;
             int err = gaugeAlertsOn();
             if (!err)
@@ -2844,7 +2841,10 @@ extern "C" bool switch_battery_wake_critical(void)
     const int err = gaugeWord(Status, &status);
     if (err)
         IOLog("SwitchBattery: gauge status not read at wake (I2C %d)\n", err);
-    return err == 0 && (static_cast<unsigned>(status) & (kStatusVmn | kStatusSmn)) != 0u;
+    const bool critical = err == 0 && (static_cast<unsigned>(status) & (kStatusVmn | kStatusSmn)) != 0u;
+    if (critical)
+        __atomic_store_n(&gWakeCriticalPending, true, __ATOMIC_RELEASE);
+    return critical;
 }
 
 extern "C" int switch_battery_start(void)

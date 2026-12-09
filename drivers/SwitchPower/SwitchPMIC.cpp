@@ -100,11 +100,14 @@ enum : uint8_t {
     IRQTOP = 0x05,
     ONOFFIRQ = 0x0b,
     ONOFFIRQM = 0x12,
+    ONOFFSTAT = 0x15,
     LDO0_CFG = 0x23,
     LDO1_CFG = 0x25,
     ONOFFCNFG1 = 0x41,
     ONOFFCNFG2 = 0x42
 };
+
+constexpr uint8_t kTopOnOff = 1u << 1, kEn0Pressed = 1u << 2;
 
 constexpr uint8_t kSoftReset = 1u << 7, kSleepEnable = 1u << 2;  // ONOFFCNFG1 SFT_RST, SLPEN
 constexpr uint8_t kWakeOnSoftReset = 1u << 7, kWakeAlarm1 = 1u << 2, kWakeAlarm2 = 1u << 1,
@@ -1065,6 +1068,16 @@ extern "C" unsigned int switch_rtc_resume_kind(bool soc_alarm_fired)
 extern "C" int switch_rtc_resume(void)
 {
     return switch_rtc_resume_kind(false) != SWITCH_RTC_WAKE_NONE ? 1 : 0;
+}
+
+extern "C" bool switch_pmic_power_key_pending(void)
+{
+    uint8_t top = 0;
+    uint8_t stat = 0;
+    // Non-destructive status reads only: ONOFFIRQ is clear-on-read and owned by SwitchButtons.
+    const int topErr = readByte(kPmic, IRQTOP, &top);
+    const int statErr = readByte(kPmic, ONOFFSTAT, &stat);
+    return (topErr == 0 && (top & kTopOnOff) != 0) || (statErr == 0 && (stat & kEn0Pressed) != 0);
 }
 
 #if DEVELOPMENT || DEBUG
