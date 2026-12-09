@@ -64,6 +64,17 @@ filegroup(
     ], allow_empty = True),
 )
 
+filegroup(
+    name = "cargo_host_toolchain",
+    srcs = [
+        "bin/cargo",
+        "bin/rustc",
+        ":rustc_lib",
+    ] + glob([
+        "lib/rustlib/aarch64-apple-darwin/**",
+    ], allow_empty = True),
+)
+
 [rust_stdlib_filegroup(
     name = "rust_std-" + triple,
     srcs = glob([
@@ -114,12 +125,20 @@ exec "$here/rustfmt-real" --config-path "$here/../rustfmt.toml" "$@"
 """
 
 def _rust_sysroot_impl(rctx):
+    pending = []
     for archive, component, sha256 in RUST_COMPONENTS:
-        rctx.download_and_extract(
+        tmp = "_downloads/{}.tar.xz".format(archive)
+        token = rctx.download(
             url = _RUST_DIST + archive + ".tar.xz",
+            output = tmp,
             sha256 = sha256,
-            stripPrefix = archive + "/" + component,
+            block = False,
         )
+        pending.append((token, tmp, archive + "/" + component))
+    for token, tmp, strip in pending:
+        token.wait()
+        rctx.extract(archive = tmp, stripPrefix = strip)
+    rctx.delete("_downloads")
     rctx.rename("bin/rustfmt", "bin/rustfmt-real")
     rctx.file("bin/rustfmt", _RUSTFMT_WRAPPER, executable = True)
     rctx.file("rustfmt.toml", "")
@@ -139,25 +158,33 @@ def _cargo_tool_source_impl(rctx):
         output = "src",
         type = "tar.gz",
     )
-    count = 0
+    pending = []
     for package in lock_packages(rctx.read("src/Cargo.lock")):
         if package.get("source", "") != "registry+https://github.com/rust-lang/crates.io-index":
             continue
-        name, version, checksum = package["name"], package["version"], package["checksum"]
-        directory = "vendor/{}-{}".format(name, version)
-        rctx.download_and_extract(
-            url = "https://static.crates.io/crates/{}/{}-{}.crate".format(name, name, version),
+        name, pkg_version, checksum = package["name"], package["version"], package["checksum"]
+        tmp = "_downloads/{}-{}.tar.gz".format(name, pkg_version)
+        token = rctx.download(
+            url = "https://static.crates.io/crates/{}/{}-{}.crate".format(name, name, pkg_version),
+            output = tmp,
             sha256 = checksum,
-            stripPrefix = "{}-{}".format(name, version),
+            block = False,
+        )
+        pending.append((token, tmp, name, pkg_version, checksum))
+    for token, tmp, name, pkg_version, checksum in pending:
+        token.wait()
+        directory = "vendor/{}-{}".format(name, pkg_version)
+        rctx.extract(
+            archive = tmp,
+            stripPrefix = "{}-{}".format(name, pkg_version),
             output = directory,
-            type = "tar.gz",
         )
         rctx.file(directory + "/.cargo-checksum.json", json.encode({"files": {}, "package": checksum}))
-        count += 1
+    rctx.delete("_downloads")
     rctx.file("BUILD.bazel", _ALL_FILES + """
 # {crate} {version} and the {count} crates of its Cargo.lock.
 exports_files(["src/Cargo.toml"])
-""".format(crate = crate, version = version, count = count))
+""".format(crate = crate, version = version, count = len(pending)))
 
     # Pinned downloads only: the repository contents cache shares this across output bases and worktrees.
     return rctx.repo_metadata(reproducible = True)

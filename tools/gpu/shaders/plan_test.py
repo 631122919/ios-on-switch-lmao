@@ -74,6 +74,21 @@ class BucketTest(unittest.TestCase):
         self.assertEqual(sum(len(b) - 1 for b in _buckets(lines)), 4)
         self.assertEqual(len({plan._program(line) for line in lines}), 4)
 
+    def test_embedded_kernels_go_to_dedicated_bucket_without_moving_base(self):
+        sha = 'a' * 64
+        embedded_line = f'C ok=1 form=d opt=0 | k amx_gemm lib=data:{sha} | '
+        without = _buckets(CORPUS)
+        with_emb = plan.bucket(
+            plan.lines_for('corpus', [*CORPUS, embedded_line], {}),
+            16,
+            2,
+            embedded_shas={sha},
+            embedded_bucket=True,
+        )[0]
+        self.assertEqual(len(with_emb), 19)
+        self.assertEqual(with_emb[:16], without)
+        self.assertEqual(with_emb[18], [embedded_line, plan.DERIVED])
+
 
 if __name__ == '__main__':
     unittest.main()

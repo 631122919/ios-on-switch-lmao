@@ -38,6 +38,7 @@ def native_records(ctx, tools, crawl, views, lines):
         args.add("bucket")
         args.add("--raw", tools.raw_dir)
         args.add("--root", view.root + "/root")
+        args.add_all(view.overlay_roots, before_each = "--overlay-root")
         args.add("--store", view.store)
         args.add("--qc", crawl.qc)
         args.add("--lines", corpus)

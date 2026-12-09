@@ -26,6 +26,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "StackKey.h"
 #include "TegraGM20BABI.h"
 #include "TegraGM20BCompilerABI.h"
 #include "compiler_debug.h"
@@ -184,7 +185,7 @@ private:
             return true;
         },
         [this](std::string &why) {
-            return registerStore(uint64_t(TEGRA_STACK_KEY), why);
+            return registerStore(kTegraStackKey, why);
         },
         [this] {
             return registeredGen_.load(std::memory_order_acquire);
@@ -715,7 +716,7 @@ void Service::warm(uint64_t stack)
 
 void Service::serve()
 {
-    const uint64_t stack = uint64_t(TEGRA_STACK_KEY);
+    const uint64_t stack = kTegraStackKey;
 #if SWITCH_DEBUG
     armDeath();  // before the sandbox, which looks up no notification center
 #endif
@@ -803,7 +804,7 @@ void Service::serve()
     pool_ = std::make_unique<Pool>(std::move(hooks), Pool::kWorkers, kPoolIdleDelay);
     Intake::Hooks intakeHooks;
     intakeHooks.run = [this](TakenRequest &&taken) {
-        prepareAndSubmit(std::move(taken), uint64_t(TEGRA_STACK_KEY));
+        prepareAndSubmit(std::move(taken), kTegraStackKey);
     };
     intakeHooks.setBand = [](Band band) {
         pthread_set_qos_class_self_np(qos_class_t(qosOf(band)), 0);
@@ -811,7 +812,7 @@ void Service::serve()
     intake_ = std::make_unique<Intake>(std::move(intakeHooks), Intake::kWorkers);
     std::thread([this] {
         pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
-        warm(uint64_t(TEGRA_STACK_KEY));
+        warm(kTegraStackKey);
     }).detach();
     for (;;)
         take(stack);

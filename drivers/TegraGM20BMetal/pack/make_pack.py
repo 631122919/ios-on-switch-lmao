@@ -471,32 +471,50 @@ def build(work: Path, links: Links, metal_abi: Path, context_header: Path) -> tu
 
 # The states are probed in buckets, each its own probe processes over a share of the states (fnv64 of the state's line,
 # so a state stays in its bucket whatever else changes), all at once: a bucket's outputs are a function of its states
-# and the tools alone (what a cache of probe runs can key by). Bucket 0 also draws the driver's own states
-# (PROBE_OWN_LIB). Our own apps' states (APP_LIBRARY) are one more bucket after these, the only one whose probe reads
-# the apps' libraries: an app's shader edit reruns that bucket alone.
-BUCKETS = 16
+# and the tools alone (what a cache of probe runs can key by). Our own apps' states (APP_LIBRARY) go to bucket<count>,
+# the driver's own states (PROBE_OWN_LIB + context.log) go to bucket<count+1>, and embedded data libraries go to
+# bucket<count+2> when requested.
+BUCKETS = 64
 APP_LIBRARY = re.compile(r' lib=/Applications/Switch\w*\.app/default\.metallib')
+DATA_LIBRARY = re.compile(r' lib=data:([0-9a-f]{64})(?= |$)')
 
 
-def split_buckets(corpus: Path, work: Path, count: int) -> list[Path]:
+def split_buckets(
+    corpus: Path,
+    work: Path,
+    count: int,
+    embedded_shas: frozenset[str] = frozenset(),
+    with_embedded: bool = False,
+) -> list[Path]:
     """Write each bucket's corpus (its Core Animation lines, in corpus order) into work/bucket<i>/corpus.log.
 
-    The count buckets share every state but our own apps', which bucket<count> holds.
+    Layout: 0..count-1 shared OS/framework states; count = apps; count+1 = driver own states (warm-up only);
+    count+2 (when `with_embedded`) = embedded data library states.
 
     Each bucket starts with the first downsample_4_frag state: the probe's warm-up draws it so its dummy sampler takes
     NVK's sampler index 0 (layouts.py reads a handle naming index 0 as no sampler). A bucket that also holds it probes
     it twice; mkpack.py keeps one.
     """
-    lines: list[list[str]] = [[] for _ in range(count + 1)]
+    extra = 3 if with_embedded else 2
+    lines: list[list[str]] = [[] for _ in range(count + extra)]
     warm = ''
     with open(corpus) as f:
         for line in f:
             if line.startswith('R ') and (' label=com.apple.coreanimation.' in line or FRAMEWORK.search(line)):
-                at = count if APP_LIBRARY.search(line) else packfile.fnv(line.split(' ', 3)[3].encode()) % count
+                if with_embedded and embedded_shas and any(s in embedded_shas for s in DATA_LIBRARY.findall(line)):
+                    at = count + 2
+                elif APP_LIBRARY.search(line):
+                    at = count
+                else:
+                    at = packfile.fnv(line.split(' ', 3)[3].encode()) % count
                 lines[at].append(line)
                 warm = warm or (line if 'f downsample_4_frag' in line else '')
             elif line.startswith('D ok=1 '):  # a compute dispatch shape (directpack.mm's kernels)
-                lines[packfile.fnv(line.encode()) % count].append(line)
+                if with_embedded and embedded_shas and any(s in embedded_shas for s in DATA_LIBRARY.findall(line)):
+                    at = count + 2
+                else:
+                    at = packfile.fnv(line.encode()) % count
+                lines[at].append(line)
     dirs = []
     for i, part in enumerate(lines):
         d = work / f'bucket{i}'
@@ -553,11 +571,11 @@ def state_key(line: str) -> str:
 
 
 def stamp(pack_bin: Path, stack: int) -> None:
-    """Write the stack key into pack.bin's header."""
-    pack = bytearray(pack_bin.read_bytes())
-    # PackHeader.stack, after the section table
-    struct.pack_into('<Q', pack, 8 + 16 + 8 * 2 * packfile.SECTIONS, stack)
-    pack_bin.write_bytes(pack)
+    """Write the stack key into pack.bin's header in place."""
+    with open(pack_bin, 'r+b') as f:
+        # PackHeader.stack, after the section table
+        f.seek(8 + 16 + 8 * 2 * packfile.SECTIONS)
+        f.write(struct.pack('<Q', stack))
 
 
 def link(out: Path, buckets: list[Path], stack: int, inventory: Path | None = None) -> None:
@@ -639,8 +657,9 @@ def main() -> None:
 
     env = probe_env()
     buckets = split_buckets(corpus, work, BUCKETS)
+    own_name = f'bucket{BUCKETS + 1}'
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
-        for line in pool.map(lambda b: bucket(work, b, qc, env), buckets):
+        for line in pool.map(lambda b: bucket(work, b, qc, env, is_own=(b.name == own_name)), buckets):
             print(line)
     link(out, buckets, stack)
     if '--clean' in sys.argv[1:]:

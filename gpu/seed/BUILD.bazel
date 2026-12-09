@@ -49,13 +49,12 @@ string_flag(
 
 seed_tools(
     name = "local_tools",
-    compile = "//third_party/mesa/src/nouveau/switch_compile:host",
-    context_header = "//kits/SwitchGM20BEmit:context",
-    gm20b_generator = GM20B_METAL + ":pack/make_pack.py",
-    gm20b_srcs = [GM20B_METAL + ":stack_key_sources"],
-    metal_abi = GM20B_METAL + "/abi:MetalABI.h",
+    context_state = GM20B_METAL + ":context_state",
+    directpack = GM20B_METAL + ":directpack",
+    mock_iokit = GM20B_METAL + ":libmock_iokit.dylib",
+    native_seed = GM20B_METAL + ":native-seed",
+    own_metallib = GM20B_METAL + ":own_metallib",
     stack = "//gpu:stack_key",
-    translate = "//gpu:translate_host",
 )
 
 tools_archive(
@@ -73,7 +72,7 @@ shader_crawl(
         ],
     }),
     embedded = [GM20B_METAL + ":plugin/TwoPlaneStandIn.h"] + select({
-        "//ipsw:ios27": [GM20B_METAL + "/compute_offload:kernels_ios_header"],
+        "//ipsw:ios27": [GM20B_METAL + "/compute_offload:kernels_ios_metallib"],
         "//conditions:default": [],
     }),
     inventory = "@ipsw//:crawl_inventory",
@@ -96,14 +95,12 @@ metal_seed(
 
 seed_pipeline_pack(
     name = "pack",
-    srcs = [GM20B_METAL + ":pack_generator"],
     app_states = [GM20B_METAL + ":app_state_lists"],
     archives = [GM20B_METAL + ":archive_inventories"],
     ca_names = [GM20B_METAL + ":ca_name_lists"],
     corpus = GM20B_METAL + ":precompile/corpus.log",
     crawl = ":crawl",
     device_libraries = "@gpu_device_data//:libraries",
-    generator = GM20B_METAL + ":pack/make_pack.py",
     tags = ["manual"],
     tools = ":default_tools",
 )

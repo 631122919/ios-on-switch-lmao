@@ -1,8 +1,9 @@
 # Zero-copy Maxwell GM20B compute offload runtime (libSwitchAMX.dylib) and precompiled Metal shaders.
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_test")
 load("//kernel/rules:package.bzl", "ios_binary")
-load(":defs.bzl", "amx_metallib", "amx_objcxx_units")
+load(":defs.bzl", "amx_metallib")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -26,18 +27,6 @@ amx_metallib(
     sdk = "iphoneos",
 )
 
-filegroup(
-    name = "kernels_ios_metallib",
-    srcs = [":kernels_ios"],
-    output_group = "metallib",
-)
-
-filegroup(
-    name = "kernels_ios_header",
-    srcs = [":kernels_ios"],
-    output_group = "header",
-)
-
 amx_metallib(
     name = "kernels_macos",
     src = "switch_amx_kernels.metal",
@@ -48,12 +37,6 @@ amx_metallib(
     out_header = "switch_amx_kernels_macos.h",
     out_metallib = "switch_amx_kernels_macos.metallib",
     sdk = "macosx",
-)
-
-filegroup(
-    name = "kernels_macos_header",
-    srcs = [":kernels_macos"],
-    output_group = "header",
 )
 
 # Production arm64 iOS dylib (/usr/lib/Switch/libSwitchAMX.dylib) loaded lazily by DSC splices.
@@ -97,30 +80,30 @@ ios_binary(
     sign_identifier = "com.brunostjohn.switch.amx",
 )
 
-amx_objcxx_units(
-    name = "metal_host_units",
-    srcs = ["switch_amx_metal.mm"],
-)
-
-host_library(
+objc_library(
     name = "switch_amx_metal_host",
+    testonly = True,
     srcs = [
         "switch_amx_metal.h",
+        "switch_amx_metal.mm",
         ":kernels_macos_header",
-        ":metal_host_units",
     ],
     hdrs = ["switch_amx_abi.h"],
-    additional_compiler_inputs = ["switch_amx_metal.mm"],
     copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=c++17",
+        "-gline-tables-only",
         "-DSWITCH_AMX_HOST_METALLIB=1",
         "-Idrivers/TegraGM20BMetal/compute_offload",
         "-I$(GENDIR)",
     ],
-    cxx_std = "c++17",
-    sanitize = False,
+    sdk_frameworks = [
+        "Foundation",
+        "Metal",
+    ],
+    alwayslink = True,
 )
 
 host_library(
@@ -160,81 +143,20 @@ host_test(
     deps = [":switch_amx_host"],
 )
 
-_DIRECT_OBJCXX = [
-    "//drivers/TegraGM20BMetal:TegraGM20BMetalDirect.mm",
-    "//drivers/TegraGM20BMetal:TegraGM20BMetalOffline.mm",
-    "//drivers/TegraGM20BMetal:TegraGM20BMetalOfflineReflection.mm",
-    "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderKey.mm",
-]
-
-amx_objcxx_units(
-    name = "direct_objcxx_units",
-    srcs = _DIRECT_OBJCXX,
-)
-
-_DIRECT_CC = [
-    "//drivers/TegraGM20BMetal:direct.cpp",
-    "//drivers/TegraGM20BMetal:direct_compute.cpp",
-    "//drivers/TegraGM20BMetal:emit.cpp",
-    "//drivers/TegraGM20BMetal:metallib.cpp",
-    "//drivers/TegraGM20BMetal:pack.cpp",
-    "//drivers/TegraGM20BMetal:record_parts.cpp",
-]
-
-_DIRECT_HDRS = [
-    "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
-    "//drivers/TegraGM20BMetal:plugin_headers",
-    "//drivers/TegraGM20B:TegraGM20BABI.h",
-    "//drivers/TegraGM20B:TegraGM20BClockABI.h",
-    "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-    "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-    "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    "//kits/SwitchGM20B:class_headers",
-    "//kits/SwitchGM20BEmit:emit_headers",
-    "//kits/SwitchRefusal:SwitchRefusal.h",
-    "//kits/SwitchRefusal:SwitchRefusalSite.h",
-]
-
-_DIRECT_COPTS = [
-    "-Idrivers/TegraGM20BMetal/plugin",
-    "-Idrivers/TegraGM20B",
-    "-Idrivers/TegraGM20BMetal",
-    "-Ikits/SwitchRefusal",
-    "-Ikits/SwitchGM20BEmit/mesa",
-    "-I$(GENDIR)/kits/SwitchGM20BEmit/gen",
-    "-Ithird_party/mesa/src/nouveau/headers",
-    "-I$(GENDIR)/kits/SwitchGM20B",
-    "-Wno-deprecated-declarations",
-]
-
-host_library(
-    name = "direct_compiler_cc",
-    srcs = _DIRECT_CC + _DIRECT_HDRS,
-    copts = _DIRECT_COPTS,
-    cxx_std = "c++17",
-    sanitize = False,
-    deps = [
-        "//drivers/TegraGM20BMetal/abi:metal_abi",
-        "//kits/SwitchGM20B:caps",
-        "//kits/SwitchGM20BEmit:macros_h",
-        "//third_party/mesa/src/nouveau/switch_compile:host_cc",
-    ],
-)
-
 # Real Maxwell GM20B (SM 5.3) shader lowering verification via m2v + NAK.
 host_test(
     name = "maxwell_compile_test",
-    srcs = [
-        "maxwell_compile_test.cpp",
-        ":direct_objcxx_units",
-        "//gpu:translate_host",
-    ] + _DIRECT_HDRS,
-    additional_compiler_inputs = _DIRECT_OBJCXX,
+    srcs = ["maxwell_compile_test.cpp"],
     copts = [
         "-x",
         "objective-c++",
         "-fobjc-arc",
-    ] + _DIRECT_COPTS,
+        "-Idrivers/TegraGM20BMetal/plugin",
+        "-Idrivers/TegraGM20B",
+        "-Idrivers/TegraGM20BMetal",
+        "-Ikits/SwitchRefusal",
+        "-Wno-deprecated-declarations",
+    ],
     cxx_std = "c++17",
     data = [":kernels_ios_metallib"],
     env = {"SWITCH_AMX_IOS_METALLIB": "$(rootpath :kernels_ios_metallib)"},
@@ -253,11 +175,7 @@ host_test(
     ],
     sanitize = False,
     deps = [
-        ":direct_compiler_cc",
-        "//drivers/TegraGM20BMetal/abi:metal_abi",
-        "//kits/SwitchGM20B:caps",
-        "//kits/SwitchGM20BEmit:macros_h",
+        "//drivers/TegraGM20BMetal:direct_runtime_host",
         "//kits/SwitchRefusal:switch_refusal",
-        "//third_party/mesa/src/nouveau/switch_compile:host_cc",
     ],
 )

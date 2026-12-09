@@ -101,11 +101,9 @@ host_test(
 
 sample_pipeline_pack(
     name = "sample_pack",
-    srcs = [GM20B_METAL + ":pack_generator"],
     corpus = select({"//ipsw:" + kind: "testdata/records_%s_sample.corpus" % kind for kind in KINDS}),
     crawl = "//gpu/seed:crawl",
     device_libraries = "@gpu_device_data//:libraries",
-    generator = GM20B_METAL + ":pack/make_pack.py",
     tools = "//gpu/seed:default_tools",
 )
 

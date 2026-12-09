@@ -1,4 +1,5 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
@@ -6,11 +7,13 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_static_library", "rust_t
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/rust:defs.bzl", "rust_artifact")
 load("//bazel/testing:defs.bzl", "SANITIZERS", "WARNINGS", "host_library", "host_test")
+load("//gpu:metal.bzl", "metal_library")
 load("//third_party/mesa/bazel:defs.bzl", "mesa_args", "mesa_cc_library", "mesa_files")
 load("//third_party/mesa/src/nouveau/compiler:fs_depth_test.bzl", "fs_depth_test_binary")
 load(
     ":defs.bzl",
     "DEVICE_CACHE_SRCS",
+    "DEVICE_FORMS_SRCS",
     "DEVICE_PRIVATE_COMP_SRCS",
     "DEVICE_RUNTIME_UNITS",
     "DEVICE_SHAPES_SRCS",
@@ -30,7 +33,9 @@ load(
     "OBJC_COPTS",
     "PACK_HEADER_DATA",
     "PACK_RECORD_SRCS",
+    "SHADER_COMPILER_REQUEST_HDRS",
     "SHADER_COMPILER_REQUEST_SRCS",
+    "SHADER_COMPILER_REQUEST_UNITS",
     "TSAN_ENV",
     "device_test",
     "facade_budget_test",
@@ -40,8 +45,6 @@ load(
     "metal_host_test",
     "metal_srcs",
     "metal_test",
-    "metallib_genrule",
-    "objcxx_units",
     "pack_py_test",
     "runtime_host_test",
     "shader_compiler_request_test",
@@ -59,6 +62,12 @@ exports_files(
 exports_files(
     ["grouped_pointer.metal"],
     visibility = ["//tools/gpu/maxwell:__pkg__"],
+)
+
+cc_library(
+    name = "metal_host_headers",
+    testonly = True,
+    hdrs = METAL_HOST_HEADERS,
 )
 
 # Runtime units every device_test links; tests needing extra units add them in extra_srcs.
@@ -82,6 +91,43 @@ host_library(
         "//kits/SwitchGM20BEmit:macros_h",
         "//kits/SwitchGM20BEmit/test:method_checks",
     ],
+)
+
+host_library(
+    name = "device_forms",
+    srcs = DEVICE_FORMS_SRCS,
+    alwayslink = False,
+    copts = METAL_DEVICE_COPTS,
+    cxx_std = "c++17",
+    deps = [":device_runtime"],
+)
+
+host_library(
+    name = "fx_host",
+    srcs = FX_SRCS,
+    hdrs = GM20B_ABI_HEADERS + ["//drivers/TegraGM20BMetal:gm20b_runtime_headers"],
+    alwayslink = False,
+    copts = ["-Idrivers/TegraGM20B"],
+    cxx_std = "c++17",
+    deps = ["//kits/SwitchGM20B:classes"],
+)
+
+host_library(
+    name = "pack_records_host",
+    srcs = PACK_RECORD_SRCS,
+    hdrs = ["//drivers/TegraGM20BMetal:gm20b_runtime_headers"],
+    alwayslink = False,
+    cxx_std = "c++17",
+)
+
+host_library(
+    name = "shader_compiler_request_host",
+    srcs = SHADER_COMPILER_REQUEST_UNITS,
+    hdrs = SHADER_COMPILER_REQUEST_HDRS,
+    alwayslink = False,
+    copts = ["-Idrivers/TegraGM20BMetal/plugin"],
+    cxx_std = "c++17",
+    deps = ["//drivers/TegraGM20BMetal/abi:metal_abi"],
 )
 
 host_library(
@@ -147,16 +193,11 @@ objc_library(
 FACADE_HOST_COPTS = METAL_HOST_COPTS + ["-DSWITCH_METAL_HARNESS_MARKS"]
 
 FACADE_HOST_DEPS = METAL_HOST_DEPS + [
+    ":metal_host_headers",
     "//kits/SwitchGM20B:classes",
     "//kits/SwitchGM20BEmit:emit_ndebug",
     "//kits/SwitchRefusal:switch_refusal",
 ]
-
-objcxx_units(
-    name = "facade_units",
-    testonly = True,
-    srcs = FACADE_COMPILER_INPUTS,
-)
 
 RECORD_COST_BUILDS = [
     (
@@ -187,6 +228,12 @@ BUDGET_BUILDS = RECORD_COST_BUILDS + [
     ),
 ]
 
+host_library(
+    name = "stack_key_zero",
+    srcs = ["stack_key_zero.cpp"],
+    sanitize = False,
+)
+
 facade_plugin_pair("_host")
 
 facade_plugin_pair(
@@ -213,7 +260,7 @@ FACADE_OBJC_FEATURES = [
 objc_library(
     name = "facade_host",
     testonly = True,
-    srcs = METAL_HOST_HEADERS + [
+    srcs = [
         "translate_absent.cpp",
         "//drivers/TegraGM20BMetal:facade_srcs",
     ],
@@ -241,7 +288,7 @@ _FACADE_OBJC_TESTS = [
 [objc_library(
     name = name + "_unit",
     testonly = True,
-    srcs = METAL_HOST_HEADERS + [
+    srcs = [
         name + ".mm",
         "empty_pack.h",
         "made_metallib.h",
@@ -271,7 +318,7 @@ _FACADE_OBJC_TESTS = [
 objc_library(
     name = "pass_cache_test_unit",
     testonly = True,
-    srcs = METAL_HOST_HEADERS + ["pass_cache_test.mm"],
+    srcs = ["pass_cache_test.mm"],
     copts = FACADE_OBJC_COPTS,
     features = FACADE_OBJC_FEATURES,
     sdk_frameworks = ["Metal"],
@@ -284,7 +331,7 @@ objc_library(
 
 host_library(
     name = "runtime_host",
-    srcs = METAL_HOST_UNITS + METAL_HOST_HEADERS,
+    srcs = METAL_HOST_UNITS,
     copts = FACADE_HOST_COPTS,
     cxx_std = "c++17",
     deps = FACADE_HOST_DEPS,
@@ -292,12 +339,15 @@ host_library(
 
 host_library(
     name = "runtime_marked",
-    srcs = METAL_HOST_UNITS + METAL_HOST_HEADERS,
+    srcs = METAL_HOST_UNITS,
     copts = METAL_HOST_COPTS + ["-DSWITCH_METAL_HARNESS_MARKS"],
     cxx_std = "c++17",
     sanitize = False,
     visibility = ["//drivers/TegraGM20BMetal/test/eq:__pkg__"],
-    deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
+    deps = METAL_HOST_DEPS + [
+        ":metal_host_headers",
+        "//kits/SwitchGM20BEmit:emit_ndebug",
+    ],
 )
 
 cc_binary(
@@ -343,30 +393,12 @@ genrule(
     tools = [":sampler_states"],
 )
 
-py_binary(
-    name = "directcheck_build",
-    srcs = ["directcheck_build.py"],
-)
-
 gm20b_directcheck(
     name = "directcheck",
     testonly = True,
-    srcs = [
-        "//drivers/TegraGM20B:TegraGM20BClockABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20BMetal:harness/directcheck.mm",
-        "//drivers/TegraGM20BMetal:harness/pipeline_capture.h",
-        "//kits/SwitchSeedPack:SwitchSeedPack.h",
-        "//drivers/TegraGM20BMetal:harness/record_compare.h",
-        "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
-        "//drivers/TegraGM20BMetal:stack_key_sources",
-        "//kits/SwitchGM20B:class_headers",
-    ],
     crawl = "//gpu/seed:crawl",
-    metal_abi = "//drivers/TegraGM20BMetal/abi:MetalABI.h",
     pack = "//gpu/seed:pack",
     tools = "//gpu/seed:local_tools",
-    translate = "//gpu:translate_host",
 )
 
 py_binary(
@@ -420,21 +452,24 @@ genrule(
     tools = ["//drivers/TegraGM20BMetal:cacapture"],
 )
 
-metallib_genrule(
+metal_library(
     name = "compiler_stages_metallib",
-    src = "testdata/compiler_stages/stages.metal",
+    testonly = True,
+    srcs = ["testdata/compiler_stages/stages.metal"],
     out = "compiler_stages.metallib",
 )
 
-metallib_genrule(
+metal_library(
     name = "hwtest_metallib",
-    src = "//apps/hwtest:shaders/HWTest.metal",
+    testonly = True,
+    srcs = ["//apps/hwtest:shaders/HWTest.metal"],
     out = "hwtest.metallib",
 )
 
-metallib_genrule(
+metal_library(
     name = "rate_map_metallib",
-    src = "testdata/rate_map/rate_map.metal",
+    testonly = True,
+    srcs = ["testdata/rate_map/rate_map.metal"],
     out = "rate_map.metallib",
 )
 
@@ -705,7 +740,7 @@ test_table(
     },
     abi_hdrs = True,
     classes = True,
-    extra_srcs = FX_SRCS,
+    deps = [":fx_host"],
     runtime_hdrs = True,
 )
 
@@ -771,7 +806,8 @@ test_table(
             ],
         },
         "transfer_test": {
-            "extra_srcs": ["transfer_fake.h"] + FX_SRCS + metal_srcs([
+            "deps": [":fx_host"],
+            "extra_srcs": ["transfer_fake.h"] + metal_srcs([
                 "resource_set.cpp",
                 "transfer.cpp",
             ]),
@@ -842,7 +878,7 @@ test_table(
             "extra_srcs": ["//kits/SwitchGM20B:class_headers"],
         },
     },
-    extra_srcs = PACK_RECORD_SRCS,
+    deps = [":pack_records_host"],
     runtime_hdrs = True,
 )
 
@@ -950,11 +986,7 @@ test_table(
         "plan_completion_test": {},
         "plan_resources_test": {},
     },
-    extra_srcs = metal_srcs([
-        "semantic_plan.cpp",
-        "semantic_resources.cpp",
-        "semantic_setters.cpp",
-    ]),
+    deps = [":semantic_plan_host"],
     metal_abi = True,
     runtime_hdrs = True,
 )
@@ -2129,7 +2161,7 @@ test_table(
     },
 )
 
-SEMANTIC_PLAN_SRCS = ["semantic_plan_fixture.h"] + metal_srcs([
+SEMANTIC_PLAN_HDRS = ["semantic_plan_fixture.h"] + metal_srcs([
     "dispatch_regions.h",
     "TegraGM20BMetalArguments.h",
     "TegraGM20BMetalPlan.h",
@@ -2139,21 +2171,34 @@ SEMANTIC_PLAN_SRCS = ["semantic_plan_fixture.h"] + metal_srcs([
     "stats.h",
     "grow_list.h",
     "slot_snapshots.h",
-    "semantic_plan.cpp",
-    "semantic_resources.cpp",
-    "semantic_setters.cpp",
     "pack.h",
     "set_entries.h",
     "slot_mask.h",
     "stage_textures.h",
 ])
 
-[host_test(
-    name = name,
-    srcs = [name + ".cpp"] + SEMANTIC_PLAN_SRCS,
-    copts = copts,
+host_library(
+    name = "semantic_plan_host",
+    srcs = metal_srcs([
+        "semantic_plan.cpp",
+        "semantic_resources.cpp",
+        "semantic_setters.cpp",
+    ]),
+    hdrs = SEMANTIC_PLAN_HDRS,
+    alwayslink = False,
     cxx_std = "c++17",
     deps = ["//drivers/TegraGM20BMetal/abi:metal_abi"],
+)
+
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"],
+    copts = copts,
+    cxx_std = "c++17",
+    deps = [
+        ":semantic_plan_host",
+        "//drivers/TegraGM20BMetal/abi:metal_abi",
+    ],
 ) for name, copts in [
     ("semantic_plan_test", []),
     ("semantic_plan_state_test", []),
@@ -2292,26 +2337,39 @@ COMPILER_ENGINE_HOST_SRCS = metal_srcs([
     "TegraGM20BMetalRenderKey.mm",
 ])
 
-objcxx_units(
-    name = "compiler_engine_units",
+objc_library(
+    name = "compiler_engine_host",
     testonly = True,
     srcs = COMPILER_ENGINE_HOST_SRCS,
+    copts = WARNINGS + [
+        "-std=c++17",
+        "-gline-tables-only",
+    ] + FACADE_NULLABILITY_COPTS + METAL_HOST_COPTS,
+    features = ["external_include_paths"],
+    sdk_frameworks = [
+        "CoreFoundation",
+        "Foundation",
+        "IOKit",
+        "IOSurface",
+        "Metal",
+    ],
+    deps = METAL_HOST_DEPS + [":metal_host_headers"],
+    alwayslink = True,
 )
 
 [metal_host_test(
     name = name,
     size = "medium",
-    additional_compiler_inputs = COMPILER_ENGINE_HOST_SRCS,
     data = data,
     env = env,
-    extra_srcs = headers + [
-        ":compiler_engine_units",
-        "//gpu:translate_host",
-    ],
+    extra_srcs = headers + ["//gpu:translate_host"],
     linkopts = FACADE_LINKOPTS,
     objc = True,
     sanitize = False,
-    deps = [":runtime_plugin_host"],
+    deps = [
+        ":compiler_engine_host",
+        ":runtime_plugin_host",
+    ],
 ) for name, headers, data, env in [
     (
         "compiler_footprint_test",

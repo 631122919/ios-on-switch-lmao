@@ -1,7 +1,8 @@
 """Shared test macros and source groups for drivers/TegraGM20BMetal/test."""
 
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_python//python:py_test.bzl", "py_test")
-load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load("//bazel/testing:defs.bzl", "WARNINGS", "host_library", "host_test")
 
 GM20B_ABI_HEADERS = [
     "//drivers/TegraGM20B:TegraGM20BABI.h",
@@ -64,8 +65,6 @@ METAL_HOST_COPTS = [
     "-Ithird_party/mesa/src/nouveau/headers",
     "-I$(GENDIR)/kits/SwitchGM20B",
     "-Wno-deprecated-declarations",
-    # the plugin's key (gpu/defs.bzl): any, as a host test's pack takes
-    "-DTEGRA_STACK_KEY=0ull",
     "-DSWITCH_METAL_DIAGNOSTICS=1",
     "-DSWITCH_STATS_GPU=1",
     "-DSWITCH_PROF_GPU=1",
@@ -109,13 +108,16 @@ DEVICE_FORMS_SRCS = [
     "//drivers/TegraGM20BMetal:zeta_colour.cpp",
 ]
 
-SHADER_COMPILER_REQUEST_SRCS = [
+SHADER_COMPILER_REQUEST_UNITS = [
     "//drivers/TegraGM20BMetal:gm20b_cache.cpp",
     "//drivers/TegraGM20BMetal:compile_request.cpp",
     "//drivers/TegraGM20BMetal:store_key.cpp",
     "//drivers/TegraGM20BMetal:kernel_cache.cpp",
     "//drivers/TegraGM20BMetal:metallib.cpp",
     "//drivers/TegraGM20BMetal:pack.cpp",
+]
+
+SHADER_COMPILER_REQUEST_HDRS = [
     "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
     "//drivers/TegraGM20BMetal:plugin_headers",
     "//drivers/TegraGM20BMetal:compiler_headers",
@@ -123,6 +125,8 @@ SHADER_COMPILER_REQUEST_SRCS = [
     "//kits/SwitchSeedPack:SwitchSeedPack.h",
     "//kits/SwitchSeedPack:SwitchSeedStore.h",
 ]
+
+SHADER_COMPILER_REQUEST_SRCS = SHADER_COMPILER_REQUEST_UNITS + SHADER_COMPILER_REQUEST_HDRS
 
 TSAN_ENV = {"TSAN_OPTIONS": "halt_on_error=1:report_signal_unsafe=0"}
 
@@ -468,8 +472,7 @@ def device_test(name, srcs = None, extra_srcs = [], forms = False, copts = [], l
     """
     base_srcs = list(srcs) if srcs != None else [name + ".cpp"]
     base_srcs += list(extra_srcs)
-    if forms:
-        base_srcs += DEVICE_FORMS_SRCS
+    all_deps = [":device_runtime"] + ([":device_forms"] if forms else []) + list(deps)
     host_test(
         name = name,
         srcs = _dedup(base_srcs + [
@@ -487,7 +490,7 @@ def device_test(name, srcs = None, extra_srcs = [], forms = False, copts = [], l
             "-framework",
             "CoreFoundation",
         ],
-        deps = [":device_runtime"] + deps,
+        deps = _dedup(all_deps),
         **kwargs
     )
 
@@ -529,7 +532,7 @@ def facade_test(
                 "request_store_key.h",
                 "translate_absent.cpp",
                 "kernel_model.h",
-            ] + METAL_HOST_HEADERS),
+            ]),
             copts = OBJC_COPTS + METAL_HOST_COPTS + all_copts,
             cxx_std = "c++17",
             data = data,
@@ -538,6 +541,7 @@ def facade_test(
             sanitize = sanitize,
             deps = _dedup([
                 ":facade_plugin" + tplug,
+                ":metal_host_headers",
                 ":runtime_plugin" + tplug,
                 "//kits/SwitchRefusal:switch_refusal",
                 "//kits/SwitchGM20BEmit/test:method_checks",
@@ -576,7 +580,7 @@ def runtime_host_test(
     all_srcs = base_srcs + list(extra_srcs) + [
         "translate_absent.cpp",
         "kernel_model.h",
-    ] + METAL_HOST_HEADERS
+    ]
     variants = (
         [(name, runtime, [], True), (_tsan_name(name), ":runtime_plugin_tsan", ["-fsanitize=thread"], True)] if tsan_pair else [(name, ":runtime_plugin_tsan" if tsan else runtime, ["-fsanitize=thread"] if tsan else [], tsan)]
     )
@@ -587,6 +591,7 @@ def runtime_host_test(
         merged_env.update(env)
         full_copts = OBJC_COPTS + METAL_HOST_COPTS + (["-DSWITCH_METAL_HARNESS_MARKS"] if marked else []) + all_copts
         all_deps = [
+            ":metal_host_headers",
             ":runtime_marked" if marked else trun,
             "//kits/SwitchRefusal:switch_refusal",
         ] + (["//kits/SwitchGM20BEmit/test:method_checks"] if method_checks else []) + METAL_HOST_DEPS + list(deps)
@@ -602,7 +607,7 @@ def runtime_host_test(
             **kwargs
         )
 
-def shader_compiler_request_test(name, extra_srcs = [], objc = True, **kwargs):
+def shader_compiler_request_test(name, extra_srcs = [], objc = True, deps = [], **kwargs):
     """A host_test over the shader compiler request/store stack."""
     extra_kwargs = dict(kwargs)
     if objc and "additional_compiler_inputs" not in extra_kwargs:
@@ -612,31 +617,12 @@ def shader_compiler_request_test(name, extra_srcs = [], objc = True, **kwargs):
         ]
     metal_test(
         name = name,
-        srcs = [name + ".cpp"] + list(extra_srcs) + SHADER_COMPILER_REQUEST_SRCS,
+        srcs = [name + ".cpp"] + list(extra_srcs),
         copts = ["-Idrivers/TegraGM20BMetal/plugin"],
+        deps = [":shader_compiler_request_host"] + list(deps),
         metal_abi = True,
         objc = objc,
         **extra_kwargs
-    )
-
-def metallib_genrule(name, src, out):
-    """Compiles a .metal shader source into an iphoneos metallib for tests."""
-    native.genrule(
-        name = name,
-        testonly = True,
-        srcs = [
-            src,
-            "@xcode//:xcode.env",
-        ],
-        outs = [out],
-        cmd = """
-export DEVELOPER_DIR="$$(/usr/bin/sed -n 's/^DEVELOPER_DIR=//p' $(execpath @xcode//:xcode.env))"
-work="$$(/usr/bin/mktemp -d)"
-export HOME="$$work" TMPDIR="$$work"
-/usr/bin/xcrun -sdk iphoneos metal -c $(execpath %s) -o "$$work/shader.air"
-/usr/bin/xcrun -sdk iphoneos metallib "$$work/shader.air" -o $@
-""" % src,
-        tags = ["requires-darwin"],
     )
 
 def _merge_kwargs(defaults, overrides):
@@ -669,22 +655,39 @@ def test_table(rule, specs, spec_key = "extra_srcs", **defaults):
 
 def facade_plugin_pair(suffix, extra_copts = [], facade_pre_copts = []):
     """Declare matched facade_plugin<suffix> and runtime_plugin<suffix> host libraries."""
-    host_library(
+    objc_library(
         name = "facade_plugin" + suffix,
-        srcs = [":facade_units"],
-        additional_compiler_inputs = FACADE_COMPILER_INPUTS + METAL_HOST_HEADERS,
-        copts = OBJC_COPTS + facade_pre_copts + FACADE_NULLABILITY_COPTS + METAL_HOST_COPTS + extra_copts,
-        cxx_std = "c++17",
-        sanitize = False,
-        deps = METAL_HOST_DEPS,
+        testonly = True,
+        srcs = FACADE_COMPILER_INPUTS,
+        copts = WARNINGS + [
+            "-gline-tables-only",
+        ] + facade_pre_copts + FACADE_NULLABILITY_COPTS + METAL_HOST_COPTS,
+        # Placed in cxxopts so -O2 follows objc_library's fastbuild -O0 -DDEBUG=1 flags.
+        cxxopts = ["-std=c++17"] + extra_copts,
+        features = ["external_include_paths"],
+        sdk_frameworks = [
+            "CoreFoundation",
+            "Foundation",
+            "IOKit",
+            "IOSurface",
+            "Metal",
+        ],
+        deps = METAL_HOST_DEPS + [
+            ":metal_host_headers",
+            ":stack_key_zero",
+        ],
+        alwayslink = True,
     )
     host_library(
         name = "runtime_plugin" + suffix,
-        srcs = METAL_HOST_UNITS + METAL_HOST_HEADERS,
+        srcs = METAL_HOST_UNITS,
         copts = METAL_HOST_COPTS + facade_pre_copts + extra_copts,
         cxx_std = "c++17",
         sanitize = False,
-        deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
+        deps = METAL_HOST_DEPS + [
+            ":metal_host_headers",
+            "//kits/SwitchGM20BEmit:emit_ndebug",
+        ],
     )
 
 def facade_budget_test(name, builds, extra_srcs = [], **kwargs):
@@ -709,14 +712,14 @@ def metal_host_test(
         deps = [],
         with_host_deps = True,
         **kwargs):
-    """A host_test using METAL_HOST_HEADERS, METAL_HOST_COPTS, and optionally METAL_HOST_DEPS."""
+    """A host_test using :metal_host_headers, METAL_HOST_COPTS, and optionally METAL_HOST_DEPS."""
     base_srcs = list(srcs) if srcs != None else [name + ".cpp"]
     all_copts = (OBJC_COPTS + list(objc_copts) if objc else []) + METAL_HOST_COPTS + copts
     all_linkopts = (FOUNDATION_METAL_LINKOPTS if objc and not linkopts else []) + list(linkopts)
-    all_deps = (METAL_HOST_DEPS if with_host_deps else []) + list(deps)
+    all_deps = [":metal_host_headers"] + (METAL_HOST_DEPS if with_host_deps else []) + list(deps)
     host_test(
         name = name,
-        srcs = _dedup(base_srcs + list(extra_srcs) + METAL_HOST_HEADERS),
+        srcs = _dedup(base_srcs + list(extra_srcs)),
         copts = all_copts,
         cxx_std = "c++17",
         linkopts = all_linkopts,
@@ -732,20 +735,3 @@ def pack_py_test(name, extra_srcs = [], **kwargs):
         deps = ["//drivers/TegraGM20BMetal:pack"],
         **kwargs
     )
-
-def _objcxx_units_impl(ctx):
-    units = []
-    for src in ctx.files.srcs:
-        unit = ctx.actions.declare_file("{}/{}.cpp".format(ctx.label.name, src.basename))
-        ctx.actions.write(unit, '#include "{}"\n'.format(src.path))
-        units.append(unit)
-    return [DefaultInfo(files = depset(units))]
-
-objcxx_units = rule(
-    implementation = _objcxx_units_impl,
-    doc = """One <basename>.cpp per Objective-C++ source, including it by its execution-root path.
-
-cc rules take no .mm source, so each one is compiled through a .cpp of its own that includes it (with
-`-x objective-c++` in the library's copts, and the .mm files among its additional_compiler_inputs).""",
-    attrs = {"srcs": attr.label_list(allow_files = [".mm"], mandatory = True)},
-)

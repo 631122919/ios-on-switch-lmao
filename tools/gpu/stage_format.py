@@ -18,7 +18,7 @@ of the reader.
 """
 
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 HEADER = '# gpu stage 2 '
 NOTE = '# '
@@ -34,12 +34,8 @@ TREE_MANIFEST = 'gpu.stage'
 ICON_PIXELS = 1
 
 # Core Animation's framebuffer and IOSurface formats: the GPU and the display driver take plain 8-bit rows, so
-# backboardd must read these before it creates its first surface. pack/ca/deepcolour.py reads PREFS from this file.
-PREFS = {
-    'CAEnableDeepFramebuffer': False,
-    'CAEnableFramebufferCompression': False,
-    'CAEnableIOSurfaceCompression': False,
-}
+# backboardd must read these before it creates its first surface. Loaded from gpu/ca_prefs.json.
+PREFS: dict[str, bool] = json.loads((Path(__file__).parent.parent.parent / 'gpu/ca_prefs.json').read_text())
 # backboardd's defaults domain is its bundle ID, com.apple.backboardd; the global domain is what took effect first.
 PREFERENCE_FILES = ('com.apple.backboardd.plist', 'backboardd.plist', '.GlobalPreferences.plist')
 HOMES = (('mobile', 501), ('root', 0))

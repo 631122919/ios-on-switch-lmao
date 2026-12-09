@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections import Counter
@@ -14,15 +15,46 @@ from pathlib import Path
 DERIVED = '# derived'
 
 
-def store_view(store: Path, root: Path, by_sha: dict[str, str], embedded: list[Path]) -> None:
+def _link_merged_root(target: Path, roots: list[Path]) -> None:
+    if len(roots) == 1:
+        target.symlink_to(roots[0].absolute())
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    # Symlink base top-level entries except ones also populated by an overlay, which get merged recursively.
+    overlay_names: dict[str, list[Path]] = {}
+    for overlay in roots[1:]:
+        if overlay.is_dir():
+            for entry in sorted(overlay.iterdir()):
+                overlay_names.setdefault(entry.name, []).append(entry)
+    base = roots[0]
+    if base.is_dir():
+        for entry in sorted(base.iterdir()):
+            if entry.name not in overlay_names:
+                (target / entry.name).symlink_to(entry.absolute())
+            elif entry.is_dir():
+                _link_merged_root(target / entry.name, [entry, *overlay_names.pop(entry.name)])
+    for name, entries in overlay_names.items():
+        if len(entries) == 1:
+            (target / name).symlink_to(entries[0].absolute())
+        else:
+            _link_merged_root(target / name, entries)
+
+
+def store_view(
+    store: Path, root: Path, by_sha: dict[str, str], embedded: list[Path], overlay_roots: list[Path] | None = None
+) -> None:
     """Lay out the library store native-seed reads: root/ and data/<sha256>.metallib."""
     (store / 'data').mkdir(parents=True)
-    (store / 'root').symlink_to(root.absolute())
+    roots = [root, *(p for p in (overlay_roots or ()) if p.is_dir())]
+    _link_merged_root(store / 'root', roots)
     for digest, path in by_sha.items():
         (store / 'data' / (digest + '.metallib')).symlink_to(Path(path).absolute())
-    for header in embedded:
-        text = header.read_text()
-        library = bytes(int(b, 16) for b in re.findall(r'0x([0-9a-fA-F]{2})', text[text.index('{') : text.rindex('}')]))
+    for source in embedded:
+        if source.suffix == '.metallib':
+            library = source.read_bytes()
+        else:
+            text = source.read_text()
+            library = bytes(int(b, 16) for b in re.findall(r'0x([0-9a-fA-F]{2})', text[text.index('{') : text.rindex('}')]))
         (store / 'data' / (hashlib.sha256(library).hexdigest() + '.metallib')).write_bytes(library)
 
 
@@ -77,23 +109,29 @@ def add_record(row: dict, root: Path, stack: str, artifacts: dict) -> None:
     if relative.parts != (f'rec-{stack}', row['name'] + '.rec'):
         raise ValueError('native record path does not match its stack and key')
     path = root / relative
-    if path.is_symlink() or not path.is_file():
+    try:
+        st = path.lstat()
+    except OSError as error:
+        raise ValueError(f'missing native record: {relative}') from error
+    if not stat.S_ISREG(st.st_mode):
         raise ValueError(f'missing native record: {relative}')
     if row['artifact'] not in artifacts:
-        data = path.read_bytes()
-        artifacts[row['artifact']] = {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+        artifacts[row['artifact']] = {'bytes': st.st_size}
     for slot in row.get('slots', []):
         relative = Path(slot['path'])
         if relative.parts != (f'rec-{stack}', slot['name'] + '.slot'):
             raise ValueError('native program slot path does not match its stack and bytes')
         path = root / relative
-        if path.is_symlink() or not path.is_file():
+        try:
+            st = path.lstat()
+        except OSError as error:
+            raise ValueError(f'missing native program slot: {relative}') from error
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError(f'missing native program slot: {relative}')
         if slot['path'] not in artifacts:
-            data = path.read_bytes()
-            if len(data) % SLOT_PAGE_BYTES:
+            if st.st_size % SLOT_PAGE_BYTES:
                 raise ValueError(f'native program slot of part of a page: {relative}')
-            artifacts[slot['path']] = {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+            artifacts[slot['path']] = {'bytes': st.st_size}
 
 
 def region_signatures(line: str) -> dict[int, tuple[list[int], bool]] | None:
@@ -233,7 +271,9 @@ def coverage(manifest: dict, expected: int, root: Path, ipsw: str, tools: dict) 
 def bucket(args: argparse.Namespace, work: Path) -> None:
     place(args.raw / 'native-seed', work / 'native-seed')
     place(args.raw / 'libmock_iokit.dylib', work / 'libmock_iokit.dylib')
-    store_view(work / 'store', args.root, json.loads(args.store.read_text()), args.embedded)
+    store_view(
+        work / 'store', args.root, json.loads(args.store.read_text()), args.embedded, getattr(args, 'overlay_root', [])
+    )
     observed, derived = split_lines(args.lines.read_text())
     for name, lines in (('observed', observed), ('derived', derived)):
         (work / f'{name}.log').write_text(''.join(line + '\n' for line in lines))
@@ -336,6 +376,7 @@ def main() -> None:
         command = steps.add_parser(step)
         for name in names:
             command.add_argument('--' + name, type=Path, required=True)
+    steps.choices['bucket'].add_argument('--overlay-root', type=Path, action='append', default=[])
     steps.choices['bucket'].add_argument('--embedded', type=Path, action='append', default=[])
     steps.choices['stamp'].add_argument('--bucket', type=Path, action='append', default=[])
     steps.choices['stamp'].add_argument('--lines', type=Path, action='append', default=[])

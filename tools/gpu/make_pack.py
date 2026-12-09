@@ -38,11 +38,7 @@ No step but build runs a compiler, so the image builder runs them with the relea
 """
 
 import argparse
-import json
-import os
 import re
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -150,10 +146,13 @@ def extension_line(line: str) -> bool:
     )
 
 
-def filter_staged_data(lines: list[str], data_dir: str | None, data_files: list[str]) -> tuple[list[str], int]:
-    """Drop lines referencing lib=data:<sha> when no <sha>.metallib is staged in data_dir or data_files."""
+def filter_staged_data(
+    lines: list[str], data_dirs: list[str] | str | None, data_files: list[str]
+) -> tuple[list[str], int]:
+    """Drop lines referencing lib=data:<sha> when no <sha>.metallib is staged in data_dirs or data_files."""
     available = {Path(p).stem for p in data_files if p.endswith('.metallib')}
-    if data_dir:
+    dirs = [data_dirs] if isinstance(data_dirs, str) else list(data_dirs or ())
+    for data_dir in dirs:
         directory = Path(data_dir)
         if directory.is_dir():
             available.update(p.stem for p in directory.glob('*.metallib'))
@@ -392,89 +391,6 @@ def archive_backdrop_capture_lines(inventory: str) -> list[str]:
     ]
 
 
-def generate(generator: list[str], arguments: list[str | Path], env: dict[str, str], what: str) -> str:
-    """Run the generator; exit with its output's tail if it fails."""
-    result = subprocess.run([*generator, *map(str, arguments)], env=env, capture_output=True, text=True, check=False)
-    if result.returncode:
-        sys.exit(f'{what} failed:\n{(result.stdout + result.stderr)[-6000:]}')
-    return result.stdout
-
-
-def fresh(path: Path) -> Path:
-    """Return `path` as an empty directory."""
-    shutil.rmtree(path, ignore_errors=True)
-    path.mkdir(parents=True)
-    return path
-
-
-def build(args: argparse.Namespace, generator: list[str], env: dict[str, str], root: Path) -> None:
-    xcode = dict(line.split('=', 1) for line in Path(args.xcode_env).read_text().splitlines() if '=' in line)
-    env['DEVELOPER_DIR'] = xcode['DEVELOPER_DIR']
-    arguments = ['--build-only', '--translate', root / args.translate, '--compile', root / args.compile]
-    arguments += ['--metal-abi', root / args.metal_abi]
-    arguments += ['--context-header', root / args.context_header]
-    arguments += ['--out', root / args.out]
-    generate(generator, arguments, env, "the pack generator's tools")
-
-
-def split(args: argparse.Namespace, generator: list[str], env: dict[str, str], work: Path) -> None:
-    arguments = ['--split', '--qc', Path(args.qc).resolve(), '--corpus', Path(args.corpus).resolve(), '--out', work]
-    arguments += ['--ca-names', Path(args.ca_names).resolve()] if args.ca_names else []
-    arguments += ['--ca-preferences', Path(args.ca_preferences).resolve()] if args.ca_preferences else []
-    print(generate(generator, arguments, env, 'the split into buckets').rstrip())
-    made = sorted((work / 'work').glob('bucket*'), key=lambda d: int(d.name.removeprefix('bucket')))
-    if len(made) != len(args.out):
-        sys.exit(f'the generator made {len(made)} buckets, the build declares {len(args.out)}')
-    for bucket, out in zip(made, args.out, strict=True):
-        shutil.copyfile(bucket / 'corpus.log', out)
-
-
-def link(args: argparse.Namespace, generator: list[str], env: dict[str, str], work: Path) -> None:
-    linked = fresh(work / 'linked')
-    inventory = ['--archives', Path(args.archives).resolve()] if args.archives else []
-    arguments = ['--link', '--out', linked, *inventory, *[Path(b).resolve() for b in args.buckets]]
-    report = generate(generator, arguments, env, 'link')
-    if args.corpus_report:
-        corpus = Path(args.corpus_report).read_text()
-        report += corpus
-        with open(linked / 'report.txt', 'a') as f:
-            f.write(corpus)
-    # Every state left out has its own line, megabytes of them: Bazel shows none of an action's output past 1 MiB, so
-    # the summary comes here and the lines stay in report.txt (the link's output group).
-    skipped = [line for line in report.splitlines() if line.startswith('  skipped')]
-    print('\n'.join(line for line in report.splitlines() if not line.startswith('  skipped')))
-    print(f'{len(skipped)} states left out, each named in report.txt')
-    out = fresh(Path(args.out))
-    # pack.json, layouts.txt and programs.bin name the pack's programs and set-0 layouts for nvdec (test/eq)
-    for name in ('pack.bin', 'report.txt', 'pack.json', 'layouts.txt', 'programs.bin'):
-        shutil.copyfile(linked / name, out / name)
-
-
-def stamp(args: argparse.Namespace, generator: list[str], env: dict[str, str], _work: Path) -> None:
-    stack = json.loads(Path(args.manifest).read_text())['stack']
-    out = fresh(Path(args.out))
-    shutil.copyfile(args.pack, out / 'pack.bin')
-    generate(generator, ['--stamp', out / 'pack.bin', '--stack', stack], env, 'the stamp')
-    print(f'raw pack: stack {stack}')
-
-
-STEPS = {
-    'build': (
-        'xcode-env',
-        'translate',
-        'compile',
-        'metal-abi',
-        'context-header',
-        'generator',
-        'tree',
-        'out',
-    ),
-    'split': ('generator', 'qc', 'corpus'),
-    'link': ('generator', 'out'),
-    'stamp': ('generator', 'pack', 'manifest', 'out'),
-}
-
-
 def _append_unique(lines: list[str], seen: set[str], extra: list[str], report: list[str], label: str) -> None:
     added = [line for line in extra if line not in seen]
     lines += added
@@ -485,8 +401,9 @@ def _append_unique(lines: list[str], seen: set[str], extra: list[str], report: l
 
 def run_corpus(args: argparse.Namespace) -> None:
     lines, report = own_build(probe_lines(Path(args.corpus).read_text()), args.build)
-    if args.data_dir or args.data:
-        lines, unstaged = filter_staged_data(lines, args.data_dir, args.data)
+    all_data_dirs = [*args.data_dir, *args.embedded_data_dir]
+    if all_data_dirs or args.data:
+        lines, unstaged = filter_staged_data(lines, all_data_dirs, args.data)
         if unstaged:
             report.append(f'device-data lines without a staged library left out: {unstaged}')
     archive_text = Path(args.archives).read_text() if args.archives else ''
@@ -510,9 +427,9 @@ def run_corpus(args: argparse.Namespace) -> None:
         _append_unique(lines, seen, ui_compute_facts_lines(Path(args.root)), report, 'ui/mps compute facts')
     if args.build == '24B119':
         _append_unique(lines, seen, quartzcore_compute_dispatch_lines(), report, 'quartzcore compute dispatches')
-        if args.data_dir:
+        for data_dir in args.embedded_data_dir or args.data_dir:
             _append_unique(
-                lines, seen, amx_compute_dispatch_lines(Path(args.data_dir)), report, 'amx compute dispatches'
+                lines, seen, amx_compute_dispatch_lines(Path(data_dir)), report, 'amx compute dispatches'
             )
     lines = stand_in_lines(lines)
     if args.app_states:
@@ -533,39 +450,13 @@ def main() -> None:
     corpus.add_argument('--archives')
     corpus.add_argument('--app-states')
     corpus.add_argument('--root')
-    corpus.add_argument('--data-dir')
+    corpus.add_argument('--data-dir', action='append', default=[])
+    corpus.add_argument('--embedded-data-dir', action='append', default=[])
     corpus.add_argument('--data', action='append', default=[])
     corpus.add_argument('--build', required=True)
     corpus.add_argument('--report', required=True)
-    for step, names in STEPS.items():
-        p = steps.add_parser(step)
-        for name in names:
-            p.add_argument('--' + name, required=True)
-    steps.choices['split'].add_argument('--out', nargs='+', required=True)
-    steps.choices['split'].add_argument('--ca-names')
-    steps.choices['split'].add_argument('--ca-preferences')
-    steps.choices['link'].add_argument('buckets', nargs='+')
-    steps.choices['link'].add_argument('--corpus-report')
-    steps.choices['link'].add_argument('--archives')
     args = parser.parse_args()
-    if args.step == 'corpus':
-        run_corpus(args)
-        return
-    root = Path.cwd()
-    work = fresh(root / f'_make_pack_{args.step}_{os.getpid()}')
-    (work / 'home').mkdir()
-    env = {
-        'PATH': '/usr/bin:/bin',
-        'ZERO_AR_DATE': '1',
-        'HOME': str(work / 'home'),
-        'TMPDIR': os.environ.get('TMPDIR', str(work)),
-        'PACK_TREE': str(root / getattr(args, 'tree', '.')),
-    }
-    generator = [sys.executable, str(root / args.generator)]
-    {'build': build, 'split': split, 'link': link, 'stamp': stamp}[args.step](
-        args, generator, env, root if args.step == 'build' else work
-    )
-    shutil.rmtree(work)
+    run_corpus(args)
 
 
 if __name__ == '__main__':

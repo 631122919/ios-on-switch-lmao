@@ -856,8 +856,7 @@ def write_outputs(
     return data, blob
 
 
-def main() -> None:
-    out_dir, *buckets = sys.argv[1:]
+def link_buckets(out_dir: str, buckets: list[str], inventory: str = '') -> tuple[list[str], dict[str, float]]:
     # Each step's seconds, printed (not in report.txt, which must not differ between two links of the same buckets)
     phases: dict[str, float] = {}
     since = [time.monotonic()]
@@ -869,7 +868,6 @@ def main() -> None:
 
     pid_cache: dict[int, str] = {}
     key_hashes: dict[int, int] = {}
-    inventory = read_option(buckets, '--archives') or ''
     warm = next(d for d in buckets if os.path.exists(os.path.join(d, 'context.log')))
     _, post = mkpack.load_init(os.path.join(warm, 'context.log'))
     states, refused = gather(buckets, draw_context(post[0]), pid_cache)
@@ -951,6 +949,13 @@ def main() -> None:
     report += [f'  refused ({rec["why"]}): {rec["key"][:150]}' for rec in refused]
     with open(os.path.join(out_dir, 'report.txt'), 'w') as f:
         f.write('\n'.join(report) + '\n')
+    return report, phases
+
+
+def main() -> None:
+    out_dir, *buckets = sys.argv[1:]
+    inventory = read_option(buckets, '--archives') or ''
+    report, phases = link_buckets(out_dir, buckets, inventory)
     print('\n'.join(report))  # the refused states too: a state the pack drops is named in the build's log
     print('link seconds: ' + ', '.join(f'{name} {s:.1f}' for name, s in phases.items()))
 

@@ -13,7 +13,7 @@ import shutil
 from pathlib import Path
 
 from tools.common import hashing
-from tools.gpu import stage_format
+from tools.gpu import clone, stage_format
 
 
 def main() -> None:
@@ -25,9 +25,9 @@ def main() -> None:
     if out.exists():
         shutil.rmtree(out)
     addons = out / 'ngpu/addons'
-    shutil.copytree(args.bundle, addons / 'TegraGM20BMetal.bundle', copy_function=shutil.copyfile)
-    shutil.copyfile(args.trustcache, out / 'TegraGM20BMetal.trustcache')
-    shutil.copyfile(args.trust_json, out / 'trust.json')
+    shutil.copytree(args.bundle, addons / 'TegraGM20BMetal.bundle', copy_function=clone.clone_file)
+    clone.clone_file(args.trustcache, out / 'TegraGM20BMetal.trustcache')
+    clone.clone_file(args.trust_json, out / 'trust.json')
     # Regular files only: the inputs are followed, never linked.
     executable = addons / 'TegraGM20BMetal.bundle' / 'TegraGM20BMetal'
     for path in [out, *out.rglob('*')]:
