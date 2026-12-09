@@ -591,6 +591,10 @@ pub(crate) fn argument_buffer_layout(
     }
 }
 
+#[cfg(test)]
+pub(crate) static REFLECTION_MAKES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// What a pipeline's reflection states for its stage `fd`, its calls nesting `depth` deep through
 /// visible functions: the entry's bindings and the attributes it reads, from the entry its
 /// constants and linked functions specialize where they decide a binding
@@ -610,36 +614,57 @@ pub(crate) fn stage_reflection(
             (&fd.linked, &fd.libraries),
             InputsFrom::Given(&inputs),
             |r| {
-                let mut decoded = air::decode(r.bitcode, m)?;
-                if let Some(c) = r.container {
-                    decoded.abi.check_container(&decoded.module, c, m)?;
-                }
-                let mut req = spec_request(&decoded, r.entry, r.consts)?;
-                req.call_stack_depth = r.inputs.call_stack_depth();
-                let ep = air::canon::select(&decoded.module, &decoded.abi, &req.entry)?;
-                if !reflection::needs_resolution(ep, &decoded.abi.structs)
-                    && !reflection::specialization_decides_reads(&decoded.abi)
-                {
-                    return Ok(reflection::StageReflection {
+                let make = |m: &mut Meter| -> Result<Arc<reflection::StageReflection>, Error> {
+                    #[cfg(test)]
+                    REFLECTION_MAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut decoded = air::decode(r.bitcode, m)?;
+                    if let Some(c) = r.container {
+                        decoded.abi.check_container(&decoded.module, c, m)?;
+                    }
+                    let mut req = spec_request(&decoded, r.entry, r.consts)?;
+                    req.call_stack_depth = r.inputs.call_stack_depth();
+                    let ep = air::canon::select(&decoded.module, &decoded.abi, &req.entry)?;
+                    if !reflection::needs_resolution(ep, &decoded.abi.structs)
+                        && !reflection::specialization_decides_reads(&decoded.abi)
+                    {
+                        return Ok(Arc::new(reflection::StageReflection {
+                            bindings: reflection::bindings(
+                                ep,
+                                &decoded.abi.structs,
+                                reflection::Channel::Pipeline,
+                            )?,
+                            attributes: reflection::read_attributes(ep)?,
+                        }));
+                    }
+                    let before =
+                        reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
+                    let spec = specialize_request(decoded, &req, r, m)?;
+                    let read = reflection::specialized_reads(&spec, &before)?;
+                    Ok(Arc::new(reflection::StageReflection {
                         bindings: reflection::bindings(
-                            ep,
-                            &decoded.abi.structs,
+                            &read,
+                            &spec.structs,
                             reflection::Channel::Pipeline,
                         )?,
-                        attributes: reflection::read_attributes(ep)?,
-                    });
-                }
-                let before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
-                let spec = specialize_request(decoded, &req, r, m)?;
-                let read = reflection::specialized_reads(&spec, &before)?;
-                Ok(reflection::StageReflection {
-                    bindings: reflection::bindings(
-                        &read,
-                        &spec.structs,
-                        reflection::Channel::Pipeline,
-                    )?,
-                    attributes: reflection::read_attributes(&read)?,
-                })
+                        attributes: reflection::read_attributes(&read)?,
+                    }))
+                };
+                let reflected = match r.scope {
+                    Some(scope) => {
+                        let linked: Vec<LinkedKey<'_>> = r.linked.iter().map(|s| s.key).collect();
+                        let key = key::reflection_key(
+                            &fd.function.info().air_hash,
+                            r.entry,
+                            r.container,
+                            r.consts,
+                            r.inputs.call_stack_depth(),
+                            (&linked, &r.dynamic.key()),
+                        );
+                        kept::reflection(key, scope, m, make)?
+                    }
+                    None => make(m)?,
+                };
+                Ok(Arc::unwrap_or_clone(reflected))
             },
         )
     })

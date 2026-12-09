@@ -159,6 +159,8 @@ rust_slice_test(
     name = "kept_stages_test",
     args = ["pipeline::compile::kept::"],
     binary = ":unit_tests_bin",
+    data = _LLVM_DATA,
+    env = _LLVM_ENV,
 )
 
 # A library over bytes its caller holds: read in place, and a sealed volume's function hashes taken as its tags state them

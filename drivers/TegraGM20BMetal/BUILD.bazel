@@ -429,6 +429,27 @@ ios_binary(
     tags = ["manual"],
 )
 
+cc_binary(
+    name = "libpack_fast.dylib",
+    srcs = [
+        "pack/pack_fast.c",
+        "pack/pack_fast.h",
+    ],
+    copts = [
+        "-O3",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-ffile-compilation-dir=/switch-ios",
+    ],
+    linkopts = [
+        "-Wl,-install_name,@rpath/libpack_fast.dylib",
+        "-Wl,-S",
+    ],
+    linkshared = True,
+)
+
 # Layered pack generator libraries so iOS 27 edits never bust iOS 17 split/hwtest, and probes/link/stamp take only
 # the modules they execute.
 py_library(
@@ -438,7 +459,10 @@ py_library(
         "pack/packfile.py",
         "pack/probelog.py",
     ],
-    data = ["own_states.h"],
+    data = [
+        "own_states.h",
+        ":libpack_fast.dylib",
+    ],
 )
 
 py_library(

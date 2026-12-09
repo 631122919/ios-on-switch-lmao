@@ -16,6 +16,7 @@
 #include "TegraGM20BMetalPipelineKey.h"
 #include "compute_key.h"
 #include "counter_kernel.h"
+#include "direct_stage_cache.h"
 #include "emit.h"
 #include "fragment_tests.h"
 #include "stage_textures.h"
@@ -510,7 +511,9 @@ int main(int argc, char **argv)
         }
         gm20b::PackRules rules;
         rules.varying = gm20b::emittableMethods();
+        gm20b::DirectStageCache cache;
         gm20b::Direct direct(std::move(rules), false, offline::translator());
+        cache.attach(direct);
         Runner run(library, direct);
         make(run);
         NSData *json = [NSJSONSerialization dataWithJSONObject:run.results()
