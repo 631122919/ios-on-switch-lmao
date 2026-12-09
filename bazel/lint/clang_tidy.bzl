@@ -191,7 +191,7 @@ def _tidy_units(target, ctx):
                 [src] + reachable + ctx.files._resource_dir,
                 transitive = [compilation_context.headers],
             ),
-            tools = depset([ctx.executable._clang_tidy], transitive = [cc_toolchain.compiler_files]),
+            tools = depset([ctx.executable._clang_tidy], transitive = [cc_toolchain.all_files]),
             outputs = [report],
             env = cc_common.get_environment_variables(
                 feature_configuration = feature_configuration,
