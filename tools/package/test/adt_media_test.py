@@ -48,10 +48,10 @@ def find(tree: list, *path: str) -> list:
     return tree
 
 
-# The iPads the pinned IPSW kinds are for: model -> (platform-name, chip-id, soc-generation, model-number, regulatory).
+# The iPads the pinned IPSW kinds are for: model -> (platform-name, chip-id, board-id, soc-generation, model-number, regulatory).
 SOCS = {
-    b'iPad7,1\0': (b't8011\0', 0x8011, b'H9\0', b'MQDA2', b'A1670'),
-    b'iPad12,1\0': (b't8030\0', 0x8030, b'H12\0', b'MK2K3', b'A2602'),
+    b'iPad7,1\0': (b't8011\0', 0x8011, 0x0C, b'H9\0', b'MQDA2', b'A1670'),
+    b'iPad12,1\0': (b't8030\0', 0x8030, 0x18, b'H12\0', b'MK2K3', b'A2602'),
 }
 
 
@@ -79,13 +79,14 @@ class Identity(unittest.TestCase):
         self.assertEqual(root['compatible'], board + b'\0nvidia,fric\0nintendo,nx\0')
 
     def test_soc_is_the_ipads(self):
-        platform, chip, generation, model_number, regulatory = SOCS[properties(self.apple)['model']]
+        platform, chip, board_id, generation, model_number, regulatory = SOCS[properties(self.apple)['model']]
         root = properties(self.tree)
         self.assertEqual(root['platform-name'], platform)
         self.assertEqual(root['model-number'], model_number.ljust(32, b'\0'))
         self.assertEqual(root['regulatory-model-number'], regulatory.ljust(32, b'\0'))
         chosen = properties(find(self.tree, 'chosen'))
         self.assertEqual(chosen['chip-id'], struct.pack('<I', chip))
+        self.assertEqual(chosen['board-id'], struct.pack('<I', board_id))
         for key in (
             'certificate-production-status',
             'certificate-security-mode',

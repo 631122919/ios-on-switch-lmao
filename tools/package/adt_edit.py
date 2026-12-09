@@ -192,8 +192,8 @@ def four_cores(tree: list) -> None:
 
 
 IPAD_MODEL_NUMBERS = {
-    b'iPad7,1\0': (b'MQDA2', b'A1670'),
-    b'iPad12,1\0': (b'MK2K3', b'A2602'),
+    b'iPad7,1\0': (b'MQDA2', b'A1670', 0x0C),
+    b'iPad12,1\0': (b'MK2K3', b'A2602', 0x18),
 }
 
 
@@ -202,10 +202,13 @@ def _identity(tree: list, apple: list) -> None:
     model = root['model']
     if model not in IPAD_MODEL_NUMBERS:
         raise SystemExit(f"Unknown iPad model in Apple's device tree: {model!r}")
-    model_number, regulatory_model = IPAD_MODEL_NUMBERS[model]
+    model_number, regulatory_model, board_id = IPAD_MODEL_NUMBERS[model]
     put(tree, 'model', model)  # hw.model; idle code matches "compatible"
     put(tree, 'model-number', padded32(model_number))
     put(tree, 'regulatory-model-number', padded32(regulatory_model))
+    # iBoot fills /chosen/board-id from BuildManifest ApBoardID; leaving it 0 makes macOS MobileDeviceUpdater query for
+    # nonexistent board-id:0x00:chip-id:0x8030 and fail with "software update not available".
+    put(child(tree, 'chosen'), 'board-id', u32(board_id))
     put(tree, 'target-type', root['target-type'])
     # The audio server keys its routing database on the board name; the Switch entries stay
     # after it (switch_idle_board looks for nintendo,aula).
