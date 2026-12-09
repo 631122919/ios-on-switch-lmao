@@ -11,11 +11,39 @@ load("//translate/arm64e/pretranslate:defs.bzl", "PretranslatedInfo")
 # (his decision, 14 Nov 2026), so another output base or Mac takes them from there instead of translating again.
 _REQUIREMENTS = {"requires-darwin": ""}
 
-DeltaInfo = provider(doc = "A role's delta directory.", fields = {"role": "os, app_cryptex or system_cryptex", "dir": "File"})
+DeltaInfo = provider(
+    doc = "A role's delta directory and its individually declared metadata files.",
+    fields = {
+        "role": "os, app_cryptex or system_cryptex",
+        "dir": "File (directory): translated files and metadata",
+        "manifest": "File: <role>.manifest.json",
+        "trustcache": "File: <role>.trustcache",
+        "cdhash_pairs": "File: <role>.cdhash-pairs",
+        "cache_list": "File or None: a64x-cache-pretranslated.bin (system_cryptex only)",
+        "metadata": "list of File: the small metadata files without files/",
+    },
+)
+
+TranslatedCryptexInfo = provider(
+    doc = "A rebuilt translated cryptex image and its sha256 sidecar.",
+    fields = {
+        "image": "File: the rebuilt cryptex image",
+        "sha256": "File: the image's sha256 sidecar",
+    },
+)
+
+def _pretranslate_resources(_os, _inputs):
+    return {"cpu": 4, "memory": 4096}
 
 def _pretranslated_delta_impl(ctx):
     info = ctx.attr.translator[PretranslatedInfo]
     out = ctx.actions.declare_directory(ctx.label.name)
+    meta_prefix = ctx.label.name + "_meta/"
+    manifest = ctx.actions.declare_file(meta_prefix + info.role + ".manifest.json")
+    trustcache = ctx.actions.declare_file(meta_prefix + info.role + ".trustcache")
+    cdhash_pairs = ctx.actions.declare_file(meta_prefix + info.role + ".cdhash-pairs")
+    cache_list = ctx.actions.declare_file(meta_prefix + "a64x-cache-pretranslated.bin") if info.role == "system_cryptex" else None
+    metadata = [f for f in (manifest, trustcache, cdhash_pairs, cache_list) if f]
     args = ctx.actions.args()
     args.add("delta")
     args.add("--role", info.role)
@@ -34,20 +62,44 @@ def _pretranslated_delta_impl(ctx):
         args.add("--opt-kb", str(info.opt_kb))
     pairs = [delta[DeltaInfo] for delta in ctx.attr.pairs]
     for pair in pairs:
-        args.add("--cdhash-pairs", "{}/{}.cdhash-pairs".format(pair.dir.path, pair.role))
+        args.add("--cdhash-pairs", pair.cdhash_pairs)
+    args.add("--manifest-out", manifest)
+    args.add("--trustcache-out", trustcache)
+    args.add("--cdhash-pairs-out", cdhash_pairs)
+    if cache_list:
+        args.add("--cache-list-out", cache_list)
     args.add("--out", out.path)
     extra_inputs = [f for f in (info.edits, info.splices, info.bolt_profile) if f]
     ctx.actions.run(
         executable = ctx.executable._translate,
         arguments = [args],
-        inputs = [ctx.file.image, ctx.file.pins] + info.apple_trustcaches + extra_inputs + [pair.dir for pair in pairs],
+        inputs = [ctx.file.image, ctx.file.pins] + info.apple_trustcaches + extra_inputs + [pair.cdhash_pairs for pair in pairs],
         tools = [info.driver_run, info.tool_run],
-        outputs = [out],
+        outputs = [out] + metadata,
         mnemonic = "Pretranslate",
         progress_message = "Translating %s's arm64e code to arm64 (%%{label})" % info.role,
+        resource_set = _pretranslate_resources,
         execution_requirements = _REQUIREMENTS,
     )
-    return [DefaultInfo(files = depset([out])), DeltaInfo(role = info.role, dir = out)]
+    return [
+        DefaultInfo(files = depset([out])),
+        DeltaInfo(
+            role = info.role,
+            dir = out,
+            manifest = manifest,
+            trustcache = trustcache,
+            cdhash_pairs = cdhash_pairs,
+            cache_list = cache_list,
+            metadata = metadata,
+        ),
+        OutputGroupInfo(
+            manifest = depset([manifest]),
+            trustcache = depset([trustcache]),
+            cdhash_pairs = depset([cdhash_pairs]),
+            cache_list = depset([cache_list] if cache_list else []),
+            metadata = depset(metadata),
+        ),
+    ]
 
 pretranslated_delta = rule(
     implementation = _pretranslated_delta_impl,
@@ -114,12 +166,16 @@ def _translated_cryptex_impl(ctx):
         progress_message = "Rebuilding and sealing the translated %s (%%{label})" % ctx.attr.role,
         execution_requirements = _REQUIREMENTS,
     )
-    return [DefaultInfo(files = depset([image]), runfiles = ctx.runfiles(files = [sha256]))]
+    return [
+        DefaultInfo(files = depset([image])),
+        TranslatedCryptexInfo(image = image, sha256 = sha256),
+        OutputGroupInfo(sha256 = depset([sha256])),
+    ]
 
 translated_cryptex = rule(
     implementation = _translated_cryptex_impl,
     doc = "A cryptex with its delta in place, Apple's owners, sealed and fitted, under the member's own file name; " +
-          "its sha256 beside it (in runfiles).",
+          "its sha256 in TranslatedCryptexInfo and OutputGroupInfo(sha256).",
     attrs = {
         "image": attr.label(mandatory = True, allow_single_file = True, doc = "the decrypted member"),
         "delta": attr.label(mandatory = True, providers = [DeltaInfo], doc = "its pretranslated_delta"),
@@ -130,37 +186,6 @@ translated_cryptex = rule(
     },
 )
 
-def _delta_metadata_impl(ctx):
-    delta = ctx.attr.delta[DeltaInfo]
-    out = ctx.actions.declare_directory(ctx.label.name)
-    ctx.actions.run_shell(
-        command = """set -e
-src="$1"
-dst="$2"
-role="$3"
-for name in "${role}.manifest.json" "${role}.trustcache" "${role}.cdhash-pairs" a64x-cache-pretranslated.bin; do
-    if [ -f "$src/$name" ]; then
-        /bin/cp "$src/$name" "$dst/$name"
-    fi
-done
-""",
-        arguments = [delta.dir.path, out.path, delta.role],
-        inputs = [delta.dir],
-        outputs = [out],
-        mnemonic = "DeltaMetadata",
-        progress_message = "Extracting %s delta metadata (%%{label})" % delta.role,
-    )
-    return [DefaultInfo(files = depset([out]))]
-
-delta_metadata = rule(
-    implementation = _delta_metadata_impl,
-    doc = "The small metadata files of a cryptex delta (manifest, trustcache, cdhash-pairs, cache list), without its " +
-          "translated binaries (already sealed into translated_<role>).",
-    attrs = {
-        "delta": attr.label(mandatory = True, providers = [DeltaInfo]),
-    },
-)
-
 def _packed_image_impl(ctx):
     out = ctx.actions.declare_directory(ctx.label.name)
     args = ctx.actions.args()
@@ -168,6 +193,16 @@ def _packed_image_impl(ctx):
     args.add("--apfs-tool", ctx.file.apfs_tool.path)
     input_sets = []
     for name, target in sorted(ctx.attr.inputs.items()):
+        if DeltaInfo in target and target[DeltaInfo].role != "os":
+            delta = target[DeltaInfo]
+            args.add("--" + name.replace("_", "-"), delta.manifest.dirname)
+            input_sets.append(depset(delta.metadata))
+            continue
+        if TranslatedCryptexInfo in target:
+            cryptex = target[TranslatedCryptexInfo]
+            args.add("--" + name.replace("_", "-"), cryptex.image.path)
+            input_sets.append(depset([cryptex.image, cryptex.sha256]))
+            continue
         found = target[DefaultInfo].files.to_list()
         if len(found) > 1:
             fail("{} ({}) must be one file or directory, not {}".format(name, target.label, len(found)))

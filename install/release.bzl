@@ -18,6 +18,7 @@ ASSETS = {
 _GROUPS = {
     "sd": "sd/**",
     "inputs": "inputs/**",
+    "gpu": "inputs/gpu/**",
     "host_tools": "host_tools/**",
     "shader_tools": "host_tools/shader/**",
 }

@@ -74,8 +74,10 @@ def resolve_inputs(args: argparse.Namespace) -> None:
                 setattr(args, name, value)
     for name in INPUTS:
         setattr(args, name, paths.located(getattr(args, name, None)) or None)
-    if args.gpu_base and os.path.isfile(args.gpu_base):
-        args.gpu_base = os.path.dirname(args.gpu_base)
+    for name in ('gpu_base', 'delta_app_cryptex', 'delta_system_cryptex'):
+        value = getattr(args, name, None)
+        if value and os.path.isfile(value):
+            setattr(args, name, os.path.dirname(value))
 
 
 def plan_lines(args: argparse.Namespace, first: str | None, name: str) -> list[str]:

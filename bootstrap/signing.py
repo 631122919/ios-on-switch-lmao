@@ -1,10 +1,13 @@
 import copy
+import os
 import plistlib
 import shutil
 import struct
 import subprocess
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import tarfile
 
 from tools.common import macho
 from tools.install_policy.installd import arm64_slice
@@ -75,28 +78,54 @@ def merged_entitlements(image: Path, added: Mapping[str, object], path: Path) ->
     return path
 
 
-def sign(entries: dict, work: Path, entitlements: Mapping[str, Mapping[str, object]] | None = None) -> None:
-    """Re-sign every Mach-O in `entries`, adding `entitlements[name]` to the named members' own entitlements."""
-    pending = dict(entitlements or {})
-    target = work / 'image'
-    for name, (member, data) in list(entries.items()):
-        if not member.isfile() or data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
-            continue
-        thin = arm64_slice(data)
-        macho.macho(thin)
+def _sign_one(
+    index: int,
+    name: str,
+    member: tarfile.TarInfo,
+    data: bytes,
+    added: Mapping[str, object] | None,
+    work: Path,
+) -> tuple[str, tarfile.TarInfo, bytes]:
+    thin = arm64_slice(data)
+    macho.macho(thin)
+    target = work / f'image-{index}'
+    entitlements_path = work / f'entitlements-{index}.plist'
+    try:
         target.write_bytes(thin)
-        added = pending.pop(name, None)
-        merged = merged_entitlements(target, added, work / 'entitlements.plist') if added else None
+        merged = merged_entitlements(target, added, entitlements_path) if added else None
         sign_file(target, entitlements=merged)
         subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(target)], check=True, capture_output=True)
         updated = target.read_bytes()
-        image = macho.macho(updated)
-        check_signature(updated, image)
-        signed_member = copy.copy(member)
-        signed_member.size = len(updated)
-        entries[name] = signed_member, updated
+    finally:
+        target.unlink(missing_ok=True)
+        entitlements_path.unlink(missing_ok=True)
+    image = macho.macho(updated)
+    check_signature(updated, image)
+    signed_member = copy.copy(member)
+    signed_member.size = len(updated)
+    return name, signed_member, updated
+
+
+def sign(entries: dict, work: Path, entitlements: Mapping[str, Mapping[str, object]] | None = None) -> None:
+    """Re-sign every Mach-O in `entries`, adding `entitlements[name]` to the named members' own entitlements."""
+    pending = dict(entitlements or {})
+    jobs = []
+    for index, (name, (member, data)) in enumerate(entries.items()):
+        if not member.isfile() or data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
+            continue
+        jobs.append((index, name, member, data, pending.pop(name, None)))
     if pending:
         raise ValueError('entitlements for members that are not Mach-O images: ' + ', '.join(sorted(pending)))
+    if not jobs:
+        return
+    workers = min(8, os.cpu_count() or 1, len(jobs))
+    if workers == 1:
+        results = [_sign_one(*job, work) for job in jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda job: _sign_one(*job, work), jobs))
+    for name, signed_member, updated in results:
+        entries[name] = signed_member, updated
 
 
 def signature_superblob(data: bytes, image: dict) -> tuple[bytes, int, int]:

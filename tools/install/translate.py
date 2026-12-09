@@ -71,6 +71,14 @@ def make_delta(args: argparse.Namespace, log: host.Log) -> None:
             command += ['--opt-kb', str(args.opt_kb)]
         for pairs in args.cdhash_pairs:
             command += ['--cdhash-pairs', pairs]
+        for flag, value in (
+            ('--manifest-out', args.manifest_out),
+            ('--trustcache-out', args.trustcache_out),
+            ('--cdhash-pairs-out', args.cdhash_pairs_out),
+            ('--cache-list-out', args.cache_list_out),
+        ):
+            if value:
+                command += [flag, value]
         log.quiet('$', ' '.join(command))
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         log.quiet(result.stdout + result.stderr)
@@ -110,6 +118,10 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     d.add_argument('--bolt-profile', help='profile-guided BOLT layout profile for the main dyld cache')
     d.add_argument('--opt-kb', type=int, default=0, help='a64opt RX-gap clone budget in KiB for the main dyld cache')
     d.add_argument('--cdhash-pairs', action='append', default=[])
+    d.add_argument('--manifest-out')
+    d.add_argument('--trustcache-out')
+    d.add_argument('--cdhash-pairs-out')
+    d.add_argument('--cache-list-out')
     d.add_argument('--out', required=True)
     c = commands.add_parser('cryptex')
     c.add_argument('--image', required=True)

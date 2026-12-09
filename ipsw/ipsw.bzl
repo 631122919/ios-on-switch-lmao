@@ -302,6 +302,7 @@ def _ipsw_aea_decrypt_impl(ctx):
         outputs = [out],
         mnemonic = "IpswAeaDecrypt",
         progress_message = "Decrypting the IPSW's " + ctx.attr.filename,
+        resource_set = _inflate_resources,
         execution_requirements = {"requires-darwin": ""},
     )
     return [DefaultInfo(files = depset([out]))]

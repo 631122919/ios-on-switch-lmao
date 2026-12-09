@@ -73,7 +73,17 @@ hekate_payload(
         "ui.c",
     ],
     out = "install-ios.bin",
-    hdrs = glob(["*.h"]) + ["//kits/SwitchEndian:SwitchEndian.h"],
+    hdrs = glob(
+        ["*.h"],
+        exclude = [
+            "ffconf.h",
+            "gfx.h",
+        ],
+    ) + ["//kits/SwitchEndian:SwitchEndian.h"],
+    bdk_hdrs = [
+        "ffconf.h",
+        "gfx.h",
+    ],
     wrap = ["sdmmc_storage_write"],
 )
 

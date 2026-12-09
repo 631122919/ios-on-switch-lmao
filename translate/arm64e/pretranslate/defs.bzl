@@ -13,17 +13,12 @@ PretranslatedInfo = provider(
         "splices": "optional native arm64 DSC splice bundle (File or None)",
         "bolt_profile": "optional BOLT call-graph / sample profile for the main dyld cache (File or None)",
         "opt_kb": "optional a64opt out-of-place function cloning budget in KiB (int)",
-        "runfiles": "runfiles the driver and tool need",
     },
 )
 
 def _pretranslate_role_impl(ctx):
-    extra = [f for f in (ctx.file.edits, ctx.file.splices, ctx.file.bolt_profile) if f]
-    runfiles = ctx.runfiles(files = ctx.files.apple_trustcaches + extra)
-    runfiles = runfiles.merge(ctx.attr.driver[DefaultInfo].default_runfiles)
-    runfiles = runfiles.merge(ctx.attr.tool[DefaultInfo].default_runfiles)
     return [
-        DefaultInfo(files = depset([ctx.executable.driver, ctx.executable.tool]), runfiles = runfiles),
+        DefaultInfo(files = depset([ctx.executable.driver, ctx.executable.tool])),
         PretranslatedInfo(
             role = ctx.attr.role,
             driver = ctx.executable.driver,
@@ -35,7 +30,6 @@ def _pretranslate_role_impl(ctx):
             splices = ctx.file.splices,
             bolt_profile = ctx.file.bolt_profile,
             opt_kb = ctx.attr.opt_kb,
-            runfiles = runfiles,
         ),
     ]
 

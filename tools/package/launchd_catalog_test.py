@@ -1,5 +1,8 @@
 import hashlib
 import plistlib
+import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +16,9 @@ from launchd_catalog import (
     SAPD_JOB_PATH,
     SDWAKE_JOB_PATH,
     add_bootstrap_jobs,
+    detached_cdhash,
     read_pinned_catalog,
+    sign_catalog,
 )
 
 
@@ -132,6 +137,28 @@ class LaunchdCatalogTest(unittest.TestCase):
             signature.write_bytes(b'altered signature')
             with self.assertRaisesRegex(ValueError, 'differs from the IPSW pins'):
                 read_pinned_catalog(catalogue, signature, catalog_hash, signature_hash)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'codesign is macOS-only')
+    def test_detached_cdhash_matches_codesign_display(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            catalogue = root / 'launchd.plist'
+            signature = root / 'launchd.plist.sig'
+            catalogue.write_bytes(self.catalog)
+            cdhash = sign_catalog(catalogue, signature)
+            info = subprocess.run(
+                ['/usr/bin/codesign', '--display', '--verbose=5', '--detached', str(signature), str(catalogue)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stderr
+            match = re.search(r'^CDHash=([a-f0-9]{40})$', info, re.MULTILINE)
+            self.assertIsNotNone(match)
+            self.assertEqual(cdhash.hex(), match[1])
+            with self.assertRaisesRegex(ValueError, 'code limit'):
+                detached_cdhash(signature.read_bytes(), len(self.catalog) + 1)
+            with self.assertRaisesRegex(ValueError, 'SuperBlob'):
+                detached_cdhash(b'\x00' * 32, len(self.catalog))
 
 
 if __name__ == '__main__':

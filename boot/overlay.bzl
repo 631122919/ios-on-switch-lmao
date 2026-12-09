@@ -1,5 +1,5 @@
 """The overlay's Mach-Os //boot:package trusts, each by the source tree/overlay/manifest.json names it by. The release
-carries each at overlay/<source> (//install:release_inputs), which @switch_release names overlay/<source>."""
+carries each at overlay/<source> (//release:image_inputs), which @switch_release names overlay/<source>."""
 
 OVERLAY_BINARIES = {
     "//apps/installer:image_ipa": "build/switch-apps/SwitchInstaller.ipa",

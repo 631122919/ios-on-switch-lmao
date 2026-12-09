@@ -25,6 +25,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import NamedTuple
@@ -156,24 +157,6 @@ class Translator(NamedTuple):
     version: str
 
 
-def _memoized(translator: Translator, src: Path, dst: Path, memo: Path, in_sha: str, edits: list[dict] = ()) -> dict:
-    """Translate src, or reuse an earlier run whose report records the same input, translator, and edits (resume)."""
-    edit_sha = _edit_sha(list(edits))
-    if memo.exists():
-        prev = json.loads(memo.read_text())
-        if prev.get('_in') == in_sha and prev.get('_tool') == translator.version and prev.get('_edits', '') == edit_sha:
-            translated = any(s['status'] == 'translated' for s in prev['slices'])
-            if translated == dst.exists():
-                return prev
-    r = pretranslate_file(translator.tool, src, dst, memo, edits)
-    r['_in'] = in_sha
-    r['_tool'] = translator.version
-    if edit_sha:
-        r['_edits'] = edit_sha
-    memo.write_text(json.dumps(r))
-    return r
-
-
 class Memo(NamedTuple):
     """Translations kept across runs, each under the hash of every input that decides it.
 
@@ -254,8 +237,26 @@ def _arguments() -> argparse.Namespace:
     ap.add_argument('--splices', type=Path, help='native arm64 DSC splice bundle for the main dyld cache')
     ap.add_argument('--bolt-profile', type=Path, help='profile-guided BOLT layout profile for the main dyld cache')
     ap.add_argument('--opt-kb', type=int, default=0, help='a64opt RX-gap clone budget in KiB for the main dyld cache')
+    ap.add_argument('--manifest-out', type=Path, help='optional extra path to write <role>.manifest.json')
+    ap.add_argument('--trustcache-out', type=Path, help='optional extra path to write <role>.trustcache')
+    ap.add_argument('--cdhash-pairs-out', type=Path, help='optional extra path to write <role>.cdhash-pairs')
+    ap.add_argument('--cache-list-out', type=Path, help='optional extra path to write a64x-cache-pretranslated.bin')
     ap.add_argument('--progress', action='store_true', help='print how far it is (progress DONE/TOTAL files)')
     return ap.parse_args()
+
+
+def _write_text_both(primary: Path, extra: Path | None, text: str) -> None:
+    primary.write_text(text)
+    if extra is not None:
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_text(text)
+
+
+def _write_bytes_both(primary: Path, extra: Path | None, data: bytes) -> None:
+    primary.write_bytes(data)
+    if extra is not None:
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_bytes(data)
 
 
 def main() -> None:
@@ -265,8 +266,6 @@ def main() -> None:
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    work = out / '.work'
-    work.mkdir(exist_ok=True)
     translator = Translator(args.tool, _tool_version(args.tool))
     apple = apple_trust_entries(args.apple_trustcache)
 
@@ -287,59 +286,75 @@ def main() -> None:
     if missing:
         raise SystemExit(f'{args.role}: edit target(s) not found in volume: {", ".join(missing)}')
 
-    def translate(src: Path) -> tuple[Path, Path, str, dict]:
-        rel = src.relative_to(args.volume)
-        dst = out / 'files' / rel
-        in_sha = hashing.sha256_file(src)
-        record = work / (str(rel).replace('/', '_') + '.json')
-        file_edits = edits_by_path.get('/' + str(rel), [])
-        edit_sha = _edit_sha(file_edits)
-        if memo:
-            parts = ['file', in_sha, translator.version]
-            if edit_sha:
-                parts.append(edit_sha)
-            r = memo.run(
-                parts,
-                dst,
-                lambda: pretranslate_file(translator.tool, src, dst, record.with_suffix('.report.json'), file_edits),
+    with tempfile.TemporaryDirectory(prefix='switch-pretranslate-') as tmp:
+        work = Path(tmp)
+
+        def translate(src: Path) -> tuple[Path, Path, str | None, dict]:
+            rel = src.relative_to(args.volume)
+            dst = out / 'files' / rel
+            record = work / (str(rel).replace('/', '_') + '.report.json')
+            file_edits = edits_by_path.get('/' + str(rel), [])
+            if memo:
+                in_sha = hashing.sha256_file(src)
+                edit_sha = _edit_sha(file_edits)
+                parts = ['file', in_sha, translator.version]
+                if edit_sha:
+                    parts.append(edit_sha)
+                r = memo.run(
+                    parts,
+                    dst,
+                    lambda: pretranslate_file(translator.tool, src, dst, record, file_edits),
+                )
+            else:
+                r = pretranslate_file(translator.tool, src, dst, record, file_edits)
+                in_sha = hashing.sha256_file(src) if any(s['status'] == 'translated' for s in r['slices']) else None
+            return rel, dst, in_sha, r
+
+        for rel, dst, in_sha, r in _in_order(args, translate, machos, 'files'):
+            for s in r['slices']:
+                if s['status'] == 'fallback':
+                    fallbacks += 1
+                    print(f'{args.role}: fallback /{rel}: {s.get("why", "unknown")}', file=sys.stderr)
+            translated = [s for s in r['slices'] if s['status'] == 'translated']
+            if not translated:
+                if '/' + str(rel) in edits_by_path:
+                    raise SystemExit(f'{args.role}: edited binary /{rel} was not translated')
+                dst.unlink(missing_ok=True)
+                continue
+            manifest['files'].append(
+                {
+                    'path': '/' + str(rel),
+                    'file': os.path.relpath(dst, out),
+                    'sha256_in': in_sha,
+                    'sha256_out': hashing.sha256_file(dst),
+                    'cdhash': [s['cdhash_out'] for s in translated],
+                }
             )
-        else:
-            r = _memoized(translator, src, dst, record, in_sha, file_edits)
-        return rel, dst, in_sha, r
+            for s in translated:
+                pairs.append((s['cdhash_in'], s['cdhash_out']))
+                if s['cdhash_in'] not in apple:
+                    no_category += 1
+                flags, cat = apple.get(s['cdhash_in'], (0, 0))
+                trust.append((bytes.fromhex(s['cdhash_out']), flags, cat))
 
-    for rel, dst, in_sha, r in _in_order(args, translate, machos, 'files'):
-        for s in r['slices']:
-            if s['status'] == 'fallback':
-                fallbacks += 1
-                print(f'{args.role}: fallback /{rel}: {s.get("why", "unknown")}', file=sys.stderr)
-        translated = [s for s in r['slices'] if s['status'] == 'translated']
-        if not translated:
-            if '/' + str(rel) in edits_by_path:
-                raise SystemExit(f'{args.role}: edited binary /{rel} was not translated')
-            dst.unlink(missing_ok=True)
-            continue
-        manifest['files'].append(
-            {
-                'path': '/' + str(rel),
-                'file': os.path.relpath(dst, out),
-                'sha256_in': in_sha,
-                'sha256_out': hashing.sha256_file(dst),
-                'cdhash': [s['cdhash_out'] for s in translated],
-            }
+        _write_text_both(
+            out / f'{args.role}.cdhash-pairs',
+            args.cdhash_pairs_out,
+            ''.join(f'{a} {b}\n' for a, b in pairs),
         )
-        for s in translated:
-            pairs.append((s['cdhash_in'], s['cdhash_out']))
-            if s['cdhash_in'] not in apple:
-                no_category += 1
-            flags, cat = apple.get(s['cdhash_in'], (0, 0))
-            trust.append((bytes.fromhex(s['cdhash_out']), flags, cat))
+        if args.role == 'system_cryptex':
+            _translate_caches(args, work, pairs + external_pairs, trust, apple, manifest)
 
-    (out / f'{args.role}.cdhash-pairs').write_text(''.join(f'{a} {b}\n' for a, b in pairs))
-    if args.role == 'system_cryptex':
-        _translate_caches(args, pairs + external_pairs, trust, apple, manifest)
-
-    (out / f'{args.role}.manifest.json').write_text(json.dumps(manifest, indent=1))
-    (out / f'{args.role}.trustcache').write_bytes(trust_module(trust))
+        _write_text_both(
+            out / f'{args.role}.manifest.json',
+            args.manifest_out,
+            json.dumps(manifest, indent=1),
+        )
+        _write_bytes_both(
+            out / f'{args.role}.trustcache',
+            args.trustcache_out,
+            trust_module(trust),
+        )
     if fallbacks:
         print(f'{args.role}: WARNING {fallbacks} slices fell back to load-time translation', file=sys.stderr)
     if no_category:
@@ -352,6 +367,7 @@ def main() -> None:
 
 def _translate_caches(
     args: argparse.Namespace,
+    work: Path,
     pairs: list[tuple[str, str]],
     trust: list[tuple[bytes, int, int]],
     apple: dict[str, tuple[int, int]],
@@ -360,12 +376,15 @@ def _translate_caches(
     listed = []
     for directory in CACHES:
         if (args.volume / directory / 'dyld_shared_cache_arm64e').is_file():
-            for cdhash, original in _translate_cache(args, args.volume / directory, pairs, manifest):
+            for cdhash, original in _translate_cache(args, work, args.volume / directory, pairs, manifest):
                 listed.append(cdhash)
                 if original:
                     trust.append((cdhash, *apple.get(original, (0, 0))))
     if listed:
-        (args.out / 'a64x-cache-pretranslated.bin').write_bytes(b''.join(listed))
+        _write_bytes_both(args.out / 'a64x-cache-pretranslated.bin', args.cache_list_out, b''.join(listed))
+    elif args.cache_list_out is not None:
+        args.cache_list_out.parent.mkdir(parents=True, exist_ok=True)
+        args.cache_list_out.write_bytes(b'')
 
 
 def _plan_cache(
@@ -409,7 +428,7 @@ def _plan_cache(
 
 
 def _translate_cache(
-    args: argparse.Namespace, cache: Path, pairs: list[tuple[str, str]], manifest: dict
+    args: argparse.Namespace, work: Path, cache: Path, pairs: list[tuple[str, str]], manifest: dict
 ) -> list[tuple[bytes, str | None]]:
     """Translate one cache directory's files: (new cdhash, the original's, None if unchanged) for each."""
     out = args.out
@@ -418,7 +437,7 @@ def _translate_cache(
     cache_suffix = CACHES[str(cache.relative_to(args.volume))]
     plan = out / f'{args.role}{cache_suffix}.a64xplan'
     _plan_cache(args, main_cache, plan, memo, version, is_main=cache_suffix == '')
-    pairs_file = out / '.work' / 'cache_pairs.txt'
+    pairs_file = work / 'cache_pairs.txt'
     pairs_file.write_text(''.join(f'{a} {b}\n' for a, b in pairs))
 
     suffixes = _subcache_suffixes(main_cache)

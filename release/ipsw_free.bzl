@@ -54,25 +54,31 @@ def _apple_bytes_aspect_impl(target, ctx):
     if not direct and not transitive_files:
         return []
 
-    apple = {f: True for f in depset(direct.keys(), transitive = transitive_files).to_list()}
-    declassified = DECLASSIFIED.get(target.label, [])
-    pending = list(getattr(target, "actions", []))
+    actions = getattr(target, "actions", None)
+    if actions:
+        apple = {f: True for f in depset(direct.keys(), transitive = transitive_files).to_list()}
+        declassified = {p: True for p in DECLASSIFIED.get(target.label, [])}
+        pending = [(a, a.inputs.to_list(), a.outputs.to_list()) for a in actions]
 
-    # Actions are not registered in dependency order, so repeat until no new output turns out to be Apple's.
-    for _ in range(len(pending)):
-        remaining = []
-        for action in pending:
-            read = [f for f in action.inputs.to_list() if f in apple]
-            if not read:
-                remaining.append(action)
-                continue
-            for out in action.outputs.to_list():
-                if out not in apple and out.short_path not in declassified:
-                    apple[out] = True
-                    direct[out] = "{} in {} read {}".format(action.mnemonic, target.label, read[0].path)
-        if len(remaining) == len(pending):
-            break
-        pending = remaining
+        # Actions are not registered in dependency order, so repeat until no new output turns out to be Apple's.
+        for _ in range(len(pending)):
+            remaining = []
+            for action, inputs, outputs in pending:
+                first_read = None
+                for f in inputs:
+                    if f in apple:
+                        first_read = f
+                        break
+                if first_read == None:
+                    remaining.append((action, inputs, outputs))
+                    continue
+                for out in outputs:
+                    if out not in apple and out.short_path not in declassified:
+                        apple[out] = True
+                        direct[out] = "{} in {} read {}".format(action.mnemonic, target.label, first_read.path)
+            if len(remaining) == len(pending):
+                break
+            pending = remaining
 
     return [AppleBytesInfo(
         files = depset(direct.keys(), transitive = transitive_files),

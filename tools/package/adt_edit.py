@@ -416,21 +416,14 @@ def _platform_identity(tree: list) -> None:
     put(tree, 'mlb-serial-number', padded32(b'0' * 17))
 
 
-def ipad_adt(
-    data: bytes,
+def _apply_ipad_adt(
+    tree: list,
     *,
     smp: bool = False,
     overlay_dirs: Sequence[tuple[str, str]] = (),
     bt_patch: bytes | None = None,
     portrait: bool = False,
-) -> bytes:
-    """Return the inherited Switch tree plus what iPadOS userland expects of an iPad, but the iPad's identity.
-
-    The values are those of UniXNU-qemu's make-qemu-adt.py, which boots this build to SpringBoard.
-    """
-    tree, end = adt_parse(data)
-    if end != len(data):
-        raise SystemExit('trailing bytes after the ADT')
+) -> None:
     _platform_identity(tree)
     chosen = _chosen(tree, portrait)
     # IOPMrootDomain reads this at boot complete (gSleepDisabledFlag) and refuses every sleep while it is 1. Whether
@@ -454,12 +447,28 @@ def ipad_adt(
     _boot_slots(tree, chosen, overlay_dirs)
     if smp:
         four_cores(tree)
+
+
+def ipad_adt(
+    data: bytes,
+    *,
+    smp: bool = False,
+    overlay_dirs: Sequence[tuple[str, str]] = (),
+    bt_patch: bytes | None = None,
+    portrait: bool = False,
+) -> bytes:
+    """Return the inherited Switch tree plus what iPadOS userland expects of an iPad, but the iPad's identity.
+
+    The values are those of UniXNU-qemu's make-qemu-adt.py, which boots this build to SpringBoard.
+    """
+    tree, end = adt_parse(data)
+    if end != len(data):
+        raise SystemExit('trailing bytes after the ADT')
+    _apply_ipad_adt(tree, smp=smp, overlay_dirs=overlay_dirs, bt_patch=bt_patch, portrait=portrait)
     return adt_serialize(tree)
 
 
-def with_ipad_identity(data: bytes, apple: bytes) -> bytes:
-    """Return the ADT with the identity of the iPad whose device tree Apple ships in the IPSW (`apple`, an ADT)."""
-    tree, _ = adt_parse(data)
+def _apply_ipad_identity(tree: list, apple: bytes) -> None:
     ipad, end = adt_parse(apple)
     if end != len(apple):
         raise SystemExit("trailing bytes after Apple's device tree")
@@ -476,29 +485,53 @@ def with_ipad_identity(data: bytes, apple: bytes) -> bytes:
     # HEVCDecoder8bitSupported (H8) and HEVCDecoder10bitSupported (H9): absent, both answer false although NVDEC decodes
     # HEVC. Its other reader in the dyld cache is DeviceIdentity; the kernel only lists it as sandbox-readable.
     put(child(tree, 'arm-io'), 'soc-generation', apple_properties(ipad, '/arm-io')['soc-generation'])
+
+
+def with_ipad_identity(data: bytes, apple: bytes) -> bytes:
+    """Return the ADT with the identity of the iPad whose device tree Apple ships in the IPSW (`apple`, an ADT)."""
+    tree, _ = adt_parse(data)
+    _apply_ipad_identity(tree, apple)
     return adt_serialize(tree)
+
+
+def _apply_root_volume(tree: list, volume_uuid: str) -> None:
+    put(child(tree, 'chosen'), 'root-matching', root_matching(volume_uuid))
 
 
 def with_root_volume(data: bytes, volume_uuid: str) -> bytes:
     """Return the ADT whose /chosen/root-matching names the IPSW kind's System volume (ipsw/pins.bzl "volumes")."""
     tree, _ = adt_parse(data)
-    put(child(tree, 'chosen'), 'root-matching', root_matching(volume_uuid))
+    _apply_root_volume(tree, volume_uuid)
     return adt_serialize(tree)
+
+
+def _apply_boot_manifest_hash_slot(tree: list) -> None:
+    put(child(tree, 'chosen'), BOOT_MANIFEST_HASH_PROPERTY, bytes(BOOT_MANIFEST_HASH_BYTES))
 
 
 def with_boot_manifest_hash_slot(data: bytes) -> bytes:
     """Return the ADT with a zeroed /chosen/boot-manifest-hash (loader_abi.BOOT_MANIFEST_HASH_PROPERTY)."""
     tree, _ = adt_parse(data)
-    put(child(tree, 'chosen'), BOOT_MANIFEST_HASH_PROPERTY, bytes(BOOT_MANIFEST_HASH_BYTES))
+    _apply_boot_manifest_hash_slot(tree)
     return adt_serialize(tree)
+
+
+def _apply_launchd_catalog_sha256(tree: list, digest: bytes) -> None:
+    if len(digest) != 64:
+        raise SystemExit('launchd catalogue needs two SHA-256 digests')
+    put(child(tree, 'chosen'), 'switch-launchd-catalog-sha256', digest)
 
 
 def with_launchd_catalog_sha256(data: bytes, digest: bytes) -> bytes:
-    if len(digest) != 64:
-        raise SystemExit('launchd catalogue needs two SHA-256 digests')
     tree, _ = adt_parse(data)
-    put(child(tree, 'chosen'), 'switch-launchd-catalog-sha256', digest)
+    _apply_launchd_catalog_sha256(tree, digest)
     return adt_serialize(tree)
+
+
+def _apply_a64x_cache_pretranslated(tree: list, cache: bytes) -> None:
+    if not cache or len(cache) % 20:
+        raise SystemExit(f'a64x-cache-pretranslated: {len(cache)} bytes, not a list of cdhashes')
+    put(child(tree, 'chosen'), 'a64x-cache-pretranslated', cache)
 
 
 def with_a64x_cache_pretranslated(data: bytes, cache: bytes) -> bytes:
@@ -507,16 +540,28 @@ def with_a64x_cache_pretranslated(data: bytes, cache: bytes) -> bytes:
     The cdhashes (20 bytes each) of the dyld cache files translated offline, which the kernel maps as they are instead
     of translating them at load (bsd/kern/a64x_xnu.c).
     """
-    if not cache or len(cache) % 20:
-        raise SystemExit(f'a64x-cache-pretranslated: {len(cache)} bytes, not a list of cdhashes')
     tree, _ = adt_parse(data)
-    put(child(tree, 'chosen'), 'a64x-cache-pretranslated', cache)
+    _apply_a64x_cache_pretranslated(tree, cache)
     return adt_serialize(tree)
 
 
 # The roles whose files the kernel authenticates by CDHash (kernel/switch/vfs/auth_fs.c, pretranslated.c): the System
 # and App cryptexes' mounts and iOS 27's pretranslated tree.
 CDHASH_ROLES = ('os-cryptex', 'app-cryptex', 'pretranslated')
+
+
+def _apply_cdhash_lists(tree: list, modules: dict[str, Sequence[bytes]]) -> dict[str, bytes]:
+    chosen = child(tree, 'chosen')
+    lists = {}
+    for role, role_modules in modules.items():
+        if role not in CDHASH_ROLES:
+            raise SystemExit(f'--cdhashes: unknown role {role}')
+        listed = cdhash_list(role_modules)
+        if not listed:
+            raise SystemExit(f'switch-{role}-cdhashes: no CDHashes')
+        put(chosen, f'switch-{role}-cdhashes', listed)
+        lists[role] = listed
+    return lists
 
 
 def with_cdhash_lists(data: bytes, modules: dict[str, Sequence[bytes]]) -> bytes:
@@ -526,15 +571,17 @@ def with_cdhash_lists(data: bytes, modules: dict[str, Sequence[bytes]]) -> bytes
     list by binary search (kits/SwitchCDHash).
     """
     tree, _ = adt_parse(data)
-    chosen = child(tree, 'chosen')
-    for role, role_modules in modules.items():
-        if role not in CDHASH_ROLES:
-            raise SystemExit(f'--cdhashes: unknown role {role}')
-        listed = cdhash_list(role_modules)
-        if not listed:
-            raise SystemExit(f'switch-{role}-cdhashes: no CDHashes')
-        put(chosen, f'switch-{role}-cdhashes', listed)
+    _apply_cdhash_lists(tree, modules)
     return adt_serialize(tree)
+
+
+def _apply_pretranslated_updates(tree: list, updates: dict[str, str], pinned: bytes) -> None:
+    trusted = {pinned[i : i + CDHASH_BYTES] for i in range(0, len(pinned), CDHASH_BYTES)}
+    entries = {path: bytes.fromhex(cdhash) for path, cdhash in updates.items()}
+    untrusted = sorted(path for path, cdhash in entries.items() if cdhash not in trusted)
+    if untrusted:
+        raise SystemExit(f'pretranslated updates not in the pretranslated trust module: {", ".join(untrusted)}')
+    put(child(tree, 'chosen'), 'switch-pretranslated-updates', encode_updates(entries))
 
 
 def with_pretranslated_updates(data: bytes, updates: dict[str, str], pinned: bytes) -> bytes:
@@ -543,13 +590,8 @@ def with_pretranslated_updates(data: bytes, updates: dict[str, str], pinned: byt
     Each update's CDHash must be in `pinned`, the pretranslated role's CDHash list: the kernel serves an update only if
     it is, and a list naming one the boot package does not trust is a pins mistake, not a deploy's to discover.
     """
-    trusted = {pinned[i : i + CDHASH_BYTES] for i in range(0, len(pinned), CDHASH_BYTES)}
-    entries = {path: bytes.fromhex(cdhash) for path, cdhash in updates.items()}
-    untrusted = sorted(path for path, cdhash in entries.items() if cdhash not in trusted)
-    if untrusted:
-        raise SystemExit(f'pretranslated updates not in the pretranslated trust module: {", ".join(untrusted)}')
     tree, _ = adt_parse(data)
-    put(child(tree, 'chosen'), 'switch-pretranslated-updates', encode_updates(entries))
+    _apply_pretranslated_updates(tree, updates, pinned)
     return adt_serialize(tree)
 
 
@@ -568,30 +610,34 @@ def main() -> None:
     )
     args = parser.parse_args()
     dirs = [tuple(d) for d in json.loads(args.overlay_plan.read_text())['dirs']]
-    adt = ipad_adt(
-        args.adt.read_bytes(),
+    raw = args.adt.read_bytes()
+    tree, end = adt_parse(raw)
+    if end != len(raw):
+        raise SystemExit('trailing bytes after the ADT')
+    _apply_ipad_adt(
+        tree,
         smp=args.smp,
         overlay_dirs=dirs,
         bt_patch=args.bt_patch.read_bytes(),
         portrait=portrait_native(args.portrait_header),
     )
-    adt = with_ipad_identity(adt, args.apple_adt.read_bytes())
-    adt = with_root_volume(adt, args.root_volume_uuid)
+    _apply_ipad_identity(tree, args.apple_adt.read_bytes())
+    _apply_root_volume(tree, args.root_volume_uuid)
     if args.boot_manifest_hash:
-        adt = with_boot_manifest_hash_slot(adt)
+        _apply_boot_manifest_hash_slot(tree)
     if args.launchd_catalog_sha256:
-        adt = with_launchd_catalog_sha256(adt, args.launchd_catalog_sha256.read_bytes())
+        _apply_launchd_catalog_sha256(tree, args.launchd_catalog_sha256.read_bytes())
     if args.a64x_cache_pretranslated:
-        adt = with_a64x_cache_pretranslated(adt, args.a64x_cache_pretranslated.read_bytes())
+        _apply_a64x_cache_pretranslated(tree, args.a64x_cache_pretranslated.read_bytes())
     modules = {}
     for given in args.cdhashes:
         role, _, path = given.partition('=')
         modules.setdefault(role, []).append(Path(path).read_bytes())
-    if modules:
-        adt = with_cdhash_lists(adt, modules)
+    lists = _apply_cdhash_lists(tree, modules) if modules else {}
     if args.pretranslated_updates:
-        pinned = cdhash_list(modules.get('pretranslated', []))
-        adt = with_pretranslated_updates(adt, json.loads(args.pretranslated_updates.read_text()), pinned)
+        pinned = lists.get('pretranslated', b'')
+        _apply_pretranslated_updates(tree, json.loads(args.pretranslated_updates.read_text()), pinned)
+    adt = adt_serialize(tree)
     if ('/filesystems', 'DoNotUseSEP') not in parse_adt(adt).properties:
         raise SystemExit('ADT patch failed')
     args.out.write_bytes(adt)
