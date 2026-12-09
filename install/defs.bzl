@@ -190,10 +190,16 @@ def _image_inputs_impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name + ".json")
     paths, files = {}, []
     for name, target in ctx.attr.inputs.items():
-        if DeltaInfo in target and target[DeltaInfo].role != "os":
+        if DeltaInfo in target:
             delta = target[DeltaInfo]
-            paths[name] = _rlocation(ctx, delta.manifest)
-            files.extend(delta.metadata)
+            if delta.role == "os":
+                # image.py passes delta_os directly as a directory (unlike cryptex deltas, whose manifest it dirnames).
+                paths[name] = _rlocation(ctx, delta.manifest).rpartition("/")[0]
+                files.extend(delta.metadata)
+                files.extend(delta.file_dirs)
+            else:
+                paths[name] = _rlocation(ctx, delta.manifest)
+                files.extend(delta.metadata)
             continue
         if TranslatedCryptexInfo in target:
             cryptex = target[TranslatedCryptexInfo]

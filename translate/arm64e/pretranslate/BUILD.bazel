@@ -1,14 +1,15 @@
 # The iOS 27 user space, pretranslated to plain arm64 at image-build time. //install:delta_<role> (--config=ios27)
-# mounts each decrypted image read-only as the user and runs :translate_tree over it, a local Bazel action whose output
-# the output base keeps (install/translated.bzl). The translator, the driver and Apple's trust caches are bundled per
-# role as PretranslatedInfo.
+# extracts each decrypted image read-only once and fans out Mach-O and dyld-cache translation into sandboxed Bazel
+# actions (install/translated.bzl). The translators, driver and Apple's trust caches are bundled per role as
+# PretranslatedInfo.
 #
 #   bazel run //translate/arm64e/pretranslate:translate_tree -- --role system_cryptex --tool $(location ...) \
 #       --volume <mounted cryptex> --out <dir> --apple-trustcache <system IM4P>
 #
-# The driver writes <role>.manifest.json, the replacement files, <role>.trustcache and, for the SystemOS cryptex,
+# Standalone mode writes <role>.manifest.json, the replacement files, <role>.trustcache and, for the SystemOS cryptex,
 # <role>.a64xplan and a64x-cache-pretranslated.bin (the device tree's /chosen/a64x-cache-pretranslated).
 load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load(":defs.bzl", "pretranslate_role")
@@ -17,10 +18,30 @@ package(default_visibility = ["//visibility:public"])
 
 lint_files()
 
+py_library(
+    name = "common_lib",
+    srcs = ["common.py"],
+    imports = ["../../.."],
+    deps = ["//tools/common:hashing"],
+)
+
+py_library(
+    name = "stages_lib",
+    srcs = ["stages.py"],
+    imports = ["../../.."],
+    deps = [
+        ":common_lib",
+        "//tools/common:hashing",
+        "//tools/trustcache",
+    ],
+)
+
 py_binary(
     name = "translate_tree",
     srcs = ["translate_tree.py"],
     deps = [
+        ":common_lib",
+        ":stages_lib",
         "//tools/common:files",
         "//tools/common:hashing",
         "//tools/trustcache",
@@ -38,8 +59,28 @@ py_test(
         "translate_tree.py",
     ],
     deps = [
+        ":common_lib",
+        ":stages_lib",
         "//tools/common:files",
         "//tools/common:hashing",
+        "//tools/trustcache",
+    ],
+)
+
+py_test(
+    name = "staged_test",
+    srcs = ["staged_test.py"],
+    data = [
+        "edits_24B119.json",
+        "translate_tree.py",
+    ],
+    deps = [
+        ":common_lib",
+        ":stages_lib",
+        "//tools/common:files",
+        "//tools/common:hashing",
+        "//tools/install:delta_lib",
+        "//tools/install:pretranslate_lib",
         "//tools/trustcache",
     ],
 )
@@ -59,6 +100,7 @@ py_test(
         "//ipsw:ios27": "edits_24B119.json",
         "//conditions:default": None,
     }) if role == "os" else None,
+    macho_tool = "//translate/arm64e:arm64e_macho",
     opt_kb = select({
         "//ipsw:ios27": 8192,
         "//conditions:default": 0,
@@ -68,7 +110,7 @@ py_test(
         "//ipsw:ios27": "//translate/arm64e/native:splices_24B119",
         "//conditions:default": None,
     }) if role == "system_cryptex" else None,
-    tool = "//translate/arm64e",
+    tool = "//translate/arm64e" if role == "system_cryptex" else None,
 ) for role, trustcaches in {
     "os": ["@ipsw//:static_trust_cache"],
     "system_cryptex": [

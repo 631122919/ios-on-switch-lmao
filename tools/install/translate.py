@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """iOS 27's translated parts, made by Bazel actions as the user (install/translated.bzl).
 
-    translate.py delta --role ROLE --image MEMBER --driver D --tool T [--pins PINS] [--apple-trustcache F]...
-                       [--cdhash-pairs F]... --out DIR
-    translate.py cryptex --image MEMBER --delta DIR --role ROLE --apfs-tool T --out FILE --sha256 FILE
-    translate.py updates --delta DIR --role ROLE --pinned UPDATES_JSON --out DIR
+    translate.py extract --role ROLE --image MEMBER --pins PINS --driver D --macho-shard NAME=DIR...
+                         --macho-index FILE [--dk-out DIR --dsc-shard NAME=DIR... --main-dsc-index FILE]
+    translate.py cryptex --image MEMBER --delta DIR --role ROLE --pins PINS --apfs-tool T --out FILE --sha256 FILE
+    translate.py updates --delta DIR --role ROLE --pinned UPDATES_JSON [--manifest FILE] --out DIR
 
-`delta` mounts the member's volume (the OS image's System volume by the UUID its pins name) read-only and runs the
-pretranslate driver over it into DIR. `cryptex` makes the member's translated, sealed cryptex from that delta
-(cryptex.py) and its sha256. Both attach disk images, so their actions run locally, unsandboxed. `updates` copies
-the delta's translations of the files the boot package's pinned update list names (pretranslate.carried_updates).
-What they log goes to a file in TMPDIR; a failure prints its end.
+`extract` mounts the member's volume (the OS image's System volume by the UUID its pins name) read-only and extracts
+its Mach-Os and dyld caches into deterministic shard directories for sandboxed translation actions. `cryptex` makes
+the member's translated, sealed cryptex from that delta (cryptex.py) and its sha256. Both attach disk images, so
+their actions run unsandboxed. `updates` copies the delta's translations of the files the boot package's pinned update
+list names (pretranslate.carried_updates). What they log goes to a file in TMPDIR; a failure prints its end.
 """
 
 import argparse
@@ -48,7 +48,7 @@ def _volume(attachment: disks.Attachment, volume_uuid: str | None) -> str:
     raise host.HostError(f'no volume {volume_uuid} among {attachment.volumes}')
 
 
-def make_delta(args: argparse.Namespace, log: host.Log) -> None:
+def make_extract(args: argparse.Namespace, log: host.Log) -> None:
     volume_uuid = None
     if args.role == 'os':
         volume_uuid = json.loads(Path(args.pins).read_text())['volumes']['os_volume_uuid']
@@ -58,34 +58,23 @@ def make_delta(args: argparse.Namespace, log: host.Log) -> None:
     ):
         if not any(root.iterdir()):
             raise host.HostError(f'{args.role}: the volume mounted at {root} is empty')
-        command = [args.driver, '--role', args.role, '--tool', args.tool, '--volume', str(root), '--out', args.out]
-        for trust in args.apple_trustcache:
-            command += ['--apple-trustcache', trust]
-        if args.edits:
-            command += ['--edits', args.edits]
-        if args.splices:
-            command += ['--splices', args.splices]
-        if args.bolt_profile:
-            command += ['--bolt-profile', args.bolt_profile]
-        if args.opt_kb:
-            command += ['--opt-kb', str(args.opt_kb)]
-        for pairs in args.cdhash_pairs:
-            command += ['--cdhash-pairs', pairs]
-        for flag, value in (
-            ('--manifest-out', args.manifest_out),
-            ('--trustcache-out', args.trustcache_out),
-            ('--cdhash-pairs-out', args.cdhash_pairs_out),
-            ('--cache-list-out', args.cache_list_out),
-        ):
-            if value:
-                command += [flag, value]
+        command = [args.driver, 'extract-volume', '--role', args.role, '--volume', str(root)]
+        for shard in args.macho_shard:
+            command += ['--macho-shard', shard]
+        command += ['--macho-index', args.macho_index]
+        if args.dk_out:
+            command += ['--dk-out', args.dk_out]
+        for shard in args.dsc_shard:
+            command += ['--dsc-shard', shard]
+        if args.main_dsc_index:
+            command += ['--main-dsc-index', args.main_dsc_index]
         log.quiet('$', ' '.join(command))
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         log.quiet(result.stdout + result.stderr)
         if result.returncode:
-            raise host.HostError(f'translating {args.role} failed ({result.returncode})')
-    manifest = Path(args.out) / f'{args.role}.manifest.json'
-    log(f'{args.role}: {len(delta.load(manifest))} files translated')
+            raise host.HostError(f'extracting {args.role} failed ({result.returncode})')
+    index = json.loads(Path(args.macho_index).read_text())
+    log(f'{args.role}: {len(index["paths"])} Mach-Os extracted')
 
 
 def make_cryptex(args: argparse.Namespace, log: host.Log) -> None:
@@ -99,30 +88,24 @@ def make_cryptex(args: argparse.Namespace, log: host.Log) -> None:
 
 def make_updates(args: argparse.Namespace, log: host.Log) -> None:
     pinned = json.loads(Path(args.pinned).read_text())
-    pretranslate.carried_updates(Path(args.delta), args.role, pinned, Path(args.out))
+    manifest = Path(args.manifest) if args.manifest else None
+    pretranslate.carried_updates(Path(args.delta), args.role, pinned, Path(args.out), manifest=manifest)
     log(f'{args.role}: {len(pinned)} updates carried')
 
 
 def arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    d = commands.add_parser('delta')
-    d.add_argument('--role', required=True, choices=('os', 'app_cryptex', 'system_cryptex'))
-    d.add_argument('--image', required=True)
-    d.add_argument('--pins', help="the IPSW's pins (the os role's System volume UUID)")
-    d.add_argument('--driver', required=True)
-    d.add_argument('--tool', required=True)
-    d.add_argument('--apple-trustcache', action='append', default=[])
-    d.add_argument('--edits', help='checked byte-edit table JSON')
-    d.add_argument('--splices', help='native arm64 DSC splice bundle')
-    d.add_argument('--bolt-profile', help='profile-guided BOLT layout profile for the main dyld cache')
-    d.add_argument('--opt-kb', type=int, default=0, help='a64opt RX-gap clone budget in KiB for the main dyld cache')
-    d.add_argument('--cdhash-pairs', action='append', default=[])
-    d.add_argument('--manifest-out')
-    d.add_argument('--trustcache-out')
-    d.add_argument('--cdhash-pairs-out')
-    d.add_argument('--cache-list-out')
-    d.add_argument('--out', required=True)
+    e = commands.add_parser('extract')
+    e.add_argument('--role', required=True, choices=('os', 'app_cryptex', 'system_cryptex'))
+    e.add_argument('--image', required=True)
+    e.add_argument('--pins', help="the IPSW's pins (the os role's System volume UUID)")
+    e.add_argument('--driver', required=True)
+    e.add_argument('--macho-shard', action='append', required=True)
+    e.add_argument('--macho-index', required=True)
+    e.add_argument('--dk-out')
+    e.add_argument('--dsc-shard', action='append', default=[])
+    e.add_argument('--main-dsc-index')
     c = commands.add_parser('cryptex')
     c.add_argument('--image', required=True)
     c.add_argument('--delta', required=True)
@@ -135,6 +118,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     u.add_argument('--delta', required=True)
     u.add_argument('--role', required=True, choices=('os',))
     u.add_argument('--pinned', required=True, help='ipsw/pretranslated/<kind>/<role>.updates.json')
+    u.add_argument('--manifest', help='optional manifest path (default: <delta>/<role>.manifest.json)')
     u.add_argument('--out', required=True)
     return parser.parse_args(argv)
 
@@ -147,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     progress.SCREEN = progress.Screen(out=log.file, tty=False)
     try:
         with disks.interrupts():
-            {'delta': make_delta, 'cryptex': make_cryptex, 'updates': make_updates}[args.command](args, log)
+            {'extract': make_extract, 'cryptex': make_cryptex, 'updates': make_updates}[args.command](args, log)
     except (host.HostError, OSError) as error:
         log('FAILED:', error)
         sys.stderr.write(''.join(log_path.read_text().splitlines(keepends=True)[-TAIL_LINES:]))

@@ -62,12 +62,15 @@ def _place(root: Path, e: dict, original: os.stat_result) -> Path:
     return target
 
 
-def carried_updates(delta_dir: Path, role: str, pinned: dict[str, str], out: Path) -> None:
+def carried_updates(
+    delta_dir: Path, role: str, pinned: dict[str, str], out: Path, manifest: Path | None = None
+) -> None:
     """Copy the delta's translations of the files `pinned` names ({System path: CDHash}) to out/<path>, with the list.
 
     A translation with any other CDHash means the pins are older than the edits: regenerate the update list.
     """
-    entries = {e['path']: e for e in delta.load(Path(delta_dir) / f'{role}.manifest.json')}
+    manifest_path = Path(delta_dir) / f'{role}.manifest.json' if manifest is None else Path(manifest)
+    entries = {e['path']: e for e in delta.load(manifest_path, root=Path(delta_dir))}
     for path, cdhash in sorted(pinned.items()):
         e = entries.get(path)
         if e is None:
