@@ -1,4 +1,4 @@
-load("//kernel/rules:common.bzl", "KERNEL_TOOL_ATTRS", "run_tool")
+load("//kernel/rules:common.bzl", "XCODE_ATTRS", "run_tool")
 
 def _fairplay_dylib_impl(ctx):
     out = ctx.actions.declare_file(ctx.attr.out)
@@ -70,7 +70,7 @@ def _modern_adi_impl(ctx):
         inputs.append(ctx.file.entitlements)
     run_tool(
         ctx,
-        "ios_sign.py",
+        ctx.attr._ios_sign,
         args + [source.path],
         depset(inputs),
         [out],
@@ -81,11 +81,12 @@ def _modern_adi_impl(ctx):
 
 modern_adi = rule(
     implementation = _modern_adi_impl,
-    attrs = dict(KERNEL_TOOL_ATTRS, **{
+    attrs = XCODE_ATTRS | {
         "backend": attr.label(allow_single_file = True, cfg = modern_adi_transition, mandatory = True),
         "entitlements": attr.label(allow_single_file = True),
         "out": attr.string(mandatory = True),
         "sign_identifier": attr.string(),
-    }),
+        "_ios_sign": attr.label(default = "//tools/kernel:ios_sign", executable = True, cfg = "exec"),
+    },
     cfg = modern_adi_transition,
 )

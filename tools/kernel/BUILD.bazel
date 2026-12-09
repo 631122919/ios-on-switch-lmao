@@ -4,7 +4,6 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//kernel/rules:common.bzl", "KERNEL_TOOLS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -32,20 +31,30 @@ py_library(
     imports = ["."],
 )
 
+_TOOL_DEPS = {
+    "corecrypto": [
+        ":common",
+        ":kernel_names",
+        "//tools/common:macho",
+    ],
+    "firehose": [":common"],
+    "host_c_binary": [":common"],
+    "im4p": [],
+    "ios_sign": [],
+    "libpthread": [
+        ":common",
+        ":kernel_names",
+        "//tools/common:macho",
+    ],
+    "unxz": [],
+    "xnu_symbols": [],
+}
+
 [py_binary(
     name = tool,
     srcs = [tool + ".py"],
-    deps = [":common"] + {
-        "corecrypto": [
-            ":kernel_names",
-            "//tools/common:macho",
-        ],
-        "libpthread": [
-            ":kernel_names",
-            "//tools/common:macho",
-        ],
-    }.get(tool, []),
-) for tool in KERNEL_TOOLS]
+    deps = deps,
+) for tool, deps in _TOOL_DEPS.items()]
 
 # bazel run //tools/kernel:hdr_deps [-- --write]: every kernel_driver's hdr_deps against what its sources include.
 py_binary(
@@ -53,16 +62,6 @@ py_binary(
     srcs = ["hdr_deps.py"],
     args = ["--buildifier=$(rootpath @buildifier//file)"],
     data = ["@buildifier//file"],
-)
-
-py_test(
-    name = "ios_binary_test",
-    size = "small",
-    srcs = ["ios_binary_test.py"],
-    deps = [
-        ":common",
-        ":ios_binary",
-    ],
 )
 
 py_test(

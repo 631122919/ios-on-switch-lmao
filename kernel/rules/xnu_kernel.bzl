@@ -7,7 +7,7 @@ objects are linked from a tree of links laid out as make's object root was, with
 """
 
 load("@xcode//:defs.bzl", "DEVELOPER_DIR", "IPHONEOS_SDK", "XCODE_TOOLCHAIN")
-load("//kernel/rules:common.bzl", "XCODE_EXECUTION")
+load("//kernel/rules:common.bzl", "XCODE_EXECUTION", "setting")
 load("//kernel/rules:kernel.bzl", "KernelObjectsInfo")
 load("//kernel/rules:layout.bzl", "old_output_spelling")
 load("//kernel/rules:xnu_objects.bzl", "XnuObjectsInfo", "by_profile", "xnu_selected_only")
@@ -44,6 +44,8 @@ def _env(locale = "C"):
 
 def _xnu_version_c_impl(ctx):
     out = ctx.actions.declare_file("obj/{}_ARM64_BCM2837/version.c".format(ctx.attr.config))
+    build_date = ctx.attr.build_date or setting(ctx, "_build_date")
+    builder = ctx.attr.builder or setting(ctx, "_builder")
     ctx.actions.run_shell(
         inputs = [ctx.file.template, ctx.file.newvers],
         outputs = [out],
@@ -52,8 +54,8 @@ def _xnu_version_c_impl(ctx):
             ctx.file.newvers.path,
             out.path,
             ctx.attr.darwin_version,
-            ctx.attr.builder,
-            ctx.attr.build_date,
+            builder,
+            build_date,
             ctx.attr.objroot_name + "/{}_ARM64_BCM2837".format(ctx.attr.config),
             ctx.attr.config.lower(),
         ],
@@ -79,13 +81,15 @@ xnu_version_c_rule = rule(
     implementation = _xnu_version_c_impl,
     doc = "version.c (config/version.c.template stamped by config/newvers.pl), at make's path below obj/.",
     attrs = {
-        "build_date": attr.string(default = "Thu  1 Jan 1970 00:00:00 UTC", doc = "//kernel/rules:build_date"),
-        "builder": attr.string(default = "switch-ios", doc = "whoami's answer (//kernel/rules:builder)"),
+        "build_date": attr.string(default = "", doc = "overrides //kernel/rules:build_date when non-empty"),
+        "builder": attr.string(default = "", doc = "overrides //kernel/rules:builder when non-empty"),
         "config": attr.string(default = "DEVELOPMENT"),
         "darwin_version": attr.string(mandatory = True, doc = "RC_DARWIN_KERNEL_VERSION"),
         "newvers": attr.label(mandatory = True, allow_single_file = True),
         "objroot_name": attr.string(default = "ios-obj", doc = "the object root's name in the version string"),
         "template": attr.label(mandatory = True, allow_single_file = True),
+        "_build_date": attr.label(default = "//kernel/rules:build_date"),
+        "_builder": attr.label(default = "//kernel/rules:builder"),
     },
 )
 
@@ -154,30 +158,36 @@ def _xnu_kernel_impl(ctx):
     config = ctx.attr.config
     out = ctx.actions.declare_file(ctx.attr.out or "build/xnu/mach.{}.bcm2837.unstripped.noctf".format(config.lower()))
     objdir = "{}/{}_ARM64_BCM2837".format(_MAKE_OBJROOT, config)
-    farm = []
+    xnu_farm = []
+    xnu_entries = []
     filelist = []
     for target in ctx.attr.components:
         info = target[XnuObjectsInfo]
         for f, name in zip(info.objects, info.names):
             path = "{}/{}/{}/{}".format(objdir, info.component, config, name)
-            farm.append((f, path))
+            xnu_farm.append((f, path))
+            xnu_entries.append((f, path, "{root}/" + path))
             filelist.append(path)
     kernel = ctx.attr.kernel_objects[XnuObjectsInfo]
     for f, name in zip(kernel.objects, kernel.names):
-        farm.append((f, objdir + "/" + name))
-    farm.append((ctx.file.alias_list, objdir + "/all-alias.exp"))
-    farm.append((ctx.file.kpi_list, objdir + "/all-kpi.exp"))
-    farm.append((ctx.file.symbolsets, objdir + "/symbolsets.plist"))
+        path = objdir + "/" + name
+        xnu_farm.append((f, path))
+        xnu_entries.append((f, path, name))
+
+    extra_farm = [
+        (ctx.file.alias_list, objdir + "/all-alias.exp"),
+        (ctx.file.kpi_list, objdir + "/all-kpi.exp"),
+        (ctx.file.symbolsets, objdir + "/symbolsets.plist"),
+    ]
     firehose = [f for f in ctx.files.sdkroot if f.basename == "libfirehose_kernel.a"]
     if len(firehose) != 1:
         fail("{}: no libfirehose_kernel.a in sdkroot".format(ctx.label))
-    farm.append((firehose[0], _MAKE_SDKROOT + "/usr/local/lib/kernel/libfirehose_kernel.a"))
+    extra_farm.append((firehose[0], _MAKE_SDKROOT + "/usr/local/lib/kernel/libfirehose_kernel.a"))
 
     archives = ["-L{root}/" + _MAKE_SDKROOT + "/usr/local/lib/kernel", "-lfirehose_kernel"]
     archive_paths = ["{root}/" + _MAKE_SDKROOT + "/usr/local/lib/kernel/libfirehose_kernel.a"]
     if len(ctx.attr.inputs) != len(ctx.attr.modes):
         fail("inputs and modes must pair up")
-    files = []
     for target, mode in zip(ctx.attr.inputs, ctx.attr.modes):
         if KernelObjectsInfo in target:
             items = target[KernelObjectsInfo].objects
@@ -189,8 +199,7 @@ def _xnu_kernel_impl(ctx):
         if len(items) != 1:
             fail("{}: link input {} must be one file (or have one .a)".format(ctx.label, target.label))
         at = old_output_spelling(items[0].short_path)
-        farm.append((items[0], at))
-        files.append(items[0])
+        extra_farm.append((items[0], at))
         archive_paths.append("{root}/" + at)
         if mode == "force_load":
             archives.append("-Wl,-force_load,{root}/" + at)
@@ -200,65 +209,156 @@ def _xnu_kernel_impl(ctx):
             fail("{}: mode {} (force_load or plain)".format(ctx.label, mode))
 
     def expand(values):
-        out = []
+        expanded = []
         for value in values:
             if value == "@KERNEL_ARCHIVES@":
-                out += archives
+                expanded += archives
                 continue
             if value.startswith("{objdir}//mach."):
                 value = "{out}"
-            out.append(value.replace("{sdkroot}", "{root}/" + _MAKE_SDKROOT).replace("{objdir}", "{root}/" + objdir))
-        return out
+            expanded.append(value.replace("{sdkroot}", "{root}/" + _MAKE_SDKROOT).replace("{objdir}", "{root}/" + objdir))
+        return expanded
 
     lto, link = _XNU_LINKS[ctx.attr.xnu_version][config]
-    argv = (expand(lto) if lto else []) + ["--xnu-link--"] + expand(link) + ["-Wl,-oso_prefix,{root}/"]
+    link_argv = expand(link) + ["-Wl,-oso_prefix,{root}/"]
     if config == "RELEASE":
         # make's STRIP_FLAGS_RELEASE (-S -x) at the link: Xcode's strip refuses the linked layout ("string table not at
         # the end of the file"). The prelinker binds the kexts to global symbols only, which -x keeps.
-        argv += ["-Wl,-S", "-Wl,-x"]
+        link_argv += ["-Wl,-S", "-Wl,-x"]
+    has_kpi = bool([a for a in link if a.startswith("-Wl,-exported_symbols_list,")])
+    kpi = "{root}/" + objdir + "/all-kpi.exp" if has_kpi else ""
 
-    manifest = ctx.actions.declare_file(ctx.attr.name + ".links")
-    ctx.actions.write(manifest, "".join(["{}\t{}\n".format(f.path, p) for f, p in farm]))
-    listing = ctx.actions.declare_file(ctx.attr.name + ".filelist")
-    ctx.actions.write(listing, "".join(["{root}/" + p + "\n" for p in filelist]))
-
-    kpi = "{root}/" + objdir + "/all-kpi.exp" if [a for a in link if a.startswith("-Wl,-exported_symbols_list,")] else ""
-    arguments = ctx.actions.args()
-    extras = " ".join([f.path for f in ctx.files.extra_exports])
-    arguments.add_all([manifest, listing, out, objdir, " ".join(kernel.names), kpi, " ".join(archive_paths), extras])
-    arguments.add_all(argv)
-    ctx.actions.run_shell(
-        inputs = depset([manifest, listing] + [f for f, _ in farm] + ctx.files.extra_exports + [ctx.file._xcode_identity]),
-        outputs = [out],
-        arguments = [arguments],
-        command = """set -e
-root="$PWD/$3.tree"
-manifest="$1"; listing="$2"; out="$PWD/$3"; cwd="$root/$4"; own="$5"; kpi="${{6//\\{{root\\}}/$root}}"
-archives="${{7//\\{{root\\}}/$root}}"; extras=""; for e in $8; do extras="$extras $PWD/$e"; done; shift 8
-/usr/bin/perl -e 'use File::Path qw(make_path); my ($root, $here) = @ARGV[0, 1]; open(M, "<", $ARGV[2]) or die;
-    while (<M>) {{ chomp; my ($src, $dst) = split /\\t/; my $to = "$root/$dst"; (my $dir = $to) =~ s,/[^/]*$,,;
-    make_path($dir); symlink("$here/$src", $to) or die "$to: $!"; }}' "$root" "$PWD" "$manifest"
-mkdir -p "$root/{sdk}/usr/local/lib/kernel/platform"
-sed "s#{{root}}#$root#" "$listing" > "$cwd/link.filelist"
-lto=(); args=(); seen=0
+    if lto:
+        # Run XNU's fat LTO step as a standalone action depending only on XNU's own objects so driver edits hit cache.
+        lto_listing = ctx.actions.declare_file(ctx.attr.name + ".lto.filelist")
+        ctx.actions.write(
+            lto_listing,
+            "".join(["{}\t{}\t{}\n".format(f.path, dst, entry) for f, dst, entry in xnu_entries]),
+        )
+        justlto = ctx.actions.declare_file(ctx.attr.name + ".justlto.o")
+        nonlto_manifest = ctx.actions.declare_file(ctx.attr.name + ".nonlto.links")
+        xnu_defined = ctx.actions.declare_file(ctx.attr.name + ".xnu.defined")
+        lto_args = ctx.actions.args()
+        lto_args.add_all([lto_listing, justlto, nonlto_manifest, xnu_defined, objdir])
+        lto_args.add_all(expand(lto))
+        ctx.actions.run_shell(
+            inputs = depset([lto_listing, ctx.file._xcode_identity] + [f for f, _ in xnu_farm]),
+            outputs = [justlto, nonlto_manifest, xnu_defined],
+            arguments = [lto_args],
+            command = """set -e
+here="$PWD"
+listing="$1"; out_lto="$here/$2"; out_nonlto="$here/$3"; out_defined="$here/$4"; objdir="$5"; shift 5
+root="$here/$2.tree"
+rm -rf "$root"
+trap 'cd "$here" && rm -rf "$root"' EXIT
+cwd="$root/$objdir"
+mkdir -p "$cwd"
+/usr/bin/perl -e '
+    use File::Path qw(make_path);
+    my ($root, $here, $listing, $lto_out, $nonlto_out, $nonlto_manifest) = @ARGV;
+    open(my $in, "<", $listing) or die "$listing: $!";
+    open(my $flto, ">", $lto_out) or die "$lto_out: $!";
+    open(my $fnon, ">", $nonlto_out) or die "$nonlto_out: $!";
+    open(my $fman, ">", $nonlto_manifest) or die "$nonlto_manifest: $!";
+    while (<$in>) {{
+        chomp;
+        my ($src, $dst, $entry) = split /\\t/;
+        my $to = "$root/$dst";
+        (my $dir = $to) =~ s,/[^/]*$,,;
+        make_path($dir);
+        symlink("$here/$src", $to) or die "$to: $!";
+        open(my $fh, "<:raw", "$here/$src") or die "$src: $!";
+        my $buf = "";
+        read($fh, $buf, 4);
+        close($fh);
+        my $actual = $entry;
+        $actual =~ s/\\{{root\\}}/$root/g;
+        if (length($buf) == 4 && unpack("V", $buf) == 0x0b17c0de) {{
+            print $flto "$actual\\n";
+        }} else {{
+            print $fnon "$actual\\n";
+            print $fman "$src\\t$dst\\t$entry\\n";
+        }}
+    }}
+' "$root" "$here" "$listing" "$cwd/ltolink.filelist" "$cwd/nonltolink.filelist" "$out_nonlto"
+lto=()
 for a in "$@"; do
-    a="${{a//\\{{root\\}}/$root}}"; a="${{a//\\{{out\\}}/$out}}"
-    if [ "$a" = --xnu-link-- ]; then seen=1; elif [ $seen = 0 ]; then lto+=("$a"); else args+=("$a"); fi
+    lto+=("${{a//\\{{root\\}}/$root}}")
 done
 cd "$cwd"
-if [ ${{#lto[@]}} -gt 0 ]; then
-    : > ltolink.filelist; : > nonltolink.filelist
-    for o in $(cat link.filelist) $own; do
-        if [ "$(/usr/bin/od -An -N4 -tx4 "$o" | tr -d ' ')" = 0b17c0de ]; then echo "$o" >> ltolink.filelist
-        else echo "$o" >> nonltolink.filelist; fi
-    done
-    SDKROOT={iphoneos_sdk} {clangxx} "${{lto[@]}}"
-fi
+SDKROOT={iphoneos_sdk} {clangxx} "${{lto[@]}}"
+mv "$cwd/justlto.o" "$out_lto"
+{{ echo "$out_lto"; cat nonltolink.filelist; }} > xnu.inputs
+/usr/bin/xargs {nm} -g -U -j < xnu.inputs | /usr/bin/grep '^_' | /usr/bin/sort -u > "$out_defined"
+""".format(clangxx = XCODE_TOOLCHAIN + "/clang++", iphoneos_sdk = IPHONEOS_SDK, nm = XCODE_TOOLCHAIN + "/nm"),
+            env = _env(),
+            mnemonic = "XnuKernelLto",
+            progress_message = "Running XNU LTO ({} objects)".format(len(filelist)),
+            execution_requirements = XCODE_EXECUTION,
+        )
+
+        link_manifest = ctx.actions.declare_file(ctx.attr.name + ".links")
+        link_farm = extra_farm + [(justlto, objdir + "/justlto.o")]
+        ctx.actions.write(link_manifest, "".join(["{}\t{}\n".format(f.path, p) for f, p in link_farm]))
+        arguments = ctx.actions.args()
+        extras = " ".join([f.path for f in ctx.files.extra_exports])
+        arguments.add_all([link_manifest, nonlto_manifest, xnu_defined, out, objdir, kpi, " ".join(archive_paths), extras])
+        arguments.add_all(link_argv)
+        ctx.actions.run_shell(
+            inputs = depset(
+                [link_manifest, justlto, nonlto_manifest, xnu_defined, ctx.file._xcode_identity] +
+                [f for f, _ in xnu_farm] +
+                [f for f, _ in extra_farm] +
+                ctx.files.extra_exports,
+            ),
+            outputs = [out],
+            arguments = [arguments],
+            command = """set -e
+here="$PWD"
+manifest="$1"; nonlto_manifest="$2"; xnu_defined="$here/$3"; out="$here/$4"; objdir="$5"
+root="$here/$4.tree"
+rm -rf "$root"
+trap 'cd "$here" && rm -rf "$root"' EXIT
+cwd="$root/$objdir"
+kpi="${{6//\\{{root\\}}/$root}}"
+archives="${{7//\\{{root\\}}/$root}}"
+extras=""; for e in $8; do extras="$extras $here/$e"; done
+shift 8
+mkdir -p "$cwd" "$root/{sdk}/usr/local/lib/kernel/platform"
+/usr/bin/perl -e '
+    use File::Path qw(make_path);
+    my ($root, $here, $manifest, $nonlto_in, $nonlto_out) = @ARGV;
+    sub link_one {{
+        my ($src, $dst) = @_;
+        my $to = "$root/$dst";
+        (my $dir = $to) =~ s,/[^/]*$,,;
+        make_path($dir);
+        symlink("$here/$src", $to) or die "$to: $!";
+    }}
+    open(my $m, "<", $manifest) or die "$manifest: $!";
+    while (<$m>) {{ chomp; link_one(split /\\t/); }}
+    close($m);
+    open(my $in, "<", $nonlto_in) or die "$nonlto_in: $!";
+    open(my $out, ">", $nonlto_out) or die "$nonlto_out: $!";
+    while (<$in>) {{
+        chomp;
+        my ($src, $dst, $entry) = split /\\t/;
+        link_one($src, $dst);
+        $entry =~ s/\\{{root\\}}/$root/g;
+        print $out "$entry\\n";
+    }}
+' "$root" "$here" "$manifest" "$nonlto_manifest" "$cwd/nonltolink.filelist"
+args=()
+for a in "$@"; do
+    a="${{a//\\{{root\\}}/$root}}"; a="${{a//\\{{out\\}}/$out}}"
+    args+=("$a")
+done
+cd "$cwd"
 if [ -n "$kpi" ]; then
-    {{ [ -e justlto.o ] && echo justlto.o
-       if [ -e nonltolink.filelist ]; then cat nonltolink.filelist; else cat link.filelist; printf '%s\\n' $own; fi
-       printf '%s\\n' $archives; }} > kpi.inputs
-    /usr/bin/xargs {nm} -g -U -j < kpi.inputs | /usr/bin/grep '^_' | /usr/bin/sort -u > kpi.defined
+    {{
+        cat "$xnu_defined"
+        printf '%s\\n' $archives | /usr/bin/xargs {nm} -g -U -j | /usr/bin/grep '^_' || true
+    }} | /usr/bin/sort -u > kpi.defined
     /usr/bin/awk -v dropped=kpi.dropped 'FILENAME == ARGV[1] {{ d[$1] = 1; next }}
         FILENAME == ARGV[2] {{ if ($1 in d) d[$2] = 1; next }}
         /^[[:space:]]*#/ || /[*?[]/ || ($1 in d) {{ print; next }}
@@ -267,13 +367,84 @@ if [ -n "$kpi" ]; then
     rm "$kpi"; mv kpi.exp "$kpi"
 fi
 {clangxx} "${{args[@]}}"
-if LC_ALL=C grep -qF "$PWD" "$out"; then echo "the kernel names the execution root $PWD" >&2; exit 1; fi
-""".format(sdk = _MAKE_SDKROOT, clangxx = XCODE_TOOLCHAIN + "/clang++", iphoneos_sdk = IPHONEOS_SDK, nm = XCODE_TOOLCHAIN + "/nm"),
-        env = _env(),
-        mnemonic = "XnuKernelLink",
-        progress_message = "Linking XNU's kernel ({} objects and the ios-on-switch-lmao archives)".format(len(filelist)),
-        execution_requirements = XCODE_EXECUTION,
-    )
+if LC_ALL=C grep -qF "$here" "$out"; then echo "the kernel names the execution root $here" >&2; exit 1; fi
+""".format(sdk = _MAKE_SDKROOT, clangxx = XCODE_TOOLCHAIN + "/clang++", nm = XCODE_TOOLCHAIN + "/nm"),
+            env = _env(),
+            mnemonic = "XnuKernelLink",
+            progress_message = "Linking XNU's kernel (LTO object and the ios-on-switch-lmao archives)",
+            execution_requirements = XCODE_EXECUTION,
+        )
+    else:
+        farm = xnu_farm + extra_farm
+        manifest = ctx.actions.declare_file(ctx.attr.name + ".links")
+        ctx.actions.write(manifest, "".join(["{}\t{}\n".format(f.path, p) for f, p in farm]))
+        listing = ctx.actions.declare_file(ctx.attr.name + ".filelist")
+        ctx.actions.write(listing, "".join(["{root}/" + p + "\n" for p in filelist]))
+        sym_files = [f for t in ctx.attr.components for f in t[XnuObjectsInfo].symbols] if has_kpi else []
+        sym_list_file = None
+        sym_list_arg = ""
+        if has_kpi:
+            sym_list_file = ctx.actions.declare_file(ctx.attr.name + ".symbols.list")
+            ctx.actions.write(sym_list_file, "".join([f.path + "\n" for f in sym_files]))
+            sym_list_arg = sym_list_file.path
+        arguments = ctx.actions.args()
+        extras = " ".join([f.path for f in ctx.files.extra_exports])
+        arguments.add_all([manifest, listing, out, objdir, " ".join(kernel.names), kpi, " ".join(archive_paths), extras, sym_list_arg])
+        arguments.add_all(link_argv)
+        link_inputs = [manifest, listing, ctx.file._xcode_identity] + [f for f, _ in farm] + ctx.files.extra_exports + sym_files
+        if sym_list_file != None:
+            link_inputs.append(sym_list_file)
+        ctx.actions.run_shell(
+            inputs = depset(link_inputs),
+            outputs = [out],
+            arguments = [arguments],
+            command = """set -e
+here="$PWD"
+manifest="$1"; listing="$2"; out="$here/$3"; objdir="$4"; own="$5"
+root="$here/$3.tree"
+rm -rf "$root"
+trap 'cd "$here" && rm -rf "$root"' EXIT
+cwd="$root/$objdir"
+kpi="${{6//\\{{root\\}}/$root}}"
+archives="${{7//\\{{root\\}}/$root}}"
+extras=""; for e in $8; do extras="$extras $here/$e"; done
+syms_list="$9"
+shift 9
+/usr/bin/perl -e 'use File::Path qw(make_path); my ($root, $here) = @ARGV[0, 1]; open(M, "<", $ARGV[2]) or die;
+    while (<M>) {{ chomp; my ($src, $dst) = split /\\t/; my $to = "$root/$dst"; (my $dir = $to) =~ s,/[^/]*$,,;
+    make_path($dir); symlink("$here/$src", $to) or die "$to: $!"; }}' "$root" "$here" "$manifest"
+mkdir -p "$root/{sdk}/usr/local/lib/kernel/platform"
+sed "s#{{root}}#$root#" "$listing" > "$cwd/link.filelist"
+args=()
+for a in "$@"; do
+    a="${{a//\\{{root\\}}/$root}}"; a="${{a//\\{{out\\}}/$out}}"
+    args+=("$a")
+done
+cd "$cwd"
+if [ -n "$kpi" ]; then
+    {{
+        if [ -n "$syms_list" ] && [ -s "$here/$syms_list" ]; then
+            sed "s#^#$here/#" "$here/$syms_list" | /usr/bin/xargs /usr/bin/awk '$1 == "g" && $2 ~ /^_/ {{ print $2 }}'
+        else
+            cat link.filelist | /usr/bin/xargs {nm} -g -U -j | /usr/bin/grep '^_' || true
+        fi
+        printf '%s\\n' $own $archives | /usr/bin/xargs {nm} -g -U -j | /usr/bin/grep '^_' || true
+    }} | /usr/bin/sort -u > kpi.defined
+    /usr/bin/awk -v dropped=kpi.dropped 'FILENAME == ARGV[1] {{ d[$1] = 1; next }}
+        FILENAME == ARGV[2] {{ if ($1 in d) d[$2] = 1; next }}
+        /^[[:space:]]*#/ || /[*?[]/ || ($1 in d) {{ print; next }}
+        NF {{ print $1 > dropped }}' kpi.defined "$cwd/all-alias.exp" "$kpi" > kpi.exp
+    for e in $extras; do /usr/bin/grep -v '^#' "$e" >> kpi.exp; done
+    rm "$kpi"; mv kpi.exp "$kpi"
+fi
+{clangxx} "${{args[@]}}"
+if LC_ALL=C grep -qF "$here" "$out"; then echo "the kernel names the execution root $here" >&2; exit 1; fi
+""".format(sdk = _MAKE_SDKROOT, clangxx = XCODE_TOOLCHAIN + "/clang++", nm = XCODE_TOOLCHAIN + "/nm"),
+            env = _env(),
+            mnemonic = "XnuKernelLink",
+            progress_message = "Linking XNU's kernel ({} objects and the ios-on-switch-lmao archives)".format(len(filelist)),
+            execution_requirements = XCODE_EXECUTION,
+        )
     prelink, cuts, deferred = [], [], []
     for target in ctx.attr.inputs:
         if KernelObjectsInfo in target:
@@ -369,7 +540,7 @@ def xnu_kernel_for(version, name, **kwargs):
     kwargs.setdefault("components", xnu_components(version))
     kwargs.setdefault("kernel_objects", cfg + "objects")
     kwargs.setdefault("kpi_list", cfg + "all_kpi_exp")
-    kwargs.setdefault("sdkroot", pkg + ":sdkroot_files")
+    kwargs.setdefault("sdkroot", pkg + ":firehose_lib")
     kwargs.setdefault("symbolsets", cfg + "symbolsets_plist")
     xnu_kernel_rule(
         name = name,

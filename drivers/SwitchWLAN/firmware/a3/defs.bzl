@@ -1,11 +1,13 @@
 """Build a Cortex-R4 bootstrap in its bounded persistent firmware island, and the ELF images its CPU tests run."""
 
 load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel/platforms:transitions.bzl", "firmware_transition")
 
 _TOOLCHAIN_ATTRS = {
     "_gcc": attr.label(default = "@arm_none_eabi//:bin/arm-none-eabi-gcc", executable = True, allow_single_file = True, cfg = "exec"),
     "_objcopy": attr.label(default = "@arm_none_eabi//:bin/arm-none-eabi-objcopy", executable = True, allow_single_file = True, cfg = "exec"),
-    "_toolchain": attr.label(default = "@arm_none_eabi//:all"),
+    "_toolchain": attr.label(default = "@arm_none_eabi//:all", cfg = "exec"),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
 }
 
 A3_FIRMWARE = "//drivers/SwitchWLAN:firmware/brcm/brcmfmac4356A3-pcie.bin"
@@ -49,6 +51,63 @@ _LTO = (
     ("_lto", ["-flto"]),
 )
 
+_PAYLOAD_BASE_CFLAGS = [
+    "-mcpu=cortex-r4",
+    "-mthumb",
+    "-mfloat-abi=soft",
+    "-mno-unaligned-access",
+    "-Os",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-fno-stack-protector",
+    "-fno-unwind-tables",
+    "-fno-asynchronous-unwind-tables",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-nostdlib",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+]
+
+_PAYLOAD_BASE_ASMFLAGS = [
+    "-mcpu=cortex-r4",
+    "-mthumb",
+    "-mfloat-abi=soft",
+    "-mno-unaligned-access",
+    "-ffreestanding",
+    "-nostdlib",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+]
+
+_CANDIDATE_DEFINES = [
+    "-DSWITCH_A3_CANDIDATE=1",
+    "-DSWITCH_A3_INIT_RECLAIM=1",
+    "-DSWITCH_A3_SECURITY=1",
+    "-DSWITCH_A3_FULLMAC_AWDL=1",
+    "-DSWITCH_A3_ROM_LIBC=1",
+]
+
+_CANDIDATE_OPTFLAGS = [
+    "-fipa-pta",
+    "-fmerge-all-constants",
+    "-fno-caller-saves",
+    "-fno-schedule-insns2",
+    "-fno-optimize-sibling-calls",
+    "-fno-ipa-bit-cp",
+    "-fno-tree-vrp",
+    "-fno-tree-tail-merge",
+    "-fno-tree-dominator-opts",
+    "-fno-if-conversion",
+    "-fno-move-loop-invariants",
+    "-fno-reorder-blocks",
+    "-fno-bit-tests",
+    "-fno-lra-remat",
+    "-fno-inline-small-functions",
+]
+
 def _link(ctx, elf, flags, srcs, inputs):
     args = ctx.actions.args()
     args.add_all(flags)
@@ -64,59 +123,51 @@ def _link(ctx, elf, flags, srcs, inputs):
         env = {"PATH": "/usr/bin:/bin"},
     )
 
-def _payload_impl(ctx):
-    elf = ctx.actions.declare_file(ctx.label.name + ".elf")
-    flags = [
-        "-mcpu=cortex-r4",
-        "-mthumb",
-        "-mfloat-abi=soft",
-        "-mno-unaligned-access",
-        "-Os",
-        "-ffreestanding",
-        "-fno-builtin",
-        "-fno-stack-protector",
-        "-fno-unwind-tables",
-        "-fno-asynchronous-unwind-tables",
-        "-ffunction-sections",
-        "-fdata-sections",
-        "-nostdlib",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wl,--build-id=none,--gc-sections,--fatal-warnings,--no-warn-rwx-segments",
-    ]
-    flags.append("-DDEVELOPMENT=" + ("1" if ctx.attr.development else "0"))
+def _payload_build_impl(ctx):
+    defines = ["-DDEVELOPMENT=" + ("1" if ctx.attr.development else "0")]
+    if ctx.attr.candidate:
+        defines += _CANDIDATE_DEFINES
+    c_flags = list(_PAYLOAD_BASE_CFLAGS) + defines
+    asm_flags = list(_PAYLOAD_BASE_ASMFLAGS) + defines
     if ctx.attr.lto:
-        flags.extend([
+        c_flags.append("-flto")
+    if ctx.attr.candidate:
+        c_flags += _CANDIDATE_OPTFLAGS
+
+    objs = []
+    for idx, src in enumerate(ctx.files.srcs):
+        obj = ctx.actions.declare_file("{}_objs/{}_{}.o".format(ctx.label.name, idx, src.basename.rsplit(".", 1)[0]))
+        args = ctx.actions.args()
+        args.add_all(asm_flags if src.extension == "S" else c_flags)
+        args.add("-c", src)
+        args.add("-o", obj)
+        ctx.actions.run(
+            executable = ctx.executable._gcc,
+            arguments = [args],
+            inputs = [src] + ctx.files.hdrs,
+            tools = ctx.files._toolchain,
+            outputs = [obj],
+            mnemonic = "WlanA3Compile",
+            progress_message = "Compiling " + src.short_path,
+            env = {"PATH": "/usr/bin:/bin"},
+        )
+        objs.append(obj)
+
+    elf = ctx.actions.declare_file(ctx.label.name + ".elf")
+    link_flags = list(_PAYLOAD_BASE_CFLAGS) + [
+        "-Wl,--build-id=none,--gc-sections,--fatal-warnings,--no-warn-rwx-segments",
+    ] + defines
+    if ctx.attr.lto:
+        link_flags.extend([
             "-flto",
             "-flto-partition=one",
         ])
     if ctx.attr.candidate:
-        flags.append("-DSWITCH_A3_CANDIDATE=1")
-        flags.append("-DSWITCH_A3_INIT_RECLAIM=1")
-        flags.append("-DSWITCH_A3_SECURITY=1")
-        flags.append("-DSWITCH_A3_FULLMAC_AWDL=1")
-        flags.append("-DSWITCH_A3_ROM_LIBC=1")
-        flags.extend([
-            "-fipa-pta",
-            "-fmerge-all-constants",
-            "-fno-caller-saves",
-            "-fno-schedule-insns2",
-            "-fno-optimize-sibling-calls",
-            "-fno-ipa-bit-cp",
-            "-fno-tree-vrp",
-            "-fno-tree-tail-merge",
-            "-fno-tree-dominator-opts",
-            "-fno-if-conversion",
-            "-fno-move-loop-invariants",
-            "-fno-reorder-blocks",
-            "-fno-bit-tests",
-            "-fno-lra-remat",
-            "-fno-inline-small-functions",
-        ])
-    flags.extend(["-Wl,--undefined=" + symbol for symbol in ctx.attr.retain_symbols])
-    flags.extend(["-T", ctx.file.link_script.path])
-    _link(ctx, elf, flags, ctx.files.srcs, ctx.files.srcs + ctx.files.hdrs + [ctx.file.link_script])
+        link_flags.extend(_CANDIDATE_OPTFLAGS)
+    link_flags.extend(["-Wl,--undefined=" + symbol for symbol in ctx.attr.retain_symbols])
+    link_flags.extend(["-T", ctx.file.link_script.path])
+    _link(ctx, elf, link_flags, objs, objs + [ctx.file.link_script])
+
     binary = ctx.actions.declare_file(ctx.label.name + ".bin")
     ctx.actions.run(
         executable = ctx.executable._objcopy,
@@ -126,7 +177,7 @@ def _payload_impl(ctx):
         outputs = [binary],
         mnemonic = "WlanA3Objcopy",
     )
-    header = ctx.outputs.header
+    header = ctx.actions.declare_file(ctx.attr.header_name)
     ctx.actions.run(
         executable = ctx.executable._header,
         arguments = [elf.path, binary.path, header.path] + (["--candidate"] if ctx.attr.candidate else []),
@@ -139,13 +190,14 @@ def _payload_impl(ctx):
         OutputGroupInfo(elf = depset([elf]), binary = depset([binary])),
     ]
 
-switch_wlan_a3_payload = rule(
-    implementation = _payload_impl,
+_switch_wlan_a3_payload_build = rule(
+    implementation = _payload_build_impl,
+    cfg = firmware_transition,
     attrs = _TOOLCHAIN_ATTRS | {
         "srcs": attr.label_list(allow_files = [".c", ".S"], mandatory = True),
         "hdrs": attr.label_list(allow_files = [".h"]),
         "link_script": attr.label(allow_single_file = True, mandatory = True),
-        "header": attr.output(mandatory = True),
+        "header_name": attr.string(mandatory = True),
         "development": attr.bool(default = False),
         "retain_symbols": attr.string_list(),
         "lto": attr.bool(default = False),
@@ -153,6 +205,45 @@ switch_wlan_a3_payload = rule(
         "_header": attr.label(default = ":payload_header", executable = True, cfg = "exec"),
     },
 )
+
+def _payload_export_impl(ctx):
+    built_header = ctx.attr.built[DefaultInfo].files.to_list()[0]
+    ctx.actions.symlink(output = ctx.outputs.header, target_file = built_header)
+    groups = ctx.attr.built[OutputGroupInfo]
+    elf = ctx.actions.declare_file(ctx.label.name + ".elf")
+    binary = ctx.actions.declare_file(ctx.label.name + ".bin")
+    ctx.actions.symlink(output = elf, target_file = groups.elf.to_list()[0])
+    ctx.actions.symlink(output = binary, target_file = groups.binary.to_list()[0])
+    return [
+        DefaultInfo(files = depset([ctx.outputs.header])),
+        OutputGroupInfo(elf = depset([elf]), binary = depset([binary])),
+    ]
+
+_switch_wlan_a3_payload_export = rule(
+    implementation = _payload_export_impl,
+    attrs = {
+        "built": attr.label(mandatory = True),
+        "header": attr.output(mandatory = True),
+    },
+)
+
+def switch_wlan_a3_payload(name, header, **kwargs):
+    visibility = kwargs.pop("visibility", None)
+    tags = kwargs.pop("tags", None)
+    _switch_wlan_a3_payload_build(
+        name = name + "_built",
+        header_name = name + "_built.h",
+        tags = tags,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    _switch_wlan_a3_payload_export(
+        name = name,
+        built = ":" + name + "_built",
+        header = header,
+        tags = tags,
+        visibility = visibility,
+    )
 
 def _test_image_impl(ctx):
     elf = ctx.actions.declare_file(ctx.label.name + ".elf")
@@ -162,6 +253,7 @@ def _test_image_impl(ctx):
 
 switch_wlan_a3_test_image = rule(
     implementation = _test_image_impl,
+    cfg = firmware_transition,
     doc = "One gcc compile and link of a CPU test's sources, in srcs order, into <name>.elf.",
     attrs = _TOOLCHAIN_ATTRS | {
         "srcs": attr.label_list(allow_files = [".c", ".S"], mandatory = True),

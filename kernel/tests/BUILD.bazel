@@ -1,5 +1,4 @@
 # Host tests of XNU changes and kernel/switch units (`bazel test //kernel/tests:all`).
-load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
@@ -8,6 +7,7 @@ load(
     "XNU_VERSIONS",
     "copy_switch_header",
     "copy_switch_headers",
+    "symlink_file",
     "xnu_extract_both",
     "xnu_harness_lib",
     "xnu_test",
@@ -102,8 +102,8 @@ xnu_test(
         "srcs",
     ],
     xnu_data = [
-        "bsd:all",
-        "osfmk:all",
+        "bsd:c_srcs",
+        "osfmk:c_srcs",
     ],
 )
 
@@ -841,10 +841,9 @@ copy_switch_header("switch/prefs.h")
 
 host_library(
     name = "prefs",
-    # The headers: prefs.c's private ones beside it.
     srcs = [
+        "//kernel/switch:boot/bplist.h",
         "//kernel/switch:boot/prefs.c",
-        "//kernel/switch:headers",
     ],
     hdrs = ["switch/prefs.h"],
     includes = ["."],
@@ -2127,7 +2126,7 @@ _LZFSE_HDRS = [
 ]
 
 [
-    copy_file(
+    symlink_file(
         name = "lzfse_hdr_" + h.replace(".", "_"),
         src = "@lzfse//:src/" + h,
         out = "lzfse_inc/" + h,

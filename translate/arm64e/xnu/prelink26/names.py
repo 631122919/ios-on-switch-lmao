@@ -42,10 +42,10 @@ def mangle_class(c):
     return "N" + "".join("%d%s" % (len(p), p) for p in parts) + "E"
 
 
-def load_ours():
-    k = Fileset(OURS)
+def load_ours(ours_path=None, ours_nm_path=None):
+    k = Fileset(ours_path or paths.OURS)
     by_name, by_addr, ordered = {}, collections.defaultdict(set), []
-    for l in open(paths.work("ours.nm")):
+    for l in open(ours_nm_path or paths.work("ours.nm")):
         a, t, n = l.split()
         a = int(a, 16)
         by_name.setdefault(n, a); by_addr[a].add(n); ordered.append((a, n))
@@ -54,9 +54,28 @@ def load_ours():
     return k, by_name, by_addr, sorted(set(ordered)), is_func
 
 
-def main():
-    kc = KC(KCPATH)
-    ours, oname, oaddr, osorted, ofunc = load_ours()
+def run(
+    kc=None,
+    *,
+    kc_path=None,
+    ours_path=None,
+    ours_nm_path=None,
+    cpp_path=None,
+    symbols_path=None,
+    symbolsets_path=None,
+    closure_path=None,
+    kc17_index_path=None,
+    kc17_path=None,
+    out_path=None,
+    disc_cache_path=None,
+    clang=None,
+    macosx_sdk=None,
+    quiet=False,
+):
+    kc_file = kc_path or paths.KERNELCACHE
+    if kc is None:
+        kc = KC(kc_file)
+    ours, oname, oaddr, osorted, ofunc = load_ours(ours_path, ours_nm_path)
     kernel_ext = [(s["va"], s["va"] + s["size"]) for s in kc.entry_segs(kc.entry["com.apple.kernel"][1]) if s["size"]]
     def in_kernel(a): return any(lo <= a < hi for lo, hi in kernel_ext)
     fix = {}
@@ -79,7 +98,7 @@ def main():
 
     # 1. vtables, each slot checked against its arm64e PAC discriminator
     from ptrauth_disc import discriminators
-    cpp = json.load(open(paths.work("cpp26.json")))
+    cpp = json.load(open(cpp_path or paths.work("cpp26.json")))
     kcls = {c["class"]: c for c in cpp if c["bundle"] == "com.apple.kernel"}
     meta_of = {}                       # our gMetaClass address -> class
     for c in kcls:
@@ -151,7 +170,12 @@ def main():
             r = our_slot(c["class"], j)
             ours_slots.append((j, r, root_name(c["class"], j)))
         per_class[c["class"]] = (c, ours_slots)
-    disc = discriminators([x[2] for c, sl in per_class.values() for x in sl if x[2]])
+    disc = discriminators(
+        [x[2] for c, sl in per_class.values() for x in sl if x[2]],
+        cache_path=disc_cache_path,
+        clang=clang,
+        macosx_sdk=macosx_sdk,
+    )
     for cls, (c, sl) in per_class.items():
         by_disc = collections.defaultdict(list)
         for j, r, root in sl:
@@ -180,7 +204,7 @@ def main():
     # 3. ipsw: the C++ classes' metaclass and vtable symbols it finds, and its signature names (strings, callers) of
     # this Darwin version's functions. A signature can land on the wrong function (vfs_addtrigger on lck_rw_free,
     # cpu_boot_thread on ml_processor_register), so its names wait for the GOT order to check them.
-    sym = json.load(open(paths.work("sym/kernelcache.decompressed.symbols.json")))
+    sym = json.load(open(symbols_path or paths.work("sym/kernelcache.decompressed.symbols.json")))
     signatures = {}
     for a, n in ((int(a), n) for a, n in sym.items()):
         if not in_kernel(a): continue
@@ -234,8 +258,17 @@ def main():
         if n.endswith("_children") and n in oname and not ofunc(oname[n]): assign(a, n, "sysctl tree")
         elif n.startswith("_sysctl_handle_") and n in oname and a in fset: assign(a, n, "sysctl handler")
     # 2. GOT order
-    d17, kn17, names17, kexts17, gots17 = kc17.load()
-    universe = set(l.strip() for l in open(paths.work("symbolsets26.txt")))
+    if kc17_index_path:
+        kc17_idx = json.load(open(kc17_index_path))
+        imports17 = kc17_idx["imports17"]
+        alias17 = {n: set(v) for n, v in kc17_idx["alias17"].items()}
+    else:
+        d17, kn17, names17, kexts17, gots17 = kc17.load(kc17_path)
+        imports17 = {bid: sorted(set(n for t, ns in seq for n in ns)) for bid, seq in gots17.items()}
+        alias17 = {}
+        for a17, ns in kn17.items():
+            for n in ns: alias17.setdefault(n, set()).update(ns)
+    universe = set(l.strip() for l in open(symbolsets_path or paths.work("symbolsets26.txt")))
     gots26 = {}
     for bid, vm, fo in kc.entries[1:]:
         secs = []
@@ -244,7 +277,6 @@ def main():
                 if sec["name"] in ("__auth_got", "__got") and sec["size"]:
                     secs.append((sec["name"], [fix.get(sec["va"] + 8 * i, (None, None))[0] for i in range(sec["size"] // 8)]))
         gots26[bid] = secs
-    imports17 = {bid: sorted(set(n for t, ns in seq for n in ns)) for bid, seq in gots17.items()}
     # every kernel entry of every GOT section: address -> [(section key, position)]
     secs_k = {}
     occ = collections.defaultdict(list)
@@ -253,9 +285,6 @@ def main():
             ks = [a for a in seq if a is not None and in_kernel(a)]
             key = (bid, secname); secs_k[key] = ks
             for j, a in enumerate(ks): occ[a].append((key, j))
-    alias17 = {}
-    for a17, ns in kn17.items():
-        for n in ns: alias17.setdefault(n, set()).update(ns)
     def aliases(n):
         out = {n} | alias17.get(n, set())
         if n in oname: out |= oaddr[oname[n]]
@@ -450,8 +479,8 @@ def main():
         if len(own) == 1: assign(a, own[0], "function name string")
     # a signature name or a pin stands only where the GOT order of every section holding the address allows it, and
     # never against a derived name
-    needed = json.load(open(paths.work("closure.json")))
-    needed = set(needed["kernel_targets"]) | set(needed["kernel_branch_targets"])
+    cl = json.load(open(closure_path or paths.work("closure.json")))
+    needed = set(cl["kernel_targets"]) | set(cl["kernel_branch_targets"])
     for a, n in sysctl_names.items():
         if n.endswith("_children") or n.startswith("_sysctl_handle_"): continue
         if a in needed and a not in names and n in oname and not ofunc(oname[n]) and (a not in occ or fits(a, n)):
@@ -465,7 +494,7 @@ def main():
         else:
             assign(a, n, "signature")
     pins_redundant, pin_conflicts = [], []
-    for a, n in pinned_names.names_for(KCPATH).items():
+    for a, n in pinned_names.names_for(kc_file).items():
         if n not in oname:
             pin_conflicts.append((hex(a), n, "not in our kernel", ""))
         elif a in names:
@@ -485,13 +514,11 @@ def main():
             retracted.append((hex(a), names.pop(a), source.pop(a)))
         derive()
     rejected = stats["rejected"]; rounds = stats["got rounds"]
-    print("call graph named", stats["callgraph named"])
-    cl = json.load(open(paths.work("closure.json")))
     need = sorted(set(cl["kernel_targets"]) | set(cl["kernel_branch_targets"]))
     order_violations = [(hex(a), names[a], source[a]) for a in need if a in names and a in occ and not fits(a, names[a])]
     # after the GOT-order audit: a shim's name is ours, not the one the kexts imported
     shim_conflicts = []
-    for a, (n, why) in shims.shims_for(KCPATH).items():
+    for a, (n, why) in shims.shims_for(kc_file).items():
         if a in names or n not in oname:
             shim_conflicts.append((hex(a), n, names.get(a, "not in our kernel"), source.get(a, "")))
         else:
@@ -504,28 +531,36 @@ def main():
     for key, ks in secs_k.items():
         kn = [names[a] for a in ks if a in names]
         viol += sum(1 for x, y in zip(kn, kn[1:]) if not min(aliases(x)) < max(aliases(y)))
-    print("GOT gap fills rejected by another section's order:", rejected, "order violations after:", viol)
     got = [a for a in need if a in names]
-    print("vtables:", dict(vt_stats), "slots", len(vt_slots))
-    print("GOT rounds", rounds, "names total", len(names), collections.Counter(source.values()))
-    print("conflicts", len(conflicts)); [print("  ", c) for c in conflicts[:10]]
-    print("signatures rejected", len(rejected_signatures), "pins redundant", len(pins_redundant),
-          "pin conflicts", len(pin_conflicts), "needed names out of GOT order", len(order_violations),
-          "retracted", len(retracted), "shim conflicts", len(shim_conflicts), "shapes checked", len(checked),
-          "shape mismatches", len(shape_mismatches))
-    print("kept kexts need", len(need), "named", len(got), "by source", collections.Counter(source[a] for a in got))
+    if not quiet:
+        print("call graph named", stats["callgraph named"])
+        print("GOT gap fills rejected by another section's order:", rejected, "order violations after:", viol)
+        print("vtables:", dict(vt_stats), "slots", len(vt_slots))
+        print("GOT rounds", rounds, "names total", len(names), collections.Counter(source.values()))
+        print("conflicts", len(conflicts)); [print("  ", c) for c in conflicts[:10]]
+        print("signatures rejected", len(rejected_signatures), "pins redundant", len(pins_redundant),
+              "pin conflicts", len(pin_conflicts), "needed names out of GOT order", len(order_violations),
+              "retracted", len(retracted), "shim conflicts", len(shim_conflicts), "shapes checked", len(checked),
+              "shape mismatches", len(shape_mismatches))
+        print("kept kexts need", len(need), "named", len(got), "by source", collections.Counter(source[a] for a in got))
     missing = [a for a in need if a not in names]
-    json.dump({"names": {hex(a): n for a, n in names.items()}, "source": {hex(a): s for a, s in source.items()},
-               "missing": [hex(a) for a in missing], "conflicts": conflicts, "vt_slots": vt_slots,
-               "rejected_signatures": rejected_signatures, "pins_redundant": pins_redundant,
-               "pin_conflicts": pin_conflicts, "order_violations": order_violations, "retracted": retracted,
-               "shim_conflicts": shim_conflicts, "shapes_checked": [hex(a) for a in sorted(checked)],
-               "shape_mismatches": shape_mismatches},
-              open(paths.work("kernel-names.json"), "w"), indent=0)
+    result = {"names": {hex(a): n for a, n in names.items()}, "source": {hex(a): s for a, s in source.items()},
+              "missing": [hex(a) for a in missing], "conflicts": conflicts, "vt_slots": vt_slots,
+              "rejected_signatures": rejected_signatures, "pins_redundant": pins_redundant,
+              "pin_conflicts": pin_conflicts, "order_violations": order_violations, "retracted": retracted,
+              "shim_conflicts": shim_conflicts, "shapes_checked": [hex(a) for a in sorted(checked)],
+              "shape_mismatches": shape_mismatches}
+    with open(out_path or paths.work("kernel-names.json"), "w") as f:
+        json.dump(result, f, indent=0)
     if pin_conflicts or order_violations or shim_conflicts or shape_mismatches:
         raise SystemExit("names.py: a pin or shim against what the kernelcache shows, a name out of GOT order, or a "
                          "binding whose instructions are not our function's:\n" +
                          "\n".join(map(str, pin_conflicts + order_violations + shim_conflicts + shape_mismatches)))
+    return result
+
+
+def main():
+    run()
 
 if __name__ == "__main__":
     main()

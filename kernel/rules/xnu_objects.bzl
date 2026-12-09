@@ -38,7 +38,7 @@ XnuObjectsInfo = provider(
         "config": "the XNU kernel config (DEVELOPMENT, RELEASE)",
         "names": "make's object names (ast.o, IOService.cpo, ...), parallel to objects",
         "objects": "list of File, link order",
-        "symbols": "per object, the names it defines (\"g _x\" global, \"a _x\" any), parallel to objects",
+        "symbols": "list of File, sharded defined-symbol lists (\"g _x\" global, \"a _x\" any)",
     },
 )
 
@@ -85,14 +85,6 @@ def _one(target):
 def _files(attr):
     target = _one(attr)
     return target.files.to_list() if target else []
-
-def _dir_of(files, suffix, what):
-    """The directory a file group's files hang from: the prefix of the first path containing suffix."""
-    for f in files:
-        at = f.path.find(suffix)
-        if at >= 0:
-            return f.path[:at]
-    fail("no {} ({}) in {}".format(what, suffix, [f.path for f in files[:3]]))
 
 def _maps(places, gen, relative, legacy_xnu):
     """-fdebug-prefix-map/-fmacro-prefix-map flags: every input directory to its make spelling."""
@@ -160,22 +152,47 @@ def _genassym(ctx, feature_configuration, cc_toolchain, recipe, places, maps, co
     )
     return assym
 
-def _symbols(ctx, obj, base):
-    """The names one object defines, as kernel_names.py lists them (nm -g -U -j: "g", nm -U -j: "a")."""
-    out = ctx.actions.declare_file("{}_symbols/{}.names".format(ctx.label.name, base))
-    ctx.actions.run_shell(
-        inputs = [obj],
-        outputs = [out],
-        arguments = [XCODE_TOOLCHAIN + "/nm", obj.path, out.path],
-        command = """set -o pipefail
-{ "$1" -g -U -j "$2" | /usr/bin/sed -n 's/^\\(_.*\\)$/g \\1/p'; "$1" -U -j "$2" | /usr/bin/sed -n 's/^\\(_.*\\)$/a \\1/p'; } > "$3"
+def _hex8(text):
+    return ("00000000" + ("%x" % (hash(text) & 0xffffffff)))[-8:]
+
+def _symbols_shards(ctx, objects, names):
+    """Sharded symbol lists for a component (single-pass nm -U: "g _x" global, "a _x" any)."""
+    if not objects:
+        return []
+    n = len(objects)
+    num_shards = 16 if n > 200 else (8 if n > 64 else (4 if n > 16 else 1))
+    buckets = [[] for _ in range(num_shards)]
+    for obj, base in zip(objects, names):
+        buckets[(hash(base) & 0xffffffff) % num_shards].append(obj)
+    outs = []
+    for idx, bucket in enumerate(buckets):
+        if not bucket:
+            continue
+        out = ctx.actions.declare_file("{}_symbols/shard_{}.names".format(ctx.label.name, ("00" + str(idx))[-2:]))
+        args = ctx.actions.args()
+        args.add(XCODE_TOOLCHAIN + "/nm")
+        args.add(out)
+        args.add_all(bucket)
+        ctx.actions.run_shell(
+            inputs = bucket + [ctx.file._xcode_identity],
+            outputs = [out],
+            arguments = [args],
+            command = """set -o pipefail
+nm="$1"; out="$2"; shift 2
+"$nm" -U "$@" | /usr/bin/awk 'NF >= 3 && $2 ~ /^[A-Za-z]$/ && $3 ~ /^_/ { if ($2 ~ /^[A-Z]$/) print "g", $3; print "a", $3 }' | /usr/bin/sort -u > "$out"
 """,
-        env = {"DEVELOPER_DIR": DEVELOPER_DIR, "LC_ALL": "C", "PATH": "/usr/bin:/bin"},
-        mnemonic = "XnuSymbols",
-        progress_message = "Listing the names {} defines".format(base),
-        execution_requirements = {"requires-darwin": ""},
-    )
-    return out
+            env = {"DEVELOPER_DIR": DEVELOPER_DIR, "LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+            mnemonic = "XnuSymbols",
+            progress_message = "Listing defined symbols for {} shard {}/{} ({} objects)".format(
+                ctx.attr.component,
+                idx + 1,
+                num_shards,
+                len(bucket),
+            ),
+            execution_requirements = {"requires-darwin": ""},
+        )
+        outs.append(out)
+    return outs
 
 def _xnu_objects_impl(ctx):
     cc_toolchain = find_cc_toolchain(ctx)
@@ -191,27 +208,28 @@ def _xnu_objects_impl(ctx):
     comp = ctx.attr.component
     xnu = ctx.label.package.rpartition("/")[0]
     gen_srcs = _files(ctx.attr.gen_srcs)
-    gen_hdrs = _files(ctx.attr.gen_hdrs)
-    export_hdrs = _files(ctx.attr.export_hdrs)
-    sdkroot = _files(ctx.attr.sdkroot)
     owner = _one(ctx.attr.owner_header).files.to_list()[0]
     ignorelists = _files(ctx.attr.ignorelists)
+    san_dir = ignorelists[0].dirname
+    if not san_dir.endswith("/san"):
+        fail("{}: unexpected ignorelists dir {}".format(ctx.label, san_dir))
+    obj_root = san_dir[:-len("/san")] + "/obj"
     objdir = "{}_ARM64_BCM2837".format(config)
     if comp == "config":
         gen_path = gen_srcs[0].dirname
         legacy_gen = tuple([v + "/" + objdir for v in _LEGACY_COMMON.obj])
     else:
-        gen_path = _dir_of(gen_hdrs, "/meta_features.h", "meta_features.h")
+        gen_path = "{}/{}/{}/{}".format(obj_root, objdir, comp, config)
         legacy_gen = tuple(["{}/{}/{}/{}".format(v, objdir, comp, config) for v in _LEGACY_COMMON.obj])
     gen = struct(path = gen_path, legacy = legacy_gen)
     places = {
-        "{export}": _dir_of(export_hdrs, "/EXPORT_HDRS/", "EXPORT_HDRS") + "/EXPORT_HDRS",
+        "{export}": obj_root + "/EXPORT_HDRS",
         "{kernel_virt_base}": kernel_virt_base(ctx.attr._kind[BuildSettingInfo].value),
         "{gen}": gen_path,
         "{owner_dir}": owner.dirname,
         "{owner_header}": owner.path,
-        "{san}": ignorelists[0].dirname,
-        "{sdkroot}": _dir_of(sdkroot, "/usr/local/include/", "the SDK root's usr/local/include"),
+        "{san}": san_dir,
+        "{sdkroot}": obj_root + "/sdkroot",
         "{tree}/": tree_path(""),
         "{xnu}": xnu,
     }
@@ -219,13 +237,22 @@ def _xnu_objects_impl(ctx):
         "-fdebug-compilation-dir=" + legacy_gen[0],
     ]
 
-    headers = depset(
-        gen_hdrs + export_hdrs + sdkroot + [owner] + ctx.files.tree_headers,
-        transitive = [t.files for t in ctx.attr.xnu_headers],
-    )
+    header_depsets = [
+        _one(ctx.attr.export_hdrs).files,
+        _one(ctx.attr.sdkroot).files,
+    ] + [t.files for t in ctx.attr.xnu_headers] + [t.files for t in ctx.attr.tree_headers]
+    gen_hdrs_target = _one(ctx.attr.gen_hdrs)
+    if gen_hdrs_target:
+        header_depsets.append(gen_hdrs_target.files)
+    headers = depset(transitive = header_depsets)
     compilation_context = cc_common.create_compilation_context(headers = headers)
+    owner_compilation_context = cc_common.create_compilation_context(
+        headers = depset([owner], transitive = [headers]),
+    )
 
     asm_includes = []
+    asm_compilation_context = compilation_context
+    asm_owner_compilation_context = owner_compilation_context
     if ctx.file.genassym:
         assym = _genassym(
             ctx,
@@ -237,7 +264,10 @@ def _xnu_objects_impl(ctx):
             compilation_context,
             ignorelists,
         )
-        compilation_context = cc_common.create_compilation_context(headers = depset([assym], transitive = [headers]))
+        asm_compilation_context = cc_common.create_compilation_context(headers = depset([assym], transitive = [headers]))
+        asm_owner_compilation_context = cc_common.create_compilation_context(
+            headers = depset([assym, owner], transitive = [headers]),
+        )
         asm_includes = ["-I", assym.dirname]
 
     by_path = {}
@@ -279,35 +309,54 @@ def _xnu_objects_impl(ctx):
         if lang == "asm" and asm_includes:
             at = includes.index(gen_path + "/.") + 1
             includes = includes[:at] + asm_includes + includes[at:]
+        raw_entry_copts = ctx.attr.copts.get(entry, [])
+        uses_owner = any(["{owner_header}" in f for f in raw_entry_copts])
         flags = (
             _expand(recipe.flags, places) +
-            _expand(ctx.attr.copts.get(entry, []), places) +
+            _expand(raw_entry_copts, places) +
             stats_extra.get(entry, []) +
             includes +
             _expand(ctx.attr.includes.get(entry, []), places) +
             ["-I", tree_path(SWITCH_ROOT + "/include")] +
             maps
         )
-        key = "\n".join(flags)
+        key = lang + "\n" + "\n".join(flags)
         if entry.startswith("switch:"):
             key = entry.rpartition("/")[0] + "\n" + key
         if key not in groups:
-            groups[key] = struct(name = "{}_{}".format(ctx.label.name, len(order)), flags = flags, srcs = [])
+            groups[key] = struct(lang = lang, uses_owner = uses_owner, flags = flags, srcs = [])
             order.append(key)
         groups[key].srcs.append(src)
         sources.append((entry, src))
 
+    group_names = {}
+    used_names = {}
+    for key in sorted(groups.keys()):
+        name = "{}_{}".format(ctx.label.name, _hex8(key))
+        for attempt in range(1, 65):
+            if name not in used_names:
+                break
+            name = "{}_{}".format(ctx.label.name, _hex8("{}#{}".format(attempt, key)))
+        if name in used_names:
+            fail("{}: group name hash collision for {}".format(ctx.label, key))
+        used_names[name] = True
+        group_names[key] = name
+
     compiled = {}
     for key in order:
         group = groups[key]
+        if group.lang == "asm":
+            ctx_headers = asm_owner_compilation_context if group.uses_owner else asm_compilation_context
+        else:
+            ctx_headers = owner_compilation_context if group.uses_owner else compilation_context
         _, outputs = cc_common.compile(
-            name = group.name,
+            name = group_names[key],
             actions = ctx.actions,
             feature_configuration = feature_configuration,
             cc_toolchain = cc_toolchain,
             srcs = group.srcs,
             user_compile_flags = group.flags,
-            compilation_contexts = [compilation_context],
+            compilation_contexts = [ctx_headers],
             additional_inputs = ignorelists,
         )
         objects = outputs.objects
@@ -316,7 +365,7 @@ def _xnu_objects_impl(ctx):
         for src, obj in zip(group.srcs, objects):
             compiled[src] = obj
 
-    objects, names, symbols = [], [], []
+    objects, names = [], []
     setsegname = ctx.executable.setsegname
     for entry, src in sources:
         obj = compiled[src]
@@ -339,7 +388,7 @@ def _xnu_objects_impl(ctx):
             obj = renamed
         objects.append(obj)
         names.append(base)
-        symbols.append(_symbols(ctx, obj, base))
+    symbols = _symbols_shards(ctx, objects, names) if ctx.attr.emit_symbols else []
     return [
         DefaultInfo(files = depset(objects)),
         XnuObjectsInfo(component = comp, objects = objects, names = names, symbols = symbols, config = config),
@@ -353,6 +402,7 @@ xnu_objects_rule = rule(
         "component": attr.string(mandatory = True),
         "config": attr.string(default = "DEVELOPMENT", values = ["DEVELOPMENT", "RELEASE"]),
         "copts": attr.string_list_dict(doc = "per object: flags after the recipe's (make's _CFLAGS_ADD, _CWARNFLAGS_ADD)"),
+        "emit_symbols": attr.bool(default = True, doc = "emit sharded XnuSymbols lists for xnu_symbols"),
         "export_hdrs": attr.label(mandatory = True, allow_files = True, cfg = outer_transition),
         "gen_hdrs": attr.label(allow_files = True, cfg = outer_transition, doc = "the component's generated headers"),
         "gen_relative": attr.bool(default = True, doc = "make compiled gen: sources by a relative path"),
@@ -376,6 +426,7 @@ xnu_objects_rule = rule(
         "_stats_frame": attr.label(default = "//bazel:stats_frame"),
         "_stats_io": attr.label(default = "//bazel:stats_io"),
         "_stats_sched": attr.label(default = "//bazel:stats_sched"),
+        "_xcode_identity": attr.label(default = "@xcode//:identity", allow_single_file = True),
     },
     toolchains = use_cc_toolchain(),
     fragments = ["cpp"],
@@ -428,7 +479,7 @@ def xnu_objects_for(version, name, component, table, release, extra_copts = None
         srcs = srcs if srcs != None else native.glob(["**/*.c", "**/*.cpp", "**/*.s"], allow_empty = True),
         switch_srcs = ["//kernel/switch:srcs"],
         export_hdrs = inputs_prefix + "export_hdrs",
-        sdkroot = inputs_prefix + "sdkroot_files",
+        sdkroot = inputs_prefix + "sdkroot_headers",
         setsegname = inputs_prefix + "setsegname",
         ignorelists = pkg + "/san:ignorelists",
         owner_header = pkg + "/bsd:owner_header",

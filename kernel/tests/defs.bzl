@@ -1,7 +1,19 @@
 """Shared Starlark macros and path helpers for //kernel/tests."""
 
-load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("//bazel/testing:defs.bzl", "host_library", "host_test")
+
+def _symlink_file_impl(ctx):
+    ctx.actions.symlink(output = ctx.outputs.out, target_file = ctx.file.src)
+    return [DefaultInfo(files = depset([ctx.outputs.out]))]
+
+symlink_file = rule(
+    implementation = _symlink_file_impl,
+    doc = "Zero-spawn symlink to a single source file inside this package.",
+    attrs = {
+        "src": attr.label(mandatory = True, allow_single_file = True),
+        "out": attr.output(mandatory = True),
+    },
+)
 
 XNU_17 = "10063.141.1"
 XNU_27 = "12377.121.6"
@@ -34,11 +46,11 @@ def _hdr_rule_name(out):
     return "_hdr_" + out.replace("/", "_").replace(".", "_")
 
 def copy_switch_header(spec, name = None):
-    """Copy a header into this package once and return its local output path.
+    """Symlink a header into this package once (zero action spawn) and return its local output path.
 
     spec is either:
-      - "switch/<name>.h" (copies //kernel/switch:include/switch/<name>.h -> switch/<name>.h)
-      - "<dir>/<name>.h" (copies //kernel/switch:<dir>/<name>.h -> <dir>/<name>.h)
+      - "switch/<name>.h" (symlinks //kernel/switch:include/switch/<name>.h -> switch/<name>.h)
+      - "<dir>/<name>.h" (symlinks //kernel/switch:<dir>/<name>.h -> <dir>/<name>.h)
       - (src_label, out_path) for any explicit source label and destination path.
     """
     if type(spec) == "tuple":
@@ -51,7 +63,7 @@ def copy_switch_header(spec, name = None):
             src = "//kernel/switch:" + out
     rule_name = name or _hdr_rule_name(out)
     if not native.existing_rule(rule_name):
-        copy_file(
+        symlink_file(
             name = rule_name,
             src = src,
             out = out,
@@ -59,8 +71,32 @@ def copy_switch_header(spec, name = None):
     return out
 
 def copy_switch_headers(specs):
-    """Copy a list of header specs once each and return their local output paths."""
+    """Symlink a list of header specs once each and return their local output paths."""
     return [copy_switch_header(s) for s in specs]
+
+def _resolve_switch_hdrs(specs):
+    """Resolve switch_hdrs without spawns: direct labels + -I for in-place headers, symlinks only for renames."""
+    srcs = []
+    copts = []
+    needs_local_inc = False
+    needs_switch_inc = False
+    needs_switch_root = False
+    for spec in specs:
+        if type(spec) == "tuple":
+            srcs.append(copy_switch_header(spec))
+            needs_local_inc = True
+        elif spec.startswith("switch/"):
+            srcs.append("//kernel/switch:include/" + spec)
+            needs_switch_inc = True
+        else:
+            srcs.append("//kernel/switch:" + spec)
+            needs_switch_root = True
+            needs_switch_inc = True
+    if needs_switch_inc:
+        copts.append("-Ikernel/switch/include")
+    if needs_switch_root:
+        copts.append("-Ikernel/switch")
+    return srcs, copts, needs_local_inc
 
 def xnu_test(
         name,
@@ -73,18 +109,22 @@ def xnu_test(
         switch_data = [],
         deps = [],
         includes = None,
+        copts = [],
         **kwargs):
     """Declare a kernel host_test with automatic header staging and XNU/switch data expansion."""
-    copied = copy_switch_headers(switch_hdrs)
-    test_srcs = copied + (srcs if srcs != None else [name + ".cpp"])
+    hdr_srcs, hdr_copts, needs_local_inc = _resolve_switch_hdrs(switch_hdrs)
+    test_srcs = hdr_srcs + (srcs if srcs != None else [name + ".cpp"])
     all_data = list(data) + switch_files(*switch_data) + xnu_both(*xnu_data) + xnu_17(*xnu17_data) + xnu_27(*xnu27_data)
     test_deps = list(deps)
     if ":test_text" not in test_deps:
         test_deps.append(":test_text")
     if includes != None:
         kwargs["includes"] = includes
-    elif copied:
+    elif needs_local_inc or (srcs != None and any([s.endswith(".h") or s.startswith(":") for s in srcs])):
         kwargs["includes"] = ["."]
+    all_copts = hdr_copts + list(copts)
+    if all_copts:
+        kwargs["copts"] = all_copts
     host_test(
         name = name,
         srcs = test_srcs,
@@ -103,11 +143,11 @@ def xnu_harness_lib(
         includes = ["."],
         **kwargs):
     """Declare a host_library with optional staged switch headers and strict C11 warning flags."""
-    copied = copy_switch_headers(switch_hdrs)
-    all_copts = (STRICT_C11_COPTS if strict_c11 else []) + list(copts)
+    hdr_srcs, hdr_copts, _ = _resolve_switch_hdrs(switch_hdrs)
+    all_copts = hdr_copts + (STRICT_C11_COPTS if strict_c11 else []) + list(copts)
     host_library(
         name = name,
-        srcs = copied + list(srcs),
+        srcs = hdr_srcs + list(srcs),
         hdrs = hdrs,
         copts = all_copts,
         includes = includes,

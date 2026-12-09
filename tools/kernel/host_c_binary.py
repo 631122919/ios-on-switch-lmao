@@ -20,10 +20,7 @@ args = parser.parse_args()
 xcode = common.xcode_env(args.xcode_env)
 subprocess.run(
     [
-        'xcrun',
-        '--sdk',
-        'macosx',
-        'clang',
+        xcode['XCODE_TOOLCHAIN'] + '/clang',
         '-arch',
         'arm64',
         '-O2',

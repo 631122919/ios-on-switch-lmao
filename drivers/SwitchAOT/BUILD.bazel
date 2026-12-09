@@ -2,7 +2,6 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_test")
 load("//kernel/rules:package.bzl", "ios_binary")
-load(":filter_files.bzl", "filter_files")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -12,38 +11,21 @@ exports_files([
     "com.brunostjohn.switch.aotd.plist",
 ])
 
-filter_files(
-    name = "a64opt_c_srcs",
-    srcs = ["//translate/arm64e/opt:lint_files"],
-    exclude_suffixes = ["_test.c"],
-    extensions = ["c"],
-)
-
-filter_files(
-    name = "a64opt_hdrs",
-    srcs = ["//translate/arm64e/opt:lint_files"],
-    extensions = ["h"],
-)
-
 ios_binary(
     name = "switch-aotd",
     srcs = [
         "aot_index.c",
         "aot_policy.c",
         "aotd.c",
-        ":a64opt_c_srcs",
-        "//translate/arm64e:a64x_c_srcs",
         "//translate/arm64e:macho_aot_c_srcs",
     ],
     out = "switch-aotd",
     hdrs = [
         "aot_index.h",
         "aot_policy.h",
-        ":a64opt_hdrs",
         "//kernel/switch:include/switch/a64x_aot.h",
         "//kernel/switch:include/switch/bolt_arena.h",
         "//kits/SwitchEndian:SwitchHex.h",
-        "//translate/arm64e:a64x_hdrs",
         "//translate/arm64e:macho_hdrs",
     ],
     copts = [
@@ -60,6 +42,10 @@ ios_binary(
     ],
     pagesize = "4096",
     sign_identifier = "com.brunostjohn.switch.aotd",
+    deps = [
+        "//translate/arm64e:a64x",
+        "//translate/arm64e/opt:a64opt",
+    ],
 )
 
 filegroup(

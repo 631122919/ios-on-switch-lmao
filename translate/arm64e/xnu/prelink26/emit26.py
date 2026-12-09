@@ -84,9 +84,10 @@ def mark_split(blob, at, vm, kc, fo, name):
     struct.pack_into("<II", blob, at + 16, ncmds + 1, sizeofcmds + 16)
 
 
-def write_fips_macs(kexts, kc, blobs, blob_at):
+def write_fips_macs(kexts, kc, blobs, blob_at, arm64e=None):
     """Give every kext with corecrypto's FIPS integrity check the MAC of its text as it now runs; the rule and the
     MAC are the pretranslation's too (translate/arm64e/macho/fips.h). Returns {kext: new MAC (hex)}."""
+    tool = arm64e or paths.ARM64E
     macs = {}
     with tempfile.TemporaryDirectory() as t:
         headers = []
@@ -96,7 +97,7 @@ def write_fips_macs(kexts, kc, blobs, blob_at):
             path = os.path.join(t, "%d.h" % len(headers))
             open(path, "wb").write(blobs[n][at:at + 32 + sizeofcmds])
             headers.append((b, path))
-        found = subprocess.run([paths.ARM64E, "fips", *[p for _, p in headers]], check=True, capture_output=True,
+        found = subprocess.run([tool, "fips", *[p for _, p in headers]], check=True, capture_output=True,
                                text=True).stdout.split()
         lines = iter(found)
         for b, _ in headers:
@@ -110,7 +111,7 @@ def write_fips_macs(kexts, kc, blobs, blob_at):
             open(original, "wb").write(kc.d[kc.va2off(text_va):kc.va2off(text_va) + size])
             open(translated, "wb").write(blobs[n][at:at + size])
             was = bytes(blobs[m][mac_at:mac_at + 32]).hex()
-            mac = subprocess.run([paths.ARM64E, "fips-mac", original, translated, was], check=True,
+            mac = subprocess.run([tool, "fips-mac", original, translated, was], check=True,
                                  capture_output=True, text=True).stdout.strip()
             blobs[m][mac_at:mac_at + 32] = bytes.fromhex(mac)
             if mac != was:
@@ -118,95 +119,41 @@ def write_fips_macs(kexts, kc, blobs, blob_at):
     return macs
 
 
-def main():
-    our_path, kc_path, out_path = sys.argv[1:4]
-    native_data = open(our_path, "rb").read()
-    native = macho(native_data)
-    nsym = {}
-    for a, ns in exports(native_data, native).items():
-        for n in ns: nsym.setdefault(n, a)
-    for l in open(paths.work("ours.nm")):          # local symbols too (vtable slots name some)
-        a, t, n = l.split(); nsym.setdefault(n, int(a, 16))
-    # every defined symbol of ours (exports() keeps external ones only; kexts bind to KPI = external)
-    marker = nsym.get("_kalloc_sparse_prelink_index_version")
-    if marker is None or struct.unpack_from("<I", native_data, backed_offset(native["segments"], marker, 4, len(native_data)))[0] != 1:
-        raise SystemExit("our kernel lacks the sparse prelink index ABI v1")
-    kc = KC(kc_path)
-    d = kc.d
-    roots, cuts, deferred = paths.prelink_lists()
-    missing = [r for r in roots if r not in kc.plist]
-    if missing:
-        raise SystemExit("roots this kernelcache does not ship: %s" % ", ".join(missing))
-    sel, ifaces, codeless = kc.closure(roots, set(cuts))
-    names = {int(a, 16): n for a, n in json.load(open(paths.work("kernel-names.json")))["names"].items()}
-    # kexts link against the KPI only: a kext target named outside the 26.5.2 symbol sets (or iOS 17's imports) is
-    # a naming error, so it stays unresolved
-    import re
-    kpi = set(l.strip() for l in open(paths.work("symbolsets26.txt")))
-    # symbol-set entries like __ZN16IOPlatformExpert are prefixes (every member of the class)
-    prefixes = tuple(e for e in kpi if re.fullmatch(r"__ZN(\d+[A-Za-z_]\w*?)+", e) and not e.endswith("E"))
-    source = json.load(open(paths.work("kernel-names.json")))["source"]
-    def exported(a, n):
-        return (n in kpi or n.startswith(prefixes) or n.startswith("__ZTV") or n.endswith("gMetaClassE")
-                or source.get(hex(a)) in ("vtable", "got17", "got17+order", "symbolicator-class", "shim"))
-    names = {a: n for a, n in names.items() if exported(a, n)}
-    # extents
+def _build_extents(kc):
     ext = []
     segs_of = {}
     for bid, vm, fo in kc.entries:
         segs_of[bid] = kc.entry_segs(fo)
         for s in segs_of[bid]:
-            if s["size"] and s["name"] != "__LINKEDIT": ext.append((s["va"], s["va"] + s["size"], bid, s["name"]))
-    ext.sort(); starts = [e[0] for e in ext]
-    def owner(a):
-        i = bisect.bisect_right(starts, a) - 1
-        return ext[i] if i >= 0 and a < ext[i][1] else None
-    kernel_text = [(s["va"], s["va"] + s["size"]) for s in segs_of["com.apple.kernel"] if s["initprot"] & 4]
-    our_text = [(s["va"], s["va"] + s["size"]) for s in native["segments"] if s["initprot"] & 4 and s["size"]]
-    def in_our_text(a): return any(lo <= a < hi for lo, hi in our_text)
-    # coalesced source ranges (trimmed to the selected kexts, page aligned)
+            if s["size"] and s["name"] != "__LINKEDIT":
+                ext.append((s["va"], s["va"] + s["size"], bid, s["name"]))
+    ext.sort()
+    return segs_of, ext
+
+
+def _coalesced_ranges(sel, segs_of):
     rng = {}
     for out_name, seg_name in COALESCED.items():
         lo = min(s["va"] for b in sel for s in segs_of[b] if s["name"] == seg_name and s["size"])
         hi = max(s["va"] + s["size"] for b in sel for s in segs_of[b] if s["name"] == seg_name and s["size"])
         rng[out_name] = (lo & ~(PAGE - 1), (hi + PAGE - 1) & ~(PAGE - 1))
     text_lo, text_hi = rng["__PLK_TEXT_EXEC"]
-    stub_va = text_hi                        # the stub area follows the kexts' text (same segment)
+    stub_va = text_hi
     stub_reserve = 0x100000
     nxt_after_text = min(lo for n, (lo, hi) in rng.items() if lo > text_lo)
     if stub_va + stub_reserve > nxt_after_text:
         raise SystemExit("no room for the stub area after the kexts' text")
-    lowest = min(lo for lo, hi in rng.values())
-    highest = max(hi for lo, hi in rng.values())
-    kbase = min(s["va"] for s in native["segments"] if s["size"])
-    limit = (kbase - 0x100000 - highest) & ~(PAGE - 1)
-    limit = limit - (1 << 64) if limit >= 1 << 63 else limit
-    slide = limit if paths.SLIDE is None else paths.SLIDE
-    if slide > limit or slide % PAGE:
-        raise SystemExit("slide %#x: the kexts must sit page-aligned at or below %#x" % (slide & M64, limit & M64))
-    for lo, hi in our_text:
-        for a, b in ((text_lo + slide, lo), (stub_va + stub_reserve + slide, hi)):
-            if abs(a - b) >= 1 << 27:
-                raise SystemExit("kext text out of BL range of our kernel")
-    # 1. copy the selected kexts' segments
-    blobs = {n: bytearray(hi - lo) for n, (lo, hi) in rng.items()}
-    def blob_at(va):
-        for n, (lo, hi) in rng.items():
-            if lo <= va < hi: return n, va - lo
-        return None, None
-    copied = collections.Counter()
-    for b in sorted(sel):
-        for s in segs_of[b]:
-            if s["name"] == "__LINKEDIT" or not s["filesize"]: continue
-            n, o = blob_at(s["va"])
-            if n is None or COALESCED[n] != s["name"]:
-                raise SystemExit("kext segment outside its coalesced range: %s %s" % (b, s["name"]))
-            fo = kc.va2off(s["va"])
-            blobs[n][o:o + s["filesize"]] = d[fo:fo + s["filesize"]]
-            copied[n] += s["filesize"]
-    # 2. code: translate every kext's instruction sections
-    declared = abi_sites.load_all([p for p in os.environ.get("PRELINK_SITES", "").split(os.pathsep) if p],
-                                  os.environ.get("PRELINK_KIND", ""))
+    return rng, text_lo, text_hi, stub_va, stub_reserve
+
+
+def _run_kext_translate(kc, sel, segs_of, ext, text_lo, text_hi, stub_va, text_blob, declared, arm64e):
+    d = kc.d
+    starts = [e[0] for e in ext]
+
+    def owner(a):
+        i = bisect.bisect_right(starts, a) - 1
+        return ext[i] if i >= 0 and a < ext[i][1] else None
+
     declared_by_kext = collections.defaultdict(list)
     for site in declared:
         declared_by_kext[site.bundle].append(site.at)
@@ -247,23 +194,26 @@ def main():
                 for pva in sorted(declared_by_kext[b]):
                     f.write("P %x\n" % pva)
                 f.write("E\n")
-        open(os.path.join(t, "text"), "wb").write(blobs["__PLK_TEXT_EXEC"])
-        r = subprocess.run([paths.ARM64E, "kext", "--opt", os.path.join(t, "text"), hex(text_lo), jobs, hex(stub_va),
+        open(os.path.join(t, "text"), "wb").write(text_blob)
+        r = subprocess.run([arm64e, "kext", "--opt", os.path.join(t, "text"), hex(text_lo), jobs, hex(stub_va),
                             os.path.join(t, "text.out"), os.path.join(t, "stubs")], capture_output=True, text=True)
-        if r.returncode: raise SystemExit(r.stderr)
-        blobs["__PLK_TEXT_EXEC"] = bytearray(open(os.path.join(t, "text.out"), "rb").read())
+        if r.returncode:
+            raise SystemExit(r.stderr)
+        translated_text = bytearray(open(os.path.join(t, "text.out"), "rb").read())
         stubs = bytearray(open(os.path.join(t, "stubs"), "rb").read())
-    xlate = {}
+    xlate_raw = {}
     islands = []
     clone_spans = []
     opt_tot = collections.Counter()
     for l in r.stdout.splitlines():
         p = l.split()
         if p[0] == "I":
-            islands.append((int(p[1], 16), int(p[1], 16) + 4 * int(p[2]))); continue
+            islands.append([int(p[1], 16), int(p[1], 16) + 4 * int(p[2])])
+            continue
         if p[0] == "C":
             cva = int(p[1], 16)
-            clone_spans.append((cva, cva + 4 * int(p[2]))); continue
+            clone_spans.append([cva, cva + 4 * int(p[2])])
+            continue
         if p[0] == "O":
             vals = list(map(int, p[2:11]))
             keys = ("inplace_fns", "clone_fns", "clone_words", "inlined_sites", "pac_deleted",
@@ -271,9 +221,205 @@ def main():
             for k, v in zip(keys, vals):
                 opt_tot[k] += v
             continue
-        xlate[p[1]] = {"words": int(p[2]), "changed": int(p[3]), "stub_words": int(p[5]) - int(p[4]),
-                       "stub_va": stub_va + 4 * int(p[4]) + slide,
-                       "classes": {k: v for k, v in (x.split("=") for x in p[6:])}}
+        xlate_raw[p[1]] = {
+            "words": int(p[2]),
+            "changed": int(p[3]),
+            "stub_words": int(p[5]) - int(p[4]),
+            "stub_word_index": int(p[4]),
+            "classes": {k: v for k, v in (x.split("=") for x in p[6:])},
+        }
+    return translated_text, stubs, islands, clone_spans, xlate_raw, dict(opt_tot)
+
+
+def translate(
+    kc,
+    roots,
+    cuts,
+    *,
+    arm64e,
+    sites_paths,
+    kind,
+    out_text,
+    out_stubs,
+    out_meta,
+    segs_of=None,
+    ext=None,
+    declared=None,
+):
+    missing = [r for r in roots if r not in kc.plist]
+    if missing:
+        raise SystemExit("roots this kernelcache does not ship: %s" % ", ".join(missing))
+    sel, ifaces, codeless = kc.closure(roots, set(cuts))
+    if segs_of is None or ext is None:
+        segs_of, ext = _build_extents(kc)
+    rng, text_lo, text_hi, stub_va, _ = _coalesced_ranges(sel, segs_of)
+    text_blob = bytearray(text_hi - text_lo)
+    for b in sorted(sel):
+        for s in segs_of[b]:
+            if s["name"] != "__TEXT_EXEC" or not s["filesize"]:
+                continue
+            if not (text_lo <= s["va"] < text_hi):
+                raise SystemExit("kext segment outside its coalesced range: %s %s" % (b, s["name"]))
+            fo = kc.va2off(s["va"])
+            o = s["va"] - text_lo
+            text_blob[o:o + s["filesize"]] = kc.d[fo:fo + s["filesize"]]
+    if declared is None:
+        declared = abi_sites.load_all(sites_paths, kind)
+    for site in declared:
+        if site.bundle not in sel:
+            raise SystemExit("%s: sites declared for a kext that is not prelinked" % site.bundle)
+        if not any(sec["va"] <= site.at < sec["va"] + sec["size"] and sec["flags"] & 0x80000400
+                   for s in segs_of[site.bundle] for sec in s["sections"]):
+            raise SystemExit("%s %#x: a declared site outside its code" % (site.bundle, site.at))
+    translated_text, stubs, islands, clone_spans, xlate_raw, opt_tot = _run_kext_translate(
+        kc, sel, segs_of, ext, text_lo, text_hi, stub_va, text_blob, declared, arm64e
+    )
+    with open(out_text, "wb") as f:
+        f.write(translated_text)
+    with open(out_stubs, "wb") as f:
+        f.write(stubs)
+    meta = {
+        "selected": sorted(sel),
+        "rng": {k: [lo, hi] for k, (lo, hi) in rng.items()},
+        "stub_va": stub_va,
+        "islands": islands,
+        "clone_spans": clone_spans,
+        "xlate_raw": xlate_raw,
+        "opt_tot": opt_tot,
+    }
+    with open(out_meta, "w") as f:
+        json.dump(meta, f, indent=0)
+    return meta
+
+
+def apply(
+    our_path,
+    kc,
+    out_path,
+    *,
+    ours_nm_path=None,
+    names_data=None,
+    names_path=None,
+    symbolsets_path=None,
+    roots=None,
+    cuts=None,
+    deferred=None,
+    arm64e=None,
+    slide_override=None,
+    sites_paths=None,
+    kind="",
+    declared=None,
+    pretranslated=None,
+    report_path=None,
+):
+    tool = arm64e or paths.ARM64E
+    native_data = open(our_path, "rb").read()
+    native = macho(native_data)
+    nsym = {}
+    for a, ns in exports(native_data, native).items():
+        for n in ns: nsym.setdefault(n, a)
+    for l in open(ours_nm_path or paths.work("ours.nm")):          # local symbols too (vtable slots name some)
+        a, t, n = l.split(); nsym.setdefault(n, int(a, 16))
+    # every defined symbol of ours (exports() keeps external ones only; kexts bind to KPI = external)
+    marker = nsym.get("_kalloc_sparse_prelink_index_version")
+    if marker is None or struct.unpack_from("<I", native_data, backed_offset(native["segments"], marker, 4, len(native_data)))[0] != 1:
+        raise SystemExit("our kernel lacks the sparse prelink index ABI v1")
+    d = kc.d
+    if roots is None or cuts is None or deferred is None:
+        roots, cuts, deferred = paths.prelink_lists()
+    missing = [r for r in roots if r not in kc.plist]
+    if missing:
+        raise SystemExit("roots this kernelcache does not ship: %s" % ", ".join(missing))
+    sel, ifaces, codeless = kc.closure(roots, set(cuts))
+    if names_data is None:
+        names_data = json.load(open(names_path or paths.work("kernel-names.json")))
+    names = {int(a, 16): n for a, n in names_data["names"].items()}
+    # kexts link against the KPI only: a kext target named outside the 26.5.2 symbol sets (or iOS 17's imports) is
+    # a naming error, so it stays unresolved
+    import re
+    kpi = set(l.strip() for l in open(symbolsets_path or paths.work("symbolsets26.txt")))
+    # symbol-set entries like __ZN16IOPlatformExpert are prefixes (every member of the class)
+    prefixes = tuple(e for e in kpi if re.fullmatch(r"__ZN(\d+[A-Za-z_]\w*?)+", e) and not e.endswith("E"))
+    source = names_data["source"]
+    def exported(a, n):
+        return (n in kpi or n.startswith(prefixes) or n.startswith("__ZTV") or n.endswith("gMetaClassE")
+                or source.get(hex(a)) in ("vtable", "got17", "got17+order", "symbolicator-class", "shim"))
+    names = {a: n for a, n in names.items() if exported(a, n)}
+    segs_of, ext = _build_extents(kc)
+    starts = [e[0] for e in ext]
+    def owner(a):
+        i = bisect.bisect_right(starts, a) - 1
+        return ext[i] if i >= 0 and a < ext[i][1] else None
+    kernel_text = [(s["va"], s["va"] + s["size"]) for s in segs_of["com.apple.kernel"] if s["initprot"] & 4]
+    our_text = [(s["va"], s["va"] + s["size"]) for s in native["segments"] if s["initprot"] & 4 and s["size"]]
+    def in_our_text(a): return any(lo <= a < hi for lo, hi in our_text)
+    rng, text_lo, text_hi, stub_va, stub_reserve = _coalesced_ranges(sel, segs_of)
+    lowest = min(lo for lo, hi in rng.values())
+    highest = max(hi for lo, hi in rng.values())
+    kbase = min(s["va"] for s in native["segments"] if s["size"])
+    limit = (kbase - 0x100000 - highest) & ~(PAGE - 1)
+    limit = limit - (1 << 64) if limit >= 1 << 63 else limit
+    chosen_slide = paths.SLIDE if slide_override is None else slide_override
+    slide = limit if chosen_slide is None else chosen_slide
+    if slide > limit or slide % PAGE:
+        raise SystemExit("slide %#x: the kexts must sit page-aligned at or below %#x" % (slide & M64, limit & M64))
+    for lo, hi in our_text:
+        for a, b in ((text_lo + slide, lo), (stub_va + stub_reserve + slide, hi)):
+            if abs(a - b) >= 1 << 27:
+                raise SystemExit("kext text out of BL range of our kernel")
+    # 1. copy the selected kexts' segments
+    blobs = {n: bytearray(hi - lo) for n, (lo, hi) in rng.items()}
+    def blob_at(va):
+        for n, (lo, hi) in rng.items():
+            if lo <= va < hi: return n, va - lo
+        return None, None
+    copied = collections.Counter()
+    for b in sorted(sel):
+        for s in segs_of[b]:
+            if s["name"] == "__LINKEDIT" or not s["filesize"]: continue
+            n, o = blob_at(s["va"])
+            if n is None or COALESCED[n] != s["name"]:
+                raise SystemExit("kext segment outside its coalesced range: %s %s" % (b, s["name"]))
+            if pretranslated is not None and n == "__PLK_TEXT_EXEC":
+                continue
+            fo = kc.va2off(s["va"])
+            blobs[n][o:o + s["filesize"]] = d[fo:fo + s["filesize"]]
+            copied[n] += s["filesize"]
+    # 2. code: load pre-translated text/stubs or translate every kext's instruction sections
+    if declared is None:
+        if sites_paths is None:
+            sites_paths = [p for p in os.environ.get("PRELINK_SITES", "").split(os.pathsep) if p]
+            kind = os.environ.get("PRELINK_KIND", "")
+        declared = abi_sites.load_all(sites_paths, kind)
+    if pretranslated is not None:
+        text_path, stubs_path, meta_path = pretranslated
+        meta = json.load(open(meta_path))
+        if meta["selected"] != sorted(sel) or {k: tuple(v) for k, v in meta["rng"].items()} != rng or meta["stub_va"] != stub_va:
+            raise SystemExit("emit26.py: pre-translated metadata does not match closure/ranges")
+        blobs["__PLK_TEXT_EXEC"] = bytearray(open(text_path, "rb").read())
+        stubs = bytearray(open(stubs_path, "rb").read())
+        islands = [tuple(x) for x in meta["islands"]]
+        clone_spans = [tuple(x) for x in meta["clone_spans"]]
+        opt_tot = collections.Counter(meta["opt_tot"])
+        xlate_raw = meta["xlate_raw"]
+    else:
+        translated_text, stubs, islands_raw, clone_raw, xlate_raw, opt_dict = _run_kext_translate(
+            kc, sel, segs_of, ext, text_lo, text_hi, stub_va, blobs["__PLK_TEXT_EXEC"], declared, tool
+        )
+        blobs["__PLK_TEXT_EXEC"] = translated_text
+        islands = [tuple(x) for x in islands_raw]
+        clone_spans = [tuple(x) for x in clone_raw]
+        opt_tot = collections.Counter(opt_dict)
+    xlate = {
+        b: {
+            "words": v["words"],
+            "changed": v["changed"],
+            "stub_words": v["stub_words"],
+            "stub_va": stub_va + 4 * v["stub_word_index"] + slide,
+            "classes": v["classes"],
+        }
+        for b, v in xlate_raw.items()
+    }
     # 2b. the selected kind's declared sites (kits/SwitchABI/sites.py), in the translated text: every original word is
     # checked where it is written, so a word a64x rewrote fails the build by its site. Before the branches into the
     # kernel are re-aimed (no site is a branch) and before the FIPS MACs, which cover the final text.
@@ -410,7 +556,7 @@ def main():
             struct.pack_into("<I", text, va - text_lo, word)
             br["declared splice"] += 1
     # 4b. FIPS integrity MACs over the final text, while the headers still hold the kernelcache's addresses
-    fips_macs = write_fips_macs(sorted(sel), kc, blobs, blob_at)
+    fips_macs = write_fips_macs(sorted(sel), kc, blobs, blob_at, arm64e=tool)
     # 5. kext headers: slid segment/section addresses, arm64 subtype ALL, no LINKEDIT mapping
     for b in sorted(sel):
         vm, fo = kc.entry[b]
@@ -496,9 +642,10 @@ def main():
     base_va = prelink_text["va"]
     offsets = sorted(((s & M64) - base_va) for s in pointer_sites)
     if offsets and (offsets[0] < 0 or offsets[-1] > 0xFFFFFFFF): raise SystemExit("KASLR offset outside 32 bits")
+    kc_digest = hashlib.sha256(d)
     metadata = {"_PrelinkInfoDictionary": entries,
                 "_PrelinkLinkKASLROffsets": struct.pack("<%dI" % (len(offsets) + 1), len(offsets), *offsets),
-                "_PrelinkKCID": hashlib.sha256(b"SWITCH-26.5.2-A64X-KCID\0" + native_data + hashlib.sha256(d).digest()).digest()[:16]}
+                "_PrelinkKCID": hashlib.sha256(b"SWITCH-26.5.2-A64X-KCID\0" + native_data + kc_digest.digest()).digest()[:16]}
     xml = ET.tostring(to_xml(metadata), encoding="utf-8").replace(b" />", b"/>") + b"\0"
     xml += bytes(-len(xml) % PAGE)
     info_va = (max(s["va"] + s["size"] for s in native["segments"] if s["size"]) + PAGE - 1) & ~(PAGE - 1)
@@ -518,10 +665,12 @@ def main():
     if 32 + len(rebuilt) > first_payload: raise SystemExit("no header padding for the sparse index section")
     struct.pack_into("<I", output, 20, len(rebuilt))
     output[32:32 + len(rebuilt)] = rebuilt
-    macho(bytes(output))
-    open(out_path, "wb").write(output)
-    report = {"kernelcache_sha256": hashlib.sha256(d).hexdigest(), "native_sha256": hashlib.sha256(native_data).hexdigest(),
-              "output_sha256": hashlib.sha256(output).hexdigest(), "output_bytes": len(output), "slide": slide,
+    output_bytes = bytes(output)
+    macho(output_bytes)
+    with open(out_path, "wb") as f:
+        f.write(output_bytes)
+    report = {"kernelcache_sha256": kc_digest.hexdigest(), "native_sha256": hashlib.sha256(native_data).hexdigest(),
+              "output_sha256": hashlib.sha256(output_bytes).hexdigest(), "output_bytes": len(output_bytes), "slide": slide,
               "components": sorted(sel), "codeless_components": sorted(codeless), "kernel_interfaces": sorted(ifaces),
               "cuts": [list(k) for k in cuts],
               "segments": [{k: (hex(v) if isinstance(v, int) else v) for k, v in s.items()} for s in new_segments],
@@ -536,8 +685,9 @@ def main():
               "kmod_info": kmods, "sparse_index": {"va": hex(index_va), "headers": len(headers)},
               "early_security_initializers": {}, "declared_sites": abi_sites.record(declared, slide),
               "runtime_qualified": False}
-    json.dump(report, open(out_path + ".json", "w"), indent=1)
-    print("kexts %d, slide %#x, output %d bytes" % (len(sel), slide & M64, len(output)))
+    with open(report_path or (out_path + ".json"), "w") as f:
+        json.dump(report, f, indent=1)
+    print("kexts %d, slide %#x, output %d bytes" % (len(sel), slide & M64, len(output_bytes)))
     print("pointers", dict(kinds)); print("branches", dict(br))
     print("unresolved kernel functions %d (sites %d), data %d (sites %d)" % (len(unresolved_fn), sum(unresolved_fn.values()),
           len(unresolved_data), sum(unresolved_data.values())))
@@ -551,6 +701,16 @@ def main():
                          "shims.py):\n" + "\n".join("  %s: functions %s, data %s" % (b, sorted(map(hex, u["functions"])),
                                                                                        sorted(map(hex, u["data"])))
                                                    for b, u in sorted(unresolved_by_component.items())))
+    return output_bytes, report
+
+
+def main():
+    our_path, kc_path, out_path = sys.argv[1:4]
+    declared = abi_sites.load_all(
+        [p for p in os.environ.get("PRELINK_SITES", "").split(os.pathsep) if p],
+        os.environ.get("PRELINK_KIND", ""),
+    )
+    apply(our_path, KC(kc_path), out_path, declared=declared)
 
 
 if __name__ == "__main__":

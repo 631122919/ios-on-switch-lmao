@@ -35,7 +35,7 @@ bool_flag(
 
 kernel_cc_toolchain_config(
     name = "config",
-    sdk = "//kernel:sdk",
+    sdk = "//kernel:sdk_paths",
     # The main repository's top-level directories with kernel sources (the drivers' tree, the pinned bindings).
     source_roots = [
         "bazel",
