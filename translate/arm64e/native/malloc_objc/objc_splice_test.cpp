@@ -25,7 +25,7 @@ struct ObjcBundleFixture : SpliceBundleFixture {
 TEST_F(ObjcBundleFixture, AllCodeAndInplaceWordsAreStrictArmv80)
 {
     EXPECT_EQ(b.nunits, 3u);
-    EXPECT_EQ(b.nentries, 28u);
+    EXPECT_EQ(b.nentries, 36u);
     EXPECT_EQ(b.ninplace, 608u);
     EXPECT_EQ(verifyStrictArmv80(b), "");
 
@@ -140,6 +140,11 @@ struct ObjcRuntimeMocks {
     int relf_dealloc = 0;
     int cctp_slow = 0;
     int pctp_slow = 0;
+    int nsctp_slow = 0;
+    int nsctp_cls_slow = 0;
+    int luc_slow = 0;
+    int gpc_slow = 0;
+    int gcnct_slow = 0;
     int unlock_slow = 0;
     bool fail_calloc = false;
     void *last_obj = nullptr;
@@ -268,6 +273,45 @@ int mockPctpSlow(void *p1, void *p2)
     return 1;
 }
 
+int mockNsctpSlow(void *self, void *sel, void *proto)
+{
+    (void)self;
+    (void)sel;
+    (void)proto;
+    g_objc.nsctp_slow++;
+    return 1;
+}
+
+int mockNsctpClsSlow(void *cls, void *sel, void *proto)
+{
+    (void)cls;
+    (void)sel;
+    (void)proto;
+    g_objc.nsctp_cls_slow++;
+    return 1;
+}
+
+void *mockLucSlow(const char *name)
+{
+    (void)name;
+    g_objc.luc_slow++;
+    return nullptr;
+}
+
+void *mockGpcSlow(const char *name)
+{
+    (void)name;
+    g_objc.gpc_slow++;
+    return nullptr;
+}
+
+void *mockGcnctSlow(const char *name)
+{
+    (void)name;
+    g_objc.gcnct_slow++;
+    return nullptr;
+}
+
 void mockUnlockSlow(uint32_t *lock, uint32_t tid, uint32_t oldVal)
 {
     (void)lock;
@@ -300,8 +344,20 @@ TEST_F(ObjcBundleFixture, ObjcRuntimeFastPathsAndRetainReleaseStress)
     uint64_t *tagged_ext_classes = u.allocNear<uint64_t>(256);
     uint32_t *runtime_lock = u.allocNear<uint32_t>();
     uint8_t *disable_proto_fixup = u.allocNear<uint8_t>();
+    uint32_t *disable_preopt_cats = u.allocNear<uint32_t>();
+    uint32_t *disable_preopt = u.allocNear<uint32_t>();
+    uint8_t *preopt_enabled = u.allocNear<uint8_t>();
+    void **preopt_header_rw = u.allocNear<void *>();
+    void **realized_classes = u.allocNear<void *>();
+    void **dyld_apis = u.allocNear<void *>();
     *runtime_lock = 0;
     *disable_proto_fixup = 0;
+    *disable_preopt_cats = 0;
+    *disable_preopt = 0;
+    *preopt_enabled = 0;
+    *preopt_header_rw = nullptr;
+    *realized_classes = nullptr;
+    *dyld_apis = nullptr;
     *sel_init = 0x5E110170ull;
     *sel_new = 0x5E10E000ull;
 
@@ -336,9 +392,20 @@ TEST_F(ObjcBundleFixture, ObjcRuntimeFastPathsAndRetainReleaseStress)
                            {"0x1edd526b8", {tagged_ext_sentinel, false}},
                            {"0x1edd527c8", {tagged_ext_classes, false}},
                            {"_class_conformsToProtocol+4", {reinterpret_cast<const void *>(mockCctpSlow), true}},
+                           {"0x18040b5b4", {reinterpret_cast<const void *>(mockNsctpSlow), true}},
+                           {"0x180410dac", {reinterpret_cast<const void *>(mockNsctpClsSlow), true}},
                            {"_protocol_conformsToProtocol+4", {reinterpret_cast<const void *>(mockPctpSlow), true}},
+                           {"0x18040e05c", {reinterpret_cast<const void *>(mockLucSlow), true}},
+                           {"0x18040e370", {reinterpret_cast<const void *>(mockGpcSlow), true}},
+                           {"0x18040e4a0", {reinterpret_cast<const void *>(mockGcnctSlow), true}},
                            {"0x1edd53ac0", {runtime_lock, false}},
                            {"0x1eaf705a4", {disable_proto_fixup, false}},
+                           {"0x1eaf708fc", {disable_preopt_cats, false}},
+                           {"0x1eaf708e0", {disable_preopt, false}},
+                           {"0x1edd53ede", {preopt_enabled, false}},
+                           {"0x1edd54488", {preopt_header_rw, false}},
+                           {"0x1edd54490", {realized_classes, false}},
+                           {"0x1ed9e8030", {dyld_apis, false}},
                            {"0x18c81e0fc", {reinterpret_cast<const void *>(mockUnlockSlow), true}},
                        }));
 

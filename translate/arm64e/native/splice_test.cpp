@@ -97,8 +97,8 @@ TEST(SpliceHelpers, PatchersAndExportTrie)
 TEST_F(BundleFixture, PureArmv80AndExpectedCounts)
 {
     EXPECT_EQ(b.nunits, 42u);
-    EXPECT_EQ(b.nentries, 657u);
-    EXPECT_EQ(b.nimports, 617u);
+    EXPECT_EQ(b.nentries, 665u);
+    EXPECT_EQ(b.nimports, 649u);
     EXPECT_EQ(b.ninplace, 732u);
     ASSERT_EQ(verifyStrictArmv80(b), "");
 }
