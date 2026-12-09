@@ -153,7 +153,7 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
     t->_raw = raw;
     t->_gm20bOk = true;
     t->_heap = h;
-    t->_aliasable = offset.has_value();
+    t->_aliasable.store(offset.has_value(), std::memory_order_release);
     if (h->_descriptor.storageMode != MTLStorageModePrivate && h->_members)
         h->_members->markCpuDirty();
     return swizzled((id<MTLTexture>)t, t->_props.swizzle);

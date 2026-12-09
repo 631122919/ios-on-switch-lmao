@@ -1969,6 +1969,14 @@ test_table(
             ],
             "size": "medium",
         },
+        "facade_backdrop_opt_test": {
+            "extra_srcs": [
+                "facade_compute.h",
+                "scale_frames.h",
+            ],
+            "size": "medium",
+            "tsan_pair": True,
+        },
         "facade_glass_frame_test": {
             "extra_srcs": [
                 "facade_compute.h",

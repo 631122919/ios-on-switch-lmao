@@ -21,8 +21,8 @@ bool shadowPersistEligible(__unsafe_unretained SwitchMetalTexture *t)
         return false;
     if (!gm20b::xrPlanesPooled(x) && !x.sampled)
         return false;
-    return t->_surface != nullptr ||
-           (t->_descriptor.storageMode == MTLStorageModePrivate && !t->_buffer && !t->_heap && !t->_aliasable);
+    return t->_surface != nullptr || (t->_descriptor.storageMode == MTLStorageModePrivate && !t->_buffer && !t->_heap &&
+                                      !t->_aliasable.load(std::memory_order_acquire));
 }
 
 bool standInPersistEligible(__unsafe_unretained SwitchMetalTexture *holder)
@@ -35,7 +35,8 @@ bool standInPersistEligible(__unsafe_unretained SwitchMetalTexture *holder)
         const gm20b::Texture &ox = owner->_raw;
         return ox.converted() || ox.standIn || ox.sampled || gm20b::xrPlanesPooled(ox);
     }
-    return owner->_descriptor.storageMode == MTLStorageModePrivate && !owner->_heap && !owner->_aliasable;
+    return owner->_descriptor.storageMode == MTLStorageModePrivate && !owner->_heap &&
+           !owner->_aliasable.load(std::memory_order_acquire);
 }
 
 uint64_t textureNativeGen(gm20b::CommandBuffer *rc, __unsafe_unretained SwitchMetalTexture *owner, bool xrPlanes)
@@ -852,7 +853,7 @@ bool SwitchMetalRangeEncode::resume(size_t to, const char **why)
         return false;
     // a surface it read through its native view before the commit, published or written since: the whole encode reads it
     // again
-    if (!rc_->nativeReadsCurrent()) {
+    if (!rc_->nativeReadsCurrent() || !aheadMemoHitsCurrent()) {
         rc_->abandon();
         abandoned_ = true;
         return stop(VetoNative);
@@ -956,7 +957,7 @@ bool SwitchMetalRangeEncode::prefixReadyToSeal(size_t to) const
 {
     if (!canFlushPrefix() || at_ != to || from_ >= to)
         return false;
-    if (!rc_->nativeReadsCurrent())
+    if (!rc_->nativeReadsCurrent() || !aheadMemoHitsCurrent())
         return false;
     const SwitchMetalCommandPlan &plan = cb_->_plan;
     WrittenTargetIndex written;
@@ -1110,10 +1111,11 @@ void SwitchMetalRangeEncode::reset()
     codeParts_.clear();
     pendingBackdropMemos_.clear();
     memoBypassedTargets_.clear();
+    memoCopyOwners_.clear();
+    realOwnerWrites_.clear();
+    aheadMemoChecks_.clear();
     aheadWrites_.clear();
     aheadWritesEnd_ = SIZE_MAX;
-    ownerWrites_.clear();
-    ownerWritesTo_ = SIZE_MAX;
 #if SWITCH_METAL_DIAGNOSTICS
     levelPasses_ = 0;
 #endif

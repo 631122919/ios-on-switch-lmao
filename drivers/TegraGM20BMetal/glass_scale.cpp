@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -88,7 +89,78 @@ switch_gm20b_2d_surface makeSurface(const Texture &t, uint32_t fmt2d)
     return s;
 }
 
+bool hasConstEqual(std::string_view constants, std::string_view entry)
+{
+    size_t pos = constants.find(entry);
+    while (pos != std::string_view::npos) {
+        const bool startOk = pos == 0 || constants[pos - 1] == ' ' || constants[pos - 1] == ',';
+        const size_t end = pos + entry.size();
+        const bool endOk = end == constants.size() || constants[end] == ' ' || constants[end] == ',';
+        if (startOk && endOk)
+            return true;
+        pos = constants.find(entry, pos + 1);
+    }
+    return false;
+}
+
+bool hasConstPresentAndNot(std::string_view constants, std::string_view prefix, std::string_view expectedFull)
+{
+    size_t pos = constants.find(prefix);
+    while (pos != std::string_view::npos) {
+        const bool startOk = pos == 0 || constants[pos - 1] == ' ' || constants[pos - 1] == ',';
+        if (startOk) {
+            size_t end = pos;
+            while (end < constants.size() && constants[end] != ' ' && constants[end] != ',')
+                ++end;
+            if (constants.substr(pos, end - pos) != expectedFull)
+                return true;
+        }
+        pos = constants.find(prefix, pos + 1);
+    }
+    return false;
+}
+
 }  // namespace
+
+bool isBlurCopyDownsampleShader(const char *name)
+{
+    if (!name)
+        return false;
+    constexpr std::string_view kPrefix = "blur_copy_compute";
+    const std::string_view sv(name);
+    return sv.size() >= kPrefix.size() && sv.substr(0, kPrefix.size()) == kPrefix &&
+           (sv.size() == kPrefix.size() || sv[kPrefix.size()] == '_');
+}
+
+bool isSimpleBackdropCaptureConstants(std::string_view constants)
+{
+    if (!hasConstEqual(constants, "fc_backdrop_downsample:53:01") ||
+        !hasConstEqual(constants, "fc_single_quad_backdrop:53:01"))
+        return false;
+    if (hasConstEqual(constants, "fc_backdrop_edge_clear:53:01") ||
+        hasConstEqual(constants, "fc_debug_backdrop_magenta:53:01"))
+        return false;
+    static constexpr std::string_view kForbiddenBool[] = {
+        "fc_color_matrix:53:01", "fc_has_edr_factor:53:01",   "fc_has_premultiply:53:01",
+        "fc_has_hdr_scale:53:01", "fc_clamp_color:53:01",     "fc_has_color_params:53:01",
+        "fc_has_color_trc0:53:01", "fc_has_color_trc1:53:01", "fc_has_color_cube0:53:01",
+        "fc_has_color_cube1:53:01", "fc_has_ycbcr_matrix:53:01", "fc_has_gamma_luts:53:01",
+        "fc_has_lut_tex:53:01",   "fc_has_noise_tex:53:01",
+    };
+    for (std::string_view f : kForbiddenBool)
+        if (hasConstEqual(constants, f))
+            return false;
+    if (constants.find("fc_tone_map") != std::string_view::npos ||
+        constants.find("fc_mask") != std::string_view::npos)
+        return false;
+    if (hasConstPresentAndNot(constants, "fc_blend_function:", "fc_blend_function:49:3f") ||
+        hasConstPresentAndNot(constants, "fc_color_opcodes0:", "fc_color_opcodes0:52:00000000") ||
+        hasConstPresentAndNot(constants, "fc_color_opcodes1:", "fc_color_opcodes1:52:00000000") ||
+        hasConstPresentAndNot(constants, "fc_color_opcodes_ext0:", "fc_color_opcodes_ext0:50:0000") ||
+        hasConstPresentAndNot(constants, "fc_color_opcodes_ext1:", "fc_color_opcodes_ext1:50:0000"))
+        return false;
+    return true;
+}
 
 uint32_t glassScaleTwodFormat(uint32_t mtlPixelFormat)
 {
@@ -206,6 +278,73 @@ GlassScaleDecision planGlassDownsample(const GlassScaleRequest &req, const Glass
     d.srcX = (uint64_t(crop.x) << 32) + du / 2u;
     d.srcY = (uint64_t(crop.y) << 32) + dv / 2u;
     return d;
+}
+
+GlassScaleDecision planBlurCopyDownsample(const Texture &src, const Texture &dst, const void *uniformData,
+                                          size_t uniformBytes, const uint32_t grid[3], const uint32_t threads[3],
+                                          const GlassScalePolicy &policy)
+{
+    GlassScaleDecision d;
+    if (!glassHalfResEnabled()) {
+        d.fallback = GlassScaleFallback::Disabled;
+        return d;
+    }
+    if (!uniformData || uniformBytes < sizeof(ComputeBlurUniforms) || !grid || !threads) {
+        d.fallback = GlassScaleFallback::UnsupportedShader;
+        return d;
+    }
+    ComputeBlurUniforms u;
+    std::memcpy(&u, uniformData, sizeof(u));
+    constexpr uint16_t kHalfOne = 0x3c00u;
+    if (u.edrScale != kHalfOne || u.tgOffsetX != 0 || u.tgOffsetY != 0) {
+        d.fallback = GlassScaleFallback::UnsupportedShader;
+        return d;
+    }
+    if (grid[2] != 1 || threads[2] != 1 || u.groupSize[0] != threads[0] || u.groupSize[1] != threads[1] ||
+        grid[0] < dst.width || grid[1] < dst.height) {
+        d.fallback = GlassScaleFallback::UnsupportedShader;
+        return d;
+    }
+    // Every pixel in dst must lie inside tgBounds so blur_copy_compute's edge clamp/zero branches never fire.
+    if (u.tgBounds[0] > 0 || u.tgBounds[1] > 0 || u.tgBounds[2] < int32_t(dst.width) ||
+        u.tgBounds[3] < int32_t(dst.height)) {
+        d.fallback = GlassScaleFallback::UnsupportedShader;
+        return d;
+    }
+
+    const double sx = double(u.dstVertexToTexScale[0]) * double(u.texMat[0]) * double(u.srcSize[0]) * double(src.width);
+    const double sy = double(u.dstVertexToTexScale[1]) * double(u.texMat[1]) * double(u.srcSize[1]) * double(src.height);
+    const double ox = (double(u.dstVertexToTexOffset[0]) * double(u.texMat[0]) + double(u.texMat[2])) *
+                      double(u.srcSize[0]) * double(src.width);
+    const double oy = (double(u.dstVertexToTexOffset[1]) * double(u.texMat[1]) + double(u.texMat[3])) *
+                      double(u.srcSize[1]) * double(src.height);
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(ox) || !std::isfinite(oy) || sx <= 0.0 ||
+        sy <= 0.0 || ox < -1e-3 || oy < -1e-3) {
+        d.fallback = GlassScaleFallback::InvalidCrop;
+        return d;
+    }
+
+    const double cropWf = sx * double(dst.width);
+    const double cropHf = sy * double(dst.height);
+    const double cropXf = std::round(ox);
+    const double cropYf = std::round(oy);
+    const double cropWr = std::round(cropWf);
+    const double cropHr = std::round(cropHf);
+    if (std::fabs(ox - cropXf) > 1e-3 || std::fabs(oy - cropYf) > 1e-3 || std::fabs(cropWf - cropWr) > 1e-2 ||
+        std::fabs(cropHf - cropHr) > 1e-2 || cropXf < 0.0 || cropYf < 0.0 || cropWr <= 0.0 || cropHr <= 0.0 ||
+        cropXf > double(src.width) || cropYf > double(src.height) || cropWr > double(src.width) ||
+        cropHr > double(src.height)) {
+        d.fallback = GlassScaleFallback::InvalidCrop;
+        return d;
+    }
+
+    GlassScaleRequest req;
+    req.src = &src;
+    req.dst = &dst;
+    req.srcCrop = {uint32_t(cropXf), uint32_t(cropYf), uint32_t(cropWr), uint32_t(cropHr)};
+    req.dstRect = {0, 0, dst.width, dst.height};
+    req.passKind = BackdropPassKind::BlurDownsample;
+    return planGlassDownsample(req, policy);
 }
 
 bool emitGlassDownsample(Push &p, const Texture &src, const Texture &dst, const GlassScaleDecision &decision,

@@ -1097,6 +1097,15 @@ void gm20bBackdropMemoInvalidateTexture(uint64_t textureId)
         q->_backdropMemo.invalidateTexture(textureId);
 }
 
+void gm20bBackdropMemoInvalidateVa(uint64_t va)
+{
+    if (!va)
+        return;
+    std::lock_guard<gm20b::UnfairMutex> lock(gBackdropMemoQueuesLock);
+    for (__unsafe_unretained SwitchMetalQueue *q : gBackdropMemoQueues)
+        q->_backdropMemo.invalidateVa(va);
+}
+
 @implementation SwitchMetalQueue
 
 // nil where its handler thread cannot be made, as Metal's newCommandQueue answers nil where it makes no queue

@@ -1435,6 +1435,17 @@ public:
             visit(uses_.own(span.begin + i));
     }
 
+    template <typename F> void forEachOpUse(size_t at, bool own, F visit) const
+    {
+        if (own) {
+            forEachOwnOpUse(at, visit);
+            return;
+        }
+        const UseSpan span = useSpan(operations_[at].uses);
+        for (uint32_t i = 0; i < span.count; ++i)
+            visit(uses_[span.begin + i]);
+    }
+
     template <typename F> void forEachOperationUseSlot(size_t from, size_t to, F visit) const
     {
         if (const Range *found = findRange(from, to)) {

@@ -310,4 +310,120 @@ TEST_F(GlassScaleDeviceTest, CommandBufferSubmitsTwodDownsampleWithZeroComputeLa
     dev.destroyTexture(src);
 }
 
+TEST(GlassScale, BlurCopyShaderAndCaptureConstantGuards)
+{
+    EXPECT_TRUE(isBlurCopyDownsampleShader("blur_copy_compute"));
+    EXPECT_FALSE(isBlurCopyDownsampleShader("variable_blur_copy_base_mip_compute"));
+    EXPECT_FALSE(isBlurCopyDownsampleShader("variable_blur_downsample_compute"));
+    EXPECT_FALSE(isBlurCopyDownsampleShader("variable_blur_downsample_compute_agx2"));
+    EXPECT_FALSE(isBlurCopyDownsampleShader("downsample_blur_2_compute"));
+    EXPECT_FALSE(isBlurCopyDownsampleShader("downsample_blur_4_compute"));
+    EXPECT_FALSE(isBlurCopyDownsampleShader("downsample_4_compute"));
+    EXPECT_FALSE(isBlurCopyDownsampleShader("narrow_blur_15_compute"));
+    EXPECT_FALSE(isBlurCopyDownsampleShader(nullptr));
+
+    const std::string valid24B119 =
+        "fc_backdrop_downsample:53:01 fc_backdrop_edge_clear:53:00 fc_blend_function:49:3f "
+        "fc_clamp_color:53:00 fc_color_opcodes0:52:00000000 fc_color_opcodes1:52:00000000 "
+        "fc_color_opcodes_ext0:50:0000 fc_color_opcodes_ext1:50:0000 fc_debug_backdrop_magenta:53:00 "
+        "fc_has_color_cube0:53:00 fc_has_color_params:53:00 fc_has_color_trc0:53:00 fc_has_edr_factor:53:00 "
+        "fc_has_gamma_luts:53:00 fc_has_hdr_scale:53:00 fc_has_lut_tex:53:00 fc_has_noise_tex:53:00 "
+        "fc_has_premultiply:53:00 fc_has_ycbcr_matrix:53:00 fc_single_quad_backdrop:53:01";
+    EXPECT_TRUE(isSimpleBackdropCaptureConstants(valid24B119));
+    EXPECT_TRUE(isSimpleBackdropCaptureConstants("fc_backdrop_downsample:53:01 fc_single_quad_backdrop:53:01"));
+    EXPECT_FALSE(isSimpleBackdropCaptureConstants(
+        "fc_backdrop_downsample:53:01 fc_single_quad_backdrop:53:01 fc_backdrop_edge_clear:53:01"));
+    EXPECT_FALSE(isSimpleBackdropCaptureConstants(
+        "fc_backdrop_downsample:53:01 fc_single_quad_backdrop:53:01 fc_has_edr_factor:53:01"));
+    EXPECT_FALSE(isSimpleBackdropCaptureConstants(
+        "fc_backdrop_downsample:53:01 fc_single_quad_backdrop:53:01 fc_has_premultiply:53:01"));
+    EXPECT_FALSE(isSimpleBackdropCaptureConstants(
+        "fc_backdrop_downsample:53:01 fc_single_quad_backdrop:53:01 fc_has_color_params:53:01"));
+    EXPECT_FALSE(isSimpleBackdropCaptureConstants(
+        "fc_backdrop_downsample:53:01 fc_single_quad_backdrop:53:01 fc_blend_function:49:01"));
+    EXPECT_FALSE(isSimpleBackdropCaptureConstants(
+        "fc_backdrop_downsample:53:01 fc_single_quad_backdrop:53:01 fc_color_opcodes0:52:01000000"));
+}
+
+TEST(GlassScale, PlanBlurCopyDownsampleValidatesUniformsAndExactCrop)
+{
+    setGlassHalfResEnabledForTest(true);
+    const Texture src = makeLinearOrTiled(0x10000000ull, 720, 1280, 80);
+    const Texture dst = makeLinearOrTiled(0x20000000ull, 360, 640, 80);
+    const uint32_t grid[3] = {384, 640, 1};
+    const uint32_t threads[3] = {32, 32, 1};
+    const GlassScalePolicy halfPolicy{kGlassMinDimension, true};
+
+    ComputeBlurUniforms u = {};
+    u.tgBounds[0] = 0;
+    u.tgBounds[1] = 0;
+    u.tgBounds[2] = 360;
+    u.tgBounds[3] = 640;
+    u.groupSize[0] = 32;
+    u.groupSize[1] = 32;
+    u.edrScale = 0x3c00u;
+    u.dstVertexToTexScale[0] = 2.0f;
+    u.dstVertexToTexScale[1] = 2.0f;
+    u.texMat[0] = 1.0f;
+    u.texMat[1] = 1.0f;
+    u.srcSize[0] = 1.0f / 720.0f;
+    u.srcSize[1] = 1.0f / 1280.0f;
+
+    const GlassScaleDecision d = planBlurCopyDownsample(src, dst, &u, sizeof(u), grid, threads, halfPolicy);
+    ASSERT_TRUE(d.eligible);
+    EXPECT_EQ(d.du, 2ull << 32);
+    EXPECT_EQ(d.dv, 2ull << 32);
+    EXPECT_EQ(d.srcX, 1ull << 32);
+    EXPECT_EQ(d.srcY, 1ull << 32);
+
+    const Texture cropDst = makeLinearOrTiled(0x20000000ull, 256, 256, 80);
+    ComputeBlurUniforms uCrop = u;
+    uCrop.tgBounds[2] = 256;
+    uCrop.tgBounds[3] = 256;
+    uCrop.dstVertexToTexOffset[0] = 64.0f;
+    uCrop.dstVertexToTexOffset[1] = 128.0f;
+    const uint32_t cropGrid[3] = {256, 256, 1};
+    const GlassScaleDecision dCrop =
+        planBlurCopyDownsample(src, cropDst, &uCrop, sizeof(uCrop), cropGrid, threads, halfPolicy);
+    ASSERT_TRUE(dCrop.eligible);
+    EXPECT_EQ(dCrop.srcCrop.x, 64u);
+    EXPECT_EQ(dCrop.srcCrop.y, 128u);
+    EXPECT_EQ(dCrop.srcCrop.width, 512u);
+    EXPECT_EQ(dCrop.srcCrop.height, 512u);
+    EXPECT_EQ(dCrop.srcX, (64ull << 32) + (1ull << 32));
+    EXPECT_EQ(dCrop.srcY, (128ull << 32) + (1ull << 32));
+
+    ComputeBlurUniforms bad = u;
+    bad.edrScale = 0x4000u;
+    EXPECT_FALSE(planBlurCopyDownsample(src, dst, &bad, sizeof(bad), grid, threads, halfPolicy).eligible);
+
+    bad = u;
+    bad.tgOffsetX = 1;
+    EXPECT_FALSE(planBlurCopyDownsample(src, dst, &bad, sizeof(bad), grid, threads, halfPolicy).eligible);
+
+    bad = u;
+    bad.tgBounds[2] = 359;
+    EXPECT_FALSE(planBlurCopyDownsample(src, dst, &bad, sizeof(bad), grid, threads, halfPolicy).eligible);
+
+    bad = u;
+    bad.texMat[0] = -1.0f;
+    EXPECT_FALSE(planBlurCopyDownsample(src, dst, &bad, sizeof(bad), grid, threads, halfPolicy).eligible);
+
+    bad = u;
+    bad.groupSize[0] = 16;
+    EXPECT_FALSE(planBlurCopyDownsample(src, dst, &bad, sizeof(bad), grid, threads, halfPolicy).eligible);
+
+    const uint32_t shortGrid[3] = {320, 640, 1};
+    EXPECT_FALSE(planBlurCopyDownsample(src, dst, &u, sizeof(u), shortGrid, threads, halfPolicy).eligible);
+    EXPECT_FALSE(planBlurCopyDownsample(src, dst, &u, sizeof(u) - 1, grid, threads, halfPolicy).eligible);
+
+    const Texture srcSrgb = makeLinearOrTiled(0x10000000ull, 720, 1280, 81);
+    const Texture dstSrgb = makeLinearOrTiled(0x20000000ull, 360, 640, 81);
+    const GlassScaleDecision dSrgb = planBlurCopyDownsample(srcSrgb, dstSrgb, &u, sizeof(u), grid, threads, halfPolicy);
+    EXPECT_FALSE(dSrgb.eligible);
+    EXPECT_EQ(dSrgb.fallback, GlassScaleFallback::SrgbFormat);
+
+    resetGlassHalfResEnabledForTest();
+}
+
 }  // namespace

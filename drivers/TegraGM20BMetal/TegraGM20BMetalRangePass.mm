@@ -207,12 +207,16 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     renderBegin_ = at;
     if (continuing_) {
         continuing_ = false;
+        noteRealEncoderTextureWrites(at, header.end);
         continuePlannedRenderPass(*re_, pass, header);
         const size_t scanLimit = whole_ ? to_ : std::min(to_, ended_);
         planSplitPrograms(cb, at, *re_, own, scanLimit);
         planPassUses(cb, at, re_->plannedUses(), own);
         return true;
     }
+    if (__builtin_expect(tryBackdropRenderPass(at, own), 0))
+        return true;
+    noteRealEncoderTextureWrites(at, header.end);
     gm20b::PassDesc &p = passDesc_;
     for (uint32_t j = 0; j < p.count && j < 8; ++j)
         p.color[j] = {};

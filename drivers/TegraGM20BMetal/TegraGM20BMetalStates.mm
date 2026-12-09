@@ -213,6 +213,8 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
     SWITCH_METAL_STAT(p->_caCatchAll = gm20b::caCatchAll(label.UTF8String));
     p->_alphaControl = hasPod ? gm20b::alphaControl(pod.fields.alphaToCoverage != 0, pod.alphaToOne)
                               : gm20b::alphaControl(d.alphaToCoverageEnabled, d.alphaToOneEnabled);
+    p->_backdropKind =
+        ff ? gm20b::classifyBackdropShader(libraryName(ff).c_str()) : gm20b::BackdropPassKind::None;
     // a state linking functions is packed under them too (its key names each), where they are framework libraries' as well
     SWITCH_METAL_CREATION_STAMP(keyBegan);
     p->_completable = vf != nil && (!rawFf || ff != nil);

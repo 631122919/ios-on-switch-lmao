@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include "backdrop_memo.h"
 #include "push.h"
 #include "resources.h"
@@ -55,7 +57,39 @@ bool glassHalfResEnabled();
 void setGlassHalfResEnabledForTest(bool enabled);
 void resetGlassHalfResEnabledForTest();
 
+struct alignas(16) ComputeBlurUniforms {
+    float offset[8][2];
+    float weight[2][4];
+    int32_t tgBounds[4];
+    uint16_t groupSize[2];
+    uint16_t divide;
+    uint16_t edrScale;
+    float dstVertexToTexScale[2];
+    float dstVertexToTexOffset[2];
+    uint32_t pad0[2];
+    float texMat[4];
+    float srcSize[2];
+    int32_t tgOffsetX;
+    int32_t tgOffsetY;
+    uint8_t clampEdges;
+    uint8_t pad1[3];
+    uint32_t blendFunction;
+    uint8_t pad2[8];
+};
+
+static_assert(sizeof(ComputeBlurUniforms) == 192, "ComputeBlurUniforms layout mismatch");
+static_assert(offsetof(ComputeBlurUniforms, tgBounds) == 96 && offsetof(ComputeBlurUniforms, edrScale) == 118 &&
+                  offsetof(ComputeBlurUniforms, texMat) == 144 && offsetof(ComputeBlurUniforms, tgOffsetX) == 168 &&
+                  offsetof(ComputeBlurUniforms, clampEdges) == 176,
+              "ComputeBlurUniforms offsets must match QuartzCore CA::OGL::Metal::ComputeBlurUniforms");
+
+bool isBlurCopyDownsampleShader(const char *name);
+bool isSimpleBackdropCaptureConstants(std::string_view constants);
+
 GlassScaleDecision planGlassDownsample(const GlassScaleRequest &req, const GlassScalePolicy &policy = {});
+GlassScaleDecision planBlurCopyDownsample(const Texture &src, const Texture &dst, const void *uniformData,
+                                          size_t uniformBytes, const uint32_t grid[3], const uint32_t threads[3],
+                                          const GlassScalePolicy &policy = {});
 
 bool emitGlassDownsample(Push &p, const Texture &src, const Texture &dst, const GlassScaleDecision &decision,
                          bool emitBrackets = true);

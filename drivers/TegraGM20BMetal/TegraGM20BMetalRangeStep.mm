@@ -8,11 +8,8 @@
 #import "TegraGM20BMetalIndirect.h"
 #import "TegraGM20BMetalIndirectCompute.h"
 #import "TegraGM20BMetalTargetViews.h"
-#import "TegraGM20BMetalComputeState.h"
-#include "backdrop_memo.h"
 #include "compute_lookup.h"
 #include "clear.h"
-#include "glass_scale.h"
 #include "srgb_pair.h"
 #include "xr_parts.h"
 #include "xr_pools.h"
@@ -229,300 +226,6 @@ static void visibilityFails(SwitchMetalCommandBuffer *cb, const Cmd &c, const ch
     failCommandBuffer(cb, @(why), MTLCommandBufferErrorOutOfMemory);
 }
 
-static uint64_t backdropNativeGen(gm20b::CommandBuffer *rc, __unsafe_unretained SwitchMetalTexture *owner)
-{
-    const gm20b::Texture *r = rc->readTexture(&owner->_raw);
-    return r ? r->nativeGeneration : owner->_raw.nativeGeneration;
-}
-
-static gm20b::BackdropSourceStamp backdropLiveStamp(gm20b::CommandBuffer *rc,
-                                                    __unsafe_unretained SwitchMetalTexture *owner)
-{
-    const uint64_t ownerGen = __atomic_load_n(&owner->_ownerWriteGen, __ATOMIC_ACQUIRE);
-    const uint32_t seed = owner->_surface ? IOSurfaceGetSeed(owner->_surface) : 0u;
-    return gm20b::makeBackdropSourceStamp(owner->_raw, owner->_identity, ownerGen, seed, backdropNativeGen(rc, owner));
-}
-
-void SwitchMetalRangeEncode::ensureOwnerWrites(size_t to)
-{
-    if (ownerWritesTo_ == to)
-        return;
-    ownerWrites_.clear();
-    ownerWritesTo_ = to;
-    const SwitchMetalCommandPlan &plan = cb_->_plan;
-    for (size_t k = from_; k < to; ++k) {
-        const SwitchMetalPlanOperation op = plan.ownOperation(k);
-        if (op.op == OpRender) {
-            const size_t end = std::min(plan.ownBegin(k).end, to);
-            plan.forEachResource(k, end, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
-                if (!(use.access & gm20b::ResourceUse::Write))
-                    return;
-                __unsafe_unretained SwitchMetalTexture *owner =
-                    gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
-                ownerWrites_.push_back({owner, k, k});
-            });
-            k = end > k ? end - 1 : k;
-            continue;
-        }
-        plan.forEachOwnOpUse(k, [&](const gm20b::ResourceUse &use) {
-            if (!use.object || !(use.access & gm20b::ResourceUse::Write))
-                return;
-            const SwitchMetalResourceFacts *facts = plan.factsOf(use.object, use.slot);
-            if (!facts || facts->kind != SwitchMetalResourceKind::Texture)
-                return;
-            __unsafe_unretained SwitchMetalTexture *owner =
-                gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
-            ownerWrites_.push_back({owner, k, k});
-        });
-    }
-    if (ownerWrites_.size() <= 1)
-        return;
-    std::sort(ownerWrites_.begin(), ownerWrites_.end(), [](const OwnerWriteSpan &a, const OwnerWriteSpan &b) {
-        return uintptr_t((__bridge const void *)a.owner) < uintptr_t((__bridge const void *)b.owner);
-    });
-    size_t out = 0;
-    for (size_t i = 0; i < ownerWrites_.size(); ++i) {
-        if (out && ownerWrites_[out - 1].owner == ownerWrites_[i].owner) {
-            ownerWrites_[out - 1].firstOp = std::min(ownerWrites_[out - 1].firstOp, ownerWrites_[i].firstOp);
-            ownerWrites_[out - 1].lastOp = std::max(ownerWrites_[out - 1].lastOp, ownerWrites_[i].lastOp);
-        } else {
-            ownerWrites_[out++] = ownerWrites_[i];
-        }
-    }
-    ownerWrites_.resize(out);
-}
-
-const SwitchMetalRangeEncode::OwnerWriteSpan *
-SwitchMetalRangeEncode::findOwnerWrite(size_t to, __unsafe_unretained SwitchMetalTexture *owner)
-{
-    ensureOwnerWrites(to);
-    const auto it =
-        std::lower_bound(ownerWrites_.begin(), ownerWrites_.end(), owner,
-                         [](const OwnerWriteSpan &s, __unsafe_unretained SwitchMetalTexture *o) {
-                             return uintptr_t((__bridge const void *)s.owner) < uintptr_t((__bridge const void *)o);
-                         });
-    return it != ownerWrites_.end() && it->owner == owner ? &*it : nullptr;
-}
-
-bool SwitchMetalRangeEncode::ownerWrittenEarlier(size_t to, size_t beforeAt,
-                                                 __unsafe_unretained SwitchMetalTexture *owner)
-{
-    const OwnerWriteSpan *span = findOwnerWrite(to, owner);
-    return span && span->firstOp < beforeAt;
-}
-
-bool SwitchMetalRangeEncode::ownerWrittenElsewhere(size_t to, size_t excludeOp,
-                                                   __unsafe_unretained SwitchMetalTexture *owner)
-{
-    const OwnerWriteSpan *span = findOwnerWrite(to, owner);
-    return span && (span->firstOp != excludeOp || span->lastOp != excludeOp);
-}
-
-bool SwitchMetalRangeEncode::ownerWrittenLater(size_t to, size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner)
-{
-    const OwnerWriteSpan *span = findOwnerWrite(to, owner);
-    return span && span->lastOp > afterAt;
-}
-
-static bool backdropEligibleOwner(__unsafe_unretained SwitchMetalTexture *tex,
-                                  __unsafe_unretained SwitchMetalTexture *&owner)
-{
-    if (!tex || !tex->_gm20bOk || tex->_raw.converted() || tex->_raw.standIn || tex->_raw.xrPlanes ||
-        tex->_raw.sampled || tex->_raw.texelRows || tex->_raw.chain || tex->_raw.layers > 1 || tex->_raw.depth > 1 ||
-        tex->_raw.samples > 1 || tex->_raw.rotation)
-        return false;
-    owner = gm20bStorageOwner(tex);
-    return owner && owner->_identity && owner->_raw.va && tex->_raw.va == owner->_raw.va &&
-           tex->_raw.width == owner->_raw.width && tex->_raw.height == owner->_raw.height &&
-           tex->_raw.format == owner->_raw.format;
-}
-
-bool SwitchMetalRangeEncode::tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
-                                                        const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels,
-                                                        bool own)
-{
-    if (encoderShadows_ || dispatch.arguments || dispatch.stageInBuffer || !kernels || kernels->count != 1 ||
-        !cb_->_queue)
-        return false;
-    const auto &plan = cb_->_plan;
-    const auto &state = own ? plan.kernelStates.own(dispatch.state) : plan.kernelStates[dispatch.state];
-    const auto &kstate = plan.kernel.valuesData(own)[state.state];
-    __unsafe_unretained SwitchMetalComputeState *cs = (__bridge SwitchMetalComputeState *)kstate.pipeline;
-    if (__builtin_expect(!cs || cs->_backdropKind == gm20b::BackdropPassKind::None, 1))
-        return false;
-    const gm20b::ComputeState *native = kernels->jobs[0] ? kernels->jobs[0]->value() : nullptr;
-    if (!native || !native->rec || native->hasTableEntry || native->bufWriteMask != 0)
-        return false;
-    const uint32_t writeMask = native->texWriteMask;
-    const uint32_t readMask = native->texReadMask;
-    if (__builtin_popcount(writeMask) != 1 || (writeMask & readMask) != 0)
-        return false;
-    const uint32_t srcCount = uint32_t(__builtin_popcount(readMask));
-    if (srcCount == 0 || srcCount > gm20b::kBackdropMemoMaxSources)
-        return false;
-
-    const auto &texSnap = plan.kernelTextures[state.textures];
-    const uint32_t dstSlot = uint32_t(__builtin_ctz(writeMask));
-    if (dstSlot >= 31)
-        return false;
-    __unsafe_unretained SwitchMetalTexture *dstOwner = nil;
-    if (!backdropEligibleOwner((__bridge SwitchMetalTexture *)texSnap.objects[dstSlot], dstOwner))
-        return false;
-
-    __unsafe_unretained SwitchMetalTexture *srcOwners[gm20b::kBackdropMemoMaxSources] = {};
-    uint8_t nSrc = 0;
-    for (uint32_t m = readMask; m; m &= m - 1) {
-        const uint32_t slot = uint32_t(__builtin_ctz(m));
-        if (slot >= 31)
-            return false;
-        __unsafe_unretained SwitchMetalTexture *owner = nil;
-        if (!backdropEligibleOwner((__bridge SwitchMetalTexture *)texSnap.objects[slot], owner) || owner == dstOwner)
-            return false;
-        srcOwners[nSrc++] = owner;
-    }
-
-    gm20b::BackdropUniformHasher hasher;
-    bool uniformsExact = !ahead_;
-    if (uniformsExact) {
-        const auto &bufEntries = plan.buffers[2].entriesData(own)[state.buffers];
-        const auto *bufChunks = plan.buffers[2].chunksData(own);
-        const gm20b::Buffer *bytesChunks = own ? cb_->_bytes.chunks.ownData() : cb_->_bytes.chunks.data();
-        for (uint32_t bm = native->bufReadMask; bm; bm &= bm - 1) {
-            const uint32_t slot = uint32_t(__builtin_ctz(bm));
-            if (slot >= 31) {
-                uniformsExact = false;
-                break;
-            }
-            const auto &cur = bufChunks[bufEntries.header[slot >> 2]][slot & 3];
-            if (cur.source == gm20b::BufferBinding::Source::Unset)
-                continue;
-            if (cur.source != gm20b::BufferBinding::Source::Bytes) {
-                uniformsExact = false;
-                break;
-            }
-            const gm20b::Buffer &chunk = bytesChunks[cur.chunk];
-            if (!chunk.cpu) {
-                uniformsExact = false;
-                break;
-            }
-            hasher.feed(slot, chunk.cpu + cur.offset, cur.length);
-        }
-    }
-
-    const auto reopenCompute = [&] {
-        ce_.open(*rc_, *d_);
-        ceActive_ = true;
-        ce_.setSerial(serialCompute_);
-        stateCursor_.reset();
-    };
-
-    gm20b::BackdropMemoKey key;
-    if (!ahead_ && uniformsExact && gm20b::backdropMemoEnabled()) {
-        key.channelGen = generation_;
-        uint64_t pipeMix = native->rec->keyHash;
-        for (uint32_t i = 0; i < 3; ++i)
-            pipeMix ^= (dispatch.regions.grid[i] * 0x9e3779b97f4a7c15ull) +
-                       (uint64_t(dispatch.regions.nominal[i]) << (i * 16));
-        key.pipelineHash = pipeMix ? pipeMix : 1ull;
-        key.sourceCount = nSrc;
-        bool sourceWrittenEarlier = false;
-        for (uint8_t i = 0; i < nSrc; ++i) {
-            key.sources[i] = backdropLiveStamp(rc_, srcOwners[i]);
-            if (ownerWrittenEarlier(to_, at, srcOwners[i]) &&
-                std::find(memoBypassedTargets_.begin(), memoBypassedTargets_.end(), srcOwners[i]) ==
-                    memoBypassedTargets_.end())
-                sourceWrittenEarlier = true;
-        }
-        key.srcCrop = {0, 0, srcOwners[0]->_raw.width, srcOwners[0]->_raw.height};
-        key.dstWidth = dstOwner->_raw.width;
-        key.dstHeight = dstOwner->_raw.height;
-        key.dstFormat = dstOwner->_raw.format;
-        hasher.finalize(key.uniformHashLo, key.uniformHashHi, key.uniformBytes);
-
-        struct LiveCheckCtx {
-            SwitchMetalRangeEncode *encode;
-            gm20b::CommandBuffer *rc;
-            __unsafe_unretained SwitchMetalQueue *queue;
-            __unsafe_unretained SwitchMetalTexture *dstOwner;
-            size_t at;
-        };
-
-        LiveCheckCtx ctx{this, rc_, cb_->_queue, dstOwner, at};
-        const auto validator = [](const gm20b::BackdropMemoResult &cand, void *rawCtx) -> bool {
-            const auto *c = static_cast<const LiveCheckCtx *>(rawCtx);
-            if (cand.textureId == c->dstOwner->_identity)
-                return !c->encode->ownerWrittenElsewhere(c->encode->to_, c->at, c->dstOwner) &&
-                       cand.matchesLive(backdropLiveStamp(c->rc, c->dstOwner));
-            for (uint32_t s = 0; s < gm20b::kBackdropMemoSlots; ++s) {
-                __unsafe_unretained SwitchMetalTexture *copyTex = c->queue->_backdropMemoCopies[s];
-                if (copyTex && copyTex->_identity == cand.textureId)
-                    return cand.matchesLive(backdropLiveStamp(c->rc, copyTex));
-            }
-            return false;
-        };
-
-        gm20b::BackdropMemoHit hit;
-        if (!sourceWrittenEarlier &&
-            cb_->_queue->_backdropMemo.lookup(key, dstOwner->_identity, validator, &ctx, hit)) {
-            if (hit.inPlace) {
-                memoBypassedTargets_.push_back(dstOwner);
-                return true;
-            }
-            __unsafe_unretained SwitchMetalTexture *cached =
-                hit.slot < gm20b::kBackdropMemoSlots ? cb_->_queue->_backdropMemoCopies[hit.slot] : nil;
-            if (cached && cached->_identity == hit.result.textureId && cached->_raw.format == dstOwner->_raw.format &&
-                cached->_raw.width == dstOwner->_raw.width && cached->_raw.height == dstOwner->_raw.height) {
-                ce_.end();
-                ceActive_ = false;
-                gm20b::BlitEncoder *b = rc_->blit();
-                const bool copied = b && b->copyTexels(cached->_raw, 0, 0, 0, dstOwner->_raw, 0, 0, 0,
-                                                       dstOwner->_raw.width, dstOwner->_raw.height);
-                if (b)
-                    b->end();
-                reopenCompute();
-                if (copied)
-                    return true;
-            }
-        }
-    }
-
-    const auto recordPendingMemo = [&] {
-        if (!uniformsExact || !key.valid())
-            return;
-        PendingBackdropMemo p;
-        p.key = key;
-        p.dst = dstOwner;
-        p.sourceCount = nSrc;
-        for (uint8_t i = 0; i < nSrc; ++i)
-            p.sources[i] = srcOwners[i];
-        p.at = at;
-        pendingBackdropMemos_.push_back(p);
-    };
-
-    if (cs->_backdropSimpleDownsample && nSrc == 1 && gm20b::glassHalfResEnabled()) {
-        gm20b::GlassScaleRequest req;
-        req.src = &srcOwners[0]->_raw;
-        req.dst = &dstOwner->_raw;
-        req.passKind = cs->_backdropKind;
-        gm20b::GlassScalePolicy policy;
-        policy.requireHalfRatio = true;
-        const gm20b::GlassScaleDecision dec = gm20b::planGlassDownsample(req, policy);
-        if (dec.eligible) {
-            ce_.end();
-            ceActive_ = false;
-            const bool done = rc_->downsampleGlassBackdrop(srcOwners[0]->_raw, dstOwner->_raw, dec);
-            reopenCompute();
-            if (done) {
-                recordPendingMemo();
-                return true;
-            }
-        }
-    }
-
-    recordPendingMemo();
-    return false;
-}
-
 bool SwitchMetalRangeEncode::openComputeEncoder(size_t at, bool serial, bool own)
 {
     if (!computeUnit_ || serialCompute_ != serial) {
@@ -572,6 +275,30 @@ bool SwitchMetalRangeEncode::encodeDispatch(size_t at, bool own)
     }
     if (__builtin_expect(tryBackdropComputeFastPath(at, dispatch, kernels, own), 0))
         return true;
+    {
+        const auto &state = own ? cb->_plan.kernelStates.own(dispatch.state) : cb->_plan.kernelStates[dispatch.state];
+        const auto &texEntry = cb->_plan.kernelTextures.entriesData(own)[state.textures];
+        const auto *texChunks = cb->_plan.kernelTextures.chunksData(own);
+        uint32_t writeMask = 0;
+        bool hasTable = dispatch.arguments != nullptr;
+        for (uint8_t region = 0; region < kernels->count; ++region) {
+            const gm20b::ComputeState *ks = kernels->jobs[region] ? kernels->jobs[region]->value() : nullptr;
+            if (!ks)
+                continue;
+            writeMask |= ks->texWriteMask;
+            hasTable |= ks->hasTableEntry;
+        }
+        for (uint32_t wm = writeMask; wm; wm &= wm - 1) {
+            const uint32_t slot = uint32_t(__builtin_ctz(wm));
+            if (slot < gm20b::kKernelTextures && gm20b::hasSlot(texEntry.bound, slot)) {
+                void *obj = texChunks[texEntry.header[slot / 8]][slot % 8];
+                if (obj)
+                    noteRealOwnerWrite(gm20bStorageOwner((__bridge SwitchMetalTexture *)obj), at);
+            }
+        }
+        if (__builtin_expect(hasTable, 0))
+            noteRealOpTextureWrites(at, own);
+    }
     if (__builtin_expect(dispatch.arguments != nullptr, 0)) {
         ce_.setState(kernels->jobs[0]->value());
         if (const char *w = nullptr; !ce_.dispatchIndirect(&((__bridge SwitchMetalBuffer *)dispatch.arguments)->_raw,
@@ -696,6 +423,8 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
                                   : c.op == OpExecuteKernels ? PredComputeKernel
                                                              : PredCompute,
                                   w, c.op);
+        if (c.op == OpExecuteKernels)
+            noteRealOpTextureWrites(at, own);
         return true;
     }
     switch (c.op) {
@@ -706,6 +435,7 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
     case OpBlit:
         computeUnit_ = false;
         rc->endPredicationUnit();
+        noteRealEncoderTextureWrites(at, own ? cb->_plan.ownBegin(at).end : cb->_plan.begin(at).end);
         be_ = rc->blit();
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
         // the recording thread's until the commit, and a probe vetoes the encode ahead whole (VetoProbes)

@@ -339,7 +339,7 @@ enum class SwitchMetalShareable : uint8_t {
     std::atomic<uint8_t> _admitSimple;  // 0: unknown, 1: direct compute-admittable texture, 2: special
     SwitchMetalHeap *_heap;
     uint64_t _heapBytes;  // as SwitchMetalBuffer's
-    bool _aliasable;
+    std::atomic<bool> _aliasable;
     std::atomic<bool>
         _idNamed;  // its gpuResourceID was asked: the device's handle tables name it (TegraGM20BMetalResourceIds.mm)
     std::atomic<bool> _viewIdNamed;                // a view over this texture had its gpuResourceID asked
@@ -410,6 +410,7 @@ struct SwitchMetalClampedSampler {
     bool _packed;
     bool _completable;  // its functions, fragment or none, are this device's (made at creation where the pack has none)
     bool _caTransform;
+    gm20b::BackdropPassKind _backdropKind;
     // its alpha to coverage and alpha to one (alpha_control.h), which its key does not hold
     uint32_t _alphaControl;
     std::string _failure;  // why its creation failed (Completion::makeNow), as Metal's would
@@ -468,6 +469,7 @@ struct SwitchMetalClampedSampler {
 @end
 
 void gm20bBackdropMemoInvalidateTexture(uint64_t textureId);
+void gm20bBackdropMemoInvalidateVa(uint64_t va);
 
 // What the raw encode reads of a render pass, taken from the descriptor's copy as its encoder is made: no Metal getter, no
 // attachment object Metal makes on a first read, per encode. Objects unretained: the command buffer's owners hold them.

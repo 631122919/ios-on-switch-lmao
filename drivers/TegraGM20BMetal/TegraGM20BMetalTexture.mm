@@ -307,9 +307,14 @@ SwitchMetalTexture *gm20bNewTextureObject()
 
 - (void)makeAliasable
 {
-    if (!_heap || _aliasable)
+    if (!_heap || _aliasable.load(std::memory_order_acquire))
         return;
-    _aliasable = true;
+    _aliasable.store(true, std::memory_order_release);
+    if (__builtin_expect(_inBackdropMemo.load(std::memory_order_acquire), 0)) {
+        _inBackdropMemo.store(false, std::memory_order_relaxed);
+        gm20bBackdropMemoInvalidateTexture(_identity);
+        gm20bBackdropMemoInvalidateVa(_raw.va);
+    }
     if (gRM && _gm20bOk && (_raw.arena || _raw.comptags))
         gRM->raw->makeArenaAliasable(_raw);
     _heap->_used.fetch_sub(_heapBytes, std::memory_order_relaxed);
@@ -318,7 +323,7 @@ SwitchMetalTexture *gm20bNewTextureObject()
 
 - (BOOL)isAliasable
 {
-    return _aliasable;
+    return _aliasable.load(std::memory_order_acquire);
 }
 
 - (id<MTLHeap>)heap

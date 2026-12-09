@@ -193,12 +193,21 @@ private:
     bool encodeDispatch(size_t at, bool own);
     bool tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
                                     const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, bool own);
-    void ensureOwnerWrites(size_t to);
-    struct OwnerWriteSpan;
-    const OwnerWriteSpan *findOwnerWrite(size_t to, __unsafe_unretained SwitchMetalTexture *owner);
-    bool ownerWrittenEarlier(size_t to, size_t beforeAt, __unsafe_unretained SwitchMetalTexture *owner);
-    bool ownerWrittenElsewhere(size_t to, size_t excludeOp, __unsafe_unretained SwitchMetalTexture *owner);
-    bool ownerWrittenLater(size_t to, size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner);
+    bool tryBackdropRenderPass(size_t at, bool own);
+    bool tryApplyBackdropMemoHit(const gm20b::BackdropMemoKey &key, __unsafe_unretained SwitchMetalTexture *dstOwner,
+                                 __unsafe_unretained SwitchMetalTexture *const *srcOwners, uint8_t nSrc, size_t at,
+                                 bool reopenComputeAfterBlit);
+    void recordPendingBackdropMemo(const gm20b::BackdropMemoKey &key, __unsafe_unretained SwitchMetalTexture *dstOwner,
+                                   __unsafe_unretained SwitchMetalTexture *const *srcOwners, uint8_t nSrc, size_t at);
+    static bool validateMemoCandidate(const gm20b::BackdropMemoResult &cand, void *rawCtx);
+    void noteRealOwnerWrite(__unsafe_unretained SwitchMetalTexture *owner, size_t opAt);
+    void noteRealEncoderTextureWrites(size_t encBegin, size_t encEnd);
+    void noteRealOpTextureWrites(size_t at, bool own);
+    bool ownerReallyWritten(__unsafe_unretained SwitchMetalTexture *owner) const;
+    bool ownerReallyWrittenAfter(size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner) const;
+    void recordAheadMemoCheck(__unsafe_unretained SwitchMetalTexture *owner, size_t hitAt);
+    bool aheadMemoHitsCurrent() const;
+    void commitPendingBackdropMemos(size_t to);
     bool beginPass(size_t at);
     bool endEncoder(size_t at);
     bool endEncoders();
@@ -318,23 +327,38 @@ private:
         gm20b::BackdropMemoKey key = {};
         __unsafe_unretained SwitchMetalTexture *dst = nil;
         __unsafe_unretained SwitchMetalTexture *sources[gm20b::kBackdropMemoMaxSources] = {};
+        uint64_t sourceOwnerGen[gm20b::kBackdropMemoMaxSources] = {};
+        uint64_t sourceNativeGen[gm20b::kBackdropMemoMaxSources] = {};
+        uint32_t sourceSeed[gm20b::kBackdropMemoMaxSources] = {};
+        bool sourceWrittenBefore[gm20b::kBackdropMemoMaxSources] = {};
         uint8_t sourceCount = 0;
         size_t at = 0;
     };
 
-    std::vector<PendingBackdropMemo> pendingBackdropMemos_;
-    std::vector<__unsafe_unretained SwitchMetalTexture *> memoBypassedTargets_;
-
-    struct OwnerWriteSpan {
-        __unsafe_unretained SwitchMetalTexture *owner = nil;
-        size_t firstOp = 0;
+    struct RealOwnerWrite {
+        void *key = nullptr;
         size_t lastOp = 0;
     };
 
+    struct AheadMemoCheck {
+        __unsafe_unretained SwitchMetalTexture *tex = nil;
+        uint64_t ownerGen = 0;
+        uint64_t writeGen = 0;
+        uint64_t importWriteGen = 0;
+        uint64_t nativeGen = 0;
+        uint64_t va = 0;
+        uint32_t surfaceSeed = 0;
+        size_t hitAt = 0;
+    };
+
+    std::vector<PendingBackdropMemo> pendingBackdropMemos_;
+    std::vector<__unsafe_unretained SwitchMetalTexture *> memoBypassedTargets_;
+    std::vector<SwitchMetalTexture *> memoCopyOwners_;
+    std::vector<RealOwnerWrite> realOwnerWrites_;
+    std::vector<AheadMemoCheck> aheadMemoChecks_;
+
     std::vector<std::pair<void *, size_t>> aheadWrites_;
     size_t aheadWritesEnd_ = SIZE_MAX;
-    std::vector<OwnerWriteSpan> ownerWrites_;
-    size_t ownerWritesTo_ = SIZE_MAX;
 #if SWITCH_METAL_DIAGNOSTICS
     uint64_t levelPasses_ = 0;
 #endif
