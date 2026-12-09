@@ -81,10 +81,17 @@ public:
     {}
 
     void retain() const
-    {}
+    {
+        ++retains_;
+    }
 
     void release() const
-    {}
+    {
+        ++releases_;
+    }
+
+    mutable uint32_t retains_ = 0;
+    mutable uint32_t releases_ = 0;
 };
 
 inline OSObject switch_test_true;
@@ -188,6 +195,17 @@ struct IOExternalMethodArguments {
 
 struct IOExternalMethodDispatch {};
 
+struct AsyncCompletionRecord {
+    mach_port_t port = MACH_PORT_NULL;
+    uint64_t callback = 0;
+    uint64_t refcon = 0;
+    IOReturn status = kIOReturnError;
+    UInt32 argCount = 0;
+    uint64_t arg0 = 0;
+};
+
+inline std::vector<AsyncCompletionRecord> gAsyncCompletions;
+
 class IOUserClient : public IOService {
 public:
     bool initWithTask(task_t, void *, UInt32, OSDictionary *)
@@ -216,11 +234,25 @@ public:
         return nullptr;
     }
 
-    static void setAsyncReference64(OSAsyncReference64, mach_port_t, uint64_t, uint64_t, task_t)
-    {}
-
-    static IOReturn sendAsyncResult64(OSAsyncReference64, IOReturn, io_user_reference_t *, UInt32)
+    static void setAsyncReference64(OSAsyncReference64 ref, mach_port_t port, uint64_t callback, uint64_t refcon,
+                                    task_t)
     {
+        ref[0] = port;
+        ref[1] = callback;
+        ref[2] = refcon;
+    }
+
+    static IOReturn sendAsyncResult64(OSAsyncReference64 ref, IOReturn status, io_user_reference_t *args,
+                                      UInt32 numArgs)
+    {
+        AsyncCompletionRecord rec = {};
+        rec.port = static_cast<mach_port_t>(ref[0]);
+        rec.callback = ref[1];
+        rec.refcon = ref[2];
+        rec.status = status;
+        rec.argCount = numArgs;
+        rec.arg0 = (args && numArgs > 0) ? args[0] : 0;
+        gAsyncCompletions.push_back(rec);
         return kIOReturnSuccess;
     }
 
@@ -855,6 +887,7 @@ protected:
         gLookupOverride = nullptr;
         gBackingOverride = nullptr;
         gRamPages.clear();
+        gAsyncCompletions.clear();
     }
 
     void TearDown() override
@@ -1714,6 +1747,234 @@ TEST_F(NVJPGUserClient, Selectors3And4And6EncodeViaNVJPGAndReportCompressedSizeA
     args.structureOutputSize = sizeof(out3);
     EXPECT_EQ(client->externalMethod(3, &args, nullptr, nullptr, nullptr), kIOReturnUnsupported);
     EXPECT_EQ(gEngine.streams.size(), streamsBefore);
+
+    EXPECT_EQ(client->clientClose(), kIOReturnSuccess);
+    client->free();
+    delete client;
+    retire(&bgraSrc.backing.backing);
+    retire(&nv12Src.backing.backing);
+    retire(&jpegDst.backing.backing);
+}
+
+TEST_F(NVJPGUserClient, AsyncEncodeQueuesThroughNotificationPortAndDeliversCompletions)
+{
+    AppleJPEGDriver service;
+    IOUserClient *raw = nullptr;
+    ASSERT_EQ(service.newUserClient(nullptr, nullptr, 0, nullptr, &raw), kIOReturnSuccess);
+    auto *client = static_cast<AppleJPEGDriverUserClient *>(raw);
+
+    RamDestination bgraSrc(16, 0x9e100000);
+    RamDestination nv12Src(8, 0x9e200000);
+    RamDestination jpegDst(8, 0x9e300000);
+    static RamDestination *sBgra = nullptr;
+    static RamDestination *sNv12 = nullptr;
+    static RamDestination *sDst = nullptr;
+    sBgra = &bgraSrc;
+    sNv12 = &nv12Src;
+    sDst = &jpegDst;
+
+    gLookupOverride = [](uint32_t id, TegraVICSurface *out) -> IOReturn {
+        *out = {};
+        out->id = id;
+        if (id == 20) {
+            out->desc.fourcc = TEGRA_NVJPG_FOURCC('B', 'G', 'R', 'A');
+            out->desc.width = 128;
+            out->desc.height = 128;
+            out->desc.planes = 1;
+            out->desc.planeBytesPerRow[0] = 512;
+            out->desc.planeHeight[0] = 128;
+            out->desc.length = 65536;
+            return kIOReturnSuccess;
+        }
+        if (id == 21) {
+            out->desc.fourcc = TEGRA_NVJPG_FOURCC('4', '2', '0', 'f');
+            out->desc.width = 128;
+            out->desc.height = 128;
+            out->desc.planes = 2;
+            out->desc.planeOffset[0] = 0;
+            out->desc.planeBytesPerRow[0] = 128;
+            out->desc.planeHeight[0] = 128;
+            out->desc.planeOffset[1] = 16384;
+            out->desc.planeBytesPerRow[1] = 128;
+            out->desc.planeHeight[1] = 64;
+            out->desc.length = 32768;
+            return kIOReturnSuccess;
+        }
+        if (id == 22) {
+            out->desc.fourcc = TEGRA_NVJPG_FOURCC('J', 'P', 'E', 'G');
+            out->desc.length = 32768;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnBadArgument;
+    };
+    gBackingOverride = [](const TegraVICSurface *s) -> switch_gpu_backing * {
+        if (s->id == 20)
+            return &sBgra->backing.backing;
+        if (s->id == 21)
+            return &sNv12->backing.backing;
+        if (s->id == 22)
+            return &sDst->backing.backing;
+        return nullptr;
+    };
+
+    auto drainQueued = []() {
+        ASSERT_NE(gHead, nullptr);
+        Job *job = gHead;
+        gHead = job->next;
+        if (!gHead)
+            gTail = nullptr;
+        job->next = nullptr;
+        gEngineBusy = true;
+        if (beginJob(job))
+            EXPECT_TRUE(advanceJob(job));
+        conclude(job);
+    };
+
+    TegraNVJPGEncodeRequest req3 = {};
+    req3.src_id = 20;
+    req3.src_size = 65536;
+    req3.dst_id = 22;
+    req3.dst_size = 32768;
+    req3.width = 128;
+    req3.height = 128;
+    req3.quality = 85;
+    req3.subsampling = TEGRA_NVJPG_SUB_420;
+    req3.callback = 0x10002000ULL;
+    req3.refcon = 0x30004000ULL;
+    req3.context = 0x50006000ULL;
+
+    TegraNVJPGEncodeRequest out3 = {};
+    IOExternalMethodArguments args = {};
+    args.structureInput = &req3;
+    args.structureInputSize = sizeof(req3);
+    args.structureOutput = &out3;
+    args.structureOutputSize = sizeof(out3);
+
+    EXPECT_EQ(client->externalMethod(3, &args, nullptr, nullptr, nullptr), kIOReturnBadArgument);
+    EXPECT_EQ(args.structureOutputSize, 0u);
+    EXPECT_EQ(gHead, nullptr);
+
+    ASSERT_EQ(client->registerNotificationPort(42, 0, 0), kIOReturnSuccess);
+
+    const uint32_t savedJobsFree = gJobsFree;
+    gJobsFree = 0;
+    args.structureOutputSize = sizeof(out3);
+    EXPECT_EQ(client->externalMethod(3, &args, nullptr, nullptr, nullptr), kIOReturnNoResources);
+    EXPECT_EQ(args.structureOutputSize, 0u);
+    EXPECT_EQ(gHead, nullptr);
+    gJobsFree = savedJobsFree;
+
+    gEngine.autoDeliver = true;
+    gEngine.onEncode = [](uint64_t bitstreamIova, const nvjpg_enc_drv_pic_setup_s &setup, nvjpg_enc_status *status) {
+        static constexpr uint8_t kScan[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+        writeViaSmmu(bitstreamIova, setup.bitstream_start_off, kScan, sizeof(kScan));
+        status->bitstream_size = sizeof(kScan);
+        status->mcu_x = setup.widthMcu;
+        status->mcu_y = setup.heightMcu;
+        status->error_status = 0;
+    };
+    const size_t streamsBefore = gEngine.streams.size();
+    const uint32_t retainsBefore = client->retains_;
+    const uint32_t releasesBefore = client->releases_;
+    args.structureOutputSize = sizeof(out3);
+    ASSERT_EQ(client->externalMethod(3, &args, nullptr, nullptr, nullptr), kIOReturnSuccess);
+    EXPECT_EQ(args.structureOutputSize, 0u);
+    EXPECT_EQ(gEngine.streams.size(), streamsBefore);
+    EXPECT_EQ(bgraSrc.backing.backing.refs, 2);
+    EXPECT_EQ(jpegDst.backing.backing.refs, 2);
+    EXPECT_EQ(client->retains_, retainsBefore + 1u);
+    EXPECT_EQ(client->releases_, releasesBefore);
+    EXPECT_TRUE(gAsyncCompletions.empty());
+
+    drainQueued();
+    ASSERT_EQ(gAsyncCompletions.size(), 1u);
+    EXPECT_EQ(gAsyncCompletions[0].port, 42u);
+    EXPECT_EQ(gAsyncCompletions[0].callback, req3.callback);
+    EXPECT_EQ(gAsyncCompletions[0].refcon, req3.refcon);
+    EXPECT_EQ(gAsyncCompletions[0].status, kIOReturnSuccess);
+    EXPECT_EQ(gAsyncCompletions[0].argCount, 1u);
+    EXPECT_EQ(gAsyncCompletions[0].arg0, req3.context);
+    EXPECT_EQ(bgraSrc.backing.backing.refs, 1);
+    EXPECT_EQ(jpegDst.backing.backing.refs, 1);
+    EXPECT_EQ(client->releases_, releasesBefore + 1u);
+    EXPECT_EQ(gCpuReaders, 0u);
+    EXPECT_EQ(gDirectLeaseReleases, gDirectLeaseAcquires);
+
+    TegraNVJPGImage parsed = {};
+    EXPECT_EQ(tegra_nvjpg_parse(jpegDst.storage.data(), TEGRA_NVJPG_ENCODE_HEADER_BYTES + 6u + 2u, &parsed), nullptr);
+    EXPECT_EQ(parsed.width, 128u);
+    EXPECT_EQ(parsed.height, 128u);
+    EXPECT_EQ(parsed.eoi, 1u);
+
+    TegraNVJPGEncodeRequestExt req4 = {};
+    req4.base = req3;
+    req4.base.src_id = 21;
+    req4.base.src_size = 32768;
+    req4.base.context = 0xdeadbeef0004ULL;
+    for (uint32_t i = 0; i < 64; ++i) {
+        req4.quant_luma[i] = static_cast<uint8_t>(3u + i);
+        req4.quant_chroma[i] = static_cast<uint8_t>(5u + i);
+    }
+    TegraNVJPGEncodeRequestExt out4 = {};
+    args.structureInput = &req4;
+    args.structureInputSize = sizeof(req4);
+    args.structureOutput = &out4;
+    args.structureOutputSize = sizeof(out4);
+    ASSERT_EQ(client->externalMethod(4, &args, nullptr, nullptr, nullptr), kIOReturnSuccess);
+    EXPECT_EQ(args.structureOutputSize, 0u);
+    drainQueued();
+    ASSERT_EQ(gAsyncCompletions.size(), 2u);
+    EXPECT_EQ(gAsyncCompletions[1].status, kIOReturnSuccess);
+    EXPECT_EQ(gAsyncCompletions[1].arg0, req4.base.context);
+    EXPECT_EQ(tegra_nvjpg_parse(jpegDst.storage.data(), TEGRA_NVJPG_ENCODE_HEADER_BYTES + 6u + 2u, &parsed), nullptr);
+    EXPECT_EQ(memcmp(parsed.quant[0], req4.quant_luma, 64), 0);
+    EXPECT_EQ(memcmp(parsed.quant[1], req4.quant_chroma, 64), 0);
+
+    TegraNVJPGEncodeRequest2024 req6 = {};
+    req6.base = req3;
+    req6.base.context = 0xdeadbeef0006ULL;
+    TegraNVJPGEncodeRequest2024 out6 = {};
+    args.structureInput = &req6;
+    args.structureInputSize = sizeof(req6);
+    args.structureOutput = &out6;
+    args.structureOutputSize = sizeof(out6);
+    ASSERT_EQ(client->externalMethod(6, &args, nullptr, nullptr, nullptr), kIOReturnSuccess);
+    EXPECT_EQ(args.structureOutputSize, 0u);
+    drainQueued();
+    ASSERT_EQ(gAsyncCompletions.size(), 3u);
+    EXPECT_EQ(gAsyncCompletions[2].status, kIOReturnSuccess);
+    EXPECT_EQ(gAsyncCompletions[2].arg0, req6.base.context);
+
+    gEngine.onEncode = [](uint64_t, const nvjpg_enc_drv_pic_setup_s &setup, nvjpg_enc_status *status) {
+        status->bitstream_size = setup.bitstream_buf_size;
+        status->error_status = TEGRA_NVJPG_ENC_ERR_OVERFLOW;
+    };
+    req3.context = 0xdeadbeef0007ULL;
+    args.structureInput = &req3;
+    args.structureInputSize = sizeof(req3);
+    args.structureOutput = &out3;
+    args.structureOutputSize = sizeof(out3);
+    ASSERT_EQ(client->externalMethod(3, &args, nullptr, nullptr, nullptr), kIOReturnSuccess);
+    drainQueued();
+    ASSERT_EQ(gAsyncCompletions.size(), 4u);
+    EXPECT_EQ(gAsyncCompletions[3].status, kIOReturnOverrun);
+    EXPECT_EQ(gAsyncCompletions[3].arg0, req3.context);
+    EXPECT_EQ(gCpuReaders, 0u);
+    EXPECT_EQ(gDirectLeaseReleases, gDirectLeaseAcquires);
+
+    gSurfaceTiled = 1;
+    req3.context = 0xdeadbeef0008ULL;
+    args.structureOutputSize = sizeof(out3);
+    ASSERT_EQ(client->externalMethod(3, &args, nullptr, nullptr, nullptr), kIOReturnSuccess);
+    drainQueued();
+    gSurfaceTiled = 0;
+    ASSERT_EQ(gAsyncCompletions.size(), 5u);
+    EXPECT_EQ(gAsyncCompletions[4].status, kIOReturnUnsupported);
+    EXPECT_EQ(gAsyncCompletions[4].arg0, req3.context);
+    EXPECT_EQ(gHolds, 0);
+    EXPECT_EQ(bgraSrc.backing.backing.refs, 1);
+    EXPECT_EQ(jpegDst.backing.backing.refs, 1);
+    EXPECT_EQ(gJobsFree, savedJobsFree);
 
     EXPECT_EQ(client->clientClose(), kIOReturnSuccess);
     client->free();

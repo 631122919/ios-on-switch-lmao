@@ -74,6 +74,7 @@
 #include "SwitchInteraction.h"
 #include "SwitchSlowPresent.h"
 #include "SwitchSBIM.h"
+#include "SwitchPowerClient.h"
 #include "SwitchSwapZeroLayer.h"
 #include "SwitchTimedPresent.h"
 #include "SwitchSwapStage.h"
@@ -6189,57 +6190,71 @@ public:
         native_legacy_client_observed(status, status == kIOReturnSuccess && client ? *client : nullptr);
         if (status == kIOReturnSuccess && client && *client && primary)
             resetSwapZeroLayer();
-#if !SWITCH_IPSW_KIND_24B119
         if (status == kIOReturnSuccess && client && *client && primary && displaySleepEnabled())
             answerPowerRequests(*client);
-#endif
         return status;
     }
 
-    // 24B119's IOMobileFramebufferUserClient is an IOUserClient2022: XNU's callExternalMethod calls its two-argument
-    // externalMethod (slot 186) and never slot 168, so this wrapper could not run there and iOS 27 leaves its clients'
-    // vtables alone.
-#if !SWITCH_IPSW_KIND_24B119
-    // Display power requests. The render server blanks the panel with IOMobileFramebufferRequestPowerChange (QuartzCore; user-client
-    // selector 12, one scalar: 0 off, else on). The original client passes it to the family only when the framebuffer's power-capable
-    // byte (+0x8c) is set, as a platform subclass would, and that byte also makes every swap fail while the platform power word
-    // (+0x16d4) is 0, which nothing here writes; so that path stays closed (it answers kIOReturnUnsupported) and the family's powered
-    // state stays as announcePoweredByFirmware left it. Instead each client's externalMethod (slot 168, as LegacyDisplayProbe's
-    // interposer, which this wraps when it ran first) is given a wrapper that hands selector 12 to SwitchBrightness; the compositor stops
-    // presenting while it believes the display is off. The vtable copy keeps the wrapped entry one past its end; like the probe's copies
-    // it lives as long as the kernel (one per client of the main display).
-    static constexpr unsigned kClientSlots = 256, kExternalMethodSlot = 168, kRequestPowerChange = 12;
-    typedef IOReturn (*ExternalMethod)(IOUserClient *, uint32_t, IOExternalMethodArguments *,
-                                       IOExternalMethodDispatch *, OSObject *, void *);
+    // Display power requests. The render server blanks the panel with IOMobileFramebufferRequestPowerChange
+    // (QuartzCore; user-client selector 12, one scalar: 0 off, else on). The original client passes it to the family
+    // only when the framebuffer's power-capable byte (+0x8c) is set, as a platform subclass would, and that byte also
+    // makes every swap fail while the platform power word (+0x16d4) is 0, which nothing here writes; so that path stays
+    // closed (it answers kIOReturnUnsupported) and the family's powered state stays as announcePoweredByFirmware left
+    // it. Instead each client's externalMethod is wrapped to hand selector 12 to SwitchBrightness; the compositor stops
+    // presenting while it believes the display is off. 21H461's IOMobileFramebufferUserClient inherits IOUserClient
+    // (187-slot vtable, 6-arg externalMethod at slot 168); 24B119's inherits IOUserClient2022 (188-slot vtable, 2-arg
+    // externalMethod at slot 186, called from XNU IOUserClient::callExternalMethod with IOExternalMethodArguments *).
+#if SWITCH_IPSW_KIND_24B119
+    static constexpr unsigned kClientSlots = 188, kExternalMethodSlot = 186;
+    using ExternalMethod = IOReturn (*)(IOUserClient2022 *, uint32_t, IOExternalMethodArgumentsOpaque *);
+    using ExternalMethodMember = IOReturn (IOUserClient2022::*)(uint32_t, IOExternalMethodArgumentsOpaque *);
+    using ClientVtablePool = switch_display::PatchedClientVtablePool<kClientSlots, kExternalMethodSlot, 4>;
+
+    static unsigned expectedExternalMethodSlot()
+    {
+        return switch_display::virtualSlotIndex(static_cast<ExternalMethodMember>(&IOUserClient2022::externalMethod));
+    }
+
+    static IOReturn powerExternal(IOUserClient2022 *client, uint32_t selector, IOExternalMethodArgumentsOpaque *opaque)
+    {
+        const auto *args = reinterpret_cast<const IOExternalMethodArguments *>(opaque);
+        if (switch_display::handlePowerRequest(selector, args, displaySleepEnabled, switch_display_power_request))
+            return kIOReturnSuccess;
+        const uintptr_t original = ClientVtablePool::originalExternal(client);
+        return reinterpret_cast<ExternalMethod>(original)(client, selector, opaque);
+    }
+#else
+    static constexpr unsigned kClientSlots = 187, kExternalMethodSlot = 168;
+    using ExternalMethod = IOReturn (*)(IOUserClient *, uint32_t, IOExternalMethodArguments *,
+                                        IOExternalMethodDispatch *, OSObject *, void *);
+    using ExternalMethodMember = IOReturn (IOUserClient::*)(uint32_t, IOExternalMethodArguments *,
+                                                            IOExternalMethodDispatch *, OSObject *, void *);
+    using ClientVtablePool = switch_display::PatchedClientVtablePool<kClientSlots, kExternalMethodSlot, 4>;
+
+    static unsigned expectedExternalMethodSlot()
+    {
+        return switch_display::virtualSlotIndex(static_cast<ExternalMethodMember>(&IOUserClient::externalMethod));
+    }
 
     static IOReturn powerExternal(IOUserClient *client, uint32_t selector, IOExternalMethodArguments *args,
                                   IOExternalMethodDispatch *dispatch, OSObject *target, void *ref)
     {
-        if (selector == kRequestPowerChange && displaySleepEnabled() && args && args->scalarInput &&
-            args->scalarInputCount == 1 && switch_display_power_request(args->scalarInput[0] != 0))
+        if (switch_display::handlePowerRequest(selector, args, displaySleepEnabled, switch_display_power_request))
             return kIOReturnSuccess;
-        const uintptr_t original = (*reinterpret_cast<uintptr_t *const *>(client))[kClientSlots];
+        const uintptr_t original = ClientVtablePool::originalExternal(client);
         return reinterpret_cast<ExternalMethod>(original)(client, selector, args, dispatch, target, ref);
     }
+#endif
 
-    // Unless switch-no-sleep (SwitchBrightness.h switch_display_power_enabled, the same rule): with it the clients keep their
-    // original vtables, exactly as before display power existed.
+    // Unless switch-no-sleep (SwitchBrightness.h switch_display_power_enabled, the same rule): with it the clients keep
+    // their original vtables, exactly as before display power existed.
     static bool displaySleepEnabled()
     {
         return !switch_boot_flag("switch-no-sleep");
     }
 
-    static constexpr unsigned kMaxPatchedClientVtables = 4;
-    static constexpr unsigned kPatchedClientWords = kClientSlots + 1;
-
-    struct PatchedClientVtable {
-        const uintptr_t *original;
-        uintptr_t table[kPatchedClientWords];
-    };
-
     static inline IOSimpleLock *patchedClientVtableLock = nullptr;
-    static inline PatchedClientVtable patchedClientVtables[kMaxPatchedClientVtables] = {};
-    static inline unsigned patchedClientVtableCount = 0;
+    static inline ClientVtablePool patchedClientVtables = {};
 
     static IOSimpleLock *clientVtableLock()
     {
@@ -6251,37 +6266,35 @@ public:
         IOSimpleLock *lock = clientVtableLock();
         if (!lock || !table)
             return nullptr;
-        uintptr_t *result = nullptr;
         IOSimpleLockLock(lock);
-        for (unsigned i = 0; i < patchedClientVtableCount; ++i) {
-            if (patchedClientVtables[i].table == table || patchedClientVtables[i].original == table) {
-                result = patchedClientVtables[i].table;
-                break;
-            }
-        }
-        if (!result && patchedClientVtableCount < kMaxPatchedClientVtables) {
-            PatchedClientVtable &slot = patchedClientVtables[patchedClientVtableCount];
-            memcpy(slot.table, table, kClientSlots * sizeof(uintptr_t));
-            slot.table[kClientSlots] = slot.table[kExternalMethodSlot];
-            slot.table[kExternalMethodSlot] = reinterpret_cast<uintptr_t>(&powerExternal);
-            slot.original = table;
-            __asm__ volatile("dmb ish" ::: "memory");
-            ++patchedClientVtableCount;
-            result = slot.table;
-        }
+        uintptr_t *result =
+            patchedClientVtables.findOrInstallLocked(table, reinterpret_cast<uintptr_t>(&powerExternal));
         IOSimpleLockUnlock(lock);
         return result;
     }
 
     static void answerPowerRequests(IOUserClient *client)
     {
+        const unsigned expectedSlot = expectedExternalMethodSlot();
+        if (expectedSlot != kExternalMethodSlot) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                IOLog("NativeLegacyDisplay: client externalMethod slot %u != expected %u; skipping power hook\n",
+                      expectedSlot, kExternalMethodSlot);
+            }
+            return;
+        }
+#if SWITCH_IPSW_KIND_24B119
+        if (!OSDynamicCast(IOUserClient2022, client))
+            return;
+#endif
         const uintptr_t *table = *reinterpret_cast<uintptr_t *const *>(client);
         uintptr_t *copy = sharedPatchedClientVtable(table);
         if (!copy)
             return;
-        *reinterpret_cast<uintptr_t **>(client) = copy;
+        __atomic_store_n(reinterpret_cast<uintptr_t **>(client), copy, __ATOMIC_RELEASE);
     }
-#endif
 
     bool startHardware() override
     {

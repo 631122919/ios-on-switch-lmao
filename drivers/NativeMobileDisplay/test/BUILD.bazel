@@ -77,6 +77,7 @@ display_header_tests({
         "SwitchInteraction.h",
         "SwitchSlowPresent.h",
     ],
+    "switch_power_client_test": ["SwitchPowerClient.h"],
     "switch_recorder_pacing_test": ["SwitchRecorderPacing.h"],
     "switch_scanout_attach_test": ["SwitchScanoutAttach.h"],
     "switch_slow_present_test": ["SwitchSlowPresent.h"],

@@ -6,7 +6,7 @@ package(default_visibility = ["//visibility:public"])
 
 lint_files()
 
-exports_files(glob(
+exports_files(["BUILD.bazel"] + glob(
     ["**"],
     exclude = ["BUILD.bazel"],
 ))
@@ -52,7 +52,6 @@ kernel_driver(
     ] + ["lzfse_inc/" + h for h in _LZFSE_HDRS],
     c_copts = [
         "-mgeneral-regs-only",
-        "-mstrict-align",
         "-fno-stack-protector",
         "-std=gnu11",
         "-DHAVE_LABELS_AS_VALUES=0",

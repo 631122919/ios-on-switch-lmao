@@ -98,7 +98,8 @@ TEST(SwitchRelbufInfoSource, TheFamilyOwnsTypeSevenAndEachLatchFeedsItsSender)
 
     const CodeText newClient = Block(
         display, "IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override");
-    EXPECT_TRUE(newClient.before("#if !SWITCH_IPSW_KIND_24B119", "answerPowerRequests(*client);"));
+    EXPECT_TRUE(newClient.has("answerPowerRequests(*client);"));
+    EXPECT_FALSE(newClient.has("#if !SWITCH_IPSW_KIND_24B119"));
 
     const CodeText retireThrough =
         Block(SourceText("../SwitchRetireDisplay.h"), "void retireThrough(uint64_t seq, uint64_t shownAt)");

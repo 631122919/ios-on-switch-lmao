@@ -145,6 +145,16 @@ Job *allocJob(uint64_t scanBytes, bool nonBlocking, bool *scanFull)
         const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(gJobsFree));
         gJobsFree &= ~(1u << slot);
         job = &gJobPool[slot];
+    } else if (nonBlocking) {
+        if (scan) {
+            gScansFree |= 1u << (scan - gScans);
+            if (gScanWaiters)
+                IOLockWakeup(gQueueLock, &gScansFree, false);
+        }
+        if (scanFull)
+            *scanFull = true;
+        IOLockUnlock(gQueueLock);
+        return nullptr;
     }
     IOLockUnlock(gQueueLock);
     if (job) {

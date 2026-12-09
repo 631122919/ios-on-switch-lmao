@@ -788,3 +788,22 @@ TEST(DisplayPowerSource, ShutdownQuiescesUnconditionallyAndPowerDownFlushesMcAnd
     EXPECT_TRUE(up.before("switch_car_write(CLK_SOURCE_DSIA_LP, kDiv6);", "switch_car_clock_enable(kClkDsiaLp);"));
     EXPECT_TRUE(up.has("setPlld("));
 }
+
+TEST(DisplayPowerClientSource, PowerRequestsHookBothIpswUserClientAbis)
+{
+    const CodeText newClient = method("IOReturn newUserClient(");
+    EXPECT_TRUE(newClient.has("displaySleepEnabled()"));
+    EXPECT_TRUE(newClient.has("answerPowerRequests(*client);"));
+    EXPECT_FALSE(newClient.has("#if !SWITCH_IPSW_KIND_24B119"));
+
+    EXPECT_TRUE(code().has("#include \"SwitchPowerClient.h\""));
+    EXPECT_TRUE(code().has("static constexpr unsigned kClientSlots = 188, kExternalMethodSlot = 186;"));
+    EXPECT_TRUE(code().has("static constexpr unsigned kClientSlots = 187, kExternalMethodSlot = 168;"));
+    EXPECT_TRUE(code().has("static_cast<ExternalMethodMember>(&IOUserClient2022::externalMethod)"));
+    EXPECT_TRUE(code().has("static_cast<ExternalMethodMember>(&IOUserClient::externalMethod)"));
+
+    const CodeText answer = method("static void answerPowerRequests(");
+    EXPECT_TRUE(answer.before("expectedExternalMethodSlot()", "sharedPatchedClientVtable(table)"));
+    EXPECT_TRUE(answer.has("OSDynamicCast(IOUserClient2022, client)"));
+    EXPECT_TRUE(answer.has("__atomic_store_n("));
+}
