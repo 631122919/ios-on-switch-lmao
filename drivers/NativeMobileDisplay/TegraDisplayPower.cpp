@@ -61,7 +61,8 @@ enum : uint32_t {
     SECURE_SCRATCH113 = 0xB1C
 };
 
-constexpr unsigned kDpdDsiPad = 2, kDpdDsibPad = 32 + 7;  // Linux tegra210 io_pads dsi, dsib .dpd
+constexpr unsigned kDpdDsiPad = 2, kDpdMipiBiasPad = 3,
+                   kDpdDsibPad = 32 + 7;  // Linux tegra210 io_pads dsi, mipi-bias, dsib .dpd
 
 // APB_MISC (bytes): GP_DSI_PAD_CONTROL (T210B01 only), PINMUX_AUX_LCD_RST (pull-down, function 0).
 constexpr uint32_t kGpDsiPadControl = 0xAC0, kPinmuxLcdRst = 0x3000 + 0x204, kPinmuxPullDown = 1u << 2;
@@ -512,6 +513,7 @@ extern "C" void tegra_display_power_down(void)
     switch_car_rmw(PLLD_MISC, kPlldClkEnable, 0);
     (void)switch_pmc_io_pad_off(kDpdDsiPad);
     (void)switch_pmc_io_pad_off(kDpdDsibPad);
+    (void)switch_pmc_io_pad_off(kDpdMipiBiasPad);
     switch_sleep_mark(SWITCH_STEP_DISPLAY_CLOCKS_OFF);
 }
 
@@ -567,8 +569,9 @@ extern "C" void tegra_display_power_up(void)
     switch_car_reset_deassert(kClkDisp1);
     IODelay(2);
     tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, false);
-    // The DSI A pads (DSI and DSIB, 4 lanes) out of deep power down; a bounded handshake, as Linux tegra_io_pad_power_enable.
-    if (!switch_pmc_io_pad_on(kDpdDsiPad) || !switch_pmc_io_pad_on(kDpdDsibPad)) {
+    // MIPI_BIAS out of deep power down before the DSI lanes and MIPI_CAL bias writes.
+    if (!switch_pmc_io_pad_on(kDpdMipiBiasPad) || !switch_pmc_io_pad_on(kDpdDsiPad) ||
+        !switch_pmc_io_pad_on(kDpdDsibPad)) {
         panic("TegraDisplay: DSI pads stay in deep power down: DPD_STATUS %#x DPD2_STATUS %#x",
               switch_pmc_read(IO_DPD_STATUS), switch_pmc_read(IO_DPD2_STATUS));
     }

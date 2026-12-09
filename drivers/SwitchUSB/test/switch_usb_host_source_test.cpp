@@ -618,7 +618,12 @@ TEST(SwitchUsbHostSource, MapperHoldsNoDescriptor)
 TEST(SwitchUsbHostSource, SleepAndHaltWaitOutTheRolePass)
 {
     const std::string usb = switch_ios::test::StripComments(SourceText("../SwitchUSB.cpp"));
-    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_suspend(").startsWith("holdRoleThread(gSleeping);"));
+    const auto suspend = Block(usb, "extern \"C\" void switch_usb_suspend(");
+    EXPECT_TRUE(suspend.startsWith("holdRoleThread(gSleeping);"));
+    EXPECT_TRUE(suspend.before("switch_pd_sleep(true);", "usbPadsDpdOff();"));
+    const auto resume = Block(usb, "extern \"C\" void switch_usb_resume(");
+    EXPECT_TRUE(resume.before("usbPadsDpdOn();", "switchxudc_sleep(false);"));
+    EXPECT_TRUE(resume.before("usbPadsDpdOn();", "switchxhci_sleep(false);"));
     const auto shutdown = Block(usb, "extern \"C\" void switch_usb_shutdown(");
     EXPECT_TRUE(shutdown.startsWith("holdRoleThread(gShuttingDown);"));
     // U-2: PD shuts down AFTER XUDC and XHCI stop, and SwitchPD does not register a Phase 1 priority sleep/wake hook.
@@ -654,11 +659,12 @@ TEST(SwitchUsbHostSource, SleepAndHaltWaitOutTheRolePass)
 
 TEST(SwitchUsbHostSource, HaltArmsNoRemoteWake)
 {
-    const auto shutdown =
-        Block(switch_ios::test::StripComments(SourceText("../SwitchUSB.cpp")), "extern \"C\" void switch_usb_shutdown(");
+    const auto shutdown = Block(switch_ios::test::StripComments(SourceText("../SwitchUSB.cpp")),
+                                "extern \"C\" void switch_usb_shutdown(");
     EXPECT_EQ(shutdown.count("switchxhci_halt();"), 1u);
     EXPECT_EQ(shutdown.count("switchxhci_sleep("), 0u);
-    const auto halt = Block(switch_ios::test::StripComments(SourceText("../SwitchXHCIEvents.cpp")), "void switchxhci_halt()");
+    const auto halt =
+        Block(switch_ios::test::StripComments(SourceText("../SwitchXHCIEvents.cpp")), "void switchxhci_halt()");
     EXPECT_TRUE(halt.has("->systemSleep(true);"));
     EXPECT_EQ(halt.count("armRemoteWake("), 0u);
     EXPECT_EQ(halt.count("saveContext("), 0u);

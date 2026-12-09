@@ -61,10 +61,15 @@ TEST(SwitchSc7Source, PmicProgramsSlpenAndClearWakeEn0ForSc7)
     EXPECT_TRUE(suspend.has("LDO1_CFG"));
     EXPECT_TRUE(suspend.has("kMax77801Config1"));
     EXPECT_TRUE(suspend.has("kMax77620SleepSdCfgRegs"));
+    EXPECT_TRUE(suspend.has("sd2CanPowerOff"));
+    EXPECT_TRUE(suspend.has("sdSleepClearMask"));
     EXPECT_TRUE(suspend.has("kMax77812M3Cfg"));
     const CodeText resume(Block(pmic, "extern \"C\" void switch_pmic_resume(void)"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg1"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg2"));
+    EXPECT_TRUE(resume.before("sd2NeedsEarlyRestore", "LDO0_CFG"));
+    EXPECT_TRUE(resume.before("kMax77620Sd2Cfg", "LDO0_CFG"));
+    EXPECT_TRUE(resume.before("kMax77620Sd2Cfg", "LDO1_CFG"));
     EXPECT_TRUE(resume.has("gSavedLdo0"));
     EXPECT_TRUE(resume.has("gSavedLdo1"));
     EXPECT_TRUE(resume.has("gSavedMax77801Cfg1"));
@@ -94,10 +99,13 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_TRUE(thermalQuiesce.before("setDrive(0);", "restoreCpu("));
     EXPECT_TRUE(thermalQuiesce.before("drainTmpI2c();", "kConfigShutdown"));
 
-    const CodeText dispDown(Block(SourceText("../../NativeMobileDisplay/TegraDisplayPower.cpp"),
-                                  "extern \"C\" void tegra_display_power_down(void)"));
+    const std::string dispPowerSrc = SourceText("../../NativeMobileDisplay/TegraDisplayPower.cpp");
+    const CodeText dispDown(Block(dispPowerSrc, "extern \"C\" void tegra_display_power_down(void)"));
     EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdDsiPad)"));
     EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdDsibPad)"));
+    EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdMipiBiasPad)"));
+    const CodeText dispUp(Block(dispPowerSrc, "extern \"C\" void tegra_display_power_up(void)"));
+    EXPECT_TRUE(dispUp.before("switch_pmc_io_pad_on(kDpdMipiBiasPad)", "switch_pmc_io_pad_on(kDpdDsiPad)"));
 
     const CodeText sleepCode(Block(switch_ios::test::StripComments(suspendSrc), "void SwitchSuspend::sleepDevices()"));
     EXPECT_EQ(sleepCode.count("tegra_bpmp_sc7_suspend("), 1u);
@@ -217,6 +225,9 @@ TEST(SwitchSc7Source, GicI2cApbdmaAndSeQuiesceAndRestoreCleanly)
     EXPECT_TRUE(sleepDev.has("switch_buttons_suspend();"));
     const CodeText storage(Block(devices, "void switch_sleep_storage()"));
     EXPECT_TRUE(storage.before("switch_power_journal_suspend();", "switch_block_suspend"));
+    EXPECT_TRUE(storage.before("switch_block_suspend", "emmcPadsDpdOff();"));
+    const CodeText shutdownDev(Block(devices, "bool runShutdownDevices(bool restart)"));
+    EXPECT_TRUE(shutdownDev.before("switch_block_shutdown();", "emmcPadsDpdOn();"));
 
     const std::string suspendSrc = SourceText("../SwitchSuspend.cpp");
     const CodeText suspendWake(Block(suspendSrc, "void SwitchSuspend::wakeDevices()"));
@@ -246,12 +257,14 @@ TEST(SwitchSc7Source, ExternalDisplayResumeCallSites)
     EXPECT_TRUE(Block(devices, "extern \"C\" void switch_suspend_display_on(void)")
                     .startsWith("if (switch_external_resume_on_lighting(&gExternalDeferred)) resumeExternal();"));
 
-    const CodeText resumeMode(Block(switch_ios::test::StripComments(SourceText("../../NativeMobileDisplay/NativeLegacyDisplay.cpp")),
-                                    "extern \"C\" bool tegra_display_resume_mode(bool darkWake)"));
+    const CodeText resumeMode(
+        Block(switch_ios::test::StripComments(SourceText("../../NativeMobileDisplay/NativeLegacyDisplay.cpp")),
+              "extern \"C\" bool tegra_display_resume_mode(bool darkWake)"));
     EXPECT_TRUE(resumeMode.has("if (defer) return false;"));
     EXPECT_TRUE(resumeMode.endsWith("return true;"));
 
-    const std::string backlight = switch_ios::test::StripComments(SourceText("../../SwitchBrightness/SwitchBacklight.cpp"));
+    const std::string backlight =
+        switch_ios::test::StripComments(SourceText("../../SwitchBrightness/SwitchBacklight.cpp"));
     EXPECT_TRUE(Block(backlight, "void SwitchBacklight::powerOn()")
                     .before("const int err = tegra_panel_power_on(level);", "switch_suspend_display_on();"));
     EXPECT_TRUE(Block(backlight, "void SwitchBacklight::suspend()").has("loop->runAction("));

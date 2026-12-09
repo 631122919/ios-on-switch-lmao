@@ -12,6 +12,7 @@
 #include <string.h>
 #include "../SwitchBattery/SwitchBattery.h"
 #include "../TegraI2C/TegraI2C.h"
+#include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchCAR/SwitchUPHY.h"
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
@@ -21,6 +22,7 @@
 #include "SwitchUSBPort.h"
 #include "UsbDmaMapper.h"
 #include "XusbLanes.h"
+#include "XusbSleepwalk.h"
 #include "XusbSuperSpeed.h"
 
 extern "C" __attribute__((used)) const unsigned long long switch_prelink_cut_null = 0;
@@ -37,8 +39,9 @@ IOLock *gLock;
 thread_call_t gRoleCall;
 thread_call_t gIopmCall;
 bool gUsbThreadRunning;
-bool gWantHost, gAttached;             // from the last PD state; attached: plugged, the partner's role settled
+bool gWantHost, gPlugged, gAttached;   // from the last PD state; attached: plugged, the partner's role settled
 bool gDeviceVbus;                      // from the last PD state: a host's VBUS (switch_pd_usb_device_vbus)
+bool gUsbPadsDpded;                    // SC7 sleep/wake path: USB2 pads and PMC_USB_AO detectors parked while unplugged
 bool gPadLost;                         // SC7 took PADCTL's host role with it: the role thread puts it back
 bool gHostUp, gHostBroken, gHostRole;  // what has been done
 bool gHostTeardown;    // role thread: waiting for host devices and SwitchXHCI power state 0 before releasing pad 0
@@ -118,6 +121,7 @@ void pdChanged(void *, const SwitchPDState *state)
     const bool deviceVbus = switch_pd_usb_device_vbus(sourcing, state->status1);
     const bool changed = wantHost != gWantHost || attached != gAttached || deviceVbus != gDeviceVbus;
     gWantHost = wantHost;
+    gPlugged = state->plugged;
     gAttached = attached;
     gDeviceVbus = deviceVbus;
     IOLockUnlock(lock);
@@ -662,6 +666,56 @@ void holdRoleThread(bool &stop)
     __atomic_store_n(&gRoleState, kRoleHeld, __ATOMIC_RELEASE);
     IOLockUnlock(lock);
 }
+
+constexpr unsigned kUsbDataDpdPads[] = {
+    XUSB_DPD_USB0_PAD,
+    XUSB_DPD_USB1_PAD,
+    XUSB_DPD_USB2_PAD,
+    XUSB_DPD_USB3_PAD,
+};
+constexpr uint32_t kPmcIoDpdStatus = 0x1bc;
+
+// Park unused USB2 pads and PMC_USB_AO VBUS/ID/line detectors when unplugged; plug wake uses BM92T36 PK4.
+void usbPadsDpdOff()
+{
+    bool plugged = false;
+    bool attached = false;
+    bool deviceVbus = false;
+    bool wantHost = false;
+    bool hostRole = false;
+    if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        plugged = gPlugged;
+        attached = gAttached;
+        deviceVbus = gDeviceVbus;
+        wantHost = gWantHost;
+        hostRole = gHostRole;
+        IOLockUnlock(lock);
+    }
+    if (!xusb_can_dpd_pads(gDevicePort != nullptr || gHostPackaged, plugged, attached, deviceVbus, wantHost, hostRole,
+                           switch_usb_remote_wake())) {
+        return;
+    }
+    switch_pmc_rmw(XUSB_PMC_USB_AO, 0, XUSB_USB_AO_LINE_PD | XUSB_USB_AO_VBUS_ID_PD);
+    for (unsigned pad : kUsbDataDpdPads)
+        (void)switch_pmc_io_pad_off(pad);
+    (void)switch_pmc_io_pad_off(XUSB_DPD_USB_BIAS_PAD);
+    gUsbPadsDpded = true;
+}
+
+void usbPadsDpdOn()
+{
+    if (!gUsbPadsDpded)
+        return;
+    gUsbPadsDpded = false;
+    bool ok = switch_pmc_io_pad_on(XUSB_DPD_USB_BIAS_PAD);
+    for (unsigned pad : kUsbDataDpdPads)
+        ok = switch_pmc_io_pad_on(pad) && ok;
+    if (!ok)
+        IOLog("SwitchUSB: USB pads stayed in DPD on wake (DPD_STATUS %#x)\n", switch_pmc_read(kPmcIoDpdStatus));
+    switch_pmc_rmw(XUSB_PMC_USB_AO, XUSB_USB_AO_VBUS_ID_PD, 0);
+    IODelay(1);
+}
 }  // namespace
 
 // SC7 takes the pad controller and the UPHY PLL: the lane is down and the PLL uncalibrated until PCIe's next
@@ -676,6 +730,7 @@ extern "C" void switch_usb_suspend(void)
     switch_uphy_lost();
     switch_usb_ss_lost();
     switch_pd_sleep(true);
+    usbPadsDpdOff();
 }
 
 extern "C" void switch_usb_shutdown(void)
@@ -703,6 +758,7 @@ extern "C" void switch_usb_resume(void)
     char why[160] = "";
     if ((gDevicePort || gHostPackaged) && !railOn(why, sizeof(why)))
         IOLog("SwitchUSB: resume rail check failed: %s\n", why);
+    usbPadsDpdOn();
     if (gDevicePort)
         switchxudc_sleep(false);
     if (__atomic_load_n(&gHostUp, __ATOMIC_ACQUIRE)) {

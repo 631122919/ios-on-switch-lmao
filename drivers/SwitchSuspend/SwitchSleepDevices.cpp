@@ -24,6 +24,8 @@
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../../kernel/switch/include/switch/idle.h"
 #include "../../kernel/switch/include/switch/shutdown.h"
+#include "../../kits/SwitchCAR/SwitchCAR.h"
+#include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "SwitchSc7Wake.h"
 #include "SwitchSleepDevices.h"
 #include "SwitchSleepSteps.h"
@@ -80,6 +82,33 @@ namespace {
 // last wake step), so a sleep entry never overlaps it. A halt can: DisplayPort and SwitchPD then drop the late resume
 // on their own work loops, where their shutdowns run.
 bool gExternalDeferred;
+
+// Unused onboard eMMC (SDMMC4, CAR ID 15): park its Tegra210 IO pads (EMMC=35, EMMC2=37) in DPD once
+// the controller is confirmed gated/reset, and un-park before reboot so a warm-reset fallback finds them live.
+constexpr unsigned kClkSdmmc4 = 15u;
+constexpr unsigned kDpdEmmcPad = 35u;
+constexpr unsigned kDpdEmmc2Pad = 37u;
+bool gEmmcPadsDpded;
+
+void emmcPadsDpdOff()
+{
+    if (gEmmcPadsDpded)
+        return;
+    if (switch_car_clock_enabled(kClkSdmmc4) || !switch_car_reset_asserted(kClkSdmmc4))
+        return;
+    (void)switch_pmc_io_pad_off(kDpdEmmcPad);
+    (void)switch_pmc_io_pad_off(kDpdEmmc2Pad);
+    gEmmcPadsDpded = true;
+}
+
+void emmcPadsDpdOn()
+{
+    if (!gEmmcPadsDpded)
+        return;
+    gEmmcPadsDpded = false;
+    (void)switch_pmc_io_pad_on(kDpdEmmcPad);
+    (void)switch_pmc_io_pad_on(kDpdEmmc2Pad);
+}
 
 // The dock's wake VDMs first: they withdraw its DisplayPort lanes until the dock answers, so DisplayPort's resume
 // brings DPAUX1 and CEC up once, on the lanes the dock gives back.
@@ -144,6 +173,7 @@ void switch_sleep_storage()
         switch_power_journal_suspend();
     });
     switch_sleep_timed(SWITCH_STEP_SLEEP_SD, switch_block_suspend);
+    emmcPadsDpdOff();
 }
 
 void switch_wake_devices(bool darkWake)
@@ -266,6 +296,7 @@ bool runShutdownDevices(bool restart)
     switch_thermal_shutdown();
     switch_shutdown_enter("block_shutdown", SWITCH_MARK_HALT_DEV_BLOCK);
     switch_block_shutdown();
+    emmcPadsDpdOn();
     switch_shutdown_enter("apbdma_suspend", SWITCH_MARK_HALT_DEV_DMA);
     tegra_apbdma_suspend();
     switch_shutdown_enter("devices_done", SWITCH_MARK_HALT_DEV_DONE);

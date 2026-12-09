@@ -92,7 +92,9 @@ enum : uint32_t {
     PMC_CNTRL2 = kPmc + 0x440,
 #if DEVELOPMENT || DEBUG
     PMC_PWRGATE_STATUS = kPmc + 0x038,
+    PMC_NO_IOPOWER = kPmc + 0x044,
     PMC_PWR_DET_VAL = kPmc + 0x0e4,
+    PMC_USB_AO = kPmc + 0x0f0,
     PMC_IO_DPD_STATUS = kPmc + 0x1bc,
     PMC_IO_DPD2_STATUS = kPmc + 0x1c4,
     PMC_SCRATCH201 = kPmc + 0x844,
@@ -438,7 +440,7 @@ void SwitchSuspend::sleepDevices()
         char rails[160] = "";
         switch_pmic_rails_report(rails, sizeof(rails));
         switch_power_journal("SwitchSuspend: sleep rails: %s", rails);
-        char railCfg[224] = "";
+        char railCfg[256] = "";
         switch_pmic_rail_cfg_report(railCfg, sizeof(railCfg));
         switch_power_journal("SwitchSuspend: sleep railcfg: %s", railCfg);
     }
@@ -451,9 +453,11 @@ void SwitchSuspend::sleepDevices()
     tegra_i2c_suspend();
     tegra_apbdma_suspend();
 #if DEVELOPMENT || DEBUG
-    switch_power_journal("SwitchSuspend: sleep sc7diag: S201 %#x PG %#x DPD %#x/%#x PDET %#x I2C5 %u/%u/%#x DVFS %u/%u",
+    switch_power_journal("SwitchSuspend: sleep sc7diag: S201 %#x PG %#x DPD %#x/%#x PDET %#x NOIO %#x USBAO %#x I2C5 "
+                         "%u/%u/%#x DVFS %u/%u",
                          rd(PMC_SCRATCH201), rd(PMC_PWRGATE_STATUS), rd(PMC_IO_DPD_STATUS), rd(PMC_IO_DPD2_STATUS),
-                         rd(PMC_PWR_DET_VAL), car ? ((switch_mmio_read32(car, CAR_CLK_OUT_ENB_H) >> 15) & 1u) : 0u,
+                         rd(PMC_PWR_DET_VAL), rd(PMC_NO_IOPOWER), rd(PMC_USB_AO),
+                         car ? ((switch_mmio_read32(car, CAR_CLK_OUT_ENB_H) >> 15) & 1u) : 0u,
                          car ? ((switch_mmio_read32(car, CAR_RST_DEVICES_H) >> 15) & 1u) : 0u,
                          car ? switch_mmio_read32(car, CAR_CLK_SOURCE_I2C5) : 0u,
                          car ? ((switch_mmio_read32(car, CAR_CLK_OUT_ENB_W) >> 27) & 1u) : 0u,
@@ -571,11 +575,12 @@ void SwitchSuspend::wakeDevices()
     {
         char rails[160] = "";
         switch_pmic_rails_report(rails, sizeof(rails));
-        switch_power_journal("SwitchSuspend: wake sc7diag: S201 %#x PG %#x DPD %#x/%#x DPDG %#x/%#x PDET %#x",
-                             rd(PMC_SCRATCH201), rd(PMC_PWRGATE_STATUS), rd(PMC_IO_DPD_STATUS), rd(PMC_IO_DPD2_STATUS),
-                             dpdSampleAtWake, dpdEnableAtWake, rd(PMC_PWR_DET_VAL));
+        switch_power_journal(
+            "SwitchSuspend: wake sc7diag: S201 %#x PG %#x DPD %#x/%#x DPDG %#x/%#x PDET %#x NOIO %#x USBAO %#x",
+            rd(PMC_SCRATCH201), rd(PMC_PWRGATE_STATUS), rd(PMC_IO_DPD_STATUS), rd(PMC_IO_DPD2_STATUS), dpdSampleAtWake,
+            dpdEnableAtWake, rd(PMC_PWR_DET_VAL), rd(PMC_NO_IOPOWER), rd(PMC_USB_AO));
         switch_power_journal("SwitchSuspend: wake rails: %s", rails);
-        char railCfg[224] = "";
+        char railCfg[256] = "";
         switch_pmic_rail_cfg_report(railCfg, sizeof(railCfg));
         switch_power_journal("SwitchSuspend: wake railcfg: %s", railCfg);
     }

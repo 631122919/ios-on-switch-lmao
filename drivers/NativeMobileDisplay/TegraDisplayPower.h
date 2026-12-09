@@ -39,9 +39,8 @@ void tegra_display_shutdown(void);
 uint32_t tegra_display_panel_id(void);
 
 // After the panel is asleep and DC A has stopped at a frame end: DC A unpowered with its interrupts off, DSI disabled with its
-// pads powered down, panel reset asserted, MIPI-cal, DSI and DISP1 clocks gated and in reset. The MAX77620 LDO0 (DSI AVDD
-// 1.2 V) has no FPS slot on this board (tegra210b01-nx-pmic.dtsi: active-fps-source NONE), so it stays as software leaves it
-// across SC7; it is left on (L4T turns it off), which keeps PMIC I2C out of both directions.
+// pads powered down, panel reset asserted, MIPI-cal, DSI and DISP1 clocks gated and in reset, and DSI/DSIB/MIPI_BIAS pads in
+// DPD. MAX77620 LDO0 (DSI AVDD 1.2 V) is turned off and restored by SwitchPMIC around SC7.
 void tegra_display_power_down(void);
 
 // From cold (after SC7, or after tegra_display_power_down): HOST1X if gated, display clocks, DSI pads out of deep power down,

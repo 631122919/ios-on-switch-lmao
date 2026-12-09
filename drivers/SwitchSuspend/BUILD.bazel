@@ -57,6 +57,7 @@ kernel_driver(
         "drivers/TegraHost1x",
         "drivers/TegraSE",
         "drivers/TegraSMMU",
+        "kits/SwitchCAR",
         "kits/SwitchIdle",
         "kits/SwitchMMIO",
         "kits/SwitchSysctl",
