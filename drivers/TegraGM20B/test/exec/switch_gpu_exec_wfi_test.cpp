@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <cstdint>
 #include <gtest/gtest.h>
+#include "drivers/TegraGM20B/SwitchGpuWordWait.h"
 #include "drivers/TegraGM20B/TegraGM20BGpu.h"
+#include "drivers/TegraGM20B/test/exec/switch_gpu_exec_backing.h"
 #include "drivers/TegraGM20B/test/exec/switch_gpu_exec_fixture.h"
 
 namespace
@@ -13,15 +15,26 @@ struct ExecWfi : public testing::Test {
 
 	void SetUp() override
 	{
+		switch_exec_backing::register_engines();
 		const switch_exec_hooks hooks = {};
 		switch_exec_reset(&hooks);
 		chan = switch_exec_chan_new(0x100, 0);
 		switch_exec_chan_enable_visible(chan);
 	}
 
-	switch_exec_wfi_counts submitOn(switch_exec_chan *target, uint32_t visibility,
-					const switch_gpu_release *releases, uint32_t release_count,
-					uint32_t *seqno_out = nullptr)
+	void TearDown() override
+	{
+		switch_exec_backing::retire_all();
+	}
+
+	switch_exec_wfi_counts submitEvents(switch_exec_chan *target, uint32_t visibility,
+					    const switch_gpu_backing_token *dependencies,
+					    uint32_t dependency_count,
+					    const switch_gpu_sibling_wait *siblings,
+					    uint32_t sibling_count,
+					    const switch_gpu_word_wait *words, uint32_t word_count,
+					    const switch_gpu_release *releases,
+					    uint32_t release_count, uint32_t *seqno_out = nullptr)
 	{
 		switch_exec_chan_pointers before = {};
 		switch_exec_chan_pointers after = {};
@@ -30,7 +43,8 @@ struct ExecWfi : public testing::Test {
 
 		switch_exec_chan_read(target, &before);
 		EXPECT_EQ(switch_gpu_chan_exec_events(switch_exec_chan_tgm(target), &kPush, 1,
-						      nullptr, 0, nullptr, 0, nullptr, 0, &seqno,
+						      dependencies, dependency_count, siblings,
+						      sibling_count, words, word_count, &seqno,
 						      nullptr, visibility, releases, release_count,
 						      nullptr),
 			  0);
@@ -39,6 +53,14 @@ struct ExecWfi : public testing::Test {
 		if (seqno_out)
 			*seqno_out = seqno;
 		return counts;
+	}
+
+	switch_exec_wfi_counts submitOn(switch_exec_chan *target, uint32_t visibility,
+					const switch_gpu_release *releases, uint32_t release_count,
+					uint32_t *seqno_out = nullptr)
+	{
+		return submitEvents(target, visibility, nullptr, 0, nullptr, 0, nullptr, 0,
+				    releases, release_count, seqno_out);
 	}
 
 	switch_exec_wfi_counts submit(uint32_t visibility, const switch_gpu_release *releases,
@@ -72,20 +94,41 @@ struct ExecWfi : public testing::Test {
 		EXPECT_EQ(counts.fb_flushes, fb);
 	}
 
-	void expectHighStartStamp(const switch_exec_wfi_counts &counts, uint32_t seqno,
-				  bool checkWaits)
+	void expectHighUserStamps(const switch_exec_wfi_counts &counts, uint32_t seqno,
+				  bool external)
+	{
+		EXPECT_EQ(counts.start_stamps_en, 1u);
+		EXPECT_EQ(counts.start_stamps_dis, 0u);
+		if (external) {
+			EXPECT_EQ(counts.method_wfis, 1u);
+			EXPECT_EQ(counts.end_stamps_en, 0u);
+			EXPECT_EQ(counts.end_stamps_dis, 1u);
+			EXPECT_EQ(counts.release_wfi_en, 1u);
+		} else {
+			EXPECT_EQ(counts.method_wfis, 0u);
+			EXPECT_EQ(counts.end_stamps_en, 1u);
+			EXPECT_EQ(counts.end_stamps_dis, 0u);
+			EXPECT_EQ(counts.fence_wfi_en, 0u);
+			EXPECT_EQ(counts.fence_wfi_dis, 1u);
+			EXPECT_EQ(counts.release_wfi_en, 2u);
+		}
+		EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
+	}
+
+	void expectHighKernelStamps(const switch_exec_wfi_counts &counts, uint32_t seqno)
 	{
 #if SWITCH_EXEC_WFI_RELEASE
 		EXPECT_EQ(counts.start_stamps_en, 0u);
 		EXPECT_EQ(counts.start_stamps_dis, 0u);
+		EXPECT_EQ(counts.end_stamps_en, 0u);
+		EXPECT_EQ(counts.end_stamps_dis, 0u);
 		EXPECT_EQ(counts.method_wfis, 1u);
 		EXPECT_EQ(counts.release_wfi_en, 0u);
-		if (checkWaits)
-			EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
+		EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
 #else
 		EXPECT_EQ(counts.start_stamps_en, 1u);
-		if (checkWaits)
-			EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
+		EXPECT_EQ(counts.end_stamps_dis, 1u);
+		EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
 #endif
 	}
 };
@@ -170,7 +213,7 @@ TEST_F(ExecWfi, VolatileL2FlushWithoutVisibleWordEmitsOnlyOneL2Flush)
 	EXPECT_EQ(counts.visible_wfi_dis, 0u);
 }
 
-TEST_F(ExecWfi, HighChannelStartStampUsesWfiOnlyWhenLowBusyAndSkipsWhenIdle)
+TEST_F(ExecWfi, HighUserChannelAlwaysStampsWhileKernelHighSkipsInRelease)
 {
 	switch_exec_chan_high(chan, 1);
 	uint32_t seqno = 0;
@@ -178,19 +221,74 @@ TEST_F(ExecWfi, HighChannelStartStampUsesWfiOnlyWhenLowBusyAndSkipsWhenIdle)
 	const auto idle = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
 					 SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY,
 				 nullptr, 0, &seqno);
-	expectHighStartStamp(idle, seqno, true);
+	expectHighUserStamps(idle, seqno, true);
+
+	const auto internal = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT, nullptr, 0, &seqno);
+	expectHighUserStamps(internal, seqno, false);
 
 	switch_exec_set_low_busy(7, 1);
 	const auto busy = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
 					 SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY,
 				 nullptr, 0, &seqno);
-	expectHighStartStamp(busy, seqno, true);
+	expectHighUserStamps(busy, seqno, true);
 
 	switch_exec_chan_kernel(chan, 1);
 	const auto kernel = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
 					   SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY,
 				   nullptr, 0, &seqno);
-	expectHighStartStamp(kernel, seqno, false);
+	expectHighKernelStamps(kernel, seqno);
+}
+
+TEST_F(ExecWfi, HighChannelWaitsTracksEveryPreStartAcquireAndIgnoresSettledDeps)
+{
+	constexpr uint32_t kVis =
+		SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT | SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY;
+	switch_exec_chan_high(chan, 1);
+	switch_exec_chan *producer = switch_exec_chan_new(0x101, 1);
+	switch_exec_chan_live(producer, 1);
+
+	uint32_t seqno = 0;
+	submitEvents(chan, kVis, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
+
+	const switch_gpu_backing_token settledDep = switch_exec_backing::token(0x101, 1);
+	switch_exec_backing::complete(settledDep);
+	submitEvents(chan, kVis, &settledDep, 1, nullptr, 0, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
+
+	const switch_gpu_backing_token pendingDep = switch_exec_backing::token(0x101, 2);
+	submitEvents(chan, kVis, &pendingDep, 1, nullptr, 0, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
+
+	const switch_gpu_backing_token promiseDep = {1, 1, SWITCH_GPU_ENGINE_PROMISE, 0x100};
+	submitEvents(chan, kVis, &promiseDep, 1, nullptr, 0, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
+
+	const switch_gpu_backing_token vicDep = {1, 1, SWITCH_GPU_ENGINE_VIC, 10};
+	submitEvents(chan, kVis, &vicDep, 1, nullptr, 0, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
+
+	const switch_gpu_sibling_wait sibling = {switch_exec_chan_tgm(producer), 1, 0};
+	submitEvents(chan, kVis, nullptr, 0, &sibling, 1, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
+
+	const switch_gpu_word_wait word = {0x200, 1, 0};
+	submitEvents(chan, kVis, nullptr, 0, nullptr, 0, &word, 1, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
+
+	volatile uint32_t bindWord = 1;
+	switch_exec_chan_bind_wait(chan, 0x3000000400ull, &bindWord, 3);
+	submitEvents(chan, kVis, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
+
+	switch_gpu_chan_bind_cap(switch_exec_chan_tgm(chan), 1);
+	submitEvents(chan, kVis, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
+
+	switch_gpu_chan_bind_cap(switch_exec_chan_tgm(chan), 3);
+	bindWord = 3;
+	submitEvents(chan, kVis, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &seqno);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
 }
 
 // A channel a host1x consumer gave a syncpoint (SwitchGpuTimelineSyncpt.cpp) ends each job it drains with two

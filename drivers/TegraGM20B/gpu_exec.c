@@ -262,7 +262,7 @@ static u32 chan_fence_job(struct tgm_chan *chan, int external, u32 first, u32 ne
 	}
 	/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
 	/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
-	if (stamps_on()) {
+	if (chan_stamps_on(chan)) {
 		const u64 end_va = chan_stamps_va(chan, next) + offsetof(struct tgm_stamps, end);
 		PUSH_MTHD(push, NV906F, SEMAPHOREA,
 			  NVVAL(NV906F, SEMAPHOREA, OFFSET_UPPER, upper_32_bits(end_va)),
@@ -728,6 +728,7 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	u32 ring_cur;
 	int ring_free;
 	u32 *push_bgn, *push_cur, *push_end, *push_seg;
+	u32 *acquires_bgn = NULL;
 	u32 entries, words;
 	u32 bind_target = 0;
 	u64 bind_va = 0;
@@ -816,6 +817,7 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	}
 	if (ret)
 		goto rollback;
+	acquires_bgn = chan->chan.push.cur;
 	if (dependency_count) {
 		memset(unsettled, 0, ((dependency_count + 31u) / 32u) * sizeof(unsettled[0]));
 		promises = backing_unsettled(dependencies, dependency_count, unsettled);
@@ -841,19 +843,19 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 			  lower_32_bits(bind_va), SEMAPHOREC, bind_target, SEMAPHORED,
 			  NVDEF(NV906F, SEMAPHORED, OPERATION, ACQ_GEQ) |
 				  NVDEF(NV906F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED));
+	waits = chan->chan.push.cur != acquires_bgn;
 #if TGM_STATS
 	WRITE_ONCE(chan->stat_sub_ptimer[(chan->submitted + 1) % CHAN_NSTAMPS],
 		   tgm_clock_ptimer_now());
-#else
-	/* without the statistics no hold sample reads the start stamp */
-	if (chan->high)
+#endif
+	if (chan_stamps_on(chan)) {
+		push_stamp(&chan->chan.push,
+			   chan_stamps_va(chan, chan->submitted + 1) +
+				   offsetof(struct tgm_stamps, start),
+			   chan->submitted + 1);
+	} else if (chan->high) {
 		waits = 1;
-#endif
-#if TGM_JOB_STAMPS
-	push_stamp(&chan->chan.push,
-		   chan_stamps_va(chan, chan->submitted + 1) + offsetof(struct tgm_stamps, start),
-		   chan->submitted + 1);
-#endif
+	}
 	/* The L2 first: page-table lines a GPU-ordered map wrote around (TegraGM20BTlb.h) go before the TLB refetches. */
 	{
 		const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);

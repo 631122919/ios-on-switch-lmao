@@ -26,6 +26,10 @@ GPU_HOST_COPTS = GPU_HOST_COPTS_BASE + [
     "-DSWITCH_PROF_GPU=1",
 ]
 
+GPU_HOST_DEFAULT_DEBUG_COPTS = GPU_HOST_COPTS_BASE + [
+    "-DDEVELOPMENT=1",
+]
+
 GPU_HOST_RELEASE_COPTS = GPU_HOST_COPTS_BASE + [
     "-UDEVELOPMENT",
     "-DDEVELOPMENT=0",
@@ -233,3 +237,54 @@ host_test(
         ":ring_reserve_driver",
     ],
 )
+
+host_library(
+    name = "gpu_exec_default_debug",
+    srcs = ["//drivers/TegraGM20B:gpu_exec.c"] + GPU_HEADERS,
+    c_std = "gnu11",
+    copts = GPU_HOST_DEFAULT_DEBUG_COPTS + ["-DSWITCH_MMIO_HOST_MODEL"],
+)
+
+SCHED_DRIVER_SRCS = [
+    ":owned_waits_source",
+    "//drivers/TegraGM20B:deadline.c",
+    "//drivers/TegraGM20B:deadline_lines.c",
+    "//drivers/TegraGM20B:deadline_stats.c",
+    "//drivers/TegraGM20B:hold.c",
+    "//drivers/TegraGM20B:hold_stats.c",
+    "switch_gpu_exec_channel.c",
+    "switch_gpu_exec_fixture.h",
+    "switch_gpu_exec_sched_driver.c",
+    "switch_gpu_exec_sched_harness.h",
+] + GPU_HEADERS
+
+[(
+    host_library(
+        name = "sched_driver" + suffix,
+        srcs = SCHED_DRIVER_SRCS,
+        c_std = "gnu11",
+        copts = copts + [
+            "-DSWITCH_MMIO_HOST_MODEL",
+            "-DSWITCH_LINUX_HOST_MODEL",
+        ],
+    ),
+    host_test(
+        name = "switch_gpu_exec_sched_%s_test" % variant,
+        srcs = [
+            "switch_gpu_exec_backing.cpp",
+            "switch_gpu_exec_backing.h",
+            "switch_gpu_exec_fixture.h",
+            "switch_gpu_exec_sched_harness.h",
+            "switch_gpu_exec_sched_kernel.cpp",
+            "switch_gpu_exec_sched_test.cpp",
+        ],
+        defines = ["SWITCH_EXEC_SCHED_DEBUG_PROBES=%d" % debug_probes],
+        deps = [
+            ":gpu_exec" + suffix,
+            ":sched_driver" + suffix,
+        ] + EXEC_COMMON_DEPS,
+    ),
+) for variant, suffix, copts, debug_probes in [
+    ("default_debug", "_default_debug", GPU_HOST_DEFAULT_DEBUG_COPTS, 1),
+    ("release", "_release", GPU_HOST_RELEASE_COPTS, 0),
+]]

@@ -116,6 +116,11 @@ static inline int stamps_on(void)
 	return TGM_JOB_STAMPS;
 }
 
+static inline int chan_stamps_on(const struct tgm_chan *chan)
+{
+	return stamps_on() || (chan->high && !chan->kernel);
+}
+
 static inline void tgm_stats_l2_inval(const struct tgm_chan *chan, int host_written, int tlb)
 {
 #if TGM_STATS
