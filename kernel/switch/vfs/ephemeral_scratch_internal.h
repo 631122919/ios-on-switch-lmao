@@ -6,6 +6,7 @@
 #include <sys/mount.h>
 #include <sys/time.h>
 #include <sys/vnode.h>
+#include <uuid/uuid.h>
 #include <switch/ephemeral_scratch.h>
 #include "ephemeral_scratch_model.h"
 
@@ -18,6 +19,7 @@ struct switch_tmpfs_mount_args {
 struct switch_tmpfs_mount {
     mount_t mp;
     lck_mtx_t lock;
+    uuid_t vol_uuid;
     struct switch_tmpfs_vol vol;
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     uint64_t read_bytes;

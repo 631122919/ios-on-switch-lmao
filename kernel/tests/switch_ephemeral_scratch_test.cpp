@@ -43,8 +43,10 @@ struct TrackingAlloc {
 
 TEST(SwitchEphemeralScratchTest, BootArgAndQuotaClampPolicy)
 {
-    EXPECT_TRUE(switch_ephemeral_should_mount(0u));
-    EXPECT_FALSE(switch_ephemeral_should_mount(1u));
+    EXPECT_FALSE(switch_ephemeral_should_mount(0u, 0u));
+    EXPECT_TRUE(switch_ephemeral_should_mount(1u, 0u));
+    EXPECT_FALSE(switch_ephemeral_should_mount(1u, 1u));
+    EXPECT_FALSE(switch_ephemeral_should_mount(0u, 1u));
 
     const uint64_t mib = 1024ULL * 1024ULL;
     EXPECT_EQ(switch_ephemeral_clamp_bytes(0u, false, SWITCH_EPHEMERAL_DEFAULT_MB, SWITCH_EPHEMERAL_MIN_MB,

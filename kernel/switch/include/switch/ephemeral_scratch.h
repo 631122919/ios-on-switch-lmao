@@ -17,6 +17,7 @@ extern "C" {
 
 #define SWITCH_EPHEMERAL_FSNAME           "switchtmpfs"
 #define SWITCH_EPHEMERAL_MOUNT_PATH       "/private/var/tmp"
+#define SWITCH_EPHEMERAL_BOOT_ARG_ENABLE  "switch-ephemeral-tmp"
 #define SWITCH_EPHEMERAL_BOOT_ARG_DISABLE "switch-no-ephemeral-tmp"
 #define SWITCH_EPHEMERAL_BOOT_ARG_MB      "switch-ephemeral-tmp-mb"
 #define SWITCH_EPHEMERAL_DEFAULT_MB       32u

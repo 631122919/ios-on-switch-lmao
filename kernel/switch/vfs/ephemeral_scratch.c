@@ -155,6 +155,7 @@ static int switch_tmpfs_vfs_mount(struct mount *mp, vnode_t devvp __unused, user
     }
     tm->mp = mp;
     lck_mtx_init(&tm->lock, &g_tmpfs_lck_grp, LCK_ATTR_NULL);
+    uuid_generate_random(tm->vol_uuid);
 
     int64_t sec = 0, nsec = 0;
     switch_tmpfs_now(&sec, &nsec);
@@ -281,7 +282,7 @@ static int switch_tmpfs_vfs_getattr(struct mount *mp, struct vfs_attr *vfa, vfs_
         vfa->f_attributes.validattr.volattr = ATTR_VOL_FSTYPE | ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE |
                                               ATTR_VOL_SPACEAVAIL | ATTR_VOL_IOBLOCKSIZE | ATTR_VOL_OBJCOUNT |
                                               ATTR_VOL_FILECOUNT | ATTR_VOL_MOUNTPOINT | ATTR_VOL_NAME |
-                                              ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
+                                              ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | ATTR_VOL_UUID;
         vfa->f_attributes.validattr.dirattr = ATTR_DIR_LINKCOUNT | ATTR_DIR_ENTRYCOUNT;
         vfa->f_attributes.validattr.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE |
                                                ATTR_FILE_IOBLOCKSIZE | ATTR_FILE_DATALENGTH | ATTR_FILE_DATAALLOCSIZE;
@@ -292,6 +293,10 @@ static int switch_tmpfs_vfs_getattr(struct mount *mp, struct vfs_attr *vfa, vfs_
     if (VFSATTR_IS_ACTIVE(vfa, f_vol_name)) {
         strlcpy(vfa->f_vol_name, SWITCH_EPHEMERAL_FSNAME, MAXPATHLEN);
         VFSATTR_SET_SUPPORTED(vfa, f_vol_name);
+    }
+    if (VFSATTR_IS_ACTIVE(vfa, f_uuid)) {
+        memcpy(vfa->f_uuid, tm->vol_uuid, sizeof(tm->vol_uuid));
+        VFSATTR_SET_SUPPORTED(vfa, f_uuid);
     }
     return 0;
 }
@@ -332,10 +337,11 @@ static const struct vnodeopv_desc *g_switch_tmpfs_opv_descs[] = {
 
 void switch_ephemeral_scratch_mount(void)
 {
+    uint32_t enabled = 0u;
     uint32_t disabled = 0u;
-    if (PE_parse_boot_argn(SWITCH_EPHEMERAL_BOOT_ARG_DISABLE, &disabled, sizeof(disabled)) &&
-        !switch_ephemeral_should_mount(disabled)) {
-        os_log(OS_LOG_DEFAULT, "SwitchEphemeralScratch: disabled by boot-arg");
+    (void)PE_parse_boot_argn(SWITCH_EPHEMERAL_BOOT_ARG_ENABLE, &enabled, sizeof(enabled));
+    (void)PE_parse_boot_argn(SWITCH_EPHEMERAL_BOOT_ARG_DISABLE, &disabled, sizeof(disabled));
+    if (!switch_ephemeral_should_mount(enabled, disabled)) {
         return;
     }
 

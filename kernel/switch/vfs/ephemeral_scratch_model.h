@@ -84,9 +84,9 @@ struct switch_tmpfs_vol {
     struct switch_tmpfs_node *all_nodes;
 };
 
-static inline bool switch_ephemeral_should_mount(uint32_t disabled_arg)
+static inline bool switch_ephemeral_should_mount(uint32_t enabled_arg, uint32_t disabled_arg)
 {
-    return disabled_arg == 0u;
+    return enabled_arg != 0u && disabled_arg == 0u;
 }
 
 static inline uint64_t switch_ephemeral_clamp_bytes(uint32_t mb_arg, bool has_arg, uint32_t default_mb, uint32_t min_mb,
