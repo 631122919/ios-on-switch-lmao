@@ -240,5 +240,11 @@ TEST(GM20BMemSource, TiledPagesNeverBypassFaultHookViaPrefaultOrWire)
 		const CodeText enter = Block(vmFault, "vm_fault_enter(");
 		EXPECT_TRUE(enter.before("switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m))",
 					 "vm_fault_pmap_enter_with_object_lock("));
+		EXPECT_FALSE(enter.has("wired && pmap != PMAP_NULL"));
+		const CodeText wireFast = Block(vmFault, "vm_fault_wire_fast(");
+		EXPECT_TRUE(wireFast.before("switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m))",
+					    "vm_fault_enter("));
+		const CodeText faultInt = Block(vmFault, "vm_fault_internal(");
+		EXPECT_FALSE(faultInt.has("!caller_pmap && !wired &&"));
 	}
 }

@@ -4029,7 +4029,7 @@ vm_fault_enter(
 		}
 
 
-		if (__improbable(wired && pmap != PMAP_NULL && pmap != kernel_pmap &&
+		if (__improbable(change_wiring && pmap != PMAP_NULL && pmap != kernel_pmap &&
 		    switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m)))) {
 			*need_retry = FALSE;
 		} else {
@@ -5059,7 +5059,7 @@ FastPmapEnter:
 				}
 				assertf(VM_PAGE_OBJECT(m) == m_object, "m=%p m_object=%p object=%p", m, m_object, object);
 				assert(VM_PAGE_OBJECT(m) != VM_OBJECT_NULL);
-				if (__improbable(!caller_pmap && !wired && !change_wiring &&
+				if (__improbable(!caller_pmap && !change_wiring &&
 				    wire_tag == VM_KERN_MEMORY_NONE && physpage_p == NULL &&
 				    map != kernel_map && original_map != kernel_map &&
 				    m->vmp_hashed && !m->vmp_busy &&
@@ -6435,7 +6435,7 @@ handle_copy_delay:
 		}
 		assertf(VM_PAGE_OBJECT(m) == m_object, "m=%p m_object=%p", m, m_object);
 		assert(VM_PAGE_OBJECT(m) != VM_OBJECT_NULL);
-		if (__improbable(!caller_pmap && !wired && !change_wiring &&
+		if (__improbable(!caller_pmap && !change_wiring &&
 		    wire_tag == VM_KERN_MEMORY_NONE && physpage_p == NULL &&
 		    map != kernel_map && original_map != kernel_map &&
 		    VM_PAGE_GET_PHYS_PAGE(m) != switch_tiled_checked_pn &&
@@ -7227,6 +7227,10 @@ vm_fault_wire_fast(
 		 */
 		kr = KERN_SUCCESS;
 		goto done;
+	}
+	if (__improbable(pmap != PMAP_NULL && pmap != kernel_pmap &&
+	    switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m)))) {
+		GIVE_UP;
 	}
 
 	/*
