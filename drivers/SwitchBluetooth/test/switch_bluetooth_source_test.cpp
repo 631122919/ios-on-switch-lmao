@@ -475,4 +475,64 @@ TEST(SwitchBluetoothSource, ShutdownGuardsPostSleepBtWakeAndBlueToolDeepsleep)
     EXPECT_TRUE(answerFn.has("\"deepsleep\""));
 }
 
+TEST(SwitchBluetoothSource, CtlConnectWaitsForBringUpAndWakeInsteadOfEagain)
+{
+    const std::string bt = SourceText("../SwitchBluetooth.cpp");
+
+    const auto conn = switch_ios::test::Block(bt, "errno_t SwitchBluetooth::ctlConnect(");
+    EXPECT_TRUE(conn.has("clock_interval_to_deadline(kConnectWaitMs"));
+    EXPECT_TRUE(conn.has("commandSleep(&self->connectWait, deadline, THREAD_ABORTSAFE)"));
+    EXPECT_TRUE(conn.has("THREAD_INTERRUPTED"));
+    EXPECT_TRUE(conn.has("error = EINTR;"));
+    EXPECT_TRUE(conn.has("triggeredBringUp"));
+    EXPECT_TRUE(conn.has("self->startBringUp(!needFullBringUp, false);"));
+
+    for (const char *fn : {
+             "void SwitchBluetooth::finishBringUpSuccess(",
+             "void SwitchBluetooth::failBringUp(",
+             "void SwitchBluetooth::finishWakeOnLoop(",
+             "void SwitchBluetooth::finishClientDisconnect(",
+             "void SwitchBluetooth::cancelUartOps(",
+             "void SwitchBluetooth::shutdown(",
+             "void SwitchBluetooth::teardown(",
+         }) {
+        SCOPED_TRACE(fn);
+        const auto block = switch_ios::test::Block(bt, fn);
+        EXPECT_TRUE(block.has("wakeConnectWaiters();"));
+    }
+}
+
+TEST(SwitchBluetoothSource, WakeProbesControllerAndNotifiesClientWhenChipLost)
+{
+    const std::string bt = SourceText("../SwitchBluetooth.cpp");
+
+    const auto finishWake = switch_ios::test::Block(bt, "void SwitchBluetooth::finishWakeOnLoop(");
+    EXPECT_TRUE(finishWake.has("notifyClientChipLost("));
+    EXPECT_TRUE(finishWake.has("kBuWakeProbe"));
+    EXPECT_TRUE(finishWake.has("wakeProbeInject = true;"));
+
+    const auto notify = switch_ios::test::Block(bt, "void SwitchBluetooth::notifyClientChipLost(");
+    EXPECT_TRUE(notify.has("clientChipLost = true;"));
+    EXPECT_TRUE(notify.has("EV_HARDWARE_ERROR"));
+    EXPECT_TRUE(notify.has("ctl_enqueuedata("));
+    EXPECT_TRUE(notify.has("power(false);"));
+
+    const auto send = switch_ios::test::Block(bt, "errno_t SwitchBluetooth::clientSend(");
+    EXPECT_TRUE(send.has("clientChipLost"));
+    EXPECT_TRUE(send.has("error = EIO;"));
+
+    const auto setopt = switch_ios::test::Block(bt, "errno_t SwitchBluetooth::ctlSetopt(");
+    EXPECT_TRUE(setopt.has("clientChipLost"));
+    EXPECT_TRUE(setopt.has("error = EIO;"));
+
+    const auto buDone = switch_ios::test::Block(bt, "void SwitchBluetooth::onBringUpCmdDone(");
+    EXPECT_TRUE(buDone.has("case kBuWakeProbe:"));
+    EXPECT_TRUE(buDone.has("beginPowerCycle();"));
+
+    EXPECT_THAT(bt, HasSubstr("{0x1c0, PM_PULL_UP | PM_INPUT}"));
+    const auto powerFn = switch_ios::test::Block(bt, "void SwitchBluetooth::power(");
+    EXPECT_TRUE(
+        powerFn.has("switch_mmio_rmw32(pinmux, kPadBtRst, PM_LOW, (on ? PM_PULL_UP : PM_PULL_DOWN) | PM_INPUT);"));
+}
+
 }  // namespace
