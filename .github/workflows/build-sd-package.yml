@@ -42,10 +42,12 @@ jobs:
         with:
           cache: sd-image
           upload: true
+      - name: Show codesign errors
+        run: sed -i '' 's/, capture_output=True//g' bootstrap/signing.py
       - name: Build the install image
         shell: bash
         run: |
-          bazel run --config=release //:image -- --size "${{ inputs.size }}" --out out/sd
+          bazel run --verbose_failures --config=release //:image -- --size "${{ inputs.size }}" --out out/sd
       - name: Package
         shell: bash
         run: |
