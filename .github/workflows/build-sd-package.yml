@@ -43,7 +43,9 @@ jobs:
           cache: sd-image
           upload: true
       - name: Show codesign errors
-        run: sed -i '' 's/, capture_output=True//g' bootstrap/signing.py
+        run: |
+          sed -i '' 's/, capture_output=True//g' bootstrap/signing.py
+          f=$(find . -name rootfs.py -not -path './bazel-*' | head -1); echo "patching $f"; sed -i '' "s/'codesign', '-f'/'codesign', '-vvv', '-f'/g" "$f"; grep -n codesign "$f" | head
       - name: Build the install image
         shell: bash
         run: |
