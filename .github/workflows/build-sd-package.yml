@@ -46,6 +46,7 @@ jobs:
         run: |
           sed -i '' 's/, capture_output=True//g' bootstrap/signing.py
           sed -i '' "s/'--force'/'-vvv', '--force'/g" bootstrap/signing.py
+          sed -i '' 's/symlinks=True/symlinks=False/g' bootstrap/signing.py
       - name: Build the install image
         shell: bash
         run: |
