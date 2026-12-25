@@ -1,0 +1,58 @@
+name: Build Switch OLED SD package
+
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: iOS partition size
+        required: true
+        default: "64G"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Free disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          build="$(sed -n 's/^    "build": "\(.*\)",$/\1/p' bazel/host/xcode.bzl)"
+          keep=""
+          for app in /Applications/Xcode*.app; do
+            if [ "$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$app/Contents/version.plist" 2>/dev/null || true)" = "$build" ]; then
+              keep="$(cd "$app" && pwd -P)"; break
+            fi
+          done
+          if [ -z "$keep" ]; then echo "::error::No Xcode $build on this runner."; exit 1; fi
+          echo "Keeping $keep"
+          for app in /Applications/Xcode*.app; do
+            if [ "$(cd "$app" && pwd -P)" != "$keep" ]; then sudo rm -rf "$app"; fi
+          done
+          sudo xcode-select -s "$keep/Contents/Developer"
+          xcrun simctl runtime delete all >/dev/null 2>&1 || true
+          sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet ~/hostedtoolcache /Users/runner/hostedtoolcache /Library/Developer/CoreSimulator/Volumes ~/Library/Developer/CoreSimulator/Caches || true
+          df -h /
+      - uses: ./.github/actions/bazel
+        with:
+          cache: sd-image
+          upload: true
+      - name: Build the install image
+        shell: bash
+        run: |
+          bazel run --config=release //:image -- --size "${{ inputs.size }}" --out out/sd
+      - name: Package
+        shell: bash
+        run: |
+          cd out && zip -r -q switch-oled-ipados-sd.zip sd && ls -lh switch-oled-ipados-sd.zip
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: switch-oled-ipados-sd
+          path: out/switch-oled-ipados-sd.zip
+          if-no-files-found: error
+          retention-days: 3
